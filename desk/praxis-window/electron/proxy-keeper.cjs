@@ -187,7 +187,7 @@ function reason(outcome) {
 async function supervise(config, testSeconds) {
   const state = { attempts: 0, answered: false };
   let stopping = false;
-  let delay = 5000;
+  let delay = 2000;                          // до первого повтора; дальше — по нарастающей
   // Остановиться — значит снять туннель: иначе ждём, пока он упадёт сам.
   const stop = () => {
     stopping = true;
@@ -219,10 +219,13 @@ async function supervise(config, testSeconds) {
         listen_port: config.listen_port, proxy_url: config.proxy_url });
       break;
     }
+    // Туннель прожил больше минуты — сеть лишь мигнула: первый повтор быстрый. Дальше — по нарастающей,
+    // до 30 с. Прежде пауза считалась уже после сна: отработав час, туннель ждал той, что досталась
+    // от худших минут, — и тело стояло без связи лишнюю минуту.
+    delay = outcome.lived > 60000 ? 2000 : Math.min(delay * 2, 30000);
     writeStatus({ state: "retrying", why, attempt: state.attempts, exit_code: outcome.code, detail: outcome.lines.slice(-4),
       listen_port: config.listen_port, proxy_url: config.proxy_url, next_in_s: Math.round(delay / 1000) });
     await sleep(delay);
-    delay = outcome.lived > 60000 ? 5000 : Math.min(delay * 2, 60000);
   }
   clearInterval(watch);
   if (test) clearTimeout(test);

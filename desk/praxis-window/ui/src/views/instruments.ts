@@ -103,24 +103,39 @@ export function mount(root: HTMLElement): Dispose | undefined {
       for (const button of list.querySelectorAll<HTMLElement>("[data-run]")) button.setAttribute("aria-current", String(button.dataset.run === selected));
       run.show({ id: item.id, label: runLabel(item), kind: item.kind, chat: item.chat_title, created: item.created_at });
     };
+    /** Список идёт по дням: «Сегодня», «Вчера», дальше — дата; в строке — только время. */
+    const dayName = (day: Date) => {
+      const today = new Date();
+      const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+      const sameDay = (other: Date) => other.getFullYear() === day.getFullYear() && other.getMonth() === day.getMonth() && other.getDate() === day.getDate();
+      if (sameDay(today)) return "Сегодня";
+      if (sameDay(yesterday)) return "Вчера";
+      return day.toLocaleDateString("ru-RU", day.getFullYear() === today.getFullYear() ? { day: "numeric", month: "long" } : { day: "numeric", month: "long", year: "numeric" });
+    };
     const paint = () => {
       const text = search.value.trim().toLocaleLowerCase("ru");
       const shown = runs.filter((item) => !text || `${runLabel(item)} ${item.chat_title || ""}`.toLocaleLowerCase("ru").includes(text));
       const finished = (item: Run) => (item.terminal_status && item.terminal_status !== "done" ? item.terminal_status : item.status === "running" ? "идёт" : "завершён");
-      list.replaceChildren(...shown.map((item) => {
+      const nodes: HTMLElement[] = [];
+      let day = "";
+      for (const item of shown) {
+        const moment = item.created_at ? new Date(item.created_at) : null;
+        const name = moment ? dayName(moment) : "";
+        if (name && name !== day) { day = name; nodes.push(el("div", "instr-day", name)); }
         const button = el("button", "instr-item run" + (runLive(item) ? " live" : item.terminal_status === "failed" || item.status === "failed" ? " failed" : ""));
         button.type = "button";
         button.dataset.run = item.id;
         button.setAttribute("aria-current", String(item.id === selected));
-        const when = item.created_at ? new Date(item.created_at).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
-        const parts = [when, item.kind === "wake" ? "" : KIND[item.kind || ""] || item.kind || "ход", finished(item), item.chat_title].filter(Boolean);
-        const meta = el("span", "instr-item-meta", parts.join(" · "));
-        const title = el("span", "instr-item-title", runLabel(item));
-        button.append(title, meta);
+        const when = moment ? moment.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) : "";
+        // Строка хода: что это; когда и чем кончилось; где — вид хода и комната
+        const kind = item.kind === "wake" ? "" : KIND[item.kind || ""] || item.kind || "ход";
+        const place = [kind, item.chat_title].filter(Boolean).join(" · ");
+        button.append(el("span", "instr-item-title", runLabel(item)), el("span", "instr-item-meta", [when, finished(item)].filter(Boolean).join(" · ")));
+        if (place) button.append(el("span", "instr-item-meta", place));
         button.addEventListener("click", () => pick(item));
-        return button;
-      }));
-      if (!shown.length) list.append(el("div", "empty", text ? "Ничего не нашлось." : "Ходов пока нет."));
+        nodes.push(button);
+      }
+      list.replaceChildren(...(nodes.length ? nodes : [el("div", "empty", text ? "Ничего не нашлось." : "Ходов пока нет.")]));
       more.hidden = runs.length < PAGE;
     };
     const load = async (reset: boolean) => {

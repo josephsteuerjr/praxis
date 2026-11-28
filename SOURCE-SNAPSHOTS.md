@@ -66,7 +66,8 @@ equal this source after line-ending normalization; the 46 MiniApp and PWA files 
 the 20 November capture (source `4f2ddd50df869c0c6b668b00736f49909b68dd66`) byte for byte, and the recipe
 is unchanged. Since that capture the backend gained the speed line of the supervision
 service, a faster Forge reader for the task list and the read-only journal reader of
-the desktop window (`/api/window/*`).
+the desktop window (`/api/window/*`). Its file-tree reader walks her notes only —
+hidden and foreign-code folders stay out — and answers six times faster.
 
 `desk/praxis-window/` is the desktop window for Windows, added with this sync: an
 Electron shell, a page built from the phone UI kit of `remote/praxis-desk/`, and an

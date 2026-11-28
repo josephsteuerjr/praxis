@@ -1,6 +1,7 @@
 // «Приборы» → кэш и расход: доля входа из кэша, время и обрывы — по группам действий
 // за срок. Считает её канал (взвешенно: по сумме токенов группы, а не средним процентов).
-// Два отчёта приходят каждый в свой срок и показываются, когда готовы.
+// Два отчёта приходят каждый в свой срок и показываются, когда готовы. Разрезы — карточками-
+// разворотами: открыты главные, остальные стоят свёрнутыми с одной строкой о том, что внутри.
 import { api, bar, el, fmtK, ms, pct, why } from "../core";
 
 interface Group { group: string; calls: number; runs: number; input_tokens: number; cached_tokens: number; cache_ratio: number | null;
@@ -20,9 +21,15 @@ const AXES: Array<[string, string, string]> = [
 ];
 const PERIODS = [[1, "За сутки"], [7, "За 7 дней"], [30, "За 30 дней"]] as const;
 const DAYS_WORD = (days: number) => (days === 1 ? "сутки" : days < 5 ? "дня" : "дней");
+const FOLDS = "praxis.window.instr.cache";     // какие разрезы владелец открыл или закрыл сам
 
 const big = (value: unknown) => (value == null ? "—" : fmtK(value));
 const count = (value: number) => value.toLocaleString("ru-RU");
+const plural = (number: number, forms: [string, string, string]) => {
+  const tail = number % 10;
+  const hundred = number % 100;
+  return `${count(number)} ${tail === 1 && hundred !== 11 ? forms[0] : tail >= 2 && tail <= 4 && (hundred < 10 || hundred >= 20) ? forms[1] : forms[2]}`;
+};
 
 function figure(label: string, value: string, sub = "", meter?: { share: number | null; warn?: boolean }): HTMLElement {
   const node = el("div", "instr-fact");
@@ -30,6 +37,31 @@ function figure(label: string, value: string, sub = "", meter?: { share: number 
   if (sub) node.append(el("span", "muted", sub));
   if (meter) node.append(bar(meter.share, meter.warn ? "warn" : ""));
   return node;
+}
+
+function foldChoices(): Record<string, boolean> {
+  try {
+    const value = JSON.parse(localStorage.getItem(FOLDS) || "{}") as unknown;
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, boolean>) : {};
+  } catch { return {}; }
+}
+
+/** Карточка-разворот: свёрнутая стоит одной строкой о том, что внутри; что владелец открыл — помнит. */
+function foldCard(key: string, title: string, note: string, open: boolean, ...body: HTMLElement[]): HTMLElement {
+  const details = el("details", "card instr-card instr-fold");
+  const summary = el("summary", "instr-fold-head");
+  summary.append(el("h3", "", title));
+  if (note) summary.append(el("span", "instr-fold-note", note));
+  details.append(summary, ...body);
+  const remembered = foldChoices()[key];
+  if (remembered ?? open) details.open = true;
+  // Запоминается только щелчок владельца, а не то, что раскрылось само.
+  summary.addEventListener("click", () => window.setTimeout(() => {
+    const saved = foldChoices();
+    saved[key] = details.open;
+    try { localStorage.setItem(FOLDS, JSON.stringify(saved)); } catch { /* не запомнится */ }
+  }, 0));
+  return details;
 }
 
 function groupTable(rows: Group[]): HTMLElement {
@@ -69,6 +101,17 @@ function chatTable(rows: Spend["by_chat"]): HTMLElement {
   return wrap;
 }
 
+/** Одна строка о разрезе — чтобы читать его свёрнутым: сколько групп, каков вход из кэша, есть ли обрывы. */
+function takeaway(rows: Group[], what: [string, string, string] = ["группа", "группы", "групп"]): string {
+  const shares = rows.map((row) => row.cache_ratio).filter((share): share is number => share != null);
+  const low = shares.length ? Math.min(...shares) : null;
+  const high = shares.length ? Math.max(...shares) : null;
+  const cuts = rows.reduce((total, row) => total + (row.cuts || 0), 0);
+  return [plural(rows.length, what),
+    low == null || high == null ? "" : `вход из кэша ${low === high ? pct(low * 100) : `${pct(low * 100)}–${pct(high * 100)}`}`,
+    cuts ? `обрывов потолком ${count(cuts)}` : "обрывов нет"].filter(Boolean).join(" · ");
+}
+
 function drawSpend(box: HTMLElement, spend: Spend): void {
   box.replaceChildren();
   const total = spend.summary;
@@ -80,9 +123,9 @@ function drawSpend(box: HTMLElement, spend: Spend): void {
     figure("Время моделей", total.seconds > 5400 ? `${Math.round(total.seconds / 3600)} ч` : `${Math.round(total.seconds / 60)} мин`, "суммарно"),
     figure("Ошибок вызовов", total.errors ? String(total.errors) : "нет", total.errors ? "вызовы, закончившиеся ошибкой" : "ни один вызов не ошибся",
       { share: total.calls ? total.errors / total.calls : null, warn: total.errors > 0 }));
-  const byChat = el("section", "card instr-card");
-  byChat.append(el("h3", "", "Где ушло больше всего"), el("p", "field-hint", "По чатам: счётчик считает токены, а не деньги."), chatTable(spend.by_chat.slice(0, 12)));
-  box.append(account, byChat);
+  box.append(account, foldCard("chats", "Где ушло больше всего",
+    `по ${plural(Math.min(12, spend.by_chat.length), ["чату", "чатам", "чатам"])} из ${count(spend.by_chat.length)}`, true,
+    el("p", "field-hint", "По чатам: счётчик считает токены, а не деньги."), chatTable(spend.by_chat.slice(0, 12))));
 }
 
 function drawCache(box: HTMLElement, data: Stats): void {
@@ -96,20 +139,13 @@ function drawCache(box: HTMLElement, data: Stats): void {
     figure("Обрывов потолком", data.summary.cuts ? String(data.summary.cuts) : "нет", data.summary.cuts ? "ответ оборвался, не закончившись" : "ни один ответ не оборван"));
   summary.append(el("h3", "", `Кэш за ${data.days} ${DAYS_WORD(data.days)}`), facts);
   box.append(summary);
+  // Главная мысль — первый кадр против продолжений — открыта; остальные разрезы ждут свёрнутыми.
   for (const [axis, title, hint] of AXES) {
     const rows = data.by[axis];
     if (!rows?.length) continue;
-    const section = el("section", "card instr-card");
-    section.append(el("h3", "", title));
-    if (hint) section.append(el("p", "field-hint", hint));
-    section.append(groupTable(axis === "hand" ? rows.slice(0, 20) : rows));
-    box.append(section);
+    box.append(foldCard(axis, title, takeaway(rows), axis === "iteration", ...(hint ? [el("p", "field-hint", hint)] : []), groupTable(axis === "hand" ? rows.slice(0, 20) : rows)));
   }
-  if (data.by.day?.length) {
-    const section = el("section", "card instr-card");
-    section.append(el("h3", "", "По дням"), groupTable([...data.by.day].reverse()));
-    box.append(section);
-  }
+  if (data.by.day?.length) box.append(foldCard("day", "По дням", takeaway(data.by.day, ["день", "дня", "дней"]), false, groupTable([...data.by.day].reverse())));
 }
 
 export function mountCache(box: HTMLElement): { refresh(): void } {

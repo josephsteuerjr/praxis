@@ -1,45 +1,76 @@
 // «Приборы» → тень: теневые кадры, которые харнесс собирает для её комнат, — что
 // входило в кадр, что изменилось между двумя снимками и где порвался общий префикс
 // (до первого расхождения вход читается из кэша, после — заново).
-import { md } from "../../../ui-kit/text";
+import { esc, md } from "../../../ui-kit/text";
 import { api, bytes, el, relTime, why } from "../core";
 
 interface Stream { stream: string; captures: number; latest: string }
+interface Room { peer_id: string | number; title?: string }
 interface Diff { prefix_bytes: number; old_len: number; new_len: number; zones: Array<{ zone: string; state: string; chars: number; was_chars?: number; prefix?: number }>; gone: string[]; diff: string[] }
 interface Metric { ts?: string; epoch?: number; sizes?: { total_chars?: number; stable_bytes?: number; k?: number; e?: number; a?: number; t?: number }; lcp?: Record<string, unknown>; e_over_target?: number; fold_stuck?: unknown }
 const STATE: Record<string, string> = { same: "не изменилась", changed: "изменилась", new: "появилась" };
+const NO_CHAT: Record<string, string> = { "no-chat": "Без комнаты", "no-chat-task_window": "Без комнаты · окна работы", "no-chat-wake": "Без комнаты · пробуждения" };
 
-const title = (stream: string) => stream.replace(/^chat-/, "чат ").replace(/^dm-/, "личка ").replace(/^topic-/, "тема ");
+/** Имя потока словами: комната — её названием, тема — комнатой и номером; без комнаты — так и сказать. */
+function title(stream: string, rooms: Map<string, string>): string {
+  if (NO_CHAT[stream]) return NO_CHAT[stream];
+  const match = /^(chat|dm)-(-?\d+)(?:__topic__(\d+))?$/.exec(stream);
+  if (!match) return stream;
+  const room = rooms.get(match[2]) || `${match[1] === "dm" ? "личка" : "чат"} ${match[2]}`;
+  return match[3] ? `${room} · тема ${match[3]}` : room;
+}
+
+/** Отпечаток снимка — его именем файла: 20261028T095613… → «28 окт. 09:56». */
+function stamp(name: string): string {
+  const match = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)/.exec(name);
+  if (!match) return name;
+  const moment = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5])));
+  return moment.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+}
 
 export function mountShadow(box: HTMLElement): { refresh(): void } {
   const list = el("nav", "instr-list");
   list.setAttribute("aria-label", "Потоки тени");
+  const search = el("input", "chat-search");
+  search.type = "search";
+  search.placeholder = "Найти комнату";
+  search.autocomplete = "off";
+  search.setAttribute("aria-label", "Найти комнату");
   const side = el("aside", "instr-side");
   const detail = el("section", "instr-detail");
   const columns = el("div", "instr-columns-run");
   columns.append(side, detail);
-  side.append(list);
+  side.append(search, list);
   box.append(el("p", "lead", "Тень — запасной кадр той же комнаты, собранный в сторону от хода. Сравнив два снимка, видно, что в кадре держится, а что уходит: общее начало читается из кэша."), columns);
 
   let stream = "";
   let version = 0;
+  let streams: Stream[] = [];
+  let rooms = new Map<string, string>();
+
+  const paint = () => {
+    const text = search.value.trim().toLocaleLowerCase("ru");
+    const shown = streams.filter((item) => !text || title(item.stream, rooms).toLocaleLowerCase("ru").includes(text));
+    list.replaceChildren(...(shown.length ? shown.map((item) => {
+      const button = el("button", "instr-item");
+      button.type = "button";
+      button.dataset.stream = item.stream;
+      button.setAttribute("aria-current", String(item.stream === stream));
+      button.innerHTML = `<span class="instr-item-title">${esc(title(item.stream, rooms))}</span><span class="instr-item-meta">${item.captures} снимков · последний ${esc(stamp(item.latest))}</span>`;
+      button.addEventListener("click", () => void open(item.stream));
+      return button;
+    }) : [el("div", "empty", "Ничего не нашлось.")]));
+  };
+  search.addEventListener("input", paint);
 
   const load = async () => {
     try {
-      const streams = await api<Stream[]>("/api/shadow");
-      list.replaceChildren(...streams.slice().sort((a, b) => b.captures - a.captures).map((item) => {
-        const button = el("button", "instr-item");
-        button.type = "button";
-        button.dataset.stream = item.stream;
-        button.setAttribute("aria-current", String(item.stream === stream));
-        button.innerHTML = `<span class="instr-item-title">${title(item.stream)}</span><span class="instr-item-meta">${item.captures} снимков · последний ${item.latest.slice(0, 15).replace("T", " ")}</span>`;
-        button.addEventListener("click", () => void open(item.stream));
-        return button;
-      }));
-      if (!stream) {
-        const first = streams.slice().sort((a, b) => b.captures - a.captures)[0];
-        if (first) await open(first.stream);
-      }
+      // Названия комнат — из её списка комнат; без них поток остаётся с номером
+      const [found, known] = await Promise.all([api<Stream[]>("/api/shadow"), api<Room[]>("/api/chats").catch(() => [] as Room[])]);
+      rooms = new Map(known.filter((room) => room.title).map((room) => [String(room.peer_id), String(room.title)]));
+      streams = found.slice().sort((a, b) => b.captures - a.captures);
+      paint();
+      if (!stream && streams[0]) await open(streams[0].stream);
     } catch (error) {
       list.replaceChildren(el("div", "empty", why(error)));
     }
@@ -50,7 +81,7 @@ export function mountShadow(box: HTMLElement): { refresh(): void } {
     const mine = ++version;
     const quoted = encodeURIComponent(name);
     for (const item of list.querySelectorAll<HTMLElement>("[data-stream]")) item.setAttribute("aria-current", String(item.dataset.stream === name));
-    detail.replaceChildren(el("div", "top-kicker", "Тень"), el("h2", "section-title", title(name)), el("p", "muted", "Читаю снимки…"));
+    detail.replaceChildren(el("div", "top-kicker", "Тень"), el("h2", "section-title", title(name, rooms)), el("p", "muted", "Читаю снимки…"));
     let names: string[];
     try {
       names = await api<string[]>(`/api/shadow/${quoted}/captures?limit=30`);
@@ -59,7 +90,7 @@ export function mountShadow(box: HTMLElement): { refresh(): void } {
       return;
     }
     if (mine !== version) return;
-    detail.replaceChildren(el("div", "top-kicker", "Тень"), el("h2", "section-title", title(name)));
+    detail.replaceChildren(el("div", "top-kicker", "Тень"), el("h2", "section-title", title(name, rooms)));
     if (names.length < 2) { detail.append(el("div", "empty", "У этого потока пока один снимок — сравнивать не с чем.")); return; }
     const toolbar = el("div", "instr-toolbar");
     const older = el("select", "select");
@@ -70,7 +101,7 @@ export function mountShadow(box: HTMLElement): { refresh(): void } {
       for (const [select, value] of [[older, names[1]], [newer, names[0]]] as const) {
         const option = document.createElement("option");
         option.value = item;
-        option.textContent = item.slice(0, 15).replace("T", " ");
+        option.textContent = stamp(item);
         option.selected = item === value;
         select.append(option);
       }

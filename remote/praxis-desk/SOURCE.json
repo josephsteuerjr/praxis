@@ -1,12 +1,12 @@
 {
   "format": "praxis-desk-source.v1",
-  "captured_at": "2026-11-27T21:24:15.871453+00:00",
+  "captured_at": "2026-11-28T17:46:10.590707+00:00",
   "source_repository": "read-only snapshot of the deployed server app (/opt/praxisdesk): backend files over the mirror of the November 2026 owner-Telegram work (not published history); MiniApp and PWA unchanged since the 20 November capture",
   "source_commit": "4f2ddd50df869c0c6b668b00736f49909b68dd66",
   "deployed": {
     "path": "/opt/praxisdesk",
     "container": "praxis-desk",
-    "backend_files_checked": 22,
+    "backend_files_checked": 23,
     "backend_normalized_equal": true,
     "frontend_files_checked": 46,
     "frontend_sha256": {
@@ -85,7 +85,7 @@
     "backend/deskd/praxis_control.py": "2393c83ca41a97fb2231359bf7c15d530c11958bb6296c18648b1589d176cf68",
     "backend/deskd/praxis_phone.py": "e8fdd0daed038016ad7bd0e64efb1213abfe9c31003f337d8fca4fe7e8ccd339",
     "backend/deskd/praxis_window.py": "d166200bf79fa0b1bdf3e3ee8b45845578a1f984e39de2871a926459332d139d",
-    "backend/deskd/readers.py": "bed04a5db7bf9d8a8569d02095321b324e5668e12f486ae2958fbf07112a8f67",
+    "backend/deskd/readers.py": "f550be32755f4f3266077f79399e0cce264a0462792e3f2cc398c4221cfbe294",
     "backend/deskd/rooms.py": "32cca28be685209882b3d7587bcd68180a24a521b5a92d5e9694a26b0d489160",
     "backend/deskd/spend.py": "7c73adcfbe7eedae8f9f7c014ba0167ff90b1baf0ad64508599a2574750193e3",
     "backend/deskd/usage.py": "865f99546800671181bf92552cb1a0a0ed76a08143037f524cd8a2cf678d98ff",
@@ -94,6 +94,7 @@
     "backend/test_code_query_lens_1411.py": "bab98508857163fb925ca4506ecff8f72435ac1d955e17b1b87f22c122526944",
     "backend/test_forge_recovery_api_1711.py": "e2c8347b1be0ea5b96d18bd0c9e31bd23ed02f61fa4f2fe81252ae1765807e66",
     "backend/test_forge_snapshot.py": "0fc04770eab9fad8fa154af96fb34b458169511dfd85e92bb78abb83ffa65295",
+    "backend/test_md_tree.py": "30caa212340f3e4da7100e9cc19efbd252a8f1d5807b12d0a7225d4c566ccc3c",
     "backend/test_model_progress.py": "6e9ea8c5615769fb4431931426d55471b50ee904170b179a2d59cee3b1b00c04",
     "backend/test_owner_telegram_panel.py": "8262e4ff61d21d74e37ecce65bb95c9903305e490d49dace2efcf8df2a9e70de",
     "backend/test_praxis_controls.py": "bb4dc6d8edd1fbabebf1239ca8abb531129a4d7258cbd05c69891058faa0ec55",
@@ -255,11 +256,11 @@
     "test-fixtures/code_query_lens.json": "e9a11b3e92df6847803b2ad69d08dea9d7700c3f650d1a4b681c09e02b50eaf6"
   },
   "validation": {
-    "backend_files_equal_live": 22,
+    "backend_files_equal_live": 23,
     "deployed_frontend_commit": "4f2ddd50df869c0c6b668b00736f49909b68dd66",
     "runtime_restart_by_sync": false
   },
-  "verified_at": "2026-11-27T21:24:15.871453+00:00",
+  "verified_at": "2026-11-28T17:46:10.590707+00:00",
   "private_history_published": false,
   "previous_source_commit": "4f74f5c604d95ae054f704a03c6b89a46b2d52cd",
   "mirror_differences": {
@@ -277,5 +278,13 @@
     "backend_files_equal_after_line_ending_normalization": 22,
     "deployed_frontend_files_equal_2026_11_20_capture": 46,
     "recipe_equal_after_line_ending_normalization": true
+  },
+  "verification_2026_11_28_reader": {
+    "backend_files_equal_after_line_ending_normalization": 23,
+    "changed_since_the_morning": [
+      "deskd/readers.py",
+      "test_md_tree.py"
+    ],
+    "file_tree_reader": "walks her notes only (hidden and foreign-code folders stay out, symlinks do not leave the group root); 6.2 s -> 0.8 s on the live tree in her image; every listed file is one the previous reader listed, with the same fields"
   }
 }

@@ -433,23 +433,114 @@
 
 /* ---------- «Файлы» ---------- */
 
-.file-group {
-  margin: 4px 0 8px;
+/* Дерево: группа и вложенные папки — свёрнутые строки со стрелкой и счётчиком; глубина — отступ.
+   Ветка открытого файла раскрыта сама; точка у свёрнутой папки — открытый файл лежит в ней. */
+.file-tree .file-group {
+  margin: 2px 0;
 }
 
-.file-group summary {
-  min-height: 30px;
-  padding: 6px 10px;
+.file-tree .file-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 34px;
+  padding: 6px 10px 6px calc(10px + var(--depth, 0) * 16px);
+  border-radius: 9px;
+  font: 400 13.5px/1.35 var(--sans);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--ink-2);
+  cursor: pointer;
+  list-style: none;
+}
+
+.file-tree > .file-group > summary {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.file-tree .file-group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.file-tree .file-group > summary::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: -3px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform 0.15s ease, margin-top 0.15s ease;
+}
+
+.file-tree .file-group[open] > summary::before {
+  margin-top: 2px;
+  transform: rotate(45deg);
+}
+
+.file-tree .file-group > summary:hover {
+  background: var(--ctrl-hover);
+  color: var(--ink);
+}
+
+.file-tree .file-group > summary .n {
+  margin-left: auto;
+  font: 12px var(--mono);
+  color: var(--muted);
+}
+
+.file-folder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-tree .file-group:not([open]).has-current > summary {
+  color: var(--ink);
+}
+
+.file-tree .file-group:not([open]).has-current > summary > .file-folder-name::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 2px;
+}
+
+/* Файл внутри папки стоит на одной линии с её строкой */
+.file-tree .file-group .file {
+  padding-left: calc(10px + (var(--depth, 0) + 1) * 16px);
+}
+
+.file-tree .file {
+  flex-wrap: wrap;
+  gap: 1px 10px;
+}
+
+/* Подпись над группой из одного файла и над совпадениями поиска */
+.file-caption {
+  margin: 10px 10px 2px;
   font: 500 11px/1.4 var(--sans);
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted);
 }
 
-.file-group summary .n {
-  font: 11.5px var(--mono);
+/* Путь до файла — второй строкой, только в плоском списке поиска */
+.file-where {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
   color: var(--muted);
-  margin-left: 6px;
 }
 
 .file {
@@ -774,6 +865,29 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Где это было — тише, чем когда и чем кончилось */
+.instr-item .instr-item-meta + .instr-item-meta {
+  color: var(--muted);
+}
+
+/* Список идёт по дням: заголовок дня держится сверху, пока список прокручивается */
+.instr-day {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 10px 0 2px;
+  padding: 5px 10px 3px;
+  background: var(--ground);
+  font: 500 11px/1.4 var(--sans);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.instr-day:first-child {
+  margin-top: 0;
+}
+
 .instr-detail {
   min-width: 0;
   min-height: 0;
@@ -877,6 +991,106 @@
   margin: 0 0 8px;
   font-size: 13.5px;
   line-height: 1.5;
+}
+
+/* Руки — плотной сеткой (имя и вес), всей полосой под системой и сообщениями */
+.instr-columns .instr-part-tools {
+  grid-column: 1 / -1;
+}
+
+.instr-tools {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px 10px;
+}
+
+.instr-tool {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font: 12.5px/1.4 var(--mono);
+  text-align: left;
+}
+
+.instr-tool:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.instr-tool-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.instr-tool-size {
+  flex: none;
+  font: 12px var(--sans);
+}
+
+.instr-tools-more {
+  justify-self: start;
+  align-self: center;
+}
+
+/* Разрезы кэша — карточками-разворотами: свёрнутая стоит одной строкой о том, что внутри */
+.instr-fold > .instr-fold-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.instr-fold > .instr-fold-head::-webkit-details-marker {
+  display: none;
+}
+
+.instr-fold-head > h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  font: 400 var(--t-h3)/1.25 var(--hand);
+  letter-spacing: 0.02em;
+  -webkit-text-stroke: var(--hand-line) currentColor;
+}
+
+.instr-fold-head > h3::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: -4px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transition: transform 0.15s ease, margin-top 0.15s ease;
+  transform: rotate(-45deg);
+}
+
+.instr-fold[open] > .instr-fold-head > h3::before {
+  margin-top: 3px;
+  transform: rotate(45deg);
+}
+
+.instr-fold-head > .instr-fold-note {
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.instr-fold[open] > .instr-fold-head {
+  margin-bottom: 10px;
 }
 
 .instr-blocks {

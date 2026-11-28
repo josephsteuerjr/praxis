@@ -4,8 +4,11 @@
 import { stepsHTML, type RunDetail } from "../../../ui-kit/steps";
 import { copyText, toast } from "../../../ui-kit/dom";
 import { md } from "../../../ui-kit/text";
-import { api, bar, bytes, el, kv, ms, pct, relTime, why } from "../core";
+import { api, bar, bytes, el, fmtK, kv, ms, pct, relTime, why } from "../core";
 import { KIND, type Run } from "../runs";
+
+interface Tool { name?: string; description?: string; input_schema?: unknown }
+const TOOLS_SHOWN = 14;           // столько рук видно сразу; остальные — за кнопкой «Ещё»
 
 interface Budget { limit?: number; unit?: string; used_start?: number; used_final?: number; excludes?: string[] }
 interface Frame { basis?: string; mode?: string; reused?: boolean; budget?: Budget;
@@ -70,6 +73,17 @@ function block(label: string, size: number, value: unknown, viewer: Viewer, cls 
   button.type = "button";
   button.innerHTML = `<span class="instr-block-label">${label.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string)}</span><span class="muted">${num(size)} знаков</span>`;
   button.addEventListener("click", () => viewer.show(label, value));
+  return button;
+}
+
+/** Рука одной строкой: имя и сколько в ней знаков. Клик показывает её целиком. */
+function toolButton(tool: Tool, viewer: Viewer): HTMLElement {
+  const label = tool.name || "инструмент";
+  const button = el("button", "instr-tool");
+  button.type = "button";
+  button.title = `Показать «${label}» целиком`;
+  button.append(el("span", "instr-tool-name", label), el("span", "muted instr-tool-size", fmtK(sizeOf(tool.input_schema) + sizeOf(tool.description))));
+  button.addEventListener("click", () => viewer.show(label, tool));
   return button;
 }
 
@@ -194,17 +208,25 @@ export function mountRun(box: HTMLElement): { show(pick: RunPick): void } {
     const every = el("div", "instr-blocks");
     for (const item of items) every.append(rowBlock(item.index, item.message, item.piece, item.position));
     const all = fold(`Все сообщения · ${messages.length}`, every);
-    // ---- инструменты
-    const toolsBox = el("div", "instr-blocks");
-    for (const item of data.tools ?? []) {
-      const tool = (item ?? {}) as { name?: string; description?: string; input_schema?: unknown };
-      toolsBox.append(block(tool.name || "инструмент", sizeOf(tool.input_schema) + sizeOf(tool.description), tool, watch, "call"));
+    // ---- инструменты: их до сотни — плотной сеткой, поначалу только первые; остальные — кнопкой
+    const tools = (data.tools ?? []).map((item) => (item ?? {}) as Tool);
+    const weight = tools.reduce((total, tool) => total + sizeOf(tool.input_schema) + sizeOf(tool.description), 0);
+    const toolsBox = el("div", "instr-tools");
+    const draw = (from: number, count: number) => tools.slice(from, from + count).forEach((tool) => toolsBox.append(toolButton(tool, watch)));
+    draw(0, TOOLS_SHOWN);
+    if (tools.length > TOOLS_SHOWN) {
+      const more = el("button", "chip instr-tools-more", `Ещё ${tools.length - TOOLS_SHOWN}`);
+      more.type = "button";
+      more.addEventListener("click", () => { draw(TOOLS_SHOWN, tools.length); more.remove(); });
+      toolsBox.append(more);
     }
+    const toolsPart = part("Инструменты", `Руки, которые она могла позвать в этом вызове · ${fmtK(weight)} знаков`, toolsBox);
+    toolsPart.classList.add("instr-part-tools");
     const columns = el("div", "instr-columns");
     columns.append(
       part("Система", "Кто она и как говорит с этой аудиторией — стоит перед всей перепиской.", systemBox),
       part("Сообщения", `${Object.entries(roles).map(([role, count]) => `${name(role)}: ${count}`).join(", ")}. Показаны последние ${tailCount}; остальные — в развороте.`, last, all),
-      part("Инструменты", "Руки, которые она могла позвать в этом вызове.", toolsBox));
+      toolsPart);
     frameBox.append(columns, watch.node);
   }
 
@@ -307,9 +329,10 @@ export function mountRun(box: HTMLElement): { show(pick: RunPick): void } {
       table!.append(row);
     });
     const callsCard = el("section", "card instr-card");
-    callsCard.append(el("h3", "", "Вызовы модели"),
-      el("p", "field-hint", "Строка — один вызов; щёлкните по ней, чтобы увидеть, что прочитала модель. «Тот же кадр» — вход переиспользован, харнесс не собирал его заново. Столбик показывает, из чего сложилось ожидание до вызова."),
-      el("div", "table-wrap"));
+    // Как читать столбцы — подсказкой у строки, чтобы не стоять перед таблицей всякий раз
+    const callsHint = el("p", "field-hint", "Строка — один вызов. Щёлкните по ней, чтобы увидеть, что прочитала модель.");
+    callsHint.title = "«Тот же кадр» — вход переиспользован, харнесс не собирал его заново. Столбик показывает, из чего сложилось ожидание до вызова.";
+    callsCard.append(el("h3", "", "Вызовы модели"), callsHint, el("div", "table-wrap"));
     callsCard.lastElementChild!.append(table);
 
     // ---- шаги и то, что осталось после хода

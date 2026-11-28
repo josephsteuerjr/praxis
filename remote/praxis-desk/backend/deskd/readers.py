@@ -1895,6 +1895,71 @@ _MD_GROUPS = (
 
 _MD_SCAN_CAP = 20_000
 
+#: Папки, в которые обход не заходит. Скрытые (имя с точки: .git, .forge-worktrees, .proposals,
+#: .venv, .state) — служебные; node_modules, __pycache__, venv, site-packages — чужой код. Это
+#: не её заметки, а в списке «самых свежих» они вытесняли настоящие: половину свежего Workspace
+#: занимали копии TASK.md из рабочих копий Forge и README чужих пакетов. И ради девяти тысяч
+#: заметок обход шёл по всем трёмстам тысячам файлов Workspace — пять с лишним секунд на запрос.
+_MD_SKIP_DIRS = frozenset({"node_modules", "__pycache__", "venv", "site-packages"})
+
+
+def _md_walk(root: Path) -> list[tuple[str, os.stat_result]]:
+    """(путь от корня группы, статус файла) для каждого её маркдауна под корнем.
+
+    Обход — руками, а не `rglob`: в служебные папки не заходим вовсе. Симлинк ведёт
+    дальше, только оставаясь внутри корня (прежде это решал `resolve()` для каждого
+    файла), петель нет. Путь считается от настоящего имени корня — как прежде, поэтому
+    файл, на который ведёт симлинк внутри корня, в списке один, а не два.
+    Статус берётся один раз и без следования за симлинком: обычному файлу больше не нужно.
+    Порядок — файловой системы; вызывающий код всё равно сортирует по свежести.
+    """
+    real_root = os.path.realpath(root)
+    found: list[tuple[str, os.stat_result]] = []
+    seen: set[str] = set()
+    pending = [(str(root), real_root)]
+    visited = {real_root}
+    while pending:
+        here, real_here = pending.pop()
+        try:
+            entries = list(os.scandir(here))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in _MD_SKIP_DIRS:
+                        continue
+                    real = os.path.realpath(entry.path)
+                    if real in visited:
+                        continue        # симлинк-петля или второй вход в ту же папку
+                    visited.add(real)
+                    if real.startswith(real_root + os.sep):
+                        pending.append((entry.path, real))
+                    continue
+                if not entry.name.endswith(".md"):
+                    continue
+                if entry.is_symlink():
+                    real = os.path.realpath(entry.path)
+                    if not real.startswith(real_root + os.sep) or not entry.is_file():
+                        continue        # симлинк наружу корня — не её файл
+                    status = entry.stat()
+                    where = real
+                else:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    status = entry.stat(follow_symlinks=False)
+                    where = os.path.join(real_here, entry.name)
+                name = os.path.relpath(where, real_root).replace(os.sep, "/")
+                if name in seen:
+                    continue
+                seen.add(name)
+                found.append((name, status))
+            except OSError:
+                continue
+    return found
+
 
 def md_tree() -> list[dict]:
     """Её маркдауны по корням: имя, размер, свежесть. Без рекурсии в runs.
@@ -1905,26 +1970,26 @@ def md_tree() -> list[dict]:
     алфавита, свежей заметки в списке не было вовсе, а счётчик печатал «200».
     Теперь в группе есть `total` — настоящее число файлов, чтобы окно не выдавало
     длину среза за размер памяти агента.
+
+    Служебные папки обход не проходит (`_MD_SKIP_DIRS` и скрытые): копии TASK.md из
+    рабочих копий Forge и README чужих пакетов — не её заметки — не вытесняют настоящие
+    из числа самых свежих.
     """
     out: list[dict] = []
-    base = tree()
+    base = tree().resolve()
     for label, rel in _MD_GROUPS:
         root = base / rel
         if not root.is_dir():
             continue
         files: list[dict] = []
         try:
-            for path in root.rglob("*.md"):
-                relative = _posix_rel(path, base)
-                if relative is None or "/runs/" in relative or "/.state/" in relative:
+            for name, status in _md_walk(root):
+                clean = f"{rel}/{name}"
+                if "/runs/" in clean or "/.state/" in clean:
                     continue
-                try:
-                    stat = path.stat()
-                except OSError:
-                    continue
-                files.append({"path": relative, "name": relative[len(rel) + 1:],
-                              "size": stat.st_size, "mtime": stat.st_mtime,
-                              "readonly": md_readonly(relative)})
+                files.append({"path": clean, "name": name,
+                              "size": status.st_size, "mtime": status.st_mtime,
+                              "readonly": md_readonly(clean)})
                 if len(files) >= _MD_SCAN_CAP:
                     break     # предохранитель от патологического дерева
         except OSError:
