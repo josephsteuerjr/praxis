@@ -40,6 +40,7 @@ import group_context
 import llm
 import memory_life
 import media as media_core
+import moderation_edit_advisory
 import moderation_shadow
 import owner_delivery
 import perception
@@ -2985,13 +2986,14 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         )
     except Exception:
         log.debug("buf_meta не записалась [%s]", chat_id, exc_info=True)
+    hot_projected = False
     if persisted:
         try:
-            await asyncio.to_thread(
+            revision_projection = await asyncio.to_thread(
                 memory_life.note_message_revision,
                 chat_id, int(mid), f"{name}{reply_mark}: {body}", actor=name, ts=message_ts,
             )
-            _sync_buffer_from_hot(chat_id)
+            hot_projected = _sync_buffer_from_hot(chat_id)
         except Exception:
             log.exception("edit hot projection failed [%s] #%s", chat_id, mid)
     if _revision_is_stale(_buffer_revision_source(chat_id, int(mid)), source_id, chat_id=chat_id):
@@ -3007,6 +3009,14 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         _arm(chat_id)
     log.info("EDIT [%s] %s (id=%s): #%s archived=%s",
              chat_id, name, sender_id, mid, added)
+    if added and hot_projected and peer_id == str(moderation_edit_advisory.TARGET_PEER_ID):
+        try:
+            if (revision_projection.get("matched")
+                    and not getattr(event, "out", False) and not getattr(msg, "out", False)):
+                moderation_edit_advisory.submit(message_id=mid, sender_id=sender_id,
+                                                source_id=source_id, text=text)
+        except Exception:
+            log.warning("local edit advisory handoff failed [%s] #%s", chat_id, mid)
 
 
 @client.on(getattr(events, "MessageDeleted", events.NewMessage)())
@@ -3597,10 +3607,38 @@ def _note_room_mode_skip(peer_id, chat_id, mode: str, *, stage: str,
     )
 
 
+def _chat_health_kind(event):
+    """Local update metadata only; never resolve a peer or read a dialog."""
+    if bool(event.is_private):
+        return "owner_dm" if event.chat_id == OWNER_ID else "dm"
+    if bool(getattr(getattr(event, "chat", None), "broadcast", False)):
+        return "broadcast"
+    return "room" if bool(getattr(event, "is_group", False)) else "unknown"
+
+
+async def _note_chat_health(stage, kind):
+    # Health must never suppress existing intake/notices, including corrupt disk.
+    try:
+        await asyncio.to_thread(perception.note_chat_activity, stage, kind=kind)
+    except Exception:
+        log.exception("chat availability: %s observation failed", stage)
+
+
+async def _complete_chat_health(outcome, availability):
+    # A normal window is only completion, not evidence of model exposure.
+    if outcome is True and availability:
+        try:
+            await asyncio.to_thread(perception.acknowledge_chat_availability, availability[0])
+        except Exception:
+            log.exception("chat availability: completion persistence failed")
+
+
 @client.on(events.NewMessage(incoming=True))
 @_with_inflight_new_message
 async def on_new(event) -> None:
     intake_arrived = time.perf_counter()
+    health_kind = _chat_health_kind(event)
+    await _note_chat_health("raw", health_kind)
     msg = event.message
     text = msg.message or ""
     media = _media_tag(msg)
@@ -3998,6 +4036,7 @@ async def on_new(event) -> None:
     if not await reconcile_current_input():
         return  # deletion or failed revision has no speaking admission
     intake_recorded = time.perf_counter()
+    await _note_chat_health("saved", health_kind)
     # ⚠ ГЕЙТ ЛИЧЕК СТОИТ ЗДЕСЬ, А НЕ ВЫШЕ — И ЭТО СУТЬ, А НЕ ОФОРМЛЕНИЕ.
     # Сообщение записано строкой выше: горячий слой и `memory/life` его держат.
     # Гейт, поставленный рядом с `social.category`, возвращался бы раньше записи —
@@ -4106,6 +4145,7 @@ async def on_new(event) -> None:
                    "name" if named else "")
     notices_started = time.perf_counter()
     if notice_kind:
+        await _note_chat_health("signal", health_kind)
         try:
             from core import notices as core_notices
             await asyncio.to_thread(
@@ -10353,6 +10393,21 @@ async def _run_social_pulse(pulse_id: str) -> None:
         continuity = await asyncio.to_thread(
             heartbeat.window_context, include_pacing=False,
         )
+        availability = None
+        try:
+            epoch_status = await asyncio.to_thread(epoch_repair.availability_status)
+            availability = await asyncio.to_thread(
+                perception.chat_availability,
+                connected=bool(client.is_connected()),
+                expected_disconnect=_EXPECT_DISCONNECT.is_set(),
+                epoch_status=epoch_status,
+            )
+        except Exception:
+            log.exception("chat availability: observation unavailable (not silence)")
+            continuity += "\nПроверка доступности чатов: observation_error; это не тишина."
+        if availability:
+            continuity += "\n\n" + availability[1]
+            log.info("chat availability cue: %s", availability[1])
         pulse_observability = await asyncio.to_thread(
             social_pulse.observability, pulse_id,
         )
@@ -10398,6 +10453,7 @@ async def _run_social_pulse(pulse_id: str) -> None:
                          max(0.0, retry_at - time.time()))
                 return
             ok = outcome
+            await _complete_chat_health(outcome, availability)
     except asyncio.CancelledError:
         # Cancelling the await does not cancel a running to_thread window.
         # Preserve its claim for restart instead of stamping an invented failure.

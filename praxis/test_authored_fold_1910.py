@@ -6,6 +6,39 @@ import memory_life as ml
 from test_coverage_vs_current import Base, ROOM
 
 class AuthoredFold(Base):
+    def test_explicit_large_hot_batch_bypasses_refresh_and_reduces_hot(self):
+        for i in range(1, 122):
+            self._msg(i, f'source {i} ' + 'x' * 600)
+        before = {p: p.read_bytes() for p in ml.EVENTS_DIR.glob('*.jsonl')}
+        hot_before = ml.rebuild_state(ROOM)['hot']
+        with mock.patch.object(ml, '_refresh_snapshot', side_effect=AssertionError('refresh detour')), \
+             mock.patch.object(ml, 'plan_hot_fold', side_effect=AssertionError('legacy48k planner')), \
+             mock.patch.object(ml, '_model_compact', side_effect=AssertionError('helper forbidden')):
+            small = ml.prepare_authored_fold(ROOM, source_kind='hot', limit=500)
+            large = ml.prepare_authored_fold(ROOM, source_kind='hot', limit=500, budget_chars=96000)
+            self.assertGreater(len(large['sources']), len(small['sources']))
+            self.assertGreater(len(large['sources']), 50)
+            self.assertGreater(large['source_chars'], 48000)
+            self.assertLessEqual(large['source_chars'], 96000)
+            self.assertEqual(large['sources'], hot_before[:len(large['sources'])])
+            self.assertNotIn(hot_before[-1], large['sources'])
+            out = ml.apply_authored_fold(ROOM, large['selection'], 'My authored recap.')
+        self.assertTrue(out['ok'], out)
+        self.assertEqual(len(ml.rebuild_state(ROOM)['hot']), len(hot_before) - len(large['sources']))
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes()[:len(data)], data)
+        self.assertEqual(len(list(ml.iter_events(chat_id=ROOM, kinds={'conversation_message'}))), 121)
+
+    def test_hot_mode_is_explicit_and_keeps_source_checks(self):
+        self.seed()
+        self.assertEqual(ml.prepare_authored_fold(ROOM, source_kind='oops')['reason'], 'invalid_source_kind')
+        self.assertEqual(ml.prepare_authored_fold(ROOM, source_kind='hot', compact_id='old')['reason'],
+                         'hot_conflicts_with_compact_id')
+        selected = ml.prepare_authored_fold(ROOM, source_kind='hot', budget_chars=999999)
+        self.assertEqual(selected['budget_chars'], 96000)
+        self._edit(1, 'changed after selection')
+        self.assertFalse(ml.apply_authored_fold(ROOM, selected['selection'], 'Stale recap')['ok'])
+
     def test_hot_fold_creates_real_markdown_episodes_from_selected_sources(self):
         # The planner is controlled only to select two timestamp-separated groups;
         # canonical events, selection, compact and episode writes are all real.

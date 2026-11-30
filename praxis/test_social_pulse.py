@@ -121,6 +121,9 @@ class SocialPulseTests(unittest.TestCase):
         self.assertNotIn("социальный импульс", text.lower())
         head = text.split("\n\n", 1)[0]
         self.assertNotIn("писать", head)
+        # Новая редакция входит ровно один раз, прежнего ложного вывода о входящих нет
+        self.assertEqual(text.count("Твой час."), 1)
+        self.assertNotIn("никто не написал", text.replace("не утверждение, что никто не написал", ""))
         # молчание — полноценный исход, отчёта не требует
         self.assertIn("молчание", text)
         self.assertIn("не нужно", text)

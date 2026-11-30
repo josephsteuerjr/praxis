@@ -17,15 +17,22 @@
     Адрес прозрачного выхода хранителя прокси (тот же, что dial_listen в настройках прокси).
 .PARAMETER Elevate
     Перезапустить себя с правами администратора (запрос UAC).
+.PARAMETER DirectFirst
+    Наоборот: первой дорогой — прямую к серверу, прозрачный выход хранителя — запасной. Тело сразу
+    идёт напрямую, а выход хранителя пробует, только если прямая не ответила за пять секунд.
+    Так надо, когда прокси стоит на самом сервере Праксис: туннель до него был бы кружением.
 .PARAMETER Undo
     Вернуть прежние настройки тела (из копии, сделанной до того, как прозрачный выход появился).
 
 .EXAMPLE
     pwsh -File proxy\body-dial.ps1 -Elevate
+.EXAMPLE
+    pwsh -File proxy\body-dial.ps1 -Elevate -DirectFirst
 #>
 param(
     [string]$Listen = '127.0.0.1:443',
     [switch]$Elevate,
+    [switch]$DirectFirst,
     [switch]$Undo
 )
 $ErrorActionPreference = 'Stop'
@@ -36,6 +43,7 @@ $administrator = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Ad
 if ($Elevate -and !$administrator) {
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Listen {1}' -f $PSCommandPath, $Listen
     if ($Undo) { $arguments += ' -Undo' }
+    if ($DirectFirst) { $arguments += ' -DirectFirst' }
     $child = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -PassThru -Wait -ArgumentList $arguments
     exit $child.ExitCode
 }
@@ -128,7 +136,7 @@ try {
     $listening = $true
     $client.Dispose()
 } catch { $listening = $false }
-if (!$listening) { throw "Прозрачный выход $Listen не слушается: сначала настрой прокси (install-proxy.ps1 -Dial)." }
+if (!$listening -and !$DirectFirst) { throw "Прозрачный выход $Listen не слушается: сначала настрой прокси (install-proxy.ps1 -Dial)." }
 
 $backup = Join-Path $BackupRoot "$Stamp-proxy-dial"
 New-Item -ItemType Directory -Path $backup -Force | Out-Null
@@ -139,7 +147,12 @@ try {
     foreach ($file in $Files) {
         $config = Read-Json $file
         $old = @(); if ($config.dial_addresses) { $old = @($config.dial_addresses) }
-        $addresses = @($Listen) + @($old | Where-Object { $_ -ne $Listen })
+        if ($DirectFirst) {
+            # прямая дорога — первой (в своём прежнем порядке), прозрачный выход хранителя — за ней
+            $addresses = @($old | Where-Object { $_ -ne $Listen }) + @($old | Where-Object { $_ -eq $Listen })
+        } else {
+            $addresses = @($Listen) + @($old | Where-Object { $_ -ne $Listen })
+        }
         if (!$config.PSObject.Properties['dial_addresses']) { $config | Add-Member -NotePropertyName dial_addresses -NotePropertyValue $addresses }
         else { $config.dial_addresses = $addresses }
         Write-JsonInPlace -Path $file -Value $config
@@ -158,19 +171,23 @@ Start-Body
 
 # что сказало само тело: соединение с сервером установлено и по какому адресу (строки начинаются со времени UTC)
 $connected = $null
+$viaExit = $false
 $log = Join-Path $Root 'state\connection.log'
 for ($i = 0; $i -lt 75 -and !$connected; $i++) {
     Start-Sleep -Seconds 1
     if (!(Test-Path -LiteralPath $log)) { break }
-    $connected = Get-Content -LiteralPath $log -Tail 40 -Encoding UTF8 |
+    $fresh = Get-Content -LiteralPath $log -Tail 40 -Encoding UTF8 |
         Where-Object {
             $at = $_.Substring(0, [Math]::Min(19, $_.Length))
-            $_.Length -gt 19 -and $at -ge $since -and $_ -match 'body connected to bridge' -and $_ -match [regex]::Escape($Listen)
-        } |
-        Select-Object -Last 1
+            $_.Length -gt 19 -and $at -ge $since -and $_ -match 'body connected to bridge'
+        }
+    $connected = $fresh | Where-Object { $_ -match [regex]::Escape($Listen) } | Select-Object -Last 1
+    if ($connected) { $viaExit = $true }
+    elseif ($DirectFirst) { $connected = $fresh | Select-Object -Last 1 }
 }
 if ($connected) {
-    Write-Host "Тело соединилось с сервером через прокси: $($connected.Substring(0, [Math]::Min(220, $connected.Length)))"
+    $how = if ($viaExit) { 'через выход хранителя прокси' } else { 'напрямую' }
+    Write-Host "Тело соединилось с сервером $how`: $($connected.Substring(0, [Math]::Min(220, $connected.Length)))"
     exit 0
 }
 $last = ''

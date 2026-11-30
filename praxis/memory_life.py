@@ -3661,17 +3661,31 @@ def _prefix_conflict(inputs: list[dict], provable: list[dict]) -> dict | None:
         return {"kind": "reordered", "id": order[0] if order else ""}
     return None
 
-def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: str = "") -> dict:
-    """Expose a complete bounded source selection; retaining it does not fold anything."""
+def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: str = "",
+                          source_kind: str = "auto", budget_chars: int = 48000) -> dict:
+    """Expose complete sources, never generate a recap.
+
+    Explicit hot mode bypasses refresh debt and the legacy helper planner, not
+    source/conflict checks. Larger batches are opt-in; existing defaults stay put.
+    A single source (two for tiers) may exceed the hint, never be clipped.
+    """
+    if source_kind not in {"auto", "hot"}:
+        return {"ok": False, "reason": "invalid_source_kind", "sources": []}
+    if source_kind == "hot" and compact_id:
+        return {"ok": False, "reason": "hot_conflicts_with_compact_id", "sources": []}
+    budget = max(1, min(96000, int(budget_chars)))
     chat = str(adopt_place(chat_id))
     with _state_write_guard(chat):
         state = _rebuild_state_locked(chat)
         hot = _drop_unprovable_inputs(list(state.get("hot") or []), chat)
-        plan = plan_hot_fold(hot, force=False, tape_chars=tape_chars_for(chat), place=chat)
+        plan = ({"fold": max(0, len(hot) - 1), "continued": True}
+                if source_kind == "hot" else
+                plan_hot_fold(hot, force=False, tape_chars=tape_chars_for(chat), place=chat))
         kind = "hot"
         rows = hot[:int(plan.get("fold") or 0)]
         candidate = None
-        refresh = _refresh_snapshot(chat)
+        refresh = (_refresh_snapshot(chat) if source_kind == "auto" else
+                   {"unresolved_groups": []})
         group = (_refresh_group(refresh, refresh["artifact_group"].get(compact_id, ""))
                  if compact_id else next(iter(refresh.get("unresolved_groups") or []), None))
         if compact_id and not group:
@@ -3690,7 +3704,7 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
                 reconciled = _rebuild_state_locked(chat)
                 return {"ok": True, "reason": "refresh_reconciled", "sources": [],
                         "hot": len(reconciled["hot"])}
-        if not rows:
+        if not rows and source_kind == "auto":
             candidate = _tier_fold_candidate(chat, state)
             if candidate:
                 kind, rows = "tier", candidate["inputs"]
@@ -3700,9 +3714,10 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
         selected = []
         used = 0
         minimum = 2 if candidate else 1
-        for row in rows[:max(minimum, min(100, int(limit or 50)))]:
+        count_cap = 500 if source_kind == "hot" else 100
+        for row in rows[:max(minimum, min(count_cap, int(limit or 50)))]:
             size = len(json.dumps(row, ensure_ascii=False))
-            if len(selected) >= minimum and used + size > 48000:
+            if len(selected) >= minimum and used + size > budget:
                 break
             selected.append(row)
             used += size
@@ -3733,7 +3748,8 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
             tmp.replace(path)
         return {"ok": True, "selection": selection, "place": chat, "kind": kind,
                 "sources": selected, "shown_complete": True,
-                "source_chars": used, "over_size_hint": used > 48000,
+                "source_chars": used, "budget_chars": budget,
+                "over_size_hint": used > budget,
                 "remaining_unselected": len(rows) - len(selected), "hot": len(hot),
                 "instruction": "Read every selected source; write your own recap in this turn, then fold with this selection and text. Only this selection is covered; surrounding whitespace is normalized."}
 

@@ -28,7 +28,7 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 ## Reading the source
 
 This branch includes the Hélène 3.0.0 source and the live cloud Praxis snapshot
-from 28 November 2026. The two products share a base but have separate runtime
+from 30 November 2026. The two products share a base but have separate runtime
 and interface layers:
 
 | Path | Source |
@@ -52,6 +52,11 @@ per-role service tiers, holds the owner conversation while a coding task keeps
 focus, settles refused Forge reviews without leaving her turns in doubt, and
 routes native images to GLM-5.4 and Kimi effort. The server app reads the task
 list faster and serves the read-only journal reader of the desktop window.
+
+The 30 November refresh carries the honest hourly tick and bounded memory-maintenance
+wording, the edited-message moderation advisory and the window shell 1.2.3 with
+two independently checked proxy roads. The Hélène release source, server MiniApp/PWA
+and deployment recipe remain unchanged.
 
 ## Included in 3.0.0
 

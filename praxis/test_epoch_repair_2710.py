@@ -44,6 +44,23 @@ class DurableQueue(unittest.TestCase):
                       reply_targets=[[mid, "Alice", "question"]])
         return rid
 
+    def test_capacity_configuration_exact_semantics(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop(fe.MAX_CHARS_ENV, None)
+            self.assertEqual(fe.max_chars(), 400000)
+            for raw, expected in [('462591', 462591), ('0', 0), ('', 0),
+                                  ('-1', 0), ('invalid', 400000)]:
+                os.environ[fe.MAX_CHARS_ENV] = raw
+                self.assertEqual(fe.max_chars(), expected, raw)
+        observed = dict(selection(), n=470, gaps=[])
+        observed['capacity'] = dict(chars=462591, cap=400000, within=False)
+        with self.assertRaisesRegex(fe.EpochUnavailable, 'n=470 chars=462591 cap=400000'):
+            fe.require_servable(observed)
+        # Unlimited capacity never waives incomplete-source admission.
+        observed.update(complete=False, capacity=dict(chars=462591, cap=0, within=True))
+        with self.assertRaises(fe.EpochUnavailable):
+            fe.require_servable(observed)
+
     def test_restart_duplicate_and_complete_payload(self):
         rid = self.park()
         before = (er.directory() / "events.jsonl").read_bytes()
@@ -82,6 +99,17 @@ class DurableQueue(unittest.TestCase):
         self.park(8)
         self.assertEqual([r["wake"]["mid"] for r in er.pending()], [8])
         self.assertIn("Exact original question", (er.directory() / "events.jsonl").read_text())
+
+    def test_retry_reopens_blocked_trigger_and_clears_status(self):
+        self.park()
+        q, = er.pending()
+        er.note("blocked", request=q, reason="source_gap")
+        self.assertEqual(er.availability_status()["blocked"], 1)
+        er.note("retry", request=q, retry_at=200)
+        self.assertEqual(er.pending(now=100), [])
+        self.assertEqual([r["id"] for r in er.pending(now=201)], [q["id"]])
+        status = er.availability_status()
+        self.assertEqual((status["pending"], status["blocked"]), (1, 0))
 
     def test_torn_journal_is_visible_instead_of_silently_dropping_trigger(self):
         self.park()
@@ -153,6 +181,51 @@ class MaintenanceFold(Base):
         for i in range(1, 12):
             self._msg(i, f"original {i}")
         return ml.prepare_authored_fold(ROOM, limit=3)
+
+    def test_abstractdl_capacity_recovery_ignores_refresh_and_retains_history(self):
+        import group_context
+        # Reproduce admission pressure with canonical messages, not a fabricated
+        # within=True result. n is an epoch revision, not a message count.
+        for i in range(470):
+            self._msg(i + 1, 'source %d ' % i + 'x' * 1000)
+        self.enterContext(mock.patch.object(fe, 'STORE', self.tmp / 'epochs'))
+        self.enterContext(mock.patch.object(group_context, 'GROUPS_DIR', self.tmp / 'groups'))
+        self.enterContext(mock.patch.dict(os.environ, {fe.MAX_CHARS_ENV: '400000'}))
+        self.enterContext(mock.patch.object(er, 'BASE', self.tmp))
+        request = dict(id='regression', chat=ROOM, selection=selection())
+        before = {p: p.read_bytes() for p in ml.EVENTS_DIR.glob('*.jsonl')}
+        first = er._selection(request)
+        self.assertTrue(first['complete'])
+        self.assertGreater(first['capacity']['chars'], 400000)
+        with self.assertRaises(fe.EpochUnavailable) as raised:
+            fe.require_servable(first)
+        self.assertEqual(raised.exception.selection['capacity']['cap'], 400000)
+        # Explicit bounded cap600000 admits this same complete canonical tape;
+        # it neither rewrites sources nor proves the full provider request fits.
+        with mock.patch.dict(os.environ, {fe.MAX_CHARS_ENV: '600000'}):
+            raised_cap = er._selection(request)
+            self.assertEqual(raised_cap['capacity']['cap'], 600000)
+            self.assertEqual(raised_cap['rows'], first['rows'])
+            fe.require_servable(raised_cap)
+        # Even a historical refresh backlog must not divert availability repair.
+        with mock.patch.object(ml, '_refresh_snapshot', side_effect=AssertionError('refresh detour')), \
+             mock.patch.object(er, '_recap', return_value=dict(
+                 text='Factual maintenance recap.', model='test-aux',
+                 prompt_sha256='a' * 64, output_sha256='b' * 64)):
+            for _ in range(20):
+                result = er.repair_step(request)
+                if result['state'] == 'ready':
+                    break
+                self.assertEqual(result['state'], 'progress', result)
+            else:
+                self.fail('bounded batches did not restore admission')
+        after = er._selection(request)
+        fe.require_servable(after)
+        self.assertLessEqual(after['capacity']['chars'], 400000)
+        self.assertIn('source 469', '\n'.join(row['line'] for row in after['rows']))
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes()[:len(data)], data)
+        self.assertEqual(len(list(ml.iter_events(chat_id=ROOM, kinds={'conversation_message'}))), 470)
 
     def test_real_fold_has_visible_helper_attribution_and_retains_source_prefix(self):
         selected = self.seed()

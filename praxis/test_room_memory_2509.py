@@ -392,11 +392,15 @@ class FoldIsOfferedNotForced(unittest.TestCase):
         self.assertIn("-100777", ml.fold_offers())
 
     def test_state_evidence_shows_the_offer(self):
-        ml._note_fold_offer("-100777", {"count": 410, "tokens": 5, "fold": 160})
+        ml._note_fold_offer("-100777", {"count": 20, "tokens": 999999, "reason": "token_cap", "hard": True})
         block = agent.build_state_evidence_block(self_only=True)
         self.assertIn("fold_offers", block)
         self.assertIn("-100777", block)
-        self.assertIn("fold(selection,text)", block)
+        self.assertIn("Предложения авторской свёртки памяти", block)
+        self.assertIn("может вернуть refresh, который не уменьшает hot", block)
+        self.assertIn('"tokens":999999', block)
+        self.assertIn('"reason":"token_cap"', block)
+        self.assertNotIn("СТРОГОЕ НАПОМИНАНИЕ", block)
 
 
 def contextlib_all(patches):

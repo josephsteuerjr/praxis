@@ -29,6 +29,7 @@ import praxis_time
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -77,6 +78,158 @@ _CACHE = {"mtime": None, "data": {}}
 _LAST_SKIP: dict[tuple, dict] = {}     # (stage, chat) -> {ts, n} — схлопывание повторов
 _AMBIENT: dict[str, dict] = {}         # date -> {chat: n} — фоновый групповой поток (RAM)
 _AMBIENT_FLUSHED = {"ts": 0.0}
+
+
+_HEALTH_LOCK = threading.RLock()
+_HEALTH_PENDING = {}
+_HEALTH_FLUSHED = {}
+_HEALTH_KINDS = {"room", "dm", "owner_dm", "broadcast", "unknown"}
+_HEALTH_TIMES = {"observed_since", "acknowledged_at"} | {
+    f"last_{kind}_{stage}" for kind in _HEALTH_KINDS
+    for stage in ("raw", "saved", "signal")}
+
+
+def _health_path():
+    return BASE / "memory" / ".state" / "chat_availability.json"
+
+
+def _health_time(value):
+    # Bounded finite Unix seconds (through year 9999); excludes NaN/Inf.
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 <= value <= 253402300799):
+        raise ValueError("invalid health timestamp")
+    return float(value)
+
+
+def _health_load():
+    try:
+        data = json.loads(_health_path().read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 2:
+            raise ValueError("invalid or legacy health schema")
+        if data.keys() - (_HEALTH_TIMES | {"version", "acknowledged", "recovery"}):
+            raise ValueError("unknown health field")
+        for key in data.keys() & _HEALTH_TIMES:
+            _health_time(data[key])
+        for key in ("acknowledged", "recovery"):
+            if key in data and not isinstance(data[key], str):
+                raise ValueError("invalid health marker")
+        return data
+    except FileNotFoundError:
+        return {"version": 2}
+    except (ValueError, TypeError, UnicodeError) as exc:
+        log.warning("chat availability state recovered: %s", type(exc).__name__)
+        return {"version": 2, "recovery": type(exc).__name__}
+
+
+def _health_save(data):
+    import tempfile
+    path = _health_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".chat-health-", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _health_flush(now, *, acknowledge=None):
+    from self_model import FileLock
+    path = _health_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Serialize the entire read/merge/replace transaction across processes.
+    with FileLock(path.with_suffix(".lock"), timeout=2.0,
+                  stale_after=300.0, heartbeat=5.0):
+        data = _health_load()
+        for key, value in _HEALTH_PENDING.get(str(path), {}).items():
+            if key == "observed_since":
+                data[key] = min(data.get(key, value), value)
+            else:
+                data[key] = max(data.get(key, 0), value)
+        data.setdefault("observed_since", now)
+        if acknowledge is not None:
+            data.update(acknowledged=acknowledge, acknowledged_at=now)
+        _health_save(data)
+        _HEALTH_PENDING.pop(str(path), None)  # failed writes retain retry data
+        _HEALTH_FLUSHED[str(path)] = time.monotonic()
+        return data
+
+
+def note_chat_activity(stage: str, *, kind: str, now=None):
+    """Receive metadata; event-driven flush at most once/60s/process, no timer.
+
+    Crash loses unflushed tail since last flush, potentially arbitrarily old if
+    no further event/pulse occurred. Pulse flushes before using observations.
+    """
+    if stage not in {"raw", "saved", "signal"} or kind not in _HEALTH_KINDS:
+        raise ValueError((stage, kind))
+    now = _health_time(time.time() if now is None else now)
+    with _HEALTH_LOCK:
+        path = str(_health_path())
+        pending = _HEALTH_PENDING.setdefault(path, {})
+        pending.setdefault("observed_since", now)
+        key = f"last_{kind}_{stage}"
+        pending[key] = max(pending.get(key, 0), now)
+        if time.monotonic() - _HEALTH_FLUSHED.get(path, float("-inf")) >= 60:
+            # Bound failed attempts too; pulse can always retry immediately.
+            _HEALTH_FLUSHED[path] = time.monotonic()
+            _health_flush(now)
+
+
+def chat_availability(*, connected: bool, expected_disconnect: bool,
+                      epoch_status: dict, now=None):
+    """Prepare a cue on the existing hourly wake; no RPC, messages or room changes.
+
+    Completion markers survive restart. Only a new admitted room signal rearms the cue;
+    raw/filtered traffic alone does not cause hourly repeats. Missing history starts
+    an observation window, not an invented three-hour outage.
+    """
+    now = time.time() if now is None else float(now)
+    with _HEALTH_LOCK:
+        data = _health_flush(_health_time(now))
+        anchor = data.get("last_room_signal", data["observed_since"])
+        if now - anchor < 3 * 3600:
+            return None
+        if epoch_status.get("error"):
+            reason = "context_status_unknown"
+        elif epoch_status.get("pending"):
+            reason = "saved_incoming_context_blocked"
+        elif expected_disconnect:
+            reason = "transport_intentionally_off"
+        elif not connected:
+            reason = "transport_disconnected"
+        elif data.get("last_room_raw", 0) > anchor:
+            reason = "room_received_without_room_signal"
+        else:
+            reason = "transport_quiet_not_proof_of_empty_chats"
+        key = f"{anchor}:{reason}"
+        if data.get("acknowledged") == key:
+            return None
+        receipt = dict(source="perception.chat_availability", checked_at=now,
+                       silence_since=anchor, threshold_sec=10800, reason=reason,
+                       connected=connected, expected_disconnect=expected_disconnect,
+                       epoch=epoch_status, observations=data,
+                       acknowledgment_contract="normal_window_completion_not_exposure",
+                       persistence="coalesced_60s_unflushed_tail_lost_on_crash")
+        return key, (
+            "Проверка доступности чатов: " + json.dumps(receipt, ensure_ascii=False)
+            + "\nЭто повод проверить собственный runtime и сохранённые обращения, не доказательство "
+              "пустых чатов. Только room signal сбрасывает 3ч, DM/owner/broadcast отдельно; "
+              "saved — intake, не доставка контекста; normal window не exposure. Не требуется писать людям, "
+              "менять границы комнат или автоматически читать все лички."
+        )
+
+
+def acknowledge_chat_availability(key: str, *, now=None):
+    """Normal task-window completion, NOT exposure of this cue to the model."""
+    if not isinstance(key, str):
+        raise ValueError("invalid completion key")
+    with _HEALTH_LOCK:
+        _health_flush(_health_time(time.time() if now is None else now), acknowledge=key)
 
 
 # --------------------------------------------------------------------------- #

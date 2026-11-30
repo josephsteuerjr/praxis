@@ -1,7 +1,10 @@
 // Хранитель прокси Праксис — без окна (praxis.exe --proxy-keeper). Держит SSH-туннель до машины
 // с tinyproxy и вместе с ним местный HTTP-порт; туннель падает — поднимается сам. Тот же приём,
 // что у Джарвиса в Hélène: состояние — в status.json, журнал — в keeper.log, второй хранитель
-// не заводится. Ключ машины проверяется по отпечатку из настроек: не совпал — не входить.
+// не заводится. Ключ машины проверяется по закреплённому в настройках: не совпал — не входить.
+//
+// Дорог может быть две (proxy-config.cjs): первая и запасная. Попытка идёт по кругу с той, что
+// держала прошлую, и первая поднявшаяся держится. Какая дорога открыта, зависит от оператора.
 //
 //   praxis.exe --proxy-keeper                работать постоянно (задача «Praxis Proxy» при входе)
 //   praxis.exe --proxy-keeper --proxy-test=N  пробный запуск на N секунд: печатает состояние
@@ -11,7 +14,7 @@ const { app } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
-const { FOLDER, readConfig, answers } = require("./proxy-config.cjs");
+const { FOLDER, readConfig, answers, roadArguments, reason } = require("./proxy-config.cjs");
 const net = require("node:net");
 
 const LOG = path.join(FOLDER, "keeper.log");
@@ -22,6 +25,9 @@ const PROBE_EVERY = 10000;                                 // как часто 
 const STALE_AFTER = 90000;                                 // так долго туннель стоит, а прокси молчит — перезапустить
 const PASSWORD_GONE = 15000;                               // plink читает файл пароля при старте — потом он не нужен
 const CONNECT_WAIT = 10000;                                // сколько ждать ответа прокси на CONNECT
+const START_WAIT = { key: 30000, password: 45000 };        // сколько дороге даётся подняться (у plink своё ожидание сети — 21 с)
+const PARK_FOR = 600000;                                   // верный отказ: эта дорога отдыхает десять минут
+const CERTAIN = new Set(["hostkey", "auth", "forward"]);   // ключ не тот, ключ или пароль не приняты, проброс запрещён
 const ESCAPE = String.fromCharCode(27);
 const PAINT = new RegExp(ESCAPE + "\\[[0-9;?]*[A-Za-z]", "g");
 
@@ -115,77 +121,145 @@ function startDial(config) {
   return server;
 }
 
-/** Один запуск туннеля: заканчивается, когда plink вышел (или его попросили). Пока он жив —
- *  пробует прокси и пишет состояние. `interrupted` — правда, если прокси отвечал. */
+/** Запустить клиент дороги. Ребёнка может не быть: тогда что случилось — в lines. */
+function launch(road, config) {
+  const forward = `127.0.0.1:${config.listen_port}:${config.remote_host}:${config.remote_port}`;
+  try {
+    const { program, args } = roadArguments(road, forward, PASSWORD_FILE);
+    if (road.kind === "password") fs.writeFileSync(PASSWORD_FILE, `${road.password}\n`, { mode: 0o600 });
+    return { child: spawn(program, args, { cwd: FOLDER, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }), lines: [] };
+  } catch (error) {
+    return { child: null, lines: [String(error && error.message ? error.message : error)] };
+  }
+}
+
+/** Одна попытка: дороги по кругу с той, с которой начали (state.first); первая поднявшаяся
+ *  держится, пока клиент не выйдет (или его не попросят). `road` в итоге — та, что держала;
+ *  `tried` — какие не встали и почему. `answered` — правда, если прокси отвечал. */
 function tunnel(config, state) {
   return new Promise((resolve) => {
     const lines = [];
+    const tried = [];
     let child = null;
-    let plinkPid = null;
-    let settled = false;
+    let childPid = null;
+    let road = null;
+    let roadLines = [];
+    let code = null;
+    let discard = false;                                    // клиента сняли мы, и он не держал туннель
+    let waiting = null;                                     // кому ответить, встала дорога или нет
     let probe = null;
     let removePassword = null;
+    let settled = false;
     let lastOk = Date.now();
     const started = Date.now();
     const remember = (piece) => {
-      for (const line of piece.toString("utf8").replace(PAINT, "").split(/\r?\n/)) if (line.trim()) lines.push(line.trim());
+      for (const line of piece.toString("utf8").replace(PAINT, "").split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        lines.push(line.trim());
+        roadLines.push(line.trim());
+      }
       if (lines.length > 60) lines.splice(0, lines.length - 60);
+      if (roadLines.length > 40) roadLines.splice(0, roadLines.length - 40);
     };
-    const finish = (code) => {
+    const finish = (why) => {
       if (settled) return;
       settled = true;
       clearInterval(probe);
       clearTimeout(removePassword);
       try { fs.unlinkSync(PASSWORD_FILE); } catch {}
-      resolve({ code, lines: lines.slice(), lived: Date.now() - started });
+      const last = tried[tried.length - 1];
+      const resting = [...state.parked.values()].find((one) => one.until > Date.now());
+      resolve({ why: why || (last ? last.why : (resting ? resting.why : "exit")),
+                code: code === null ? (last ? last.code : -1) : code,
+                lines: lines.slice(), lived: Date.now() - started, road, tried });
     };
-    try {
-      fs.mkdirSync(FOLDER, { recursive: true });
-      fs.writeFileSync(PASSWORD_FILE, `${config.password}\n`, { mode: 0o600 });
-      child = spawn(config.plink, ["-ssh", "-batch", "-noagent", "-noshare", "-N", "-T",
-        "-P", String(config.port), "-l", config.user, "-pwfile", PASSWORD_FILE, "-hostkey", config.hostkey,
-        "-L", `127.0.0.1:${config.listen_port}:${config.remote_host}:${config.remote_port}`, config.server],
-        { cwd: FOLDER, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-    } catch (error) {
-      remember(String(error && error.message ? error.message : error));
-      finish(-1);
-      return;
-    }
-    plinkPid = child.pid;
-    child.stdout.on("data", remember);
-    child.stderr.on("data", remember);
-    child.on("error", (error) => { remember(String(error && error.message ? error.message : error)); finish(-1); });
-    child.on("exit", (code) => finish(Number.isInteger(code) ? code : -1));
-    removePassword = setTimeout(() => { try { fs.unlinkSync(PASSWORD_FILE); } catch {} }, PASSWORD_GONE);
-    writeStatus({ state: "tunnel", attempt: state.attempts, plink_pid: plinkPid, listen_port: config.listen_port, proxy_url: config.proxy_url });
-    probe = setInterval(() => {
-      void answers(config.listen_port).then((ok) => {
-        if (settled) return;
-        if (ok) {
-          lastOk = Date.now();
-          state.answered = true;
-          writeStatus({ state: "ok", attempt: state.attempts, plink_pid: plinkPid, listen_port: config.listen_port, proxy_url: config.proxy_url });
-        } else if (Date.now() - lastOk > STALE_AFTER && child) {
-          log("proxy silent for too long — restarting the tunnel");
-          child.kill();
+    const gone = (mine) => {                                // клиент дороги вышел
+      if (child !== mine) return;                           // снятый раньше времени: его выход ничего не меняет
+      code = Number.isInteger(mine.exitCode) ? mine.exitCode : -1;
+      child = null;
+      if (waiting) { const wake = waiting; waiting = null; wake(false); }
+      else if (discard) discard = false;
+      else finish(reason(roadLines, code));                 // туннель стоял и упал
+    };
+    /** Ждать, встанет ли только что запущенная дорога: прокси ответил — встала, клиент вышел — нет. */
+    const rises = (kind) => new Promise((wake) => {
+      waiting = wake;
+      const limit = Date.now() + START_WAIT[kind];
+      const tick = async () => {
+        if (!waiting) return;                               // клиент уже вышел
+        if (Date.now() > limit) {                           // тишина слишком долго — снимаем
+          discard = true;
+          if (child) child.kill();
+          const open = waiting; waiting = null; open(false);
+          return;
         }
-      });
-    }, PROBE_EVERY);
+        const ok = await answers(config.listen_port);
+        if (!waiting) return;
+        if (ok) { const open = waiting; waiting = null; open(true); return; }
+        setTimeout(tick, 500);
+      };
+      void tick();
+    });
+    const serve = () => {                                   // дорога встала: пробуем прокси и держим, пока она жива
+      log(`tunnel attempt ${state.attempts} → ${road.name}`);
+      const tell = (value) => writeStatus({ state: value, attempt: state.attempts, plink_pid: childPid, road: road.name,
+        listen_port: config.listen_port, proxy_url: config.proxy_url });
+      lastOk = Date.now();
+      tell("tunnel");
+      probe = setInterval(() => {
+        void answers(config.listen_port).then((ok) => {
+          if (settled) return;
+          if (ok) {
+            lastOk = Date.now();
+            state.answered = true;
+            tell("ok");
+          } else if (Date.now() - lastOk > STALE_AFTER && child) {
+            log("proxy silent for too long — restarting the tunnel");
+            child.kill();
+          }
+        });
+      }, PROBE_EVERY);
+    };
+    (async () => {
+      for (let n = 0; n < state.roads.length; n++) {
+        const candidate = state.roads[(state.first + n) % state.roads.length];
+        const resting = state.parked.get(candidate.id);
+        if (resting && resting.until > Date.now()) continue;                // отдыхает после верного отказа
+        road = candidate;
+        roadLines = [];
+        code = null;
+        discard = false;
+        const launched = launch(road, config);
+        if (launched.lines.length) remember(Buffer.from(launched.lines.join("\n")));
+        if (!launched.child) {
+          tried.push({ id: road.id, road: road.name, why: reason(roadLines, -1), code: -1, lived: 0 });
+          log(`road ${road.name}: ${tried[tried.length - 1].why} (exit -1, lived 0 s)`);
+          continue;
+        }
+        const begun = Date.now();
+        const mine = launched.child;
+        child = mine;
+        childPid = mine.pid;
+        writeStatus({ state: "connecting", attempt: state.attempts, road: road.name, plink_pid: childPid, listen_port: config.listen_port, proxy_url: config.proxy_url });
+        removePassword = setTimeout(() => { try { fs.unlinkSync(PASSWORD_FILE); } catch {} }, PASSWORD_GONE);
+        mine.stdout.on("data", remember);
+        mine.stderr.on("data", remember);
+        mine.on("error", (error) => { remember(Buffer.from(String(error && error.message ? error.message : error))); gone(mine); });
+        mine.on("exit", () => gone(mine));
+        if (await rises(road.kind)) { serve(); return; }
+        if (settled) return;
+        const failure = { id: road.id, road: road.name, why: reason(roadLines, code), code: code === null ? -1 : code, lived: Math.round((Date.now() - begun) / 1000) };
+        tried.push(failure);
+        log(`road ${road.name}: ${failure.why} (exit ${failure.code}, lived ${failure.lived} s)`);
+      }
+      road = null;
+      finish();
+    })();
   });
 }
 
-/** Что сказал plink: почему вышло. */
-function reason(outcome) {
-  const text = outcome.lines.join("\n");
-  if (/host key/i.test(text) && /not accept|does not match|breach|mismatch|different/i.test(text)) return "hostkey";
-  if (/access denied|authentication refused|password authentication failed|unable to authenticate/i.test(text)) return "auth";
-  if (/local port|forwarding not permitted|administratively prohibited/i.test(text)) return "forward";
-  if (/refused|timed out|unreachable|no route|network error/i.test(text)) return "network";
-  return outcome.code === -1 ? "start" : "exit";
-}
-
 async function supervise(config, testSeconds) {
-  const state = { attempts: 0, answered: false };
+  const state = { attempts: 0, answered: false, roads: config.roads, first: 0, parked: new Map() };
   let stopping = false;
   let delay = 2000;                          // до первого повтора; дальше — по нарастающей
   // Остановиться — значит снять туннель: иначе ждём, пока он упадёт сам.
@@ -206,25 +280,25 @@ async function supervise(config, testSeconds) {
     }
   }, 1000);
   const test = testSeconds ? setTimeout(stop, testSeconds * 1000) : null;
-  writeStatus({ state: "connecting", listen_port: config.listen_port, proxy_url: config.proxy_url });
+  writeStatus({ state: "connecting", road: "", listen_port: config.listen_port, proxy_url: config.proxy_url });
   while (!stopping) {
     state.attempts++;
-    log(`tunnel attempt ${state.attempts} → ${config.user}@${config.server}:${config.port}`);
     const outcome = await tunnel(config, state);
     if (stopping) break;
-    const why = reason(outcome);
-    log(`tunnel ended: ${why} (exit ${outcome.code}, lived ${Math.round(outcome.lived / 1000)} s)`);
-    if (why === "hostkey") {                       // ключ машины не тот: не перебираем и не входим
-      writeStatus({ state: "failed", why, attempt: state.attempts, exit_code: outcome.code, detail: outcome.lines.slice(-6),
-        listen_port: config.listen_port, proxy_url: config.proxy_url });
-      break;
-    }
+    log(`tunnel ended: ${outcome.why} (exit ${outcome.code}, lived ${Math.round(outcome.lived / 1000)} s)`);
+    if (outcome.road) state.first = state.roads.indexOf(outcome.road);       // следующая попытка начинается с той, что держала
+    // Верный отказ — дорога отдыхает и её не долбят; сеть не считается: она мигает.
+    for (const one of outcome.tried) if (CERTAIN.has(one.why)) state.parked.set(one.id, { until: Date.now() + PARK_FOR, why: one.why });
+    if (outcome.road && CERTAIN.has(outcome.why)) state.parked.set(outcome.road.id, { until: Date.now() + PARK_FOR, why: outcome.why });
+    for (const [name, rest] of state.parked) if (rest.until <= Date.now()) state.parked.delete(name);
     // Туннель прожил больше минуты — сеть лишь мигнула: первый повтор быстрый. Дальше — по нарастающей,
     // до 30 с. Прежде пауза считалась уже после сна: отработав час, туннель ждал той, что досталась
     // от худших минут, — и тело стояло без связи лишнюю минуту.
     delay = outcome.lived > 60000 ? 2000 : Math.min(delay * 2, 30000);
-    writeStatus({ state: "retrying", why, attempt: state.attempts, exit_code: outcome.code, detail: outcome.lines.slice(-4),
-      listen_port: config.listen_port, proxy_url: config.proxy_url, next_in_s: Math.round(delay / 1000) });
+    writeStatus({ state: "retrying", why: outcome.why, attempt: state.attempts, exit_code: outcome.code, detail: outcome.lines.slice(-4),
+      road: outcome.road ? outcome.road.name : "", listen_port: config.listen_port, proxy_url: config.proxy_url,
+      next_in_s: Math.round(delay / 1000),
+      roads: state.roads.map((one) => ({ road: one.name, kind: one.kind, parked: (state.parked.get(one.id) || {}).why || "" })) });
     await sleep(delay);
   }
   clearInterval(watch);
@@ -249,12 +323,19 @@ function run() {
       app.quit();
       return;
     }
-    if (!fs.existsSync(config.plink)) {
-      writeStatus({ state: "failed", why: "plink", detail: [config.plink] });
-      log(`plink not found: ${config.plink}`);
+    // дороги, чей клиент на месте; без клиента дорога не дорога
+    const roads = config.roads.filter((one) => {
+      const present = fs.existsSync(one.kind === "key" ? one.ssh : one.plink);
+      if (!present) log(`road ${one.name}: ${one.kind === "key" ? one.ssh : one.plink} not found — skipped`);
+      return present;
+    });
+    if (!roads.length) {
+      writeStatus({ state: "failed", why: "plink", detail: [config.roads[0].kind === "key" ? config.roads[0].ssh : config.roads[0].plink] });
+      log(`keeper failed: no tunnel client for ${config.roads[0].name}`);
       app.quit();
       return;
     }
+    config.roads = roads;
     log(`keeper started (pid ${process.pid})`);
     if (config.dial_listen) startDial(config);
     const answered = await supervise(config, testSeconds);

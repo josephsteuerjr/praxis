@@ -1,6 +1,6 @@
 {
   "format": "praxis-desk-source.v1",
-  "captured_at": "2026-11-28T17:46:10.590707+00:00",
+  "captured_at": "2026-11-30T16:34:16.955697+00:00",
   "source_repository": "read-only snapshot of the deployed server app (/opt/praxisdesk): backend files over the mirror of the November 2026 owner-Telegram work (not published history); MiniApp and PWA unchanged since the 20 November capture",
   "source_commit": "4f2ddd50df869c0c6b668b00736f49909b68dd66",
   "deployed": {
@@ -260,7 +260,7 @@
     "deployed_frontend_commit": "4f2ddd50df869c0c6b668b00736f49909b68dd66",
     "runtime_restart_by_sync": false
   },
-  "verified_at": "2026-11-28T17:46:10.590707+00:00",
+  "verified_at": "2026-11-30T16:34:16.955697+00:00",
   "private_history_published": false,
   "previous_source_commit": "4f74f5c604d95ae054f704a03c6b89a46b2d52cd",
   "mirror_differences": {
@@ -286,5 +286,10 @@
       "test_md_tree.py"
     ],
     "file_tree_reader": "walks her notes only (hidden and foreign-code folders stay out, symlinks do not leave the group root); 6.2 s -> 0.8 s on the live tree in her image; every listed file is one the previous reader listed, with the same fields"
+  },
+  "verification_2026_11_30": {
+    "backend_files_equal_after_line_ending_normalization": 23,
+    "deployed_frontend_files_equal_2026_11_20_capture": 46,
+    "recipe_equal_after_line_ending_normalization": true
   }
 }

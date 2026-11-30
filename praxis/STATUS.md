@@ -1,3 +1,61 @@
+## 29.11.2026 — AbstractDL edit advisory activated
+
+Merge 3c5d44b2, reviewed tree f36a2837; restart snapshot 8e4dce01.
+Runner PID1 started 17:49:35 UTC; observatory reports 8e4dce01.
+Postcheck: deployed mtproto_runner.py and moderation_edit_advisory.py match merge
+bytes. Separate-process synthetic submit produced one 186-byte review receipt
+only in disposable temporary storage. Daemon configuration checked in source;
+this is not live-process introspection or observation of real edited spam.
+Independent CLEAR, two full canonical gates each7493/18skips, postmerge332 OK
+are retained in code-c36f6e7c checkpoint5; no full gate rerun after restart.
+Direct outbox has zero pending/retry;126 pre-existing dead letters left untouched.
+Runner structural observation reports host audit verified.
+Local signal only: no new wake, automatic delete or ban. Separate epoch/history
+availability repair remains active; this rollout does not fix that failure.
+Rollback: revert -m1 3c5d44b2 and restart, preserving private/runtime dirt.
+Backup /opt/praxis-backups/advisory-20261129T1748 and immutable refs retained.
+Evidence run-20261129T184555306853Z-bfad60a7 results0011,0017,0026,0030.
+
+## 30.11.2026 — chat availability and authored hot paging live
+
+Release `186bac981210685357159e82b09feb39c07c2731`, candidate `cab6a5b9`,
+exact release tree `59f7214448f77c862dc4db654a3397a92d7600d2`. Current HEAD is
+restart snapshot `64ebc8fa`; observatory reports that HEAD. PID1
+`python -u mtproto_runner.py` started 29.11 23:35:38 UTC. Deployed `agent.py`,
+`memory_life.py`, `mtproto_runner.py`, `perception.py` and `epoch_repair.py`
+match the release bytes; the snapshot's other runtime changes are not claimed
+to be the release tree.
+
+Migration `memory/deployments/chat-availability-186bac98.json` is `applied` with
+author `deploy:186bac981210685357159e82b09feb39c07c2731`, threshold 10800 seconds
+and a room-signal-only anchor. DM/owner/broadcast/unknown do not rearm it. No room
+profiles, transport boundaries, automatic messages or new private reads were added.
+The constructed restart receipt is present; it is not model-exposure evidence.
+
+New `memory/.state/chat_availability.json` has `version=2`; at postcheck it held
+only `observed_since=2026-11-29T23:56:49Z` and `last_room_raw=2026-11-30T00:09:34Z`,
+both after restart. No legacy timestamps were imported. Raw observation is not a
+saved/signal stage, delivery or exposure proof. Coalesced 60-second writes can lose
+an unflushed crash tail; there is no shutdown-flush guarantee.
+
+Exact-candidate evidence: independent `agent-13a09b88` CLEAR; two canonical gates
+`verify-92e43847` and `verify-344a8826`, each 7511 OK / 19 skipped on unchanged tree
+`59f721...`; broader targeted 264 OK. Postmerge container check: 67 OK, zero external
+network attempts. No full gate was rerun after restart. Still untested end to end:
+cue-to-model-frame exposure, interleaved retry journals and a real oversized provider
+request. Normal task-window completion is not exposure proof.
+
+Live postcheck found no new notice or health-write failure. Read-only replay of all
+11061 direct-outbox journals: 10935 accepted, zero pending/retry, 126 pre-existing
+dead letters, zero invalid or torn journals. One post-restart send went directly
+`intent → accepted`; no new dead letter. Host audit verified (`76368` lines), backup
+SHA checks passed and pre-deploy health state was absent. Backup
+`/opt/praxis-backups/chat-availability-20261129T233207Z`; release/candidate/rollback
+refs retained. Rollback: `git revert -m 1 186bac981210685357159e82b09feb39c07c2731`
+and restart, preserving unrelated runtime dirt and never reinterpreting legacy
+health timestamps as room activity. Evidence run
+`run-20261130T001102386528Z-76d5b0d4`, results 0013–0015, 0044, 0064, 0065–0066, 0071.
+
 ## 23.11.2026 — Praxis GLM effort and Telegram Mini App live
 
 Core 127e2f9f. Anthropic GLM-5.3 and GLM-5.4 receive medium as low, high as high and xhigh as max. Focused 89, two independent full Linux runs on the integrated revision (see gates.json for counts). SDK request bodies checked for create and stream. Private rollback tag rollback-praxis-phone-2311.

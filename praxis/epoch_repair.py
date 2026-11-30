@@ -111,6 +111,30 @@ def park(chat_id, wake: dict, selection: dict | None, error: str, *, media=(), r
     return rid
 
 
+def availability_status():
+    """Read only retained-trigger metadata, including blocked (unlike pending())."""
+    try:
+        with _guard():
+            rows = _rows()
+        requests = {r["id"]: r for r in rows if r.get("event") == "parked"}
+        blocked = set()
+        for row in rows:
+            if row.get("event") in _CLOSED:
+                requests.pop(row.get("id"), None)
+            elif row.get("event") in {"blocked", "retry"}:
+                affected = {rid for rid, request in requests.items()
+                            if request["chat"] == row.get("chat")
+                            and request["at"] <= row["at"]}
+                if row["event"] == "blocked":
+                    blocked.update(affected)
+                else:
+                    blocked.difference_update(affected)
+        return {"source": "epoch_repair/events.jsonl", "pending": len(requests),
+                "blocked": len(blocked.intersection(requests))}
+    except Exception as exc:
+        return {"source": "epoch_repair/events.jsonl", "error": type(exc).__name__}
+
+
 def pending(now=None):
     now = time.time() if now is None else float(now)
     with _guard():

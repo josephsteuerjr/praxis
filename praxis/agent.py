@@ -1505,13 +1505,15 @@ def build_state_evidence_block(*, hide_identity_load: bool = False,
         offers = memory_life.fold_offers() if hasattr(memory_life, "fold_offers") else {}
         if offers:
             add("fold_offers", {
-                "note": ("СТРОГОЕ НАПОМИНАНИЕ: горячая память требует твоей авторской свёртки. "
-                         "memory_compact(prepare,place) → прочитай точные источники → "
-                         "fold(selection,text) своими словами в этом ходе. Ни часы, ни другой "
-                         "автор не пишут за тебя. Это внутренняя память: не отправляй выжимку "
-                         "и отчёт о компакте в чат без просьбы. keep — сколько оставить; hi — "
-                         "порог напоминания; hard_hi — усиленное давление, не автосвёртка."),
-                "places": [{"place": k, "hot": v.get("count"), "keep": v.get("keep"),
+                "note": ("Предложения авторской свёртки памяти. hard — срочность давления, не автосвёртка и не "
+                         "запрет других дел. Сверь place, reason, hot/tokens и доступный selection. "
+                         "memory_compact(prepare,place) может вернуть refresh, который не уменьшает hot: не выдавай "
+                         "такой fold за разгрузку без receipt. Если предложенный путь не уменьшает названное давление, "
+                         "один раз зафиксируй конкретный блокер и не создавай одинаковые окна продолжения. "
+                         "Авторскую свёртку пишешь ты; выжимку и отчёт не отправляй в чат без просьбы. "
+                         "keep — сколько оставить; hi — порог предложения; hard_hi — усиленное давление."),
+                "places": [{"place": k, "hot": v.get("count"), "tokens": v.get("tokens"),
+                            "reason": v.get("reason"), "keep": v.get("keep"),
                             "hi": v.get("hi"), "hard_hi": v.get("hard_hi"),
                             "hard": bool(v.get("hard")),
                             "since": v.get("since")} for k, v in offers.items()
@@ -1882,7 +1884,8 @@ _MEMORY_COMPACT_READ_INLINE_CHARS = 4000  # historical default, before migration
 
 def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text: str = "",
                         tier: int | None = None, since: str = "", limit: int = 0, selection: str = "",
-                        start_char: int = 0, expected_sha256: str = "") -> str:
+                        start_char: int = 0, expected_sha256: str = "",
+                        source_kind: str = "auto", budget_chars: int = 48000) -> str:
     """Acting-author prepare/fold; inspect, rewrite or stop episodic recap work."""
     op = str(action or "").strip().casefold()
     where = str(place or "").strip() or str(_active_chat() or "")
@@ -1892,7 +1895,8 @@ def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text
     if op in {"prepare", "fold"}:
         if not where:
             return _noted("refused", "Не вижу места: укажи place (chat_id).")
-        out = (memory_life.prepare_authored_fold(where, limit=int(limit or 50), compact_id=compact_id)
+        out = (memory_life.prepare_authored_fold(where, limit=int(limit or 50), compact_id=compact_id,
+                                                          source_kind=source_kind, budget_chars=budget_chars)
                if op == "prepare" else memory_life.apply_authored_fold(where, selection, text))
         return json.dumps(out, ensure_ascii=False)
     if op == "list":
@@ -8309,7 +8313,11 @@ MEMORY_COMPACT_TOOL = {
         "selection": {"type": "string", "description": "Точный selection из prepare для fold"},
         "text": {"type": "string", "description": "Твои собственные слова для fold/rewrite"},
         "tier": {"type": "integer"}, "since": {"type": "string"},
-        "limit": {"type": "integer", "description": "Число источников prepare или строк list"},
+        "limit": {"type": "integer", "description": "Число источников prepare (auto до100, hot до500; default50) или строк list"},
+        "source_kind": {"type": "string", "enum": ["auto", "hot"],
+                        "description": "prepare: auto сначала refresh; hot — старый hot-префикс, оставляя последнее сообщение, без refresh/tier и helper"},
+        "budget_chars": {"type": "integer", "minimum": 1, "maximum": 96000,
+                         "description": "prepare: бюджет полных JSON-источников, default48000; до96000 явно. Один источник (два tier) может превысить hint, без обрезки. Учитывай полный request, не только batch"},
         "start_char": {"type": "integer", "minimum": 0,
                        "description": "Только read: курсор next_start_char предыдущей страницы, в символах Unicode; первая страница 0"},
         "expected_sha256": {"type": "string",
