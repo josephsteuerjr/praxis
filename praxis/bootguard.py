@@ -50,7 +50,7 @@ STATE = BASE / "memory" / ".boot.json"
 JOURNAL_DIR = BASE / "memory" / "journal"
 
 RESTART_CODE = 42
-CORE_MODULES = ["agent", "consolidate", "heartbeat", "mtproto_runner"]
+CORE_MODULES = ["agent", "consolidate", "heartbeat", "mtproto_runner", "matrix_adapter"]
 PANIC_SENTINEL = BASE / "memory" / ".panic"
 
 

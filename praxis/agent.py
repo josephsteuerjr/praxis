@@ -14854,9 +14854,15 @@ def _load_exact_run_channel(manager: run_manager.RunManager,
     delivery = authority.get("delivery_chat_id")
     room_id = authority.get("room_id")
     if delivery is not None:
-        route = telegram_topics.route_from_conversation_id(delivery)
-        if room_id != route.peer_id:
-            raise DurableExecutionError("run authority room/topic route is inconsistent")
+        if delivery.startswith("matrix:"):
+            # Matrix room ids contain colons and are not Telegram conversation ids.
+            # The adapter owns their exact room route; never feed them to Telegram.
+            if room_id != delivery:
+                raise DurableExecutionError("run authority Matrix room route is inconsistent")
+        else:
+            route = telegram_topics.route_from_conversation_id(delivery)
+            if room_id != route.peer_id:
+                raise DurableExecutionError("run authority room/topic route is inconsistent")
     elif room_id is not None:
         raise DurableExecutionError("run authority has a room without a delivery chat")
 
@@ -15416,6 +15422,9 @@ class _AgentResumeRuntime:
 
     def _route_and_reply(self, text: str) -> tuple[str, telegram_topics.TopicRoute,
                                                    int | None]:
+        if str(self.channel.chat_id or "").startswith("matrix:"):
+            raise UndeliverableAuthoredOutput(
+                "Matrix delivery is owned by matrix_adapter; implicit Telegram route is forbidden")
         if self.channel.chat_id is None:
             raise UndeliverableAuthoredOutput(
                 "authored output has no immutable delivery chat")

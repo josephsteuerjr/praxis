@@ -19,6 +19,7 @@
 | `dm_continuation.py` | Личная переписка на следующем ходе. Держит начало канонической ленты до свёртки и сверяет её с принятым входом модели. |
 | `focus_interrupt.py` | The owner DM bell yields a closed coding window to the ordinary chat scheduler. The original code run keeps its thread and workers. |
 | `mtproto_runner.py` | Живой Telethon client: update routing, buffers, forum topics, media, delivery/outbox replay, membership/account hooks и единые серверные часы. |
+| `matrix_adapter.py` | Отдельный текстовый Matrix-транспорт для одной приватной pilot-комнаты: allowlist отправителей, durable sync cursor/inbound/outbox, stable transaction id, обычный voice/reply под `_ONE_MIND`, без E2EE и публичных комнат. |
 | `llm.py` | Конфигурация ролей моделей, Anthropic/OpenAI protocol adapters, fallback, usage и hosted tools. |
 | `model_step.py` | Тёплые run/task SDK workers, private framed leases, typed errors и parent lifeline; policy остаётся в llm. |
 | `model_progress.py` | Числовая телеметрия аргументов relay, очистка и наблюдение прогресса; без текста и изменения provider input. |

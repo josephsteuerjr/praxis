@@ -8885,6 +8885,9 @@ def _sync_send_message(to, text) -> str:
 
 
 def _sync_reply(chat_id, text, reply_to="") -> str:
+    if str(chat_id or "").startswith("matrix:"):
+        import matrix_adapter
+        return matrix_adapter.sync_reply(str(chat_id), str(text), str(reply_to or ""))
     """Её ответ собеседнику живого хода. Та же durable-очередь, что у прямой отправки.
 
     ⚑ ЭТО НЕ ВТОРОЙ ШОВ, А ПЕРЕЕХАВШИЙ ПЕРВЫЙ. Под поднятым рычагом
@@ -11995,6 +11998,7 @@ async def _wait_panic_release() -> None:
 
 async def main() -> None:
     global _LOOP
+    matrix_service = None
     startup_started = time.monotonic()
     _LOOP = asyncio.get_running_loop()  # единственный живой луп — для sync-обёрток тулов
     import step_control
@@ -12132,12 +12136,18 @@ async def main() -> None:
     await _media_cleanup_once()
     # Buffers are in place; replay authored text before accepting fresh turns.
     await _text_outbox_once()
+    # Matrix is an independent transport, not a Telegram alias. Its outbox is
+    # reconciled before new ingress and before durable voice resumes.
+    import matrix_adapter
+    matrix_service = await matrix_adapter.start_service(mind=_ONE_MIND)
     # Single invariant: the brain only ever runs under _ONE_MIND (except Forge).
     # Uncontended here — the clock/supervisor start below — but held for uniformity.
     async with _ONE_MIND:
         resumed_runs = await asyncio.to_thread(agent.resume_durable_runs, limit=20)
     if resumed_runs:
         log.warning("обработано executable durable resumes: %d", len(resumed_runs))
+    if matrix_service is not None:
+        await matrix_service.start_sync()
     loop_probe: _LoopLivenessProbe | None = None
     try:
         log.info("Praxis на связи как @%s (id %s). мозг: %s; owner=%s комнат=%d "
@@ -12155,6 +12165,8 @@ async def main() -> None:
         loop_probe = _start_loop_liveness_probe()
         needs_restart = await _supervise_connection()
     finally:
+        if matrix_service is not None:
+            await matrix_service.stop()
         if loop_probe is not None:
             loop_probe.stop()
         if shared_stt is not None:
