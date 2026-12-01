@@ -32,6 +32,10 @@ class FakeApi:
         self.sent = []
         self.failures = 0
         self.sync_payloads = []
+        self.typing = []
+        self.typing_failures = 0
+        self.read_receipts = []
+        self.read_receipt_failures = 0
         self.state_events = [
             {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
             {"type": "m.room.history_visibility", "state_key": "",
@@ -44,6 +48,18 @@ class FakeApi:
             self.failures -= 1
             raise httpx.ConnectError("test network", request=httpx.Request("PUT", "https://example.org"))
         return f"$event-{len(self.sent)}"
+
+    async def set_typing(self, room_id, typing, timeout_ms=30_000):
+        self.typing.append({"room_id": room_id, "typing": typing, "timeout_ms": timeout_ms})
+        if self.typing_failures:
+            self.typing_failures -= 1
+            raise httpx.ConnectError("test typing network", request=httpx.Request("PUT", "https://example.org"))
+
+    async def send_read_receipt(self, room_id, event_id):
+        self.read_receipts.append({"room_id": room_id, "event_id": event_id})
+        if self.read_receipt_failures:
+            self.read_receipt_failures -= 1
+            raise httpx.ConnectError("test receipt network", request=httpx.Request("POST", "https://example.org"))
 
     async def room_state(self, room_id):
         return [dict(item) for item in self.state_events]
@@ -158,7 +174,757 @@ class MatrixStoreTests(unittest.TestCase):
                 store.prepare_outbound(**{**kwargs, "text": "другой"})
 
 
+class MatrixApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_typing_http_contract_and_room_scope(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = matrix_adapter.MatrixApi(config(root))
+            await api._client.aclose()
+            requests = []
+
+            def handler(request):
+                requests.append(request)
+                return httpx.Response(200, json={})
+
+            api._client = httpx.AsyncClient(
+                base_url=api.config.homeserver, transport=httpx.MockTransport(handler),
+            )
+            try:
+                await api.set_typing(ROOM, True)
+                await api.set_typing(ROOM, False)
+                with self.assertRaises(ValueError):
+                    await api.set_typing("!other:example.org", True)
+            finally:
+                await api.close()
+
+            self.assertEqual(len(requests), 2)
+            self.assertTrue(all(item.method == "PUT" for item in requests))
+            expected_path = ("/_matrix/client/v3/rooms/%21pilot%3Aexample.org/typing/"
+                             "%40praxis-bot%3Aexample.org")
+            self.assertTrue(all(item.url.raw_path.decode() == expected_path for item in requests))
+            self.assertEqual(json.loads(requests[0].content), {"typing": True, "timeout": 30_000})
+            self.assertEqual(json.loads(requests[1].content), {"typing": False})
+
+    async def test_read_receipt_http_contract_and_exact_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = matrix_adapter.MatrixApi(config(root))
+            await api._client.aclose()
+            requests = []
+
+            def handler(request):
+                requests.append(request)
+                return httpx.Response(200, json={})
+
+            api._client = httpx.AsyncClient(
+                base_url=api.config.homeserver, transport=httpx.MockTransport(handler),
+            )
+            try:
+                await api.send_read_receipt(ROOM, "$in-1")
+                with self.assertRaises(ValueError):
+                    await api.send_read_receipt("!other:example.org", "$in-1")
+                with self.assertRaises(ValueError):
+                    await api.send_read_receipt(ROOM, "not-an-event")
+            finally:
+                await api.close()
+
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0].method, "POST")
+            self.assertEqual(requests[0].url.raw_path.decode(),
+                             "/_matrix/client/v3/rooms/%21pilot%3Aexample.org/receipt/m.read/%24in-1")
+            self.assertEqual(json.loads(requests[0].content), {})
+
+
 class MatrixServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_typing_surrounds_voice_and_clears_on_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeApi()
+            observed = []
+
+            def voice(*args, **kwargs):
+                observed.append([dict(row) for row in api.typing])
+                raise RuntimeError("voice failed")
+
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api, voice=voice)
+            await service._process(event())
+            self.assertEqual(observed[0][0], {
+                "room_id": ROOM, "typing": True, "timeout_ms": 30_000,
+            })
+            self.assertEqual(api.typing[-1]["typing"], False)
+            self.assertEqual(service.store.inbound("$in-1")["status"], "retry")
+
+    async def test_typing_failure_does_not_block_answer(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeApi()
+            api.typing_failures = 1
+
+            def voice(chat_id, conversation, **kwargs):
+                kwargs["on_run"]("run-typing-failure")
+                with patch.object(agent, "current_tool_execution", return_value={
+                        "run_id": "run-typing-failure", "call_id": "call-typing-failure"}):
+                    service.reply_sync(chat_id, "ответ без индикатора", "$in-1")
+                return SimpleNamespace(failed=False)
+
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api, voice=voice)
+            service.loop = asyncio.get_running_loop()
+            await service._process(event())
+            self.assertEqual(len(api.sent), 1)
+            self.assertEqual(api.typing[-1]["typing"], False)
+            self.assertEqual(service.store.inbound("$in-1")["status"], "done")
+
+    async def test_typing_refreshes_during_long_voice_work(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeApi()
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api)
+            with patch.object(matrix_adapter, "_TYPING_REFRESH_SECONDS", 0.01):
+                async with service._typing_indicator():
+                    async def refreshed():
+                        while sum(row["typing"] for row in api.typing) < 2:
+                            await asyncio.sleep(0.005)
+                    await asyncio.wait_for(refreshed(), timeout=1)
+            self.assertGreaterEqual(sum(row["typing"] for row in api.typing), 2)
+            self.assertEqual(api.typing[-1]["typing"], False)
+
+    async def test_typing_cancellation_during_entry_and_body_always_clears(self):
+        for cancel_during_entry in (True, False):
+            with self.subTest(cancel_during_entry=cancel_during_entry), tempfile.TemporaryDirectory() as root:
+                api = FakeApi()
+                service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api)
+                entered = False
+
+                async def run_indicator():
+                    nonlocal entered
+                    async with service._typing_indicator():
+                        entered = True
+                        await asyncio.Event().wait()
+
+                task = asyncio.create_task(run_indicator())
+                if cancel_during_entry:
+                    # Let the context create its refresh task and reach its first await.
+                    await asyncio.sleep(0)
+                else:
+                    while not entered:
+                        await asyncio.sleep(0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertEqual(entered, not cancel_during_entry)
+                self.assertEqual(api.typing[-1]["typing"], False)
+
+    async def test_typing_cancellation_during_cleanup_is_drained(self):
+        with tempfile.TemporaryDirectory() as root:
+            clear_started = asyncio.Event()
+            release_clear = asyncio.Event()
+            clear_completed = asyncio.Event()
+
+            class BlockingClearApi(FakeApi):
+                async def set_typing(self, room_id, typing, timeout_ms=30_000):
+                    if not typing:
+                        clear_started.set()
+                        await release_clear.wait()
+                        clear_completed.set()
+                        return
+                    await super().set_typing(room_id, typing, timeout_ms)
+
+            service = matrix_adapter.MatrixService(
+                config(root), mind=Mind(), api=BlockingClearApi())
+
+            async def run_indicator():
+                async with service._typing_indicator():
+                    pass
+
+            task = asyncio.create_task(run_indicator())
+            await asyncio.wait_for(clear_started.wait(), timeout=1)
+            task.cancel()
+            await asyncio.sleep(0)  # Deliver cancellation while typing=false is in flight.
+            release_clear.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+            self.assertTrue(clear_completed.is_set())
+
+    async def test_normal_exit_cancellation_during_refresh_drain_propagates(self):
+        with tempfile.TemporaryDirectory() as root:
+            refresh_started = asyncio.Event()
+            refresh_cancelling = asyncio.Event()
+            release_refresh = asyncio.Event()
+
+            class CancellationCleanupApi(FakeApi):
+                async def set_typing(self, room_id, typing, timeout_ms=30_000):
+                    if typing:
+                        refresh_started.set()
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            refresh_cancelling.set()
+                            await release_refresh.wait()
+                            raise
+                        return
+                    await super().set_typing(room_id, typing, timeout_ms)
+
+            service = matrix_adapter.MatrixService(
+                config(root), mind=Mind(), api=CancellationCleanupApi())
+
+            async def run_indicator():
+                async with service._typing_indicator():
+                    await refresh_started.wait()
+
+            outer = asyncio.create_task(run_indicator())
+            await asyncio.wait_for(refresh_cancelling.wait(), timeout=1)
+            outer.cancel()
+            release_refresh.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(outer, timeout=1)
+            self.assertTrue(service.api.typing)
+            self.assertFalse(service.api.typing[-1]["typing"])
+
+    async def test_normal_exit_cancellation_during_timeout_clear_drain_propagates(self):
+        with tempfile.TemporaryDirectory() as root:
+            clear_cancelling = asyncio.Event()
+            release_clear = asyncio.Event()
+
+            class CancellationCleanupApi(FakeApi):
+                async def set_typing(self, room_id, typing, timeout_ms=30_000):
+                    if not typing:
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            clear_cancelling.set()
+                            await release_clear.wait()
+                            raise
+                        return
+                    await super().set_typing(room_id, typing, timeout_ms)
+
+            service = matrix_adapter.MatrixService(
+                config(root), mind=Mind(), api=CancellationCleanupApi())
+
+            async def run_indicator():
+                async with service._typing_indicator():
+                    pass
+
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                outer = asyncio.create_task(run_indicator())
+                await asyncio.wait_for(clear_cancelling.wait(), timeout=1)
+                outer.cancel()
+                release_clear.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(outer, timeout=1)
+
+    async def test_cancellation_resistant_clear_drain_is_bounded(self):
+        with tempfile.TemporaryDirectory() as root:
+            clear_cancelling = asyncio.Event()
+            release_clear = asyncio.Event()
+
+            class BlockingClearApi(FakeApi):
+                async def set_typing(self, room_id, typing, timeout_ms=30_000):
+                    if not typing:
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            clear_cancelling.set()
+                            await release_clear.wait()
+                            raise
+                        return
+                    await super().set_typing(room_id, typing, timeout_ms)
+
+            service = matrix_adapter.MatrixService(
+                config(root), mind=Mind(), api=BlockingClearApi())
+
+            async def run_indicator():
+                async with service._typing_indicator():
+                    pass
+
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                outer = asyncio.create_task(run_indicator())
+                await asyncio.wait_for(clear_cancelling.wait(), timeout=1)
+                pending_before_release = False
+                try:
+                    await asyncio.wait_for(asyncio.shield(outer), timeout=0.1)
+                except TimeoutError:
+                    pending_before_release = not outer.done()
+                finally:
+                    # Always unblock the old implementation so this probe leaks no task.
+                    release_clear.set()
+                    await asyncio.wait_for(outer, timeout=1)
+                self.assertFalse(
+                    pending_before_release,
+                    "typing indicator remained blocked in clear cancellation cleanup",
+                )
+                self.assertFalse([
+                    child for child in asyncio.all_tasks()
+                    if child.get_name().startswith("praxis-matrix-typing")
+                ])
+
+    async def test_stop_closes_api_after_cancellation_resistant_clear(self):
+        with tempfile.TemporaryDirectory() as root:
+            clear_cancelling = asyncio.Event()
+            release_clear = asyncio.Event()
+
+            class BlockingClearApi(FakeApi):
+                def __init__(self):
+                    super().__init__()
+                    self.closed = False
+
+                async def set_typing(self, room_id, typing, timeout_ms=30_000):
+                    if not typing:
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            clear_cancelling.set()
+                            await release_clear.wait()
+                            raise
+                        return
+                    await super().set_typing(room_id, typing, timeout_ms)
+
+                async def close(self):
+                    self.closed = True
+
+            api = BlockingClearApi()
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api)
+
+            async def run_indicator():
+                async with service._typing_indicator():
+                    pass
+
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                outer = asyncio.create_task(run_indicator())
+                service.task = outer
+                await asyncio.wait_for(clear_cancelling.wait(), timeout=1)
+                stopper = asyncio.create_task(service.stop())
+                stop_timed_out = False
+                try:
+                    await asyncio.wait_for(asyncio.shield(stopper), timeout=0.1)
+                except TimeoutError:
+                    stop_timed_out = True
+                finally:
+                    release_clear.set()
+                    await asyncio.wait_for(stopper, timeout=1)
+                self.assertFalse(stop_timed_out, "stop() did not reach api.close()")
+                self.assertTrue(api.closed)
+                self.assertTrue(outer.cancelled())
+                self.assertFalse([
+                    child for child in asyncio.all_tasks()
+                    if child.get_name().startswith("praxis-matrix-typing")
+                ])
+
+    async def test_stop_closes_api_once_after_ordinary_child_cancellation(self):
+        with tempfile.TemporaryDirectory() as root:
+            class ClosingApi(FakeApi):
+                def __init__(self):
+                    super().__init__()
+                    self.close_calls = 0
+
+                async def close(self):
+                    self.close_calls += 1
+
+            api = ClosingApi()
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api)
+
+            async def run_sync():
+                await asyncio.Event().wait()
+
+            child = asyncio.create_task(run_sync(), name="test-matrix-stop-ordinary")
+            service.task = child
+            await asyncio.wait_for(service.stop(), timeout=1)
+            self.assertTrue(service.stopping)
+            self.assertTrue(child.cancelled())
+            self.assertEqual(api.close_calls, 1)
+            self.assertFalse([
+                task for task in asyncio.all_tasks()
+                if task is child and not task.done()
+            ])
+
+    async def test_stop_preserves_external_cancellation_during_close_cleanup(self):
+        with tempfile.TemporaryDirectory() as root:
+            close_started = asyncio.Event()
+            close_cleanup_finished = asyncio.Event()
+
+            class ClosingApi(FakeApi):
+                def __init__(self):
+                    super().__init__()
+                    self.close_calls = 0
+                    self.close_cancellations = 0
+
+                async def close(self):
+                    self.close_calls += 1
+                    close_started.set()
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        self.close_cancellations += 1
+                        await asyncio.sleep(0)
+                        close_cleanup_finished.set()
+
+            api = ClosingApi()
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api)
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                stopper = asyncio.create_task(service.stop(), name="test-matrix-close-stopper")
+                try:
+                    await asyncio.wait_for(close_started.wait(), timeout=1)
+                    stopper.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(stopper, timeout=1)
+                finally:
+                    if not stopper.done():
+                        stopper.cancel()
+                    try:
+                        await asyncio.wait_for(stopper, timeout=1)
+                    except asyncio.CancelledError:
+                        pass
+            self.assertEqual(api.close_calls, 1)
+            self.assertEqual(api.close_cancellations, 1)
+            self.assertTrue(close_cleanup_finished.is_set())
+            self.assertTrue(stopper.cancelled())
+
+    async def test_stop_close_cancellation_resistant_cleanup_is_bounded(self):
+        with tempfile.TemporaryDirectory() as root:
+            release_close = asyncio.Event()
+            close_finished = asyncio.Event()
+            close_tasks = []
+
+            class ClosingApi(FakeApi):
+                async def close(self):
+                    close_tasks.append(asyncio.current_task())
+                    try:
+                        await release_close.wait()
+                    except asyncio.CancelledError:
+                        try:
+                            await release_close.wait()
+                        except asyncio.CancelledError:
+                            await asyncio.sleep(0)
+                            close_finished.set()
+
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=ClosingApi())
+            async def stop_and_check():
+                await service.stop()
+                self.assertEqual(len(close_tasks), 1)
+                self.assertTrue(close_tasks[0].done(), "stop() returned before close settled")
+                self.assertTrue(close_finished.is_set())
+
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                try:
+                    await asyncio.wait_for(stop_and_check(), timeout=1)
+                finally:
+                    release_close.set()
+                    await asyncio.gather(*close_tasks, return_exceptions=True)
+
+    async def test_stop_reports_close_failure_after_final_cancel(self):
+        for cancel_stopper in (False, True):
+            with self.subTest(cancel_stopper=cancel_stopper), tempfile.TemporaryDirectory() as root:
+                release_close = asyncio.Event()
+                close_started = asyncio.Event()
+                close_tasks = []
+                failure = RuntimeError("close failed while unwinding")
+
+                class ClosingApi(FakeApi):
+                    async def close(self):
+                        close_tasks.append(asyncio.current_task())
+                        close_started.set()
+                        try:
+                            await release_close.wait()
+                        except asyncio.CancelledError:
+                            try:
+                                await release_close.wait()
+                            except asyncio.CancelledError:
+                                await asyncio.sleep(0)
+                                raise failure
+
+                service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=ClosingApi())
+                with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                    stopper = asyncio.create_task(service.stop())
+                    try:
+                        await asyncio.wait_for(close_started.wait(), timeout=1)
+                        if cancel_stopper:
+                            stopper.cancel()
+                            with self.assertRaises(asyncio.CancelledError) as raised:
+                                # Await the task directly: shield synthesizes a new
+                                # CancelledError, which does not retain its cause.
+                                await asyncio.wait_for(stopper, timeout=1)
+                            self.assertIs(raised.exception.__cause__, failure)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "close failed while unwinding"):
+                                await asyncio.wait_for(asyncio.shield(stopper), timeout=1)
+                        self.assertEqual(len(close_tasks), 1)
+                        self.assertTrue(close_tasks[0].done())
+                    finally:
+                        release_close.set()
+                        await asyncio.gather(stopper, *close_tasks, return_exceptions=True)
+
+    async def test_stop_closes_only_after_sync_and_nested_typing_settle(self):
+        with tempfile.TemporaryDirectory() as root:
+            entered = asyncio.Event()
+            release_typing = asyncio.Event()
+            typing_tasks = []
+            settled_at_close = []
+
+            class BlockingTypingApi(FakeApi):
+                async def set_typing(self, room_id, typing, timeout_ms=30_000):
+                    typing_tasks.append(asyncio.current_task())
+                    try:
+                        await release_typing.wait()
+                    finally:
+                        await release_typing.wait()
+
+                async def close(self):
+                    settled_at_close.append((service.task.done(),
+                                             [task.done() for task in typing_tasks]))
+
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=BlockingTypingApi())
+
+            async def sync():
+                async with service._typing_indicator():
+                    entered.set()
+                    await asyncio.Event().wait()
+
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.02):
+                service.task = asyncio.create_task(sync())
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=1)
+                    await asyncio.wait_for(service.stop(), timeout=1)
+                    self.assertEqual(settled_at_close, [(True, [True, True])])
+                finally:
+                    release_typing.set()
+                    service.task.cancel()
+                    await asyncio.gather(service.task, return_exceptions=True)
+                    await asyncio.gather(*typing_tasks, return_exceptions=True)
+
+    async def test_stop_errors_at_hard_bound_for_pending_cleanup(self):
+        for phase in ("sync", "typing", "typing-clear", "close"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root:
+                entered = asyncio.Event()
+                release = asyncio.Event()
+                resistant_tasks = []
+                close_calls = []
+
+                async def resist_cancellation():
+                    resistant_tasks.append(asyncio.current_task())
+                    entered.set()
+                    while not release.is_set():
+                        try:
+                            await release.wait()
+                        except asyncio.CancelledError:
+                            continue
+
+                class BlockingApi(FakeApi):
+                    async def set_typing(self, room_id, typing, timeout_ms=30_000):
+                        if phase == ("typing" if typing else "typing-clear"):
+                            await resist_cancellation()
+
+                    async def close(self):
+                        close_calls.append(service.task is None or service.task.done())
+                        if phase == "close":
+                            await resist_cancellation()
+
+                service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=BlockingApi())
+
+                async def sync():
+                    if phase == "sync":
+                        await resist_cancellation()
+                    else:
+                        async with service._typing_indicator():
+                            if phase == "typing":
+                                await release.wait()
+
+                with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                    stopper = None
+                    try:
+                        if phase != "close":
+                            service.task = asyncio.create_task(sync(), name="praxis-matrix-sync")
+                            await asyncio.wait_for(entered.wait(), timeout=1)
+                        stopper = asyncio.create_task(service.stop())
+                        await asyncio.wait_for(entered.wait(), timeout=1)
+                        with self.assertRaisesRegex(TimeoutError, f"praxis-matrix-{phase}"):
+                            await asyncio.wait_for(asyncio.shield(stopper), timeout=1)
+                        self.assertEqual(close_calls, [True] if phase == "close" else [])
+                        self.assertEqual(len(resistant_tasks), 1)
+                        self.assertFalse(resistant_tasks[0].done())
+                    finally:
+                        release.set()
+                        tasks = set(resistant_tasks)
+                        tasks.update(task for task in (service.task, stopper) if task is not None)
+                        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_stop_preserves_external_cancellation_with_close_timeout(self):
+        with tempfile.TemporaryDirectory() as root:
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            close_tasks = []
+
+            class ClosingApi(FakeApi):
+                async def close(self):
+                    close_tasks.append(asyncio.current_task())
+                    entered.set()
+                    while not release.is_set():
+                        try:
+                            await release.wait()
+                        except asyncio.CancelledError:
+                            continue
+
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=ClosingApi())
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                stopper = asyncio.create_task(service.stop())
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=1)
+                    stopper.cancel("stop caller cancelled")
+                    with self.assertRaises(asyncio.CancelledError) as raised:
+                        await asyncio.wait_for(stopper, timeout=1)
+                    self.assertEqual(str(raised.exception), "stop caller cancelled")
+                    self.assertIsInstance(raised.exception.__cause__, TimeoutError)
+                    self.assertIn("praxis-matrix-close", str(raised.exception.__cause__))
+                    self.assertFalse(close_tasks[0].done())
+                finally:
+                    release.set()
+                    await asyncio.gather(stopper, *close_tasks, return_exceptions=True)
+
+    async def test_stop_reports_aborted_close(self):
+        with tempfile.TemporaryDirectory() as root:
+            release = asyncio.Event()
+            close_tasks = []
+
+            class ClosingApi(FakeApi):
+                async def close(self):
+                    close_tasks.append(asyncio.current_task())
+                    await release.wait()
+
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=ClosingApi())
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "praxis-matrix-close.*was cancelled"):
+                        await asyncio.wait_for(service.stop(), timeout=1)
+                    self.assertTrue(close_tasks[0].cancelled())
+                finally:
+                    release.set()
+                    await asyncio.gather(*close_tasks, return_exceptions=True)
+
+    async def test_stop_preserves_external_cancellation_during_child_cleanup(self):
+        with tempfile.TemporaryDirectory() as root:
+            cleaning = asyncio.Event()
+            release_child = asyncio.Event()
+
+            class ClosingApi(FakeApi):
+                def __init__(self):
+                    super().__init__()
+                    self.close_calls = 0
+
+                async def close(self):
+                    self.close_calls += 1
+
+            api = ClosingApi()
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api)
+
+            async def run_sync():
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cleaning.set()
+                    await release_child.wait()
+                    raise
+
+            child = asyncio.create_task(run_sync(), name="test-matrix-stop-external-cancel")
+            service.task = child
+            stopper = asyncio.create_task(service.stop(), name="test-matrix-stopper")
+            await asyncio.wait_for(cleaning.wait(), timeout=1)
+            stopper.cancel()
+            release_child.set()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(stopper, timeout=1)
+            finally:
+                # Keep the red-before probe and assertion failures from leaking tasks.
+                release_child.set()
+                if not stopper.done():
+                    stopper.cancel()
+                try:
+                    await asyncio.wait_for(stopper, timeout=1)
+                except asyncio.CancelledError:
+                    pass
+            self.assertTrue(stopper.cancelled())
+            self.assertTrue(child.cancelled())
+            self.assertEqual(api.close_calls, 1)
+            self.assertFalse([
+                task for task in asyncio.all_tasks()
+                if task in {child, stopper} and not task.done()
+            ])
+
+    async def test_repeated_outer_cancellation_during_bounded_drain_propagates(self):
+        with tempfile.TemporaryDirectory() as root:
+            clear_cancelling = asyncio.Event()
+            release_clear = asyncio.Event()
+
+            class BlockingClearApi(FakeApi):
+                async def set_typing(self, room_id, typing, timeout_ms=30_000):
+                    if not typing:
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            clear_cancelling.set()
+                            await release_clear.wait()
+                            raise
+                        return
+                    await super().set_typing(room_id, typing, timeout_ms)
+
+            service = matrix_adapter.MatrixService(
+                config(root), mind=Mind(), api=BlockingClearApi())
+
+            async def run_indicator():
+                async with service._typing_indicator():
+                    pass
+
+            with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                outer = asyncio.create_task(run_indicator())
+                await asyncio.wait_for(clear_cancelling.wait(), timeout=1)
+                outer.cancel()
+                await asyncio.sleep(0)
+                outer.cancel()
+                try:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(asyncio.shield(outer), timeout=0.1)
+                finally:
+                    release_clear.set()
+                    try:
+                        await asyncio.wait_for(outer, timeout=1)
+                    except asyncio.CancelledError:
+                        pass
+                self.assertTrue(outer.cancelled())
+                self.assertFalse([
+                    child for child in asyncio.all_tasks()
+                    if child.get_name().startswith("praxis-matrix-typing")
+                ])
+
+    async def test_read_receipt_marks_admitted_event_once_before_voice(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeApi()
+            observed = []
+
+            def voice(*args, **kwargs):
+                observed.append([dict(row) for row in api.read_receipts])
+                return SimpleNamespace(failed=False)
+
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api, voice=voice)
+            self.assertTrue(service.store.claim(event()))
+            await service._process(event())
+            self.assertFalse(service.store.claim(event()))
+            self.assertEqual(observed, [[{"room_id": ROOM, "event_id": "$in-1"}]])
+            self.assertEqual(api.read_receipts, [{"room_id": ROOM, "event_id": "$in-1"}])
+            self.assertGreater(service.store.inbound("$in-1")["read_receipt_at"], 0)
+
+    async def test_read_receipt_failure_does_not_block_answer(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = FakeApi()
+            api.read_receipt_failures = 1
+
+            def voice(chat_id, conversation, **kwargs):
+                kwargs["on_run"]("run-receipt-failure")
+                with patch.object(agent, "current_tool_execution", return_value={
+                        "run_id": "run-receipt-failure", "call_id": "call-receipt-failure"}):
+                    service.reply_sync(chat_id, "ответ без отметки", "$in-1")
+                return SimpleNamespace(failed=False)
+
+            service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api, voice=voice)
+            service.loop = asyncio.get_running_loop()
+            self.assertTrue(service.store.claim(event()))
+            await service._process(event())
+            self.assertEqual(len(api.sent), 1)
+            self.assertEqual(service.store.inbound("$in-1")["status"], "done")
+            self.assertEqual(service.store.inbound("$in-1")["read_receipt_at"], 0)
+
     async def test_full_ingress_voice_reply_and_duplicate(self):
         with tempfile.TemporaryDirectory() as root:
             api = FakeApi()
@@ -174,11 +940,16 @@ class MatrixServiceTests(unittest.IsolatedAsyncioTestCase):
 
             service = matrix_adapter.MatrixService(config(root), mind=Mind(), api=api, voice=voice)
             service.loop = asyncio.get_running_loop()
+            self.assertTrue(service.store.claim(event()))
             await service._process(event())
             await service._process(event())  # replay must not call voice again
             self.assertEqual(len(calls), 1)
             self.assertEqual(len(api.sent), 1)
             self.assertEqual(service.store.inbound("$in-1")["status"], "done")
+            self.assertEqual(service.store.history(), [
+                {"role": "user", "content": "ау"},
+                {"role": "assistant", "content": "Первое ау"},
+            ])
             self.assertFalse(service.store.claim(event()))
 
     async def test_deferred_voice_with_unsent_reply_stays_retryable(self):

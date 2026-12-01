@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from contextlib import asynccontextmanager
 import hashlib
 import ipaddress
 import json
@@ -30,6 +31,63 @@ log = logging.getLogger(__name__)
 CHAT_PREFIX = "matrix:"
 STATE_SCHEMA = 1
 _HISTORY_LIMIT = 60
+_TYPING_TIMEOUT_MS = 30_000
+_TYPING_REFRESH_SECONDS = 20.0
+_TYPING_CLEAR_TIMEOUT_SECONDS = 5.0
+
+
+class _CleanupTimeout(TimeoutError):
+    """A Matrix cleanup task remained pending at its settlement deadline."""
+
+
+def _log_late_cleanup_failure(task: asyncio.Task) -> None:
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        # Record the type only: transport exceptions may contain request data.
+        log.error("Matrix cleanup task %r failed after its deadline: %s",
+                  task.get_name(), type(exc).__name__)
+
+
+async def _drain_task_preserving_cancellation(
+        task: asyncio.Task, *, timeout: float, grace: float | None = None,
+        extra_cancels: int = 2, expect_child_cancel: bool = True,
+        caller_cancelled: asyncio.CancelledError | None = None) -> asyncio.CancelledError | None:
+    """Wait through the last cancellation; fail explicitly if the child is still pending.
+
+    Each cancellation gets its own bounded settlement wait. ``asyncio.wait`` does
+    not cancel the child or raise its exception, so caller cancellation is distinct
+    and cannot restart a phase's deadline.
+    """
+    loop = asyncio.get_running_loop()
+    for phase in range(extra_cancels + 1):
+        if phase:
+            task.cancel()
+        deadline = loop.time() + (grace if phase == 0 and grace is not None else timeout)
+        while not task.done() and (remaining := deadline - loop.time()) > 0:
+            try:
+                await asyncio.wait({task}, timeout=remaining)
+            except asyncio.CancelledError as exc:
+                caller_cancelled = exc
+        if task.done():
+            break
+
+    try:
+        if not task.done():
+            task.add_done_callback(_log_late_cleanup_failure)
+            raise _CleanupTimeout(f"Matrix cleanup task {task.get_name()!r} did not settle")
+        try:
+            task.result()
+        except asyncio.CancelledError as exc:
+            if not expect_child_cancel:
+                raise RuntimeError(f"Matrix cleanup task {task.get_name()!r} was cancelled") from exc
+            # A cancelled sync child can carry an indicator timeout. Preserve
+            # it even if that indicator happened to finish before stop checks it.
+            if isinstance(exc.__cause__, _CleanupTimeout):
+                raise exc.__cause__ from None
+    except Exception as exc:
+        if caller_cancelled is not None:
+            raise caller_cancelled from exc
+        raise
+    return caller_cancelled
 
 
 def is_matrix_chat(chat_id: object) -> bool:
@@ -220,6 +278,7 @@ class MatrixStore:
                 "body": str((event.get("content") or {}).get("body") or ""),
                 "run_id": str((prior or {}).get("run_id") or ""),
                 "first_seen": float((prior or {}).get("first_seen") or now),
+                "read_receipt_at": float((prior or {}).get("read_receipt_at") or 0),
             }
             self._save()
             return True
@@ -228,6 +287,15 @@ class MatrixStore:
         with self._lock:
             row = dict(self._state["inbound"].get(event_id) or {})
             row.update(status="blocked", error=str(error)[:300])
+            self._state["inbound"][event_id] = row
+            self._save()
+
+    def mark_read_receipt(self, event_id: str) -> None:
+        with self._lock:
+            row = dict(self._state["inbound"].get(event_id) or {})
+            if not row:
+                raise KeyError(event_id)
+            row["read_receipt_at"] = time.time()
             self._state["inbound"][event_id] = row
             self._save()
 
@@ -244,15 +312,17 @@ class MatrixStore:
             if error:
                 row.update(status="retry", error=error[:300], retry_after=time.time() + 30)
             else:
+                transitioning_to_done = row.get("status") != "done"
                 row.update(status="done")
                 row.pop("error", None)
                 row.pop("retry_after", None)
-                self._history_add("user", str(row.get("body") or ""))
-                accepted = [item for item in self.outbound_for_event(event_id)
-                            if item.get("status") == "accepted"]
-                accepted.sort(key=lambda item: float(item.get("accepted_at") or 0))
-                for item in accepted:
-                    self._history_add("assistant", str(item.get("text") or ""))
+                if transitioning_to_done:
+                    self._history_add("user", str(row.get("body") or ""))
+                    accepted = [item for item in self.outbound_for_event(event_id)
+                                if item.get("status") == "accepted"]
+                    accepted.sort(key=lambda item: float(item.get("accepted_at") or 0))
+                    for item in accepted:
+                        self._history_add("assistant", str(item.get("text") or ""))
             self._state["inbound"][event_id] = row
             self._save()
 
@@ -386,6 +456,33 @@ class MatrixApi:
             raise ValueError("Matrix send response has no event_id")
         return event_id
 
+    async def set_typing(self, room_id: str, typing: bool,
+                         timeout_ms: int = _TYPING_TIMEOUT_MS) -> None:
+        """Publish ephemeral typing state; never persist it or retry it as a reply."""
+        if room_id != self.config.room_id:
+            raise ValueError("Matrix typing room differs from the configured pilot room")
+        if typing and not 1 <= timeout_ms <= 120_000:
+            raise ValueError("Matrix typing timeout must be between 1 and 120000 ms")
+        content: dict[str, Any] = {"typing": bool(typing)}
+        if typing:
+            content["timeout"] = timeout_ms
+        path = (f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/typing/"
+                f"{quote(self.config.user_id, safe='')}")
+        response = await self._client.put(path, json=content)
+        response.raise_for_status()
+
+    async def send_read_receipt(self, room_id: str, event_id: str) -> None:
+        """Mark exactly one admitted event as read; never advance beyond it."""
+        if room_id != self.config.room_id:
+            raise ValueError("Matrix read receipt room differs from the configured pilot room")
+        if (not event_id.startswith("$") or len(event_id) < 2
+                or any(ch.isspace() for ch in event_id)):
+            raise ValueError("Matrix read receipt target is not a valid event id")
+        path = (f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/receipt/m.read/"
+                f"{quote(event_id, safe='')}")
+        response = await self._client.post(path, json={})
+        response.raise_for_status()
+
 
 class MatrixService:
     def __init__(self, config: MatrixConfig, *, mind: Any, api: Any = None,
@@ -397,6 +494,8 @@ class MatrixService:
         self.voice = voice or agent.voice_turn_envelope
         self.loop: asyncio.AbstractEventLoop | None = None
         self.task: asyncio.Task | None = None
+        self._typing_tasks: set[asyncio.Task] = set()
+        self._close_task: asyncio.Task | None = None
         self.stopping = False
 
     async def start(self) -> None:
@@ -441,13 +540,30 @@ class MatrixService:
 
     async def stop(self) -> None:
         self.stopping = True
+        caller_cancelled = None
+        timeout = _TYPING_CLEAR_TIMEOUT_SECONDS
         if self.task is not None:
             self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
+            # Typing cleanup can spend two phases on refresh and three on clear.
+            # Let those finish, with one phase of margin, before escalating sync.
+            caller_cancelled = await _drain_task_preserving_cancellation(
+                self.task, timeout=timeout, grace=6 * timeout, extra_cancels=1)
+        # A child that ignored all cancellations may outlive even a settled sync
+        # task. It can still use the API, so fail closed until it actually exits.
+        if pending := sorted(task.get_name() for task in self._typing_tasks if not task.done()):
+            error = _CleanupTimeout(f"Matrix typing cleanup did not settle: {', '.join(pending)}")
+            if caller_cancelled is not None:
+                raise caller_cancelled from error
+            raise error
         close = getattr(self.api, "close", None)
         if close is not None:
-            await close()
+            if self._close_task is None:
+                self._close_task = asyncio.create_task(close(), name="praxis-matrix-close")
+            caller_cancelled = await _drain_task_preserving_cancellation(
+                self._close_task, timeout=timeout, expect_child_cancel=False,
+                caller_cancelled=caller_cancelled)
+        if caller_cancelled is not None:
+            raise caller_cancelled
 
     async def _sync_loop(self) -> None:
         # First-ever start advances past history; only events after adapter admission
@@ -524,9 +640,72 @@ class MatrixService:
         self.store.finish(event_id)
         return True
 
+    async def _read_receipt_best_effort(self, event_id: str) -> None:
+        inbound = self.store.inbound(event_id) or {}
+        if not inbound or float(inbound.get("read_receipt_at") or 0) > 0:
+            return
+        try:
+            await self.api.send_read_receipt(self.config.room_id, event_id)
+        except Exception as exc:
+            # A receipt is helpful presence metadata, not permission to retry the voice.
+            log.debug("Matrix read receipt unavailable: %s", type(exc).__name__)
+            return
+        self.store.mark_read_receipt(event_id)
+
+    async def _set_typing_best_effort(self, typing: bool) -> None:
+        try:
+            await self.api.set_typing(
+                self.config.room_id, typing, timeout_ms=_TYPING_TIMEOUT_MS,
+            )
+        except Exception as exc:
+            # Presence is useful metadata, not a reason to delay or retry an answer.
+            log.debug("Matrix typing=%s unavailable: %s", typing, type(exc).__name__)
+
+    @asynccontextmanager
+    async def _typing_indicator(self):
+        """Refresh m.typing during voice work, then attempt a bounded clear."""
+        stopped = asyncio.Event()
+
+        async def refresh() -> None:
+            while not stopped.is_set():
+                await self._set_typing_best_effort(True)
+                try:
+                    await asyncio.wait_for(stopped.wait(), timeout=_TYPING_REFRESH_SECONDS)
+                except TimeoutError:
+                    continue
+
+        def start_typing_task(coro, name: str) -> asyncio.Task:
+            child = asyncio.create_task(coro, name=name)
+            self._typing_tasks.add(child)
+            child.add_done_callback(self._typing_tasks.discard)
+            return child
+
+        task = start_typing_task(refresh(), "praxis-matrix-typing")
+        caller_cancelled = None
+        try:
+            # Let the immediate typing=true request start before offloaded voice work.
+            # Cancellation here must still pass through the cleanup below.
+            await asyncio.sleep(0)
+            yield
+        except asyncio.CancelledError as exc:
+            caller_cancelled = exc
+        finally:
+            timeout = _TYPING_CLEAR_TIMEOUT_SECONDS
+            stopped.set()
+            task.cancel()
+            caller_cancelled = await _drain_task_preserving_cancellation(
+                task, timeout=timeout, extra_cancels=1, caller_cancelled=caller_cancelled)
+            clear = start_typing_task(
+                self._set_typing_best_effort(False), "praxis-matrix-typing-clear")
+            caller_cancelled = await _drain_task_preserving_cancellation(
+                clear, timeout=timeout, caller_cancelled=caller_cancelled)
+            if caller_cancelled is not None:
+                raise caller_cancelled
+
     async def _process(self, event: dict[str, Any], *, recovery: bool = False) -> None:
         event_id = str(event["event_id"])
         try:
+            await self._read_receipt_best_effort(event_id)
             inbound = self.store.inbound(event_id) or {}
             prior_run = str(inbound.get("run_id") or "")
             if recovery and not prior_run:
@@ -559,8 +738,9 @@ class MatrixService:
                     return
                 if status == "failed":
                     raise RuntimeError("prior Matrix voice run failed before delivery")
-                async with self.mind:
-                    resumed = await asyncio.to_thread(agent.resume_durable_run, prior_run)
+                async with self._typing_indicator():
+                    async with self.mind:
+                        resumed = await asyncio.to_thread(agent.resume_durable_run, prior_run)
                 for row in self.store.outbound_for_event(event_id):
                     if row.get("status") in ("pending", "retry"):
                         await self._deliver(str(row["key"]))
@@ -576,8 +756,9 @@ class MatrixService:
                     self.store.finish(event_id)
                     return
                 raise RuntimeError(f"prior Matrix run is not settled: {resumed!r}")
-            async with self.mind:
-                envelope = await asyncio.to_thread(self._voice, event)
+            async with self._typing_indicator():
+                async with self.mind:
+                    envelope = await asyncio.to_thread(self._voice, event)
             # A reply accepted before a later model interruption is already delivered.
             # Otherwise a deferred envelope or any pending/dead outbound row keeps the
             # inbound event retryable; the next pass resumes the bound run, never reauthors.
