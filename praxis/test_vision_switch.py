@@ -67,12 +67,57 @@ class VisionRoutingTests(Base):
 
     def test_capability_policy_conservative_with_verified_families(self):
         for name in ("gpt-5.6-sol", "gpt-4o", "claude-3-7-sonnet", "claude-sonnet-4",
-                     "glm-4.6v", "glm-4.6v-flash", "glm-5.3v"):
+                     "glm-4.6v", "glm-4.6v-flash", "glm-5.3v",
+                     # 03.12.2026: both facts that the twin files each lost one of.
+                     # glm-5.4 live-verified on Z.ai Messages; the rest are the
+                     # 2026-10-23 documented ids (desk/docs/PROVIDER-SUPPORT.md).
+                     "glm-5.4", "GLM-5.4",
+                     "gpt-5.4", "minimax-m3.1-flash", "minimax-m3", "kimi-k3",
+                     "deepseek-flash", "deepseek-v4-pro", "qwen3.8-max"):
             self.assertTrue(llm.accepts_images(model=name), name)
         for name in ("", "mystery", "glm-5.3", "glm-999-flash", "glm-6-flash-madeup",
                      "glm-4.6v-madeup", "gpt-5-text-only",
-                     "gpt-5.6-sol-actually-text", "claude-sonnet-text-only"):
+                     "gpt-5.6-sol-actually-text", "claude-sonnet-text-only",
+                     # glm-5.4 is sighted; its neighbours are NOT inferred from it.
+                     "glm-5.4-madeup", "glm-5.40",
+                     "kimi-k3-coding", "minimax-m3-text"):
             self.assertFalse(llm.accepts_images(model=name), name)
+
+        # KNOWN OVER-BREADTH, not a pin: _SIGHTED_GLM_FLASH_RE was written from ONE
+        # live probe (glm-5.3-flash, 21.09) and generalises it to any glm-5.x-flash.
+        # glm-5.4-flash has never been probed and is accepted today. Left as-is on
+        # purpose: narrowing it is a behaviour change that needs its own live probe
+        # of glm-5.4-flash (verify or drop), not a quiet edit under a vision fix.
+
+    def test_sighted_twins_do_not_drift(self):
+        """helene/core/llm.py ships as tree/llm.py; praxis/llm.py is its flat twin.
+
+        They drifted in opposite directions (core lacked glm-5.4, praxis had lost
+        the 2026-10-23 ids) and each green suite hid the other's hole. In a composed
+        source checkout both twins exist side by side; there, their exact-id
+        allowlists must be equal. In a flat shipped tree no twin is reachable:
+        skipped, never a vacuous pass.
+        """
+        import ast
+        from test_source_root import source_root
+        try:
+            root = source_root(__file__)
+        except RuntimeError:
+            self.skipTest("composed source checkout not reachable (HELENE_TEST_SOURCE_ROOT)")
+        mine = set(llm._SIGHTED_EXACT_IDS)
+        seen = 0
+        for rel in ("helene/core/llm.py", "praxis/llm.py"):
+            other = root / rel
+            if not other.is_file() or other.resolve() == Path(llm.__file__).resolve():
+                continue
+            tree = ast.parse(other.read_text(encoding="utf-8"))
+            found = {n.targets[0].id: n.value for n in tree.body
+                     if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)}
+            self.assertIn("_SIGHTED_EXACT_IDS", found, f"{other} lost the named sighted set")
+            theirs = set(ast.literal_eval(found["_SIGHTED_EXACT_IDS"].args[0]))
+            self.assertEqual(mine, theirs, f"{other} sighted allowlist drifts from {llm.__file__}")
+            seen += 1
+        self.assertGreaterEqual(seen, 1, "drift check compared no twin")
 
     def test_missing_catalog_or_text_only_replacement_fails_closed(self):
         for replacement, catalog in (("definitely-absent", ["glm-5.3", "glm-4.6v"]),

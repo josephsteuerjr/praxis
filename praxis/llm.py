@@ -80,7 +80,7 @@ FRAMEWORKS = ("anthropic", "openai")
 ROLES = ("voice", "evaluator")
 _ROLE_RU = {"voice": "голос", "evaluator": "вспомогательная"}
 
-DEFAULT_MAX_TOKENS = {"voice": 1024, "evaluator": 400}
+DEFAULT_MAX_TOKENS = {"voice": 32768, "evaluator": 8192}
 
 # Ошибки, на которых имеет смысл фолбэк (по имени класса — одинаковы у обоих SDK).
 _FALLBACK_ERRORS = {
@@ -1384,6 +1384,23 @@ def _effective_effort(thinking, role_effort) -> str | None:
 # the Claude shapes cover the established dated 3.x and numbered family slugs only.
 # Established sighted families in deployment; cross-leg sighted relays are configured
 # explicitly, e.g. roles.voice.vision_models = {"openai": "gpt-5.6-terra"}.
+# One allowlist, two sibling files (helene/core ships as tree/llm.py; praxis/llm.py
+# is its flat twin). They drifted in opposite directions and each green suite hid
+# it: core knew the 2026-10-23 documented ids but not glm-5.4; praxis knew glm-5.4
+# but had lost the ids (27b7fc8). Keep BOTH facts here, in both files, and pin
+# them with test_vision_switch (sighted in both twins).
+_SIGHTED_EXACT_IDS = frozenset({
+    # glm-5.4: native image input on Z.ai Messages, live-verified 03.12.2026
+    # (red/blue quadrants correct, 5x7 bitmap code read exactly, blank named blank;
+    # one count error on 11 dense dots). Same family caveat as glm-5.3 applies to
+    # glm-5.3 itself, which stays text-only below.
+    'glm-5.4',
+    # Official model/Anthropic-compatibility documentation checked 2026-10-23
+    # (desk/docs/PROVIDER-SUPPORT.md). Exact IDs, not an assumption that every
+    # compatible/local model supports vision.
+    'gpt-5.4', 'minimax-m3.1-flash', 'minimax-m3', 'kimi-k3', 'deepseek-flash',
+    'deepseek-v4-pro', 'qwen3.8-max',
+})
 _SIGHTED_GPT_RE = re.compile(
     r"(?i)^gpt-(?:4o(?:-mini)?|4\.\d+(?:-(?:mini|nano))?|"
     r"(?:5|6)(?:\.\d+)?-(?:sol|terra|luna|astra))$"
@@ -1414,7 +1431,7 @@ def accepts_images(role: str = "voice", model: str | None = None) -> bool:
     """Whether a model is in a deliberately verified sighted family."""
     name = str(model if model is not None else role_model(role) or "").strip()
     return bool(
-        name.casefold() == "glm-5.4"  # Native PNG input verified on Z.ai Messages.
+        name.casefold() in _SIGHTED_EXACT_IDS
         or _SIGHTED_GLM_V_RE.fullmatch(name)
         or _SIGHTED_GLM_FLASH_RE.fullmatch(name)
         or _SIGHTED_GPT_RE.match(name)
