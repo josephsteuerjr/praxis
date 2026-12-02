@@ -819,7 +819,9 @@ export function start(opts: WindowOptions): void {
     const blank = !page.firstChild;
     // Читающий конец ленты не должен уезжать от новой реплики. Меряем ДО подмены
     // содержимого: после неё высота уже другая, и «был ли внизу» не спросить.
-    const wasAtEnd = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
+    // 03.12: порог 80 px на разделе, который выше окна на 20–79 px, считал «в конце»
+    // даже с самого верха — и каждое фоновое обновление уводило раздел вниз.
+    const wasAtEnd = view.scrollHeight - view.scrollTop - view.clientHeight < 8;
     // Смена вкладки — мгновенная: движение владелец просил у панелей, а не здесь.
     app.classList.add("no-anim");
     const mounting = viewInner.firstChild !== page;
