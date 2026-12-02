@@ -1,3 +1,7 @@
+# Unreleased
+
+- Scroll physics: the quiet remeasure no longer shifts the scroll by the whole range delta. Any content growth below the fold (a live turn at the top of the turns column, an appearing row, an image at the end of a section) used to drag the scroll down; a growing composer dragged the feed up while typing. Now the scroll shifts only by the distance the element at the top of the viewport moved in the document, a bottom-pinned feed stays at the bottom, and a scroll that stood at the top stays at the top so new turns above are shown instead of pulling the view away. Section refresh keeps "at end" only within 8 px (was 80 px), so a section slightly taller than the window no longer jumps down on every refresh. Owner's report 03.12: "the right panel and every menu keep sliding down; while typing the feed shakes and slides up".
+
 # 2.8.14 Beta
 
 - Quiet physics in the chat window: ResizeObserver is always a silent remeasure. Springs start only from intent — your wheel, drag and fling, and a new message. A growing composer, a changing status line or an asynchronously loading image shift the anchor quietly; read content stays put and a bottom-pinned feed stays pinned, with zero animation.
