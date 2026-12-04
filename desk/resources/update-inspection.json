@@ -101,6 +101,15 @@
       }
     },
     {
+      "id": "provider_credentials",
+      "title": "Ключи моделей привязаны к протоколу и адресу API. Проверь переключение туда и обратно на двух тестовых адресах одного протокола с разными ключами, включая запрос списка моделей. В отчёте не показывай значения ключей",
+      "titles": {
+        "en": "Model keys are bound to their API protocol and address. Test switching back and forth between two test endpoints with the same protocol and different keys, including listing models. Keep key values out of the report",
+        "fr": "Les clés des modèles sont liées au protocole et à l’adresse de l’API. Vérifie l’aller-retour entre deux adresses de test du même protocole avec des clés distinctes, y compris la liste des modèles. Garde les valeurs des clés hors du compte rendu",
+        "zh": "模型密钥与 API 协议和地址绑定。请用同一协议下两个使用不同密钥的测试地址验证往返切换，包括获取模型列表。报告中不要显示密钥值"
+      }
+    },
+    {
       "id": "compatibility",
       "title": "Совместимость новой версии с собственными правками, памятью, навыками и настройками",
       "titles": {

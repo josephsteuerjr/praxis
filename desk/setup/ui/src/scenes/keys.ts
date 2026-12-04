@@ -4,8 +4,17 @@ import { t as uiText, locale } from "../../../../lang/lang";
 import { FormScene } from "./base";
 import { button, choice, el, explain, field } from "./form";
 import { openLoginPage, probeModel, relayLogin, relayLoginUrl, relayModels, relayStatus, setup, type Effort, type Provider } from "../setup";
-import { ANTHROPIC_PRESETS, BILLING_LABEL, clampEffort, effortPlan } from "../../../../ui-kit/providers";
+import { ANTHROPIC_PRESETS, BILLING_LABEL, clampEffort, effortPlan, endpointCredentialKey } from "../../../../ui-kit/providers";
 import { copyText } from "../../../../ui-kit/dom";
+
+const enteredKeys = new Map<string, string>();
+
+function changeEndpoint(draft: { base_url: string; key: string }, framework: string, address: string, field: HTMLElement) {
+  enteredKeys.set(endpointCredentialKey(framework, draft.base_url), draft.key);
+  draft.base_url = address;
+  draft.key = enteredKeys.get(endpointCredentialKey(framework, address)) || "";
+  setInput(field, draft.key);
+}
 
 export class KeysScene extends FormScene {
   private panes: Record<Provider, HTMLElement>;
@@ -43,10 +52,11 @@ export class KeysScene extends FormScene {
     const api = el("div", "pane");
     const apiGrid = el("div", "form-grid three");
     const apiModelField = field({ label: uiText("ui.setup.ui.src.scenes.keys.f3bdf7cce3"), value: setup.api.model, mono: true, onInput: (v) => (setup.api.model = v) });
+    const apiKey = field({ label: uiText("ui.setup.ui.src.scenes.keys.248f99a1d2"), value: setup.api.key, type: "password", mono: true, placeholder: "sk-…", onInput: (v) => (setup.api.key = v) });
     apiGrid.append(
-      field({ label: uiText("ui.setup.ui.src.scenes.keys.da82e80563"), value: setup.api.base_url, mono: true, onInput: (v) => (setup.api.base_url = v) }),
+      field({ label: uiText("ui.setup.ui.src.scenes.keys.da82e80563"), value: setup.api.base_url, mono: true, onInput: (v) => changeEndpoint(setup.api, "openai", v, apiKey) }),
       apiModelField,
-      field({ label: uiText("ui.setup.ui.src.scenes.keys.248f99a1d2"), value: setup.api.key, type: "password", mono: true, placeholder: "sk-…", onInput: (v) => (setup.api.key = v) }),
+      apiKey,
     );
     const apiModels = el("div", "models");
     apiModels.hidden = true;
@@ -72,12 +82,13 @@ export class KeysScene extends FormScene {
     // Anthropic-совместимые: Anthropic и Z.ai (тот же протокол, другой адрес).
     const anthropic = el("div", "pane");
     const anthGrid = el("div", "form-grid three");
-    const anthBase = field({ label: uiText("ui.setup.ui.src.scenes.keys.da82e80563"), value: setup.anthropic.base_url, mono: true, onInput: (v) => (setup.anthropic.base_url = v) });
+    const anthKey = field({ label: uiText("ui.setup.ui.src.scenes.keys.248f99a1d2"), value: setup.anthropic.key, type: "password", mono: true, placeholder: "sk-ant-…", onInput: (v) => (setup.anthropic.key = v) });
+    const anthBase = field({ label: uiText("ui.setup.ui.src.scenes.keys.da82e80563"), value: setup.anthropic.base_url, mono: true, onInput: (v) => { changeEndpoint(setup.anthropic, "anthropic", v, anthKey); this.syncEffort(); } });
     const anthModel = field({ label: uiText("ui.setup.ui.src.scenes.keys.f3bdf7cce3"), value: setup.anthropic.model, mono: true, onInput: (v) => { setup.anthropic.model = v; this.syncEffort(); } });
     anthGrid.append(
       anthBase,
       anthModel,
-      field({ label: uiText("ui.setup.ui.src.scenes.keys.248f99a1d2"), value: setup.anthropic.key, type: "password", mono: true, placeholder: "sk-ant-…", onInput: (v) => (setup.anthropic.key = v) }),
+      anthKey,
     );
     // Кнопки провайдеров — из общей с окном таблицы (ui-kit/providers.ts):
     // адрес, модель по умолчанию и честная строка про план и рассуждение.
@@ -86,7 +97,7 @@ export class KeysScene extends FormScene {
     presetNote.hidden = true;
     for (const preset of ANTHROPIC_PRESETS) {
       anthPresets.append(button(preset.label, "quiet", () => {
-        setup.anthropic.base_url = preset.url;
+        changeEndpoint(setup.anthropic, "anthropic", preset.url, anthKey);
         setInput(anthBase, preset.url);
         if (preset.model) {
           setup.anthropic.model = preset.model;

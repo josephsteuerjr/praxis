@@ -16,7 +16,7 @@ import { t as uiText } from "../../lang/lang";
 import QRCode from "qrcode";
 import { api, electron, shell } from "../../ui-kit/window/api";
 import type { ServerBridge } from "../../ui-kit/window/server-bridge-config";
-import { ANTHROPIC_PRESETS, BILLING_LABEL, clampEffort, effortPlan, fastModeAvailability, type ModelDetails } from "../../ui-kit/providers";
+import { ANTHROPIC_PRESETS, BILLING_LABEL, clampEffort, effortPlan, endpointCredentialKey as keyScope, fastModeAvailability, type ModelDetails } from "../../ui-kit/providers";
 import { keepBlock } from "../../ui-kit/window/config";
 import { el, humanError, toast } from "../../ui-kit/window/lib";
 import { button, card, chips, choice, field, setField, toggle } from "../../ui-kit/dom";
@@ -115,14 +115,29 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
   const savedProvider = provider;
   let savedModelProvider = provider;
   let savedModelName = String(draft.model.model || '').trim();
-  // Ключи провайдеров храним раздельно. Раньше в конфиге был один model.key, а
-  // черновик неактивной вкладки заполнялся пустотой: щелчок по чужой вкладке и
-  // «Сохранить» стирали боевой ключ прежнего провайдера — единственную копию на
-  // диске, без предупреждения и без отмены. Блок model.keys ядру не мешает:
-  // boot._brain_config читает только известные поля.
+  // Remember credentials by their complete route. Legacy tab keys have no
+  // address provenance, so seed the old active key from its saved endpoint.
   const keyStore: Record<string, string> = { ...(draft.model.keys || {}) };
-  if (draft.model.key) keyStore[savedProvider] = String(draft.model.key);
-  const keyOf = (p: Provider) => String(keyStore[p] || "");
+  const savedScope = keyScope(draft.model.framework || (savedProvider === "anthropic" ? "anthropic" : "openai"), draft.model.base_url || "");
+  if (savedProvider === "chatgpt") {
+    if (draft.model.key) keyStore.chatgpt = draft.model.key;
+  } else if (draft.model.key !== undefined && (!draft.model.key_scope || draft.model.key_scope === savedScope)) {
+    keyStore[savedScope] = draft.model.key;
+  }
+  const savedSpareScope = keyScope(draft.model.fallback_framework || draft.model.framework || "openai", draft.model.fallback_base_url || "", "fallback");
+  if (draft.model.fallback_key !== undefined && (!draft.model.fallback_key_scope || draft.model.fallback_key_scope === savedSpareScope)) {
+    keyStore[savedSpareScope] = draft.model.fallback_key;
+  }
+  const routeCredential = (label: string, scope: () => string, options: { placeholder?: string; local?: boolean } = {}) => {
+    const key = () => {
+      const saved = keyStore[scope()];
+      const value = typeof saved === "string" ? saved.trim() : "";
+      return options.local && value === "local" ? "" : value;
+    };
+    const input = field(label, key(), value => { keyStore[scope()] = value.trim(); },
+      { type: "password", mono: true, placeholder: options.placeholder });
+    return { input, key, refresh: () => setField(input, key()) };
+  };
   const cards: HTMLElement[] = [];
   //  Заполняется на «Сохранить»: расписка читает его следом за collect.
   let noKeyNote = "";
@@ -151,6 +166,9 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
       ++catalogGeneration;
       catalogLoading = false;
       provider = value;
+      apiKey.refresh();
+      anthKey.refresh();
+      localKey.refresh();
       syncPick();
       syncEffort();
       syncFastMode();
@@ -163,12 +181,13 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
   apiGrid.style.marginTop = "14px";
   // gpt-5.2 реле не знает (SUPPORTED_MODELS её не содержит) и PLAN просил её
   // убрать: подставленная вслепую, она уезжала в конфиг как имя несуществующей.
-  const apiDraft = { base_url: provider === "api" ? String(draft.model.base_url || "") : "https://api.openai.com/v1", model: provider === "api" ? String(draft.model.model || "") : "gpt-5.4", key: keyOf("api") };
+  const apiDraft = { base_url: provider === "api" ? String(draft.model.base_url || "") : "https://api.openai.com/v1", model: provider === "api" ? String(draft.model.model || "") : "gpt-5.4" };
+  const apiKey = routeCredential(uiText("ui.app.src.settings.agent.248f99a1d2"), () => keyScope("openai", apiDraft.base_url));
   const apiModelField = field(uiText("ui.app.src.settings.agent.f3bdf7cce3"), apiDraft.model, (v) => { apiDraft.model = v; syncEffort(); }, { mono: true });
   apiGrid.append(
-    field(uiText("ui.app.src.settings.agent.da82e80563"), apiDraft.base_url, (v) => { apiDraft.base_url = v; syncEffort(); }, { mono: true }),
+    field(uiText("ui.app.src.settings.agent.da82e80563"), apiDraft.base_url, (v) => { apiDraft.base_url = v; apiKey.refresh(); syncEffort(); }, { mono: true }),
     apiModelField,
-    field(uiText("ui.app.src.settings.agent.248f99a1d2"), apiDraft.key, (v) => (apiDraft.key = v), { type: "password", mono: true }),
+    apiKey.input,
   );
   const apiModels = el("div", "models");
   apiModels.hidden = true;
@@ -180,7 +199,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
       probeOut.className = "receipt";
       probeOut.textContent = uiText("ui.app.src.settings.agent.1bdd492f1c");
       try {
-        const r = await shell<{ ok: boolean; note: string; models?: string[] }>("probe_model", { baseUrl: apiDraft.base_url, key: apiDraft.key, framework: "openai", refresh: true });
+        const r = await shell<{ ok: boolean; note: string; models?: string[] }>("probe_model", { baseUrl: apiDraft.base_url, key: apiKey.key(), framework: "openai", refresh: true });
         probeOut.className = "receipt " + (r.ok ? "ok" : "err");
         probeOut.textContent = r.note;
         renderModels(apiModels, r.models || [], apiDraft.model, (id) => {
@@ -197,16 +216,17 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
   panes.api.append(apiGrid, probeRow, apiModels);
 
   // --- Anthropic-совместимые (Anthropic, Z.ai)
-  const anthDraft = { base_url: provider === "anthropic" ? String(draft.model.base_url || "") : "https://api.z.ai/api/anthropic", model: provider === "anthropic" ? String(draft.model.model || "") : "glm-5.3", key: keyOf("anthropic") };
+  const anthDraft = { base_url: provider === "anthropic" ? String(draft.model.base_url || "") : "https://api.z.ai/api/anthropic", model: provider === "anthropic" ? String(draft.model.model || "") : "glm-5.3" };
+  const anthKey = routeCredential(uiText("ui.app.src.settings.agent.248f99a1d2"), () => keyScope("anthropic", anthDraft.base_url), { placeholder: "sk-ant-…" });
   const anthGrid = el("div", "form-grid three");
   anthGrid.style.marginTop = "14px";
-  const anthBase = field(uiText("ui.app.src.settings.agent.da82e80563"), anthDraft.base_url, (v) => { anthDraft.base_url = v; syncEffort(); }, { mono: true });
+  const anthBase = field(uiText("ui.app.src.settings.agent.da82e80563"), anthDraft.base_url, (v) => { anthDraft.base_url = v; anthKey.refresh(); syncEffort(); }, { mono: true });
   const anthModelField = field(uiText("ui.app.src.settings.agent.f3bdf7cce3"), anthDraft.model, (v) => {
     anthDraft.model = v;
     // Шкала рассуждения зависит от модели (glm-* против остальных).
     syncEffort();
   }, { mono: true });
-  anthGrid.append(anthBase, anthModelField, field(uiText("ui.app.src.settings.agent.248f99a1d2"), anthDraft.key, (v) => (anthDraft.key = v), { type: "password", mono: true, placeholder: "sk-ant-…" }));
+  anthGrid.append(anthBase, anthModelField, anthKey.input);
   const anthPresets = el("div", "actions");
   anthPresets.style.marginTop = "12px";
   // Кнопки провайдеров — из общей таблицы (ui-kit/providers.ts): адрес, модель
@@ -217,6 +237,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
     anthPresets.append(button(preset.label, "quiet", () => {
       anthDraft.base_url = preset.url;
       setField(anthBase, preset.url);
+      anthKey.refresh();
       if (preset.model) {
         anthDraft.model = preset.model;
         setField(anthModelField, preset.model);
@@ -233,7 +254,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
       anthOut.className = "receipt";
       anthOut.textContent = uiText("ui.app.src.settings.agent.1bdd492f1c");
       try {
-        const r = await shell<{ ok: boolean; note: string; models?: string[] }>("probe_model", { baseUrl: anthDraft.base_url, key: anthDraft.key, framework: "anthropic", refresh: true });
+        const r = await shell<{ ok: boolean; note: string; models?: string[] }>("probe_model", { baseUrl: anthDraft.base_url, key: anthKey.key(), framework: "anthropic", refresh: true });
         anthOut.className = "receipt " + (r.ok ? "ok" : "err");
         anthOut.textContent = r.note;
         renderModels(anthModels, r.models || [], anthDraft.model, (id) => { anthDraft.model = id; setField(anthModelField, id); syncEffort(); });
@@ -275,10 +296,10 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
 
   const localGrid = el("div", "form-grid three");
   localGrid.style.marginTop = "14px";
-  const localDraft = { base_url: provider === "local" ? String(draft.model.base_url || "") : "http://127.0.0.1:11434/v1", model: provider === "local" ? String(draft.model.model || "") : "", key: keyOf("local") };
+  const localDraft = { base_url: provider === "local" ? String(draft.model.base_url || "") : "http://127.0.0.1:11434/v1", model: provider === "local" ? String(draft.model.model || "") : "" };
+  const localKey = routeCredential(uiText("ui.app.src.settings.agent.2d92d28b90"), () => keyScope("openai", localDraft.base_url), { local: true, placeholder: uiText("ui.app.src.settings.agent.9c1f6f097d") });
   const localModelField = field(uiText("ui.app.src.settings.agent.f3bdf7cce3"), localDraft.model, (v) => { localDraft.model = v; syncEffort(); }, { mono: true, placeholder: uiText("ui.app.src.settings.agent.ae5036bd22") });
-  localGrid.append(field(uiText("ui.app.src.settings.agent.da82e80563"), localDraft.base_url, (v) => (localDraft.base_url = v), { mono: true }), localModelField,
-    field(uiText("ui.app.src.settings.agent.2d92d28b90"), localDraft.key === "local" ? "" : localDraft.key, (v) => (localDraft.key = v), { type: "password", mono: true, placeholder: uiText("ui.app.src.settings.agent.9c1f6f097d") }));
+  localGrid.append(field(uiText("ui.app.src.settings.agent.da82e80563"), localDraft.base_url, (v) => { localDraft.base_url = v; localKey.refresh(); }, { mono: true }), localModelField, localKey.input);
   const localModels = el("div", "models");
   localModels.hidden = true;
   const localProbeRow = el("div", "actions");
@@ -289,7 +310,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
       localProbeOut.className = "receipt";
       localProbeOut.textContent = uiText("ui.app.src.settings.agent.25cd3cf450");
       try {
-        const r = await shell<{ ok: boolean; note: string; models?: string[] }>("probe_model", { baseUrl: localDraft.base_url, key: localDraft.key === "local" ? "" : localDraft.key, framework: "openai", refresh: true });
+        const r = await shell<{ ok: boolean; note: string; models?: string[] }>("probe_model", { baseUrl: localDraft.base_url, key: localKey.key(), framework: "openai", refresh: true });
         localProbeOut.className = "receipt " + (r.ok ? "ok" : "err");
         localProbeOut.textContent = r.note;
         renderModels(localModels, r.models || [], localDraft.model, (id) => {
@@ -411,7 +432,8 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
   let spare: Spare = String(draft.model.fallback_key || draft.model.fallback_base_url || "").trim()
     ? "other" : fallbackModel.trim() ? "same" : "none";
   let spareUrl = String(draft.model.fallback_base_url || "");
-  let spareKey = String(draft.model.fallback_key || "");
+  const spareCredential = routeCredential(uiText("ui.app.src.settings.agent.8171c96f1e"), () => keyScope(spareFramework, spareUrl, "fallback"),
+    { placeholder: uiText("ui.app.src.settings.agent.97ed6f7914") });
   const sparePick = el("div", "choice");
   sparePick.setAttribute("role", "radiogroup");
   const sparePanes: Record<Spare, HTMLElement> = { none: el("div"), same: el("div"), other: el("div") };
@@ -434,13 +456,6 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
     b.append(el("span", "choice-title", title), el("span", "choice-text", text));
     b.addEventListener("click", () => {
       spare = value;
-      if (spare === "other" && !spareKey) {
-        const otherKey = spareFramework === "anthropic" ? keyOf("anthropic") : keyOf("api");
-        if (otherKey) {
-          spareKey = otherKey;
-          setField(spareKeyField, otherKey);
-        }
-      }
       syncSpare();
     });
     sparePick.append(b);
@@ -450,15 +465,14 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
   const spareModelSame = field(uiText("ui.app.src.settings.agent.af919964b2"), fallbackModel, (v) => { fallbackModel = v; setField(spareModelOther, v); }, { mono: true, placeholder: uiText("ui.app.src.settings.agent.ae0363ff9c") });
   const spareModelOther = field(uiText("ui.app.src.settings.agent.d86d4e3fe9"), fallbackModel, (v) => { fallbackModel = v; setField(spareModelSame, v); }, { mono: true, placeholder: uiText("ui.app.src.settings.agent.5a255c9ad4") });
   sparePanes.same.append(spareModelSame);
-  const spareKeyField = field(uiText("ui.app.src.settings.agent.8171c96f1e"), spareKey, (v) => (spareKey = v), { mono: true, type: "password", placeholder: uiText("ui.app.src.settings.agent.97ed6f7914") });
-  const spareUrlField = field(uiText("ui.app.src.settings.agent.38bc01d850"), spareUrl, (v) => (spareUrl = v), { mono: true, placeholder: "https://api.z.ai/api/anthropic" });
+  const spareUrlField = field(uiText("ui.app.src.settings.agent.38bc01d850"), spareUrl, (v) => { spareUrl = v; spareCredential.refresh(); }, { mono: true, placeholder: "https://api.z.ai/api/anthropic" });
   const spareGridOther = el("div", "form-grid two");
   spareGridOther.append(spareUrlField, spareModelOther);
   const spareProtocol = el("div", "models");
   const syncSpareProtocol = () => chips(spareProtocol, [{ value: "openai", label: uiText("ui.app.src.settings.agent.4254b12e13") }, { value: "anthropic", label: "Anthropic Messages" }], spareFramework,
-    (value) => { spareFramework = value; syncSpareProtocol(); }, uiText("ui.app.src.settings.agent.8374fd9384"));
+    (value) => { spareFramework = value; spareCredential.refresh(); syncSpareProtocol(); }, uiText("ui.app.src.settings.agent.8374fd9384"));
   syncSpareProtocol();
-  sparePanes.other.append(spareProtocol, spareGridOther, spareKeyField, spareOtherHint);
+  sparePanes.other.append(spareProtocol, spareGridOther, spareCredential.input, spareOtherHint);
   const spareBox = el("div");
   spareBox.style.marginTop = "14px";
   spareBox.append(el("span", "models-label", uiText("ui.app.src.settings.agent.8090aa36c9")), sparePick, sparePanes.none, sparePanes.same, sparePanes.other);
@@ -863,19 +877,16 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
         if (provider === "api") {
           out.model.base_url = apiDraft.base_url.trim();
           out.model.model = apiDraft.model.trim();
-          out.model.key = apiDraft.key.trim();
-          keys.api = out.model.key;
+          out.model.key = apiKey.key();
         } else if (provider === "local") {
           out.model.base_url = localDraft.base_url.trim();
           out.model.model = localDraft.model.trim();
-          out.model.key = localDraft.key.trim() || "local";
-          keys.local = localDraft.key.trim();
+          out.model.key = localKey.key() || "local";
         } else if (provider === "anthropic") {
           out.model.framework = "anthropic";
           out.model.base_url = anthDraft.base_url.trim();
           out.model.model = anthDraft.model.trim();
-          out.model.key = anthDraft.key.trim();
-          keys.anthropic = out.model.key;
+          out.model.key = anthKey.key();
         } else {
           // Порт — ИЗ КОНФИГА, не из константы: установщик мог выбрать не 5011
           // (см. relayBaseUrl в ../relay). Константа здесь возвращала 5011 и
@@ -886,17 +897,15 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
           // Ключ петли к реле держим постоянным: при уходе с подписки и возврате
           // здесь генерировался НОВЫЙ sk-frame-…, и живое реле, читавшее прежний
           // при старте, начинало отвечать 401.
-          const relayKey = String(out.model.key || "").startsWith("sk-frame-")
-            ? String(out.model.key)
-            : keys.chatgpt && keys.chatgpt.startsWith("sk-frame-")
-              ? keys.chatgpt
-              : newRelayKey();
+          const relayKey = String(relayBlock.key || keys.chatgpt || "").trim() || newRelayKey();
           out.model.key = relayKey;
           keys.chatgpt = relayKey;
           out.relay = { ...relayBlock, enabled: true, port: relayPort };
         }
         // Не подписка: реле не поднимаем, но блок не сносим — иначе вместе с ним
         // исчезнут ручки, которых этот экран не знает.
+        out.model.key_scope = keyScope(out.model.framework || "openai", out.model.base_url || "", provider === "chatgpt" ? "relay" : "");
+        keys[out.model.key_scope] = out.model.key;
         if (provider !== "chatgpt") {
           if (Object.keys(relayBlock).length) out.relay = { ...relayBlock, enabled: false };
           else delete out.relay;
@@ -944,6 +953,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
         delete out.model.fallback_framework;
         delete out.model.fallback_base_url;
         delete out.model.fallback_key;
+        delete out.model.fallback_key_scope;
         if (spare === "other" && !fallbackModel.trim()) {
           // Адрес и ключ без имени модели раньше сохранялись молча БЕЗ запасного —
           // введённый ключ пропадал без слова (ревью 25.09, A7 F6).
@@ -960,12 +970,14 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
             delete out.model.fallback_provider_id;
           }
           if (spare === "other") {
-            if (!spareUrl.trim() || !spareKey.trim()) {
+            if (!spareUrl.trim() || !spareCredential.key()) {
               return uiText("ui.app.src.settings.agent.dc33e81cfa");
             }
             out.model.fallback_framework = spareFramework;
             out.model.fallback_base_url = spareUrl.trim();
-            out.model.fallback_key = spareKey.trim();
+            out.model.fallback_key = spareCredential.key();
+            out.model.fallback_key_scope = keyScope(spareFramework, spareUrl, "fallback");
+            keys[out.model.fallback_key_scope] = out.model.fallback_key;
             if (spareUrl.trim() !== String(draft.model.fallback_base_url || "").trim() || spareFramework !== draft.model.fallback_framework) {
               delete out.model.fallback_api_mode;
               delete out.model.fallback_provider_id;

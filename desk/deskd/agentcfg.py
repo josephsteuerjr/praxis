@@ -95,6 +95,13 @@ def state() -> dict:
                 "path": str(path), "config": {}, "editable": list(EDITABLE),
                 "mtime_ns": mtime_ns(path)}
     shown = {key: value for key, value in cfg.items() if key not in HIDDEN}
+    from localharness.endpoint_credentials import key_for_runtime
+    for name in ("model", "evaluator"):
+        if isinstance(shown.get(name), dict):
+            shown[name] = {key: value for key, value in shown[name].items() if key != "keys"}
+            for field in ("key", "api_key", "fallback_key"):
+                if field in shown[name]:
+                    shown[name][field] = key_for_runtime(cfg[name], "fallback_" if field == "fallback_key" else "")
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -177,10 +184,13 @@ def _save(patch: Any, seen: str | None = None, path: Path | None = None) -> dict
         modes.apply(current, installed=False)
     took: list[str] = []
     dropped: list[str] = []
+    from localharness import endpoint_credentials
     for key, value in patch.items():
         if key == "access":
             took.append(key)
         elif key in EDITABLE:
+            if key in ("model", "evaluator"):
+                value = endpoint_credentials.bind(current.get(key), value)
             current[key] = value
             took.append(key)
         else:

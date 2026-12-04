@@ -49,16 +49,15 @@ def save(path: Path, document: str, seen: str | None) -> dict:
         value['self_review'] = settings({'self_review': value['self_review']})
     if isinstance(value.get('model'), dict):
         value['model'].pop('pinned', None)
-    pretty = json.dumps(value, ensure_ascii=False, indent=2)
     if __package__:
         from .config_transaction import transaction
     else:
         from localharness.config_transaction import transaction
     with transaction(path):
-        return _commit(path, pretty, seen)
+        return _commit(path, value, seen)
 
 
-def _commit(path, pretty, seen):
+def _commit(path, value, seen):
     seen = seen.strip() if seen else None
     if seen:
         current = mtime_ns(path)
@@ -69,6 +68,17 @@ def _commit(path, pretty, seen):
                 "mtime_ns": current,
                 "error": "Настройки на диске изменились с тех пор, как окно их открыло — перечитай и перенеси правку заново.",
             }
+    from localharness import endpoint_credentials
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, ValueError):
+        previous = {}
+    if not isinstance(previous, dict):
+        previous = {}
+    for name in ("model", "evaluator"):
+        if name in value:
+            value[name] = endpoint_credentials.bind(previous.get(name), value[name])
+    pretty = json.dumps(value, ensure_ascii=False, indent=2)
     # Keep the staging file in the target directory: replace must stay on the
     # same filesystem. Never leave a stale .tmp-helene.json shared by writers.
     staged = None

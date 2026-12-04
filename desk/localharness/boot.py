@@ -1881,6 +1881,7 @@ def _brain_config(cfg: dict) -> dict:
         нигде: `llm.pricing()` всегда пуст -> `estimated_cost_today()` всегда None.
     """
     voice = dict(cfg.get("model") or {})
+    from localharness.endpoint_credentials import key_for_runtime
     judge_raw = cfg.get("evaluator")
     judge = dict(judge_raw) if isinstance(judge_raw, dict) and judge_raw else None
     # Короткая форма: одно поле рядом с моделью голоса. Полный блок `evaluator`
@@ -1896,7 +1897,8 @@ def _brain_config(cfg: dict) -> dict:
         from urllib.parse import urlsplit
         source = inherited_from or {}
         base = str(block.get("base_url", source.get("base_url", "")) or "").strip()
-        key = str(block.get("key", block.get("api_key", source.get("key", source.get("api_key", "")))) or "").strip()
+        key = key_for_runtime(block) if any(name in block for name in ("key", "api_key", "key_scope")) \
+            else key_for_runtime(source)
         host = (urlsplit(base).hostname or "").lower()
         families = {"api.openai.com": "openai", "api.anthropic.com": "anthropic",
                     "api.z.ai": "zai", "api.minimax.io": "minimax", "api.minimaxi.com": "minimax",
@@ -1955,7 +1957,7 @@ def _brain_config(cfg: dict) -> dict:
                                ("fallback_base_url", "fallback_key", "fallback_api_mode", "fallback_provider_id"))
             if own_endpoint:
                 fallback = {"base_url": block.get("fallback_base_url", ""),
-                            "key": block.get("fallback_key", ""),
+                            "key": key_for_runtime(block, "fallback_"),
                             "api_mode": block.get("fallback_api_mode", ""),
                             "provider_id": block.get("fallback_provider_id", "")}
                 register(fallback_name, endpoint(fallback, fallback_fw))
@@ -2099,6 +2101,10 @@ def _merge_brain(current: dict, built: dict, previously_projected: dict | None =
                 if isinstance(sub, dict):
                     slot = block.get(name) if isinstance(block.get(name), dict) else {}
                     mine = set(prev.get(str(name)) or ())
+                    address = str(sub.get("base_url") or "").strip().rstrip("/")
+                    if address and (address != str(slot.get("base_url") or "").strip().rstrip("/")
+                                    or (sub.get("protocol") and sub["protocol"] != slot.get("protocol"))):
+                        slot.pop("api_key", None)
                     for field, val in sub.items():
                         if val not in (None, "") or field not in slot:
                             slot[field] = val
