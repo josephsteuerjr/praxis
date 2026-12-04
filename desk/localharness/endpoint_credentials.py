@@ -34,6 +34,10 @@ def bind(previous, proposed, *, edited=()):
     if not isinstance(proposed, dict):
         return proposed
     previous = previous if isinstance(previous, dict) else {}
+    credential_fields = ("key", "api_key", "key_scope", "fallback_key", "fallback_key_scope", "keys")
+    if (not edited and all(_scope(previous, prefix) == _scope(proposed, prefix) for prefix in _PREFIXES)
+            and all(previous.get(field) == proposed.get(field) for field in credential_fields)):
+        return proposed
     result = dict(proposed)
     store = dict(previous.get("keys")) if isinstance(previous.get("keys"), dict) else {}
     for prefix in _PREFIXES:

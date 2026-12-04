@@ -93,7 +93,7 @@ class ProviderCredentials(unittest.TestCase):
             self.assertEqual(agentcfg.state()["config"]["model"]["key"], "first-fixture-key")
 
     def test_projection_will_not_reuse_a_key_from_an_old_address(self):
-        saved = self.desktop_save()
+        saved = self.desktop_save(key="rotated-first-fixture-key")
         current = boot._brain_config(saved)
         saved["model"]["base_url"] = B
         merged = boot._merge_brain(current, boot._brain_config(saved))
