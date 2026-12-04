@@ -85,6 +85,14 @@ class KimiThinkingTests(unittest.TestCase):
         self.assertEqual(requests[0]['content'], [BLOCKS[0], BLOCKS[3], USE])
         self.assertEqual(history[0]['content'], BLOCKS)
 
+    def test_signed_tape_requires_the_original_continuation_scope(self):
+        history = [{'role': 'assistant', 'content': BLOCKS, 'provider_continuation': {
+            'scope': 'original-route', 'format': 'anthropic', 'payload': BLOCKS}}]
+        exact = llm.messages_to_anthropic(history, scope='original-route', replay_thinking=False)
+        fallback = llm.messages_to_anthropic(history, scope='other-route', replay_thinking=True)
+        self.assertEqual(exact[0]['content'], BLOCKS)
+        self.assertEqual(fallback[0]['content'], [BLOCKS[0], BLOCKS[3], USE])
+
     def test_durable_output_resume_and_checkpoint_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             runs = RunManager(Path(tmp))

@@ -987,8 +987,12 @@ def messages_to_anthropic(messages: list, *, scope: str | None = None,
                     "type": "base64", "media_type": mime, "data": data}})
             elif _is_image_block(b):
                 raise ValueError("non-canonical image block reached anthropic adapter")
-            elif not replay_thinking and isinstance(b, dict) and b.get("type") in SIGNED_THINKING_TYPES:
-                continue  # Provider/model fallback must not inherit Kimi's signed state.
+            elif isinstance(b, dict) and b.get("type") in SIGNED_THINKING_TYPES:
+                # The exact provider tape carries its own route proof. Portable
+                # history may carry legacy Kimi state only without an old route.
+                if replay is not None or (replay_thinking and "provider_continuation" not in m
+                                          and "continuation_unavailable" not in m):
+                    blocks.append(b)
             else:
                 blocks.append(b)
         out.append(dict(message, content=blocks))

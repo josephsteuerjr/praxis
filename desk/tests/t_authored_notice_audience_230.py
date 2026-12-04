@@ -137,10 +137,12 @@ print(json.dumps({'viewer':public,'paired':paired,'model_input':model_input}, en
             "_task_dir": lambda task_id: unit.parent.parent,
             "_unit_dir": lambda *args: unit, "_dedicated_adapter": lambda row: False,
             "hashlib": hashlib, "log": Mock()}
-        from core import events
-        with patch.object(events, "emit") as emit:
-            exec(compile(ast.Module(body=[function], type_ignores=[]), "forge.py", "exec"), namespace)
-            namespace["emit_unit_event"]("task-a", "unit-a", {"status": "done", "path": "MODEL-FORGED-PATH", "audience": "chat:public"})
+        import core
+        with patch.object(core, "__path__", [*core.__path__, str(ROOT / "praxis/core")]):
+            from core import events
+            with patch.object(events, "emit") as emit:
+                exec(compile(ast.Module(body=[function], type_ignores=[]), "forge.py", "exec"), namespace)
+                namespace["emit_unit_event"]("task-a", "unit-a", {"status": "done", "path": "MODEL-FORGED-PATH", "audience": "chat:public"})
         self.assertTrue(emit.called)
         notice = notices.pending()[0]
         self.assertEqual(notice["audience"], "owner")

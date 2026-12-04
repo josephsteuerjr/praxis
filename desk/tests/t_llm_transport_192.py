@@ -266,7 +266,8 @@ class TransportTests(unittest.TestCase):
             runtime = object.__new__(agent._AgentResumeRuntime)
             runtime.plan = NS(run_id=current.run_id)
             runtime.tool_trace = []
-            request = NS(model_input=model_input, model_output=output, checkpoint={}, resolutions=[])
+            request = NS(context=current, model_input=model_input, model_output=output,
+                         checkpoint={}, resolutions=[])
             captured = []
             with ExitStack() as stack:
                 stack.enter_context(patch.object(runtime, "bind", return_value=nullcontext()))

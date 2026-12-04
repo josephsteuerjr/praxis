@@ -77,7 +77,7 @@ class Step(unittest.TestCase):
         core=DESK.parent/'helene/core/agent.py'
         parsed=ast.parse(core.read_text(encoding='utf8'))
         node=next(n for n in parsed.body if isinstance(n,ast.FunctionDef) and n.name=='_tool_has_side_effect')
-        scope={'_READ_ONLY_TOOLS':frozenset()}
+        scope={'_READ_ONLY_TOOLS':frozenset(), 'owner_telegram_tools':types.SimpleNamespace(NAMES=())}
         exec(compile(ast.Module(body=[node],type_ignores=[]),'agent.py','exec'),scope)
         self.assertTrue(scope['_tool_has_side_effect']('computer',{'action':'step'}))
 

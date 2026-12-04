@@ -40,7 +40,10 @@ def load_runner():
 
 
 def load_events():
-    spec = importlib.util.spec_from_file_location("runner220_events", ROOT / "helene/core/core/events.py")
+    path = ROOT / "helene/core/core/events.py"
+    if not path.is_file():
+        path = ROOT / "praxis/core/events.py"
+    spec = importlib.util.spec_from_file_location("runner220_events", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
