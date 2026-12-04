@@ -2,7 +2,7 @@ services:
   praxis:
     build: .
     container_name: praxis
-    # No cgroup memory ceiling: the owner explicitly chose host-wide headroom over a
+    # No cgroup memory ceiling: Yegor explicitly chose host-wide headroom over a
     # per-container cap on 20.08.2026. The trajectory collector remains useful
     # for RSS/swap/PSI/kernel behaviour, but memory.max events no longer measure
     # pressure against a Praxis-specific boundary.
@@ -24,6 +24,7 @@ services:
       # Authenticated HTTP-over-UDS for hardbot. The endpoint reuses this
       # process' resident Whisper object and has no TCP listener.
       - PRAXIS_STT_RPC_ENABLED=1
+      - PRAXIS_OWNER_TELEGRAM_SOCKET=/run/praxis-owner-telegram/telegram.sock
       - PRAXIS_STT_RPC_SOCKET=/run/praxis-stt/stt.sock
       - PRAXIS_STT_RPC_TOKEN_FILE=/run/secrets/praxis-stt-client.token
       - PRAXIS_STT_RPC_MAX_BYTES=15728640
@@ -32,7 +33,6 @@ services:
       - PRAXIS_STT_RPC_UPLOAD_TIMEOUT=30
       - PRAXIS_STT_RPC_TEMP_DIR=/run/praxis-stt-tmp
       - PRAXIS_TTS_BACKEND=xtts
-      - PRAXIS_CONTEXT_BUDGET=80000
       - PRAXIS_LAST_N=80
       # This deployment's OpenAI-compatible endpoint is our Codex relay, which
       # translates the hosted tool to the upstream Responses API.
@@ -66,6 +66,7 @@ services:
       # PASS 23.2: сокет+токен root-демона praxis-serverd. ТОЛЬКО у praxis (не mailbot/serverapp);
       # доступ к самому демону всё равно закрыт cgroup-пином на этот контейнер.
       - /opt/praxis-serverd/run:/run/praxis-serverd:rw
+      - /opt/praxis-owner-telegram/run:/run/praxis-owner-telegram:ro
     # PASS 12.2: доступ к localhost хоста; адрес в конфиге тогда host.docker.internal, не 127.0.0.1
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -73,6 +74,24 @@ services:
     tmpfs:
       - /run/praxis-stt-tmp:size=32m,mode=0700,noexec,nosuid,nodev
     restart: unless-stopped
+  owner-telegram:
+    profiles: [owner-telegram]
+    build: .
+    container_name: praxis-owner-telegram
+    env_file:
+      - path: /opt/praxis-owner-telegram/service.env
+        required: false
+    command: python -m owner_telegram_service
+    volumes:
+      - ./:/app:ro
+      - /opt/praxis-owner-telegram/run:/run/praxis-owner-telegram
+      - /opt/praxis-owner-telegram/state:/var/lib/praxis-owner-telegram
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import owner_telegram_rpc as r; state = r.request('status', timeout=2)['status']; print(state); raise SystemExit(state != 'ready')"]
+      interval: 5s
+      timeout: 4s
+      retries: 3
   mailbot:
     build: .
     container_name: praxis-mailbot

@@ -118,11 +118,12 @@ class Inspection(unittest.TestCase):
             tree = Path(tmp)
             current = json.loads((DESK/"resources/update-inspection.json").read_text(encoding="utf8"))["version"]
             req = update_inspection.ensure(tree, {"id": "request", "to_version": current})
+            # 3.1.0: the goals of the release the agent is told about (t_update_inspection_0312
+            # holds the manifest to the version being shipped).
             self.assertEqual({g["id"] for g in req["goals"]}, {
-                "coding_workshop", "worker_tree", "coding_focus", "native_input",
-                "agent_pause", "passive_feed", "fold_worker_status", "owner_context",
-                "memory_line", "update_inspection", "system_journal", "computer_latency",
-                "telegram_continuity", "emergency_stop", "compatibility",
+                "runtime", "self_library", "room_orientation", "memory_fold",
+                "frame_scope", "room_tape", "stock_skills", "scroll_physics",
+                "vision_glm54", "compatibility",
             })
             with self.assertRaises(ValueError): update_inspection.report(tree, "request", "ok", [])
             checks = [{"id": g["id"], "status": "unverified", "evidence": "No physical access to that device"} for g in req["goals"]]

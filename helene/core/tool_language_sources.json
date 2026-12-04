@@ -152,8 +152,8 @@
     "english": "4b9811cecf32ee35cd71a879f009909de0a867817669b7969d5cebca0e4fe844"
   },
   "memory_compact": {
-    "raw": "91b6bffdb39cb887136ffbfaaadc6f61a50d9604ebb16feaafb6f1816ce739ac",
-    "english": "ea2ce7deabceeb6799d494811e5282626b7ff2763a2976c660f3d2ef8c4074c2"
+    "raw": "3e414b230bf3b3b95012d9d92e124a0cec235800ae564fa001f9b905702d52da",
+    "english": "fab051130139bbd1a27fb8407c43840aec103f2b27b0a3fa2254cd8ad0f168ec"
   },
   "manage_loop": {
     "raw": "e343f8078c470b3b8706204a0102622f2e9b667759f80001ee7b0c3e6e386eab",
@@ -168,8 +168,8 @@
     "english": "b08bd62992bb5d45267eefb7d8bd95ca5b1bdb4b69775c33c6af1ebba7440c5b"
   },
   "remind_self": {
-    "raw": "9d633fc87c93d6be635104d6e5043cc1a5d48339e0dea32b9e2e15695e391192",
-    "english": "fee2c59e15d31db0ebf8280abd3fe63d69c34df9af7086daa00152e62ac68758"
+    "raw": "f732ae3a4e7af3038237c2c69978f4dc53fda4dd53377175bad0b462a9fa5841",
+    "english": "0ede318e0edf82286062e5c7a0d8c7f4d2f12564b6a74ebe81fac64084b3c468"
   },
   "my_agenda": {
     "raw": "d82973769c3ac60f0df0a358ff6500a847089c062702c19658162d28031dd72d",
@@ -236,8 +236,8 @@
     "english": "23c80c3093f812e56fc8c19d254277550df3408a4d892c933b3629ca6c403666"
   },
   "edit": {
-    "raw": "5f6be2fe345b6c20757e3fcbfbb11cfd7c9e6330e1b68d8c87e75a586a99b39f",
-    "english": "5f6be2fe345b6c20757e3fcbfbb11cfd7c9e6330e1b68d8c87e75a586a99b39f"
+    "raw": "d23a5dc99161a769a3bf6bd9bc1f640d0688b729957155e9c8da3e776065a192",
+    "english": "d23a5dc99161a769a3bf6bd9bc1f640d0688b729957155e9c8da3e776065a192"
   },
   "code_outline": {
     "raw": "8f811abbf14a1307d72524e34843628088ff97e1f8b733d29cec72bbd6a9a28b",
@@ -260,8 +260,8 @@
     "english": "387791d8786292661e6678564fc662f9fd245ea49ddc7f14d2772c1d7a6adad6"
   },
   "coding_inspect": {
-    "raw": "5efdeb1c3a837a5ff67235c0e57475eabd4528b9831e27f816eaac3750c70f50",
-    "english": "5efdeb1c3a837a5ff67235c0e57475eabd4528b9831e27f816eaac3750c70f50"
+    "raw": "249e9bddcb5ee8dd879f435076fae941b7658d9417b3f9d947f6e862674d7d69",
+    "english": "249e9bddcb5ee8dd879f435076fae941b7658d9417b3f9d947f6e862674d7d69"
   },
   "coding_run": {
     "raw": "3762913a61cd1d3bb54b8a1a63ac23569d27eda26129cd7f28c3e707d689e5a2",
@@ -272,8 +272,8 @@
     "english": "f6f144a7573229d39e6e6c2a21680249e581c868cd5e914422f27ede55b117da"
   },
   "coding_agent": {
-    "raw": "5a668134d3ad954440ea1b2dd557b9554ab6d1e9489bbf9b0a8bb9b1fe5d058e",
-    "english": "f87b9d743e71c0a5e885ad095658b6c62aa0217b3b46172962aa5b617a4f6f22"
+    "raw": "b9c83cd87522ce88325d42c51b5bed924ab24828c384d480b40b4942704a9f05",
+    "english": "c5fd75f6348cef0a75138ed0776a8679fb23b3162254dcfb2f2654e742bbf4d1"
   },
   "coding_checkpoint": {
     "raw": "fcfccc61dc7ff39856fa894e70e5ed6ab68a22bb339d81358e3d15af682752e4",

@@ -32,7 +32,7 @@ class CatalogFamilies(unittest.TestCase):
         self.assertFalse(RETIRED & agent.TOOL_IMPL.keys())
 
     def test_every_speaker_gets_the_same_catalogue(self):
-        # owner 10.11: all rights everywhere; the old owner pair (admit/computer_access) is removed.
+        # Egor 10.11: all rights everywhere; the old owner pair (admit/computer_access) is removed.
         owner=agent.catalog_tools_for(self.ctx()); guest=agent.catalog_tools_for(self.ctx(False))
         self.assertEqual(owner,guest)
         self.assertFalse({'admit','computer_access'}&{t.get('name') for t in owner})
@@ -47,7 +47,7 @@ class CatalogFamilies(unittest.TestCase):
         self.assertFalse(RETIRED & set(names))
         self.assertTrue({'memory_compact','coding_review','coding_control','second_look'}<=set(names))
         contract=agent._hands_contract_text()
-        # owner 10.11: every schema is native again, so K carries no rare signatures; it is the
+        # Egor 10.11: every schema is native again, so K carries no rare signatures; it is the
         # family map plus the shared outcome and scripting contract, kept compact.
         self.assertLess(len(contract),4000)
         for word in ('confirmed','refused','in_doubt','partial','expected_sha256','Stop','Python'):
@@ -128,7 +128,7 @@ class CatalogFamilies(unittest.TestCase):
 
     def test_boundary_is_current_only_and_owner_dm_is_preserved(self):
         with patch.object(agent,'_current_room',return_value='42'),patch.object(agent,'_active_scope',return_value='owner'),patch.object(agent.rooms,'self_demote') as fn:
-            self.assertIn('Алекса',self.call('freeze_chat',action='boundary',reason='boundary'))
+            self.assertIn('Егора',self.call('freeze_chat',action='boundary',reason='boundary'))
             self.assertIn('current',self.call('freeze_chat',action='boundary',chat_id='other'))
             fn.assert_not_called()
         with patch.object(agent,'_current_room',return_value='99'),patch.object(agent,'_active_scope',return_value='guest'),patch.object(agent.rooms,'self_demote',return_value=(True,'frozen')) as fn,patch.object(agent,'tool_journal'):

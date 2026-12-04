@@ -3374,15 +3374,15 @@
     "purpose": "schema.tool.purpose.fs_read"
   },
   "edit": {
-    "sha256": "5f6be2fe345b6c20757e3fcbfbb11cfd7c9e6330e1b68d8c87e75a586a99b39f",
+    "sha256": "d23a5dc99161a769a3bf6bd9bc1f640d0688b729957155e9c8da3e776065a192",
     "descriptions": [
       {
         "path": [
           "description"
         ],
-        "key": "schema.tool.63a2ceb431eaf646",
+        "key": "schema.tool.6d06e5095c520d22",
         "present": true,
-        "source": "YOUR EDITING HAND. Without task_id, paths are in your home: workspace/soul/memory; core edits need proposal_id. With task_id, paths and execution belong to that Forge task. replace: old occurs exactly once, or all=true replaces all non-overlapping matches; write: full content (home overwrite/force are explicit); patch: unified diff in a Forge task, git apply --check then apply, no per-file SHA guarantee; batch: versioned replacements. Pass expected_sha256 from fs_read; a confirmed edit after_sha256 is valid for the next edit. Reply is edit: JSON, status/message/before_sha256/after_sha256 and files for a batch. confirmed means written and read back; refused means untouched; in_doubt means outcome unknown: reread, NEVER retry blind. Patch success is ok, not readback-confirmed. Remote success is ok (backend-reported, no local readback promise); ambiguous errors/lost replies are in_doubt. Shell does not hold the shared mutation lock. Batch uses files, each with its read SHA. All-file preflight before writing. snapshot matches old in the original (once, or every occurrence with all=true), refusing overlaps; sequential chains edits. One publication/readback per file. Reply lists every file and before/after SHA: confirmed/refused/in_doubt; partial means mixed confirmed/refused, in_doubt takes precedence. Stops on failure. No auto rollback: reread and edit with fresh versions. Remote host/Windows batch refuses without sending edits."
+        "source": "YOUR EDITING HAND. Without task_id, paths are in your home: workspace/soul/memory; CODEMAP.md is directly editable at home; core edits need proposal_id. With task_id, paths and execution belong to that Forge task. replace: old occurs exactly once, or all=true replaces all non-overlapping matches; write: full content (home overwrite/force are explicit); patch: unified diff in a Forge task, git apply --check then apply, no per-file SHA guarantee; batch: versioned replacements. Pass expected_sha256 from fs_read; a confirmed edit after_sha256 is valid for the next edit. Reply is edit: JSON, status/message/before_sha256/after_sha256 and files for a batch. confirmed means written and read back; refused means untouched; in_doubt means outcome unknown: reread, NEVER retry blind. Patch success is ok, not readback-confirmed. Remote success is ok (backend-reported, no local readback promise); ambiguous errors/lost replies are in_doubt. Shell does not hold the shared mutation lock. Batch uses files, each with its read SHA. All-file preflight before writing. snapshot matches old in the original (once, or every occurrence with all=true), refusing overlaps; sequential chains edits. One publication/readback per file. Reply lists every file and before/after SHA: confirmed/refused/in_doubt; partial means mixed confirmed/refused, in_doubt takes precedence. Stops on failure. No auto rollback: reread and edit with fresh versions. Remote host/Windows batch refuses without sending edits."
       },
       {
         "path": [
@@ -4342,7 +4342,7 @@
     "purpose": "schema.tool.purpose.manage_notes"
   },
   "memory_compact": {
-    "sha256": "91b6bffdb39cb887136ffbfaaadc6f61a50d9604ebb16feaafb6f1816ce739ac",
+    "sha256": "3e414b230bf3b3b95012d9d92e124a0cec235800ae564fa001f9b905702d52da",
     "descriptions": [
       {
         "path": [
@@ -4436,9 +4436,9 @@
           "limit",
           "description"
         ],
-        "key": "schema.tool.fccb613d39ba3c15",
+        "key": "schema.tool.16fa55bc46777505",
         "present": true,
-        "source": "сколько показать (list) или перевыпустить (refold)"
+        "source": "сколько источников выбрать (prepare: auto — до 100, hot — до 500; по умолчанию 50), показать (list) или перевыпустить (refold)"
       },
       {
         "path": [
@@ -4461,6 +4461,28 @@
         "key": "schema.tool.4fcfc90f391c1583",
         "present": true,
         "source": "read only: sha256 from first page; required for continuation."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "source_kind",
+          "description"
+        ],
+        "key": "schema.tool.f47a49dd4edfe8d7",
+        "present": true,
+        "source": "prepare only: under hard pressure auto takes the hot prefix before old refresh work; soft pressure keeps refresh first. An explicit compact_id keeps its exact target. hot takes the provable old hot prefix, keeps the latest message and skips refresh and tiers."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "budget_chars",
+          "description"
+        ],
+        "key": "schema.tool.9b65d86fe0f51a26",
+        "present": true,
+        "source": "prepare only: budget for complete JSON sources, default 48000; up to 96000 explicitly. One source (two for tiers) may exceed it and is never clipped."
       }
     ],
     "purpose": "schema.tool.purpose.memory_compact"
@@ -4706,7 +4728,7 @@
     "purpose": "schema.tool.purpose.manage_appetite"
   },
   "remind_self": {
-    "sha256": "9d633fc87c93d6be635104d6e5043cc1a5d48339e0dea32b9e2e15695e391192",
+    "sha256": "f732ae3a4e7af3038237c2c69978f4dc53fda4dd53377175bad0b462a9fa5841",
     "descriptions": [
       {
         "path": [
@@ -4770,6 +4792,50 @@
         "key": "schema.tool.01fccc9069c7b83e",
         "present": false,
         "source": null
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "work_id",
+          "description"
+        ],
+        "key": "schema.tool.56c8cde8f17f0e5d",
+        "present": true,
+        "source": "Exact open work card ID for a one-shot return. wake keeps Telegram connected; window is a private retreat."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "focus_note_id",
+          "description"
+        ],
+        "key": "schema.tool.3cfb28c5dd621407",
+        "present": true,
+        "source": "Optional open global authored note to link to this work; empty detaches it. Omission leaves the prior link alone."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "after_forge_task",
+          "description"
+        ],
+        "key": "schema.tool.180e29f2c24cb7b3",
+        "present": true,
+        "source": "Wait for a saved terminal result from one direct Forge child of the named work; supply both IDs. Not with after_run."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "after_forge_agent",
+          "description"
+        ],
+        "key": "schema.tool.ebc15b7a72e4d7fa",
+        "present": true,
+        "source": "Exact Forge child ID in after_forge_task. This is a new activation of the same work, not replay of a prior run."
       }
     ],
     "purpose": "schema.tool.purpose.remind_self"
@@ -5459,7 +5525,7 @@
     "purpose": "schema.tool.purpose.coding_session"
   },
   "coding_inspect": {
-    "sha256": "5efdeb1c3a837a5ff67235c0e57475eabd4528b9831e27f816eaac3750c70f50",
+    "sha256": "249e9bddcb5ee8dd879f435076fae941b7658d9417b3f9d947f6e862674d7d69",
     "descriptions": [
       {
         "path": [
@@ -6132,7 +6198,7 @@
     "purpose": "schema.tool.purpose.coding_control"
   },
   "coding_agent": {
-    "sha256": "5a668134d3ad954440ea1b2dd557b9554ab6d1e9489bbf9b0a8bb9b1fe5d058e",
+    "sha256": "b9c83cd87522ce88325d42c51b5bed924ab24828c384d480b40b4942704a9f05",
     "descriptions": [
       {
         "path": [
@@ -6328,6 +6394,17 @@
         "key": "schema.tool.811292d287728b2f",
         "present": true,
         "source": "Last consumed event sequence, for ordered journal paging."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "sources",
+          "description"
+        ],
+        "key": "schema.tool.73410b7d45337b08",
+        "present": true,
+        "source": "Grant exact non-private UTF-8 task workspace files; obtain the full hash with coding_inspect(action=source_revision,path=...). Never attach secrets or private records."
       }
     ],
     "purpose": "schema.tool.purpose.coding_agent"

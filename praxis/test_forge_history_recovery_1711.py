@@ -50,6 +50,14 @@ class HistoryRecovery(unittest.TestCase):
         self.assertEqual(self.journal.read_bytes(),self.raw)
         self.assertFalse((self.unit/recovery.FILE).exists())
 
+    def test_legacy_unbound_pid_can_witness_but_needs_a_later_kernel_boundary(self):
+        request=json.loads((self.unit/'request.json').read_bytes());request.pop('supervisor_started_at')
+        self.put(self.unit/'request.json',request);original=(self.unit/'request.json').read_bytes()
+        self.assertEqual(self.prepare()['status'],'prepared');self.assertIsNone(self.proof())
+        self.assertEqual(self.control('recover')['status'],'refused')
+        self.reboot();self.assertEqual(self.control('recover')['status'],'settled');self.assertTrue(self.proof())
+        self.assertEqual((self.unit/'request.json').read_bytes(),original)
+
     def test_preparation_preserves_bytes_and_requires_actual_later_boot(self):
         original={name:(self.unit/name).read_bytes() for name in ('request.json','stop.json')}
         self.assertEqual(self.prepare()['status'],'prepared')
@@ -165,6 +173,32 @@ class HistoryRecovery(unittest.TestCase):
         with patch.object(forge,'_launch_agent_unlocked',side_effect=AssertionError('unknown actions must not replay')):
             answer=self.control('resume')
         self.assertEqual(answer['status'],'refused')
+
+    def test_queued_recovery_keeps_exact_host_confirmation_and_receipt(self):
+        import forge_control
+        fields={'agent_id':self.uid,'command_id':'a'*32,'host_binding':'verified-local-execution-host','reason':'operator verified original host'}
+        queued=forge_control.enqueue(self.base,self.tid,'prepare_recovery',**fields)
+        self.assertEqual(queued['state'],'queued')
+        out=forge_control.consume_pending(self.base,forge.control)
+        self.assertEqual(out[0]['result']['status'],'prepared')
+        self.assertEqual(out[0]['command']['host_binding'],fields['host_binding'])
+        self.assertEqual(out[0]['command']['reason'],fields['reason'])
+        witness=(self.unit/recovery.HISTORY_WITNESS).read_bytes()
+        self.assertEqual(forge_control.enqueue(self.base,self.tid,'prepare_recovery',**fields)['state'],'observed')
+        self.assertEqual((self.unit/recovery.HISTORY_WITNESS).read_bytes(),witness)
+        with self.assertRaises(forge_control.reader.ReadError):
+            forge_control.enqueue(self.base,self.tid,'prepare_recovery',**{**fields,'reason':'changed intent'})
+
+    def test_claimed_recovery_is_unknown_and_never_replayed(self):
+        import forge_control
+        forge_control.enqueue(self.base,self.tid,'prepare_recovery',agent_id=self.uid,command_id='b'*32,
+            host_binding='verified-local-execution-host',reason='operator verified original host')
+        root=self.base/'memory/.control/forge';(root/'processing').mkdir()
+        (root/'commands'/('b'*32+'.json')).replace(root/'processing'/('b'*32+'.json'))
+        with patch.object(forge,'control',side_effect=AssertionError('claimed effects cannot replay')):
+            receipts=forge_control.consume_pending(self.base,forge.control)
+        self.assertEqual(receipts[0]['state'],'unknown')
+        self.assertFalse((self.unit/recovery.HISTORY_WITNESS).exists())
 
 
 if __name__ == '__main__':

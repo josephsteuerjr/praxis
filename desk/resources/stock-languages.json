@@ -27,17 +27,17 @@
       "zh": "3f249bd807a3cee55f05070bdf9ef9a070954ea336b298ac489ff06c61d749ab"
     },
     "soul/skills/INDEX.md": {
-      "ru": "b2570601bb4539e93060ec44b4e9303959c880703939dcc88782ebf001705fea",
-      "en": "a9b66f0c4d387c0fc5110dabb65d6ce2fb08cbb323d98c2c850ad9aca62a2333",
-      "fr": "cb91ae3f79366777db60af05572a3d1670e0e7438684dae981a196b4052698eb",
-      "zh": "1bd2b325b6e77feb42fa19a8c7d2587785dfcbb797edf0bc2c69371a37f1c6bb",
+      "ru": "89274d88460a7b96e31abaa7c8a00993a6e78935e7dd787d084953e1d961eae1",
+      "en": "a684fd222229eaf32e2e4ef4e9fdeba1db9323621ab1a8824a67b026d3231d61",
+      "fr": "40e3318645593e120a413dad4455a6cb4cbd4f8ec80abe9d834052db25e35fb3",
+      "zh": "87bd0dd6858e0ab58cfda6b789489f81b657d3cabec26a891bbf481ffb19401d",
       "identifiers": true
     },
     "soul/skills/anti-repeat-autonomous-checks.md": {
-      "ru": "7e60a1cbb8356f4fafe4d60eb809779b6ad2809dd46e1ddece14a0d9a47cce38",
-      "en": "4d0155f400061186adb278b5c2fca5a9a0706b08bd91b39e09135054062c628b",
-      "fr": "9d19334ef8f57750e55c8c66ef73fb624023b8ee69adc8fe45220e2959dfe08b",
-      "zh": "edd9db3cf7a48b982686b84cea170176f99c63a5fb32dd40fde03e3a298edf44",
+      "ru": "a2f667b7285df5da58212ccb2902f33c7aa3efeb71ae8abfb38b21e35fff609d",
+      "en": "bdc60debcdcfa2d1977bbc72d50320964ae4738e95feaafc03c0f15dad285793",
+      "fr": "21ec978469aded89369c99b2d1c1b919563cfa5edeb5a9814f34f0db38453c9d",
+      "zh": "e78bcbeb57a612a37491dc0079c537629eef30c7a4845960554bd72ffe388d87",
       "identifiers": true
     },
     "soul/skills/anti-repeat-before-speaking.md": {
@@ -652,10 +652,10 @@
       "identifiers": true
     },
     "soul/skills/tasking.md": {
-      "ru": "a528da266a78fdbb539e9854826c202ecc0a731b012faad0ccef8589750ced7a",
-      "en": "bc2ce6cb6b567eb49334c4afd4b79d6dadd433f88ab0b21d34f5454a2eeda6fc",
-      "fr": "477492964497b089bae19862e81e8fbc6163de35c8580e378e43398402254127",
-      "zh": "cc26598133d0697a37310a93667b056661cff333a63fb3b4d8c2377be8eeddbe",
+      "ru": "4ca0f194e3231a1878e6158c20eae9cb9519e833451e29058bc62abfb0b6247f",
+      "en": "ed207d906dd718ec592684328921fb9a53ace3c2d25e1cd2a568f72c07ebfc0f",
+      "fr": "375739fd85ca04cafe2630ae12ee09a1925dfe59aa0e063c92833d346c9002e3",
+      "zh": "332a5792dcff96ebbd0189fcb9385a389c0e2df1cc7c640e726f8120ca2d4049",
       "identifiers": true
     },
     "soul/skills/telegram-channel-comments-addressing.md": {

@@ -79,6 +79,7 @@ import desires as desires_ledger
 import frame_trace
 import memory_provenance
 import resident_skills
+import self_wake_library
 import run_context
 import self_model
 import tool_offerings
@@ -252,7 +253,7 @@ def _audience(ctx) -> str:
 
     Берётся уже существующее поле канала — `ChannelContext.owner_audience`. Именно оно
     отвечает на вопрос аудитории; сырой `owner` сюда не годится: он истинен и в группе,
-    где пишет владелец, а ответ там всё равно публичный (это записано в докстринге самого
+    где пишет Егор, а ответ там всё равно публичный (это записано в докстринге самого
     ChannelContext). Отсутствие поля читается как `other`: у прибора умолчание
     закрывающее, а не раскрывающее.
 
@@ -543,6 +544,7 @@ def _zone_k() -> str:
     resident, _rows = resident_skills.render(BASE / "soul" / "skills")
     if resident:
         parts.append("\n\n---\n" + resident)
+    parts.append(self_wake_library.render(BASE, BASE / "soul" / "skills"))
     return "".join(parts)
 
 
@@ -698,7 +700,7 @@ def _block_hands(tools, meta: dict | None = None) -> str:
 def _block_memory_index(audience: str = "other", ctx=None) -> str:
     """В owner-потоке — ПОЛНОЕ каноническое тело `memory/INDEX.md` (её слово 21.08,
     №8: «полное каноническое тело в E, не альтернативный сгенерированный список
-    имён»). Синтетический указатель молча отменял бы её с владельцем решение 10.08 класть
+    имён»). Синтетический указатель молча отменял бы её с Егором решение 10.08 класть
     карту в кадр целиком. Отсутствие файла — названный отказ источника, НЕ повод
     вернуть генерацию.
 
@@ -2062,7 +2064,7 @@ def _coverage(live_sections, carried=frozenset(), recap_in_a: bool = False) -> d
             continue
         name = str(row.get("name") or "")
         label = str(row.get("label") or "")
-        if name in {"persona.soul", "persona.voice", "persona.resident_skills",
+        if name in {"persona.soul", "persona.voice", "persona.resident_skills", "persona.self_library",
                     "persona.self_current",
                     "situation.channel", "situation.open", "situation.close"}:
             covered += 1

@@ -2,7 +2,7 @@
 
 28.07.2026, 12:27–12:29. Три попытки `computer(action=send)` для
 `C:\\Temp\\praxis-paper-round-001-prereg.zip` легли на `DurableExecutionError`.
-Тул сказал ей правду («Не отправился»), она сказала правду владельцу («пакет не
+Тул сказал ей правду («Не отправился»), она сказала правду Егору («пакет не
 доставлен, receipt отсутствует») — а в дневник трижды ушло «отправлен … sha256=…».
 
 `workshop.send_file` не бросает исключений: он ВОЗВРАЩАЕТ строку, и как минимум
@@ -16,7 +16,7 @@ from unittest import mock
 import agent
 
 
-SUCCESS = ("Отправила файл → AbstractDL Chat (chat_id=-100999999999999999, "
+SUCCESS = ("Отправила файл → AbstractDL Chat (chat_id=-1001240718803, "
            "message_id=94520): praxis-paper-round-001-prereg.zip")
 FAILURES = [
     "Не отправился: DurableExecutionError: send_file has no matching durable run/call identity",

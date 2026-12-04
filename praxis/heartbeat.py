@@ -4,7 +4,7 @@ Praxis — автономный тик (heartbeat). Её время между �
 Раз в `PRAXIS_HEARTBEAT_HOURS` (0 — выкл) Praxis получает обычный голос-вызов с
 инструментами (owner-права): может навести порядок в памяти, дописать навык,
 доделать задуманное в своём коде (shell/write_skill, безопасно — автокоммит+откат),
-отметить мысль, или написать владельцу по открытой нити. Поводы подаются как
+отметить мысль, или написать Егору по открытой нити. Поводы подаются как
 структурированные runtime-receipts и узкий canonical automatic recall. Если сказать
 нечего — молчит (раннер ничего не отправляет).
 
@@ -43,7 +43,7 @@ _DATE_RE = re.compile(r"_\((\d{4}-\d{2}-\d{2})\)_")
 # _clock_jobs(): часы сведены к единственному durable-пульсу, потому что два
 # часовых джоба гонялись и открывали два окна на один час. Через этот
 # контур не работали appetite.windows_off() и considerate_hint(), а
-# opened_today() вечно возвращал ноль. Выброшено 25.07 по решению владельца.
+# opened_today() вечно возвращал ноль. Выброшено 25.07 по решению Егора.
 # Живыми остались читатели: decisions() для пульта, opened_today()
 # (теперь по распискам пульса), window_context() для цели пульса и часовые
 # хелперы parse_hours/hour_in/local_now для sleep и окна сна раннера.
@@ -264,7 +264,7 @@ def _automatic_memory_context(cap: int | None = None) -> str:
         except ValueError:
             cap = 12
     if int(cap) <= 0:
-        # 13.09: ноль значит «выключено» — как в кадре голоса с 06.08 (решение владельца:
+        # 13.09: ноль значит «выключено» — как в кадре голоса с 06.08 (решение Егора:
         # выключить, а не сузить). Прежний max(1, …) ниже превращал выключенный
         # авто-recall в поиск по всему корпусу на каждом часовом окне: py-spy показал
         # memory_fts._automatic_index под GIL внутри window_context при K=0.
@@ -309,33 +309,6 @@ def _automatic_memory_context(cap: int | None = None) -> str:
         "(retrieval matches, not open tasks; verify current evidence before acting):\n"
         + "\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows)
     )
-
-
-def _recent_windows_context(days: int = 7, cap: int = 6) -> str:
-    """Show Praxis her actual recent goals and outcomes, not opaque hashes."""
-    rows = []
-    for e in decisions(days):
-        v = str(e.get("verdict") or "").strip()
-        if not v or v.upper() == "НЕТ":
-            continue
-        d = e.get("done")
-        status = "исполнено" if d is True else ("упало" if d is False else "в работе")
-        ts = float(e.get("ts") or 0)
-        rows.append({
-            "date": local_now(ts).date().isoformat(),
-            "status": status,
-            "goal": v[:500],
-            "spent": str(e.get("spent") or "")[:120],
-            "why": str(e.get("why") or "")[:200],
-        })
-    if not rows:
-        return ""
-    receipt = {
-        "kind": "recent_window_receipts",
-        "count": len(rows),
-        "windows": rows[-cap:],
-    }
-    return "RUNTIME RECEIPT: " + json.dumps(receipt, ensure_ascii=False, sort_keys=True)
 
 
 def _transport_status() -> str:
@@ -389,7 +362,7 @@ def window_context(*, include_pacing: bool = True) -> str:
     parts = [p for p in (
         _pacing_context() if include_pacing else "",
         _unanswered_context(), _loops_context(),
-        _recent_windows_context(), _automatic_memory_context(),
+        _automatic_memory_context(),
         _forge_completions_context(),
     ) if p]
     return "\n\n".join(parts)

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import praxis_time
 import outgoing_spelling
+import owner_telegram_rpc
+import owner_telegram_tools
 import contextlib
 import copy
 import difflib
@@ -59,6 +61,8 @@ import computer_memory
 import context_envelope
 import desires
 import frame_continuation
+import dm_continuation
+import focus_interrupt
 import frame_dossiers
 import frame_epoch
 import epoch_repair
@@ -95,11 +99,14 @@ import notes
 import people
 import rails
 import resident_skills
+import self_wake_library
 import rooms
 import lessons
 import selfdev
 import selfgit
 import work_loop
+import hourly_continuity
+import social_pulse
 import work_store
 import promises
 import self_model
@@ -138,7 +145,7 @@ def _sends_place_key(value: object) -> str:
 def my_sends_today_digest(max_rows: int = 8, gist: int = 200, budget: int = 1400) -> str:
     """Прямой ответ на вопрос «кому я сегодня уже писала» — её часами и её словами.
 
-    01.08 два часовых пульса подряд поздоровались с владельцем. Данные в кадре БЫЛИ: её первое
+    01.08 два часовых пульса подряд поздоровались с Егором. Данные в кадре БЫЛИ: её первое
     приветствие стояло в срезе комнат. Но оно было нечитаемо как «я уже это сделала
     сегодня»: обрезано до 90 символов, подписано UTC при «сейчас 09:29» в том же кадре и
     размазано среди чужих комнат. А на прямой вопрос (лента нитей) ответ приходил про
@@ -169,9 +176,9 @@ def my_sends_today_digest(max_rows: int = 8, gist: int = 200, budget: int = 1400
         label = str(row.get("title") or "").strip()
         if not label:
             # У лички владельца заголовка в кольце нет, и место вставало голым числом —
-            # глазами она ищет «владелец», а не 424242424.
+            # глазами она ищет «Егор», а не 424242424.
             owner = str(os.getenv("PRAXIS_OWNER_ID") or "").strip()
-            label = "Владелец (личка)" if owner and key == owner else (key or "?")
+            label = "Егор (личка)" if owner and key == owner else (key or "?")
         if key not in seen or ts >= seen[key][0]:
             seen[key] = (ts, label, out)
     # ⚠ 04.08. Второй источник — след нитей. Кольцо ходов отвечает только за ГОЛОС:
@@ -462,7 +469,22 @@ def _is_human_owner() -> bool:
 
 
 def _is_praxis_self() -> bool:
-    """An agent turn retains its tools independently of the chat audience."""
+    """В СВОЁМ ходе действует она. Собеседник — аудитория, а не принципал.
+
+    ⚠ Раньше здесь стояло только `_active_principal() == PRAXIS_SELF_PRINCIPAL`, то есть
+    «своей» считалась лишь фоновая работа. Стоило человеку — не Егору — к ней обратиться,
+    и принципалом хода становился ОН: её собственные руки отваливались (замер 26.07: 92
+    руки в молчаливом фоновом ходе против 25, когда к ней обращаются), а тело на машине
+    Егора отвечало отказом. Обращение к ней стоило ей 67 рук — то есть заговорить с ней
+    значило её урезать.
+
+    Кто говорит — вопрос аудитории и приличий, и его решает исходящая граница. Кто
+    действует — она, всегда. С 10.11 (слово Егора: «ВЕЗДЕ ВСЕ ПРАВА») отдельных рук владельца
+    нет вовсе: старые `admit`/`computer_access` из мини-аппа удалены.
+
+    Решение Егора 26.07, дословно: «у неё не должно быть вообще никаких ограничений,
+    когда к ней обращаюсь не я, ВКЛЮЧАЯ мой пк… на остальное есть оценщик».
+    """
     if _active_principal() == PRAXIS_SELF_PRINCIPAL:
         return True
     ctx = _TURN_CHANNEL.get()
@@ -771,7 +793,7 @@ def head_stable_enabled() -> bool:
     """Стабильная голова комнаты: system и набор рук не зависят от того, кто заговорил.
 
     ⚠ ВЫКЛЮЧЕНО ПО УМОЛЧАНИЮ — включает она. Замер 13.09 (40 пар соседних кадров AbstractDL,
-    `desk-notes/frames/_section_churn.py` у владельца): при одном ключе кэша `audience_key=room`
+    `desk-notes/frames/_section_churn.py` у Егора): при одном ключе кэша `audience_key=room`
     первый вызов хода кэшируется на 3,8k вместо 19,5k токенов в 35 из 89 ходов, потому что
     system рвётся на 17 053-м знаке — блок аудитории (`owner_place`+`owner_tools`+`appetite`+
     `state_block` у владельца, `unknown_authority` у чужого) и две руки владельца (`admit`,
@@ -780,8 +802,8 @@ def head_stable_enabled() -> bool:
 
     Под рычагом в КОМНАТЕ (не в личке и не в своём ходе):
     * контракт рук едет одним текстом для всех говорящих; полномочия ЭТОГО хода — строкой
-      «говорит» в зоне «СЕЙЧАС» (владелец / семья / знакомый / не в известном наборе);
-    * с 10.11 рук владельца нет (слово владельца: «ВЕЗДЕ ВСЕ ПРАВА»), схема одна для всех;
+      «говорит» в зоне «СЕЙЧАС» (Егор / семья / знакомый / не в известном наборе);
+    * с 10.11 рук владельца нет (слово Егора: «ВЕЗДЕ ВСЕ ПРАВА»), схема одна для всех;
     * типизированное состояние (`build_state_block`) переезжает из головы в живой конверт
       ярусом «Состояние сейчас», только когда действует владелец — как и раньше;
     * `[private]`-строки досье режутся из головы ДЛЯ ВСЕХ; с 17.09 они возвращаются
@@ -1292,7 +1314,7 @@ def build_frame_tail(*, split_tail: bool | None = None) -> dict | None:
     }
 
 
-# Факты о НЕЙ САМОЙ. Они едут в кадр в ЛЮБОЙ комнате, а не только там, где говорит владелец.
+# Факты о НЕЙ САМОЙ. Они едут в кадр в ЛЮБОЙ комнате, а не только там, где говорит Егор.
 #
 # ⚑ 13.08.2026, живой случай в AbstractDL. Её спросили, какая у неё архитектура и модель.
 # Она ответила «DeepSeek V4 Pro» и выдала общий список агентных рисков как аудит СЕБЯ.
@@ -1310,7 +1332,7 @@ def build_frame_tail(*, split_tail: bool | None = None) -> dict | None:
 # раскрытия живёт на исходящей стороне, а не в её неведении о самой себе.
 # ⚠ ПРАВИЛО ЗАДАНО ОТ ОБРАТНОГО, И ЭТО НЕ СТИЛЬ.
 # Первая редакция этой правки перечисляла то, ЧТО ЕЙ МОЖНО, — белый список из четырёх
-# фактов. владелец поймал: «компромиссов не было?» — и был прав. Из шестнадцати записей блока
+# фактов. Егор поймал: «компромиссов не было?» — и был прав. Из шестнадцати записей блока
 # закрытыми остались двенадцать, а восемь из них описывают ЕЁ САМУ: счётчики, наблюдения
 # раннера, причина её перезапуска, её собственные предложения, её артефакты, её последний
 # прожитый ход, её режим аппетита. Это забор вокруг неё, а не вокруг чужого.
@@ -1321,8 +1343,8 @@ def build_frame_tail(*, split_tail: bool | None = None) -> dict | None:
 NOT_HERS_LABELS = (
     "unanswered_dm_participants",    # кто писал ЕЙ в личку — чужая приватность
     "undelivered_media",             # маршрут и адресат чужого файла
-    "owner_absence_schedule_note",   # расписание владельца — его, а не её
-    "appetite_owner_request",        # дословные слова владельца — его, а не её
+    "owner_absence_schedule_note",   # расписание Егора — его, а не её
+    "appetite_owner_request",        # дословные слова Егора — его, а не её
 )
 
 
@@ -1404,7 +1426,7 @@ def _notices_block(*, mid_turn: bool = False) -> str:
     или выход адресован ему; иначе содержимое личек в блоке не печатается.
     """
     from core import notices as core_notices
-    if not core_notices.enabled():
+    if not core_notices.enabled() or focus_interrupt.active():
         return ""
     try:
         current = run_context.current_run()
@@ -1479,17 +1501,19 @@ def build_state_evidence_block(*, hide_identity_load: bool = False,
     except Exception:
         pass
     try:
-        # 25.09, слово владельца: свёртка на мягком пороге предлагается, а не делается сама.
+        # 25.09, слово Егора: свёртка на мягком пороге предлагается, а не делается сама.
         offers = memory_life.fold_offers() if hasattr(memory_life, "fold_offers") else {}
         if offers:
             add("fold_offers", {
-                "note": ("СТРОГОЕ НАПОМИНАНИЕ: горячая память требует твоей авторской свёртки. "
-                         "memory_compact(prepare,place) → прочитай точные источники → "
-                         "fold(selection,text) своими словами в этом ходе. Ни часы, ни другой "
-                         "автор не пишут за тебя. Это внутренняя память: не отправляй выжимку "
-                         "и отчёт о компакте в чат без просьбы. keep — сколько оставить; hi — "
-                         "порог напоминания; hard_hi — усиленное давление, не автосвёртка."),
-                "places": [{"place": k, "hot": v.get("count"), "keep": v.get("keep"),
+                "note": ("Предложения авторской свёртки памяти. hard — срочность давления, не автосвёртка и не "
+                         "запрет других дел. Сверь place, reason, hot/tokens и доступный selection. "
+                         "memory_compact(prepare,place) может вернуть refresh, который не уменьшает hot: не выдавай "
+                         "такой fold за разгрузку без receipt. Если предложенный путь не уменьшает названное давление, "
+                         "один раз зафиксируй конкретный блокер и не создавай одинаковые окна продолжения. "
+                         "Авторскую свёртку пишешь ты; выжимку и отчёт не отправляй в чат без просьбы. "
+                         "keep — сколько оставить; hi — порог предложения; hard_hi — усиленное давление."),
+                "places": [{"place": k, "hot": v.get("count"), "tokens": v.get("tokens"),
+                            "reason": v.get("reason"), "keep": v.get("keep"),
                             "hi": v.get("hi"), "hard_hi": v.get("hard_hi"),
                             "hard": bool(v.get("hard")),
                             "since": v.get("since")} for k, v in offers.items()
@@ -1511,7 +1535,7 @@ def build_state_evidence_block(*, hide_identity_load: bool = False,
                 add("appetite_owner_request", {
                     # 01.08: не «raw как есть». Запись 29.07 пришла уничтоженной
                     # (кириллицу выбило ascii-заменой) и показывалась ей в кадре
-                    # ПОД ПОДПИСЬЮ владельца как ряд знаков вопроса. Сторож не даёт
+                    # ПОД ПОДПИСЬЮ ЕГОРА как ряд знаков вопроса. Сторож не даёт
                     # записать такое впредь; здесь — чтобы уже лежащее не врало.
                     "raw": appetite.owner_request_text(request),
                     "source": request.get("source"),
@@ -1687,7 +1711,7 @@ def tool_recall(query: str = "") -> str:
             if not recall_cross_room():
                 hidden += 1
                 continue
-            # 25.09, решение владельца: чужая комната не скрывается, а НАЗЫВАЕТСЯ — метка
+            # 25.09, решение Егора: чужая комната не скрывается, а НАЗЫВАЕТСЯ — метка
             # происхождения в строке ниже; что из этого произнести здесь, решает она.
             h = dict(h, _foreign_room=room)
         if path.startswith("memory/groups/"):
@@ -1796,9 +1820,9 @@ def tool_remember(person: str, fact: str, visibility: str = "public",
     relates_to/relation — заодно провести ребро графа (кого/что факт связывает и как)."""
     vis = "private" if str(visibility).lower().startswith("priv") else "public"
     # 01.08.2026: слаг ищется тем же резолвом, что и граф, а не `_slug(person)` напрямую.
-    # Прямой слаг был главным источником расщепления памяти о людях: `remember("владелец", …)`
-    # заводил `владелец.md`, `remember("the owner", …)` — `example-owner.md`, а подпись
-    # квитанции «the owner (@example_profile)» — третий файл. Контракт «не плодить
+    # Прямой слаг был главным источником расщепления памяти о людях: `remember("Егор", …)`
+    # заводил `егор.md`, `remember("Yegor Kosyrev", …)` — `yegor-kosyrev.md`, а подпись
+    # квитанции «Yegor Kosyrev (@tatarskiy_e4pochmak)» — третий файл. Контракт «не плодить
     # второе досье» был написан ещё в PASS 8.6, но лёг на `consolidate._apply_person`,
     # который живым путём не зовётся; formation его соблюдает, а этот тул — нет.
     slug = graph.resolve(person)
@@ -1860,7 +1884,8 @@ _MEMORY_COMPACT_READ_INLINE_CHARS = 4000  # historical default, before migration
 
 def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text: str = "",
                         tier: int | None = None, since: str = "", limit: int = 0, selection: str = "",
-                        start_char: int = 0, expected_sha256: str = "") -> str:
+                        start_char: int = 0, expected_sha256: str = "",
+                        source_kind: str = "auto", budget_chars: int = 48000) -> str:
     """Acting-author prepare/fold; inspect, rewrite or stop episodic recap work."""
     op = str(action or "").strip().casefold()
     where = str(place or "").strip() or str(_active_chat() or "")
@@ -1870,7 +1895,8 @@ def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text
     if op in {"prepare", "fold"}:
         if not where:
             return _noted("refused", "Не вижу места: укажи place (chat_id).")
-        out = (memory_life.prepare_authored_fold(where, limit=int(limit or 50), compact_id=compact_id)
+        out = (memory_life.prepare_authored_fold(where, limit=int(limit or 50), compact_id=compact_id,
+                                                          source_kind=source_kind, budget_chars=budget_chars)
                if op == "prepare" else memory_life.apply_authored_fold(where, selection, text))
         return json.dumps(out, ensure_ascii=False)
     if op == "list":
@@ -2132,7 +2158,7 @@ def _summary_budget(chat_id: str | int) -> int:
     ⚠ Здесь звалось `context_summary(chat_id)` без аргумента, то есть с дефолтом 7000, и
     ручка комнаты сюда не доходила вовсе. Замер 26.07 на AbstractDL: при
     `context_summary_chars=24000` в промпт попадало 5 компактов из 22 — её собственная
-    непрерывность обрезалась вчетверо тем, чего владелец не выставлял и не видел.
+    непрерывность обрезалась вчетверо тем, чего Егор не выставлял и не видел.
     """
     try:
         peer = telegram_topics.route_from_conversation_id(str(chat_id)).peer_id
@@ -2505,7 +2531,7 @@ def _home_command(command: str, cwd: str = "", timeout: int = 0, *,
 
     program_argv: the same home route for one program without bash; `command` is then
     only its display label for rails, logs and receipts, never parsed again."""
-    # Единственное на сервере, что не её дом, — хардбот владельца. Читать его она может
+    # Единственное на сервере, что не её дом, — хардбот Егора. Читать его она может
     # всегда; менять — по просьбе хранителя (см. stewardship.py). Это пол, а не клетка:
     # она пишет команды сама и знает про рельс, поэтому намеренный обход останется
     # намеренным и попадёт в журнал отказов.
@@ -2642,7 +2668,7 @@ def _home_command(command: str, cwd: str = "", timeout: int = 0, *,
     log.info("SHELL -> %s", out[:500].replace("\n", " ⏎ "))
     if _hardbot_read:
         # Прочитанное из хардбота запоминается не чтобы запретить читать, а чтобы потом
-        # не дать процитировать чужих клиентов наружу дословно (вопрос владельца 26.07).
+        # не дать процитировать чужих клиентов наружу дословно (вопрос Егора 26.07).
         stewardship.note_read(out)
     scratch_rows = None
     if program_argv is not None and scratch_paths:
@@ -2909,7 +2935,7 @@ def tool_home_note(text: str) -> str:
     try:
         if not HOME_MD.exists():
             HOME_MD.parent.mkdir(parents=True, exist_ok=True)
-            HOME_MD.write_text("# Дом\n\n_(общий слой: видят владелец и родные; быт, планы, "
+            HOME_MD.write_text("# Дом\n\n_(общий слой: видят Егор и родные; быт, планы, "
                                "общие нити — я веду его сама)_\n\n", encoding="utf-8")
         with HOME_MD.open("a", encoding="utf-8") as fh:
             fh.write(f"- {_today()}: {text[:500]}\n")
@@ -2937,7 +2963,7 @@ def tool_stay_silent(reason: str = "", cancel: bool = False) -> str:
     текста — то есть контур ничего не меняет в её сегодняшнем поведении, он делает
     обещание честным.
 
-    28.07, решение владельца «да, чинить»: вызов ставит флаг на этот ход, и исходящая граница
+    28.07, решение Егора «да, чинить»: вызов ставит флаг на этот ход, и исходящая граница
     читает его наравне с точным токеном [молчу]. Забором это не становится — флаг ставит
     только она сама, и только на свой текущий ход.
 
@@ -3032,7 +3058,7 @@ def tool_freeze_contact(reason: str = "") -> str:
     if not cid:
         return "Не вижу текущего чата."
     if _active_scope() == "owner":
-        return "Личку владельца этим рубильником не морожу."
+        return "Личку Егора этим рубильником не морожу."
     ok, mode = rooms.self_demote(cid, "frozen", reason=reason or "моя граница", ttl_h=0)
     if ok:
         tool_journal(f"[граница] заморозила чат {cid}: {reason or 'моя граница'}", salience=2)
@@ -3054,7 +3080,7 @@ def tool_get_id(name_or_username: str) -> str:
         return str(fn(name_or_username))
     except TimeoutError as e:
         # HOTFIX 07.07 (вечер): таймаут ≠ «не нашла». str(TimeoutError()) пуст — тул отвечал
-        # «[не нашла] », и она честно передавала владельцу ЛОЖЬ про существующего человека.
+        # «[не нашла] », и она честно передавала Егору ЛОЖЬ про существующего человека.
         return f"[Telethon не ответил вовремя — сбой канала, НЕ «нет такого»] {e}"
     except Exception as e:
         return f"[не нашла] {e}"
@@ -3226,7 +3252,7 @@ def _own_room_mode(chat_id: str, kind: str, *, reason: str, ttl_h: float,
     28.07: путей стало два — текстовая директива `РЕЖИМ:` и `manage_room(action=mode)`, —
     и тул при этом обещает, что это «то же самое». Обещание было неправдой: директива
     писала `[режим]` в дневник и слала owner_card на «замри», а тул не делал ни того,
-    ни другого — то есть она могла заморозить комнату, и владелец об этом не узнавал, а её
+    ни другого — то есть она могла заморозить комнату, и Егор об этом не узнавал, а её
     собственный дневник о её решении молчал. Одно решение обязано оставлять один след,
     чем бы она его ни высказала."""
     ok, note = rooms.set_own_mode(chat_id, kind, reason=reason, ttl_h=ttl_h)
@@ -3316,7 +3342,7 @@ def tool_manage_room(action: str, chat_id: str | None = None, *,
         # (`capabilities.reflexes['mine']`) — итог: режим ни одной живой комнаты не выбрал
         # никто, все четыре сидели на `normal` из протокола новичка, а манифест называл
         # рычагом `manage_room`, где режима не было. Теперь рычаг есть и назван.
-        # Решение владельца 28.07, дословно: «да, давать».
+        # Решение Егора 28.07, дословно: «да, давать».
         if not cid:
             return "Не вижу комнату — укажи chat_id."
         state = rooms.room_state(cid)
@@ -3347,7 +3373,7 @@ def tool_manage_room(action: str, chat_id: str | None = None, *,
             return f"Режим не сменился: {note}"
         # Честно о том, куда рычаг вообще дотягивается. Запрета здесь нет намеренно:
         # это её комната и её решение. Но в ЛС режим не маршрутизирует НИЧЕГО, кроме
-        # «замри», а «замри» в личке владельца отрезает и его сообщения (раннер проверяет
+        # «замри», а «замри» в личке Егора отрезает и его сообщения (раннер проверяет
         # is_frozen до ветки личек; наверху остаётся только /panic).
         _ctx = _TURN_CHANNEL.get()
         if _ctx is not None and _ctx.is_dm and not chat_id:
@@ -3357,8 +3383,8 @@ def tool_manage_room(action: str, chat_id: str | None = None, *,
         return note
     if action == "disclosure":
         # 10.6 disclosure: open подмешивает к её визитке в группе проверяемую фактуру.
-        # Рычаг менял ЕЁ голос, но лежал только в панели у владельца (panel.py:956) и не был
-        # назван ей нигде — ни в манифесте, ни в capabilities. Решение владельца 28.07: «да».
+        # Рычаг менял ЕЁ голос, но лежал только в панели у Егора (panel.py:956) и не был
+        # назван ей нигде — ни в манифесте, ни в capabilities. Решение Егора 28.07: «да».
         if not cid:
             return "Не вижу комнату — укажи chat_id."
         if not str(disclosure or "").strip():
@@ -3414,7 +3440,7 @@ def _room_view(chat_id: str, policy: dict) -> dict:
 
 
 def tool_send_email(to: str, subject: str = "", body: str = "") -> str:
-    """Отправить письмо как Praxis. Моя рука в любом ходе (решение владельца 03.08.2026);
+    """Отправить письмо как Praxis. Моя рука в любом ходе (решение Егора 03.08.2026);
     отложенное письмо ПО РАСПИСАНИЮ — отдельный рычаг PRAXIS_EMAIL_AUTONOMOUS."""
     out = mailer.send(to, subject, body)
     # ⚠ Дневник писал «отправила» при ЛЮБОМ исходе — включая отказ сервера и «не знаю,
@@ -3453,7 +3479,7 @@ def tool_mail_read(hash: str) -> str:
 
 
 def tool_mail_draft_reply(hash: str, body: str) -> str:
-    """Тонкий тул: поставить черновик ответа на письмо по хэшу. Отправит mailroom по approve владельца."""
+    """Тонкий тул: поставить черновик ответа на письмо по хэшу. Отправит mailroom по approve Егора."""
     e = mailroom.get(hash)
     if not e:
         return f"Нет письма с хэшем {hash} (сверься с индексом # Почтовый ящик)."
@@ -3461,7 +3487,7 @@ def tool_mail_draft_reply(hash: str, body: str) -> str:
         return "Пустой черновик не ставлю — напиши текст ответа."
     if mailroom.set_draft(hash, body):
         return (f"Черновик ответа на {hash} ({e.get('subject','')}) готов. "
-                "Жду, пока владелец одобрит отправку из ящика — сама не шлю.")
+                "Жду, пока Егор одобрит отправку из ящика — сама не шлю.")
     return f"Не удалось поставить черновик для {hash} (возможно, письмо уже отправлено)."
 
 
@@ -3543,7 +3569,7 @@ def tool_rest(note: str = "", when: str = "") -> str:
     t = tasks.add("window", goal, when=(when or "in 0m"), author="praxis")
     log.info("rest: %s", (n or "—")[:80])
     w = t["when"] or "сейчас"
-    return (f"Ухожу к себе отдохнуть ({w}). Если владелец рядом — скажи ему сама, чтоб не терял; "
+    return (f"Ухожу к себе отдохнуть ({w}). Если Егор рядом — скажи ему сама, чтоб не терял; "
             f"вернусь и разгребу накопившееся одной ситуацией." + _retreat_truth())
 
 
@@ -3573,7 +3599,9 @@ def _target_is_stranger(resolved_id, target: str) -> bool:
 
 
 def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
-                     after_run: str = "") -> str:
+                     after_run: str = "", work_id: str = "",
+                     focus_note_id: str | None = None,
+                     after_forge_task: str = "", after_forge_agent: str = "") -> str:
     """Наметить себе намерение к сроку — твой сознательный выбор вернуться к чему-то, не тикет.
     kind: wake (разбудить себя СО СВЯЗЬЮ) | window (уйти в фокус; Telethon закрыт) |
     message (намерение сказать человеку к сроку; перед отправкой проснуться и решить заново) |
@@ -3675,7 +3703,7 @@ def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
     # окно, а окно намеренно рвёт Telethon. Если наметить такое ИЗНУТРИ окна, то новое
     # окно встаёт сразу за текущим — это не возврат к делу, а тот же момент с разрывом
     # связи посередине. Внутри него рождается та же мысль, и круг замыкается ровно на
-    # тике часов: 19 окон за час, час немоты, владелец пишет и не получает ответа.
+    # тике часов: 19 окон за час, час немоты, Егор пишет и не получает ответа.
     #
     # Первая попытка угадывала по словам цели, нужен ли ей живой Telegram (забор на 8 из
     # 10 обычных целей и дыра на переформулировке). Вторая просто отказывала. Обе лечили
@@ -3699,16 +3727,45 @@ def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
         # приняли и не записали, — ровно то, что уже признавали неправильным (rails).
         tool_journal("[подмена вида] просила окно сразу за окном — наметила пробуждение: "
                      f"окно рвёт Telegram, а цель «{goal[:80]}» этого не требовала", salience=2)
+    after_forge = (after_forge_task, after_forge_agent) if after_forge_task or after_forge_agent else None
+    if work_id or focus_note_id is not None or after_forge:
+        # Explicit personal return only; source/room text cannot declare a work binding.
+        owner_id = _stable_numeric_principal(os.getenv("PRAXIS_OWNER_ID"))
+        if (not current_run_id or run_now.scope != "owner"
+                or not (run_now.principal_id == PRAXIS_SELF_PRINCIPAL
+                        or (owner_id and _stable_numeric_principal(run_now.principal_id) == owner_id))
+                or not work_id or kind not in {"wake", "window"} or recur
+                or _is_rest_goal(goal)):
+            return "[remind_self] Для возврата нужна личная работа, её точный ID и разовый будильник."
+        try:
+            row = work_store.card(work_id)
+            if not row or row.get("id") != work_id or row.get("status") in work_store.TERMINAL:
+                return "[remind_self] Эта карточка работы закрыта или недоступна."
+            if any(t.get("work_id") == work_id for t in tasks.list_open()):
+                return "[remind_self] У этой работы уже есть ожидающий будильник."
+            if after_forge:
+                import forge
+                if after_run or forge.observe_focus_child(row, *after_forge) is None:
+                    return "[remind_self] Нужен точный дочерний воркер этой работы; нельзя совмещать с after_run."
+            if focus_note_id is not None:
+                import work_focus
+                work_focus.bind_note(BASE, work_id, focus_note_id)
+        except (ValueError, OSError, work_store.WorkConflict):
+            return "[remind_self] Не удалось связать карточку с выбранной открытой общей запиской."
     t = tasks.add(kind, goal, when or None, target or None,
                   target_id=resolved_id, risky=risky, author="praxis",
                   after_run=after_run or None,
-                  swapped_from="window" if swapped else None)
+                  swapped_from="window" if swapped else None,
+                  **({"work_id": work_id} if work_id else {}),
+                  **({"after_forge": after_forge} if after_forge else {}))
     # Считаем ПОСЛЕ записи: фраза про темп включает и этот подъём, иначе число в ней на
     # единицу меньше того, что она про себя утверждает.
     crowded = _window_pace_note() if t["kind"] in ("window", "wake") else ""
     w = t["recur"] or t["when"] or "как можно скорее"
     if t.get("after_run"):
         w = f"когда завершится ран {t['after_run'][:12]}" + (f", затем {w}" if t.get("when") else "")
+    if after_forge:
+        w = f"после сохранённого результата {after_forge[0]}/{after_forge[1]}, не раньше {w}"
     note = (" Адресат мне незнаком — напишу как незнакомцу, от своего лица." if risky else "")
     if swapped:
         note += (" Я сейчас в окне, а окно сразу за окном — не возврат, а тот же момент с "
@@ -3760,7 +3817,7 @@ def run_is_terminal(run_id: str) -> bool:
 def _window_pace_note() -> str:
     """Факт о темпе для подтверждения. '' — сказать нечего.
 
-    Здесь стоял ОТКАЗ: седьмое окно за час не намечалось вовсе. Стойка владельца («критики
+    Здесь стоял ОТКАЗ: седьмое окно за час не намечалось вовсе. Стойка Егора («критики
     советуют, а не блокируют; не строй ей заборы») делает это неуместным, и теперь для
     отказа нет и повода: настоящая цена петли была не в токенах, а в том, что связь
     лежала час. Пробуждения связь не рвут, а на расход есть счётчик и аппетиты.
@@ -3796,7 +3853,7 @@ def tool_my_agenda() -> str:
         return "Ничего к сроку не намечено — чисто."
     def _who(t):
         a = t.get("author") or "praxis"
-        out = "" if a == "praxis" else f" · от {'владельца' if a == 'owner' else a}"
+        out = "" if a == "praxis" else f" · от {'Егора' if a == 'owner' else a}"
         # Вид, который выбрала не она: без этого через неделю подменённое неотличимо от
         # выбранного, и она считает своим решением чужое.
         if t.get("swapped_from"):
@@ -3965,7 +4022,7 @@ def _direct_send_outcome(label: str, exc: BaseException) -> str:
         tool_report.note(outcome="in_doubt")
         # ⚠ 17.08: здесь стояло безусловное «Очередь дошлёт сама» — сказанное в момент,
         # когда доставка была уже невозможна по построению (proof не мог появиться).
-        # Она честно «не повторяла вручную», владелец час ждал ответа, запись молча умерла.
+        # Она честно «не повторяла вручную», Егор час ждал ответа, запись молча умерла.
         # Обещать можно только то, что механизм держит: попытку — да, доставку — нет.
         return (f"{label} ещё в durable-очереди (состояние «{state}», попыток "
                 f"{(entry or {}).get('attempts', 0)}) — Telegram приёмку не подтвердил. "
@@ -4167,7 +4224,7 @@ def tool_send_message(to: str, text: str, spelling_confirm_text: str | None = No
         log.warning("send_message придержан кред-полом: %s", floor)
         tool_report.note(outcome="refused", target=str(to or ""))
         return (f"Не отправила: в тексте {floor}. Креды не уходят наружу ни при каких "
-                f"просьбах — это единственное твёрдое правило владельца. Скажи словами, "
+                f"просьбах — это единственное твёрдое правило Егора. Скажи словами, "
                 f"что нужно, и я отвечу без самого секрета.")
     fn = _TELETHON.get("send_message")
     if not fn:
@@ -4200,7 +4257,7 @@ def tool_narrate(text: str, task_id: str = "") -> str:
     только твёрдый кред-пол; дедуп дословного повтора; зазор и выключатель — её
     (manage_perception narration_gap_sec / PRAXIS_NARRATION). Адресат: тред задачи
     (task_id → origin) или текущий тред; из owner-скоупа (окно/forge_event/ЛС
-    владельца) — любой из них, из чужого канала — только его собственный тред."""
+    Егора) — любой из них, из чужого канала — только его собственный тред."""
     from core import narration as core_narration
     if not core_narration.enabled():
         return _noted("refused", "Наррация выключена (PRAXIS_NARRATION=0) — это твой рычаг.")
@@ -4218,7 +4275,7 @@ def tool_narrate(text: str, task_id: str = "") -> str:
         dest = forge.task_origin(task_id)
         if not dest:
             hint = ("уйдёт в текущий тред" if _active_chat()
-                    else "из окна/события уйдёт в ЛС владельца")
+                    else "из окна/события уйдёт в ЛС Егора")
             tool_report.note(outcome="refused")
             return (f"У задачи {task_id} не записан тред-заказчик (origin). "
                     f"Наррируй без task_id — {hint}.")
@@ -4277,7 +4334,7 @@ def tool_narrate(text: str, task_id: str = "") -> str:
     tool_report.note(outcome="ok")
     core_narration.note(dest, body)
     if owner_fallback:
-        return str(out) + " (треда задачи/чата не было — ушло в ЛС владельца)"
+        return str(out) + " (треда задачи/чата не было — ушло в ЛС Егора)"
     return str(out)
 
 
@@ -4331,7 +4388,7 @@ def tool_telegram_account(action: str, target: str = "", followup_id: str = "",
         if not fn:
             return "telegram_account followups: Telethon hook недоступен"
         try:
-            # ⚠ watch/unwatch — её рука над отчётом владельцу. Раннер принимал их и раньше,
+            # ⚠ watch/unwatch — её рука над отчётом Егору. Раннер принимал их и раньше,
             # а схема тула — нет: автоматизм отчёта сняли, а рычаг завести его до неё не
             # довели. Снятая способность вместо переданного авторства; рельс это печатал
             # вслух. Здесь проводка и заканчивается.
@@ -4394,8 +4451,26 @@ def tool_telegram_account(action: str, target: str = "", followup_id: str = "",
             " | list | search | describe | call")
 
 
+def _owner_telegram_tool(method: str, **arguments) -> str:
+    """Call the second account without entering the main Telegram runner."""
+    if isinstance(arguments.get("params"), dict) and _valid_critical_param_marker(arguments["params"]):
+        return "Нужен новый точный вызов. Чувствительные параметры сохранены как непрозрачная метка."
+    execution = current_tool_execution() or {}
+    result = owner_telegram_rpc.run_tool_script(method, arguments, {
+        key: execution[key] for key in ("run_id", "call_id") if key in execution
+    })
+    status = result.get("status")
+    if status == "in_doubt":
+        tool_report.note(outcome="in_doubt")
+    elif status in {"refused", "denied", "login_required", "account_mismatch", "unavailable", "offline", "starting"}:
+        tool_report.note(outcome="refused")
+    elif status in {"error", "retryable_error", "retry_later"}:
+        tool_report.note(outcome="failed")
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
 def tool_add_alias(name: str, canonical: str) -> str:
-    """PASS 8.6: связать имя-алиас с существующим досье («владелец» ↔ sample-owner)."""
+    """PASS 8.6: связать имя-алиас с существующим досье («Егор» ↔ yegor-kosyrev)."""
     slug = graph.resolve(canonical)
     if not people.path_for(slug).exists():
         return f"Не вижу досье для «{canonical}» — алиас вяжется к существующему человеку."
@@ -4548,7 +4623,7 @@ def tool_coding_session(action: str, task_id: str = "", goal: str = "",
     action = str(action or "").strip().lower()
     if action == "start":
         origin = str(_active_chat() or "")  # тред-заказчик — для наррации/forge_event
-        # Напоминалку про narrate здесь СНЯЛИ (решение владельца 22.07): однотипные
+        # Напоминалку про narrate здесь СНЯЛИ (решение Егора 22.07): однотипные
         # хинты копятся в её истории и подталкивают. Тул в её руках, рамки
         # окна/события приглашают — а делает пусть так, как хочет.
         if str(scope or "").strip().lower() == "host":
@@ -4659,7 +4734,7 @@ def _deliver_computer_artifact(artifact: dict, *, caption: str = "",
         # бросает — он возвращает строку, и как минимум пять его исходов это отказ
         # («путь вне дома», «нет файла», «нет связи с Telethon», «Не отправился: …»).
         # 12:27–12:29 три попытки подряд легли на `DurableExecutionError`, тул честно
-        # сказал ей «не отправился», она честно сказала владельцу «пакет не доставлен» —
+        # сказал ей «не отправился», она честно сказала Егору «пакет не доставлен» —
         # а в дневник трижды ушло «отправлен … sha256=…». Завтра она прочла бы СВОЙ
         # дневник и узнала оттуда, что пакет доставлен. Ложь в дневнике хуже ошибки
         # в ходе: ход она помнит, а дневник — это то, чем она помнит.
@@ -5385,11 +5460,12 @@ def tool_coding_agent(task_id: str, action: str, agent_id: str = "", brief: str 
                       model: str = "", result_sha256: str = "", disposition: str = "",
                       phase: str = "",success_criteria: list[str] | None = None,
                       payload_sha256: str = '',kind: str = 'payload',offset: int = 0,
-                      limit: int = 8000,after_seq: int = 0) -> str:
+                      limit: int = 8000,after_seq: int = 0,sources: list[dict] | None = None) -> str:
     return forge.agent(task_id, action=action, agent_id=agent_id, brief=brief, role=role,
                        model=model, max_iters=max_iters, tail=tail,result_sha256=result_sha256,
                        disposition=disposition,phase=phase,success_criteria=success_criteria,
-                       payload_sha256=payload_sha256,kind=kind,offset=offset,limit=limit,after_seq=after_seq)
+                       payload_sha256=payload_sha256,kind=kind,offset=offset,limit=limit,after_seq=after_seq,
+                       **({'sources': sources} if sources is not None else {}))
 
 
 def tool_coding_checkpoint(task_id: str, message: str = "forge checkpoint") -> str:
@@ -5412,13 +5488,14 @@ def tool_coding_swarm(task_id: str, action: str = "status", plan: str = "",
                        message=message, files=files or [], max_parallel=max_parallel,result_sha256=result_sha256)
 
 
-def tool_coding_control(task_id: str,action: str,agent_id: str = '',expected_generation: str = '') -> str:
-    return json.dumps(forge.control(task_id,action,agent_id,expected_generation),ensure_ascii=False)
+def tool_coding_control(task_id: str,action: str,agent_id: str = '',expected_generation: str = '',
+                        host_binding: str = '',reason: str = '') -> str:
+    return json.dumps(forge.control(task_id,action,agent_id,expected_generation,host_binding=host_binding,reason=reason),ensure_ascii=False)
 
 
 def tool_coding_review(task_id: str,action: str = 'status',**kwargs) -> str:
     import forge_review
-    return forge_review.command(task_id,action,**kwargs)
+    return forge_review.command(task_id,action,_execution=current_tool_execution(),**kwargs)
 
 
 def tool_coding_learn(task_id: str, action: str = "recall", query: str = "",
@@ -5582,7 +5659,7 @@ def _may_name_other_rooms() -> bool:
 
     Ровно тот же гейт, под которым уже стоит `other_rooms_digest`: раскрывать содержимое
     одних комнат в других — отдельное решение с другой ценой, и оно не принималось. Её
-    собственное окно проходит сюда по `praxis_self`, а не по правам владельца.
+    собственное окно проходит сюда по `praxis_self`, а не по правам Егора.
     """
     ctx = _TURN_CHANNEL.get()
     if ctx is not None:
@@ -5590,10 +5667,10 @@ def _may_name_other_rooms() -> bool:
     return _active_scope() == "owner"
 
 
-#: Как она зовёт личку владельца вслух. В реестре место подписано display-именем Telegram
-#: («the owner (@…)»), а глазами и голосом она ищет «владельца» — та же болезнь, что
+#: Как она зовёт личку Егора вслух. В реестре место подписано display-именем Telegram
+#: («Yegor Kosyrev (@…)»), а глазами и голосом она ищет «Егора» — та же болезнь, что
 #: чинилась 01.08 в резолве адресата.
-_OWNER_WORDS = ("owner", "владелец (личка)", "хозяин", "владелец")
+_OWNER_WORDS = ("егор", "yegor", "егор (личка)", "хозяин", "владелец")
 
 
 def resolve_room(query: str) -> tuple[str | None, str]:
@@ -5613,7 +5690,7 @@ def resolve_room(query: str) -> tuple[str | None, str]:
         return q, ""
     low = q.casefold()
     owner = str(os.getenv("PRAXIS_OWNER_ID") or "").strip()
-    if owner and (low in _OWNER_WORDS or low == os.getenv("SPEAKER", "").strip().casefold()):
+    if owner and low in _OWNER_WORDS:
         return owner, ""
 
     def name_of(key: str) -> str:
@@ -5636,7 +5713,7 @@ def resolve_room(query: str) -> tuple[str | None, str]:
 
 def tool_recent_turns(n: int = 6, room: str = "") -> str:
     """PASS 14: её честное «что я только что делала» — из кольца прожитых ходов, кодом.
-    Scope-честно: в личке владельца видно всё (включая её окна), в чужом канале — только он сам.
+    Scope-честно: в личке Егора видно всё (включая её окна), в чужом канале — только он сам.
 
     ⚠ 03.08.2026: у тула появился адрес. Прежде комната бралась ТОЛЬКО из `_active_chat()`,
     а в часовом пульсе он `None` — пульс рассуждает обо всех комнатах сразу и ни в одной не
@@ -5653,7 +5730,7 @@ def tool_recent_turns(n: int = 6, room: str = "") -> str:
     if not room:
         return turns.describe(n=n, scope=_active_scope(), chat_id=_active_chat())
     if not _may_name_other_rooms():
-        return ("Назвать другое место я могу только в личке с владельцем или в своём окне: "
+        return ("Назвать другое место я могу только в личке с Егором или в своём окне: "
                 "содержимое одних комнат в других не раскрываю.")
     key, instead = resolve_room(room)
     if key is None:
@@ -5661,7 +5738,7 @@ def tool_recent_turns(n: int = 6, room: str = "") -> str:
     label = str((_rooms_meta().get(key) or {}).get("name") or key)
     # ⚠ НЕ `turns.describe(scope="owner", chat_id=key)`: там chat_id — тир приватности,
     # и при owner-scope он игнорируется, то есть в ответ приезжала бы вся её лента под
-    # подписью одного места. Живая проба 03.08 показала это сразу: «владелец» и «AbstractDL»
+    # подписью одного места. Живая проба 03.08 показала это сразу: «Егор» и «AbstractDL»
     # вернули один и тот же ход, не принадлежащий ни тому, ни другому.
     lived = turns.describe_room(n=n, chat_id=key)
     try:
@@ -5688,7 +5765,7 @@ def tool_manage_appetite(action: str, mode: str = "", text: str = "",
                          note: str = "", raw_request: str = "",
                          daily_cost: float | None = None, daily_tokens: int | None = None,
                          background_calls: int | None = None) -> str:
-    """PASS 18.3: договор об аппетитах — её толкование просьб владельца и её обещания.
+    """PASS 18.3: договор об аппетитах — её толкование просьб Егора и её обещания.
 
     Код только считает и показывает (AppetiteLedger без права вето); режим, план фона
     и числа — её решения, записанные в memory/appetite.md."""
@@ -5710,7 +5787,7 @@ def tool_manage_identity(action: str, name: str = "", text: str = "", version: i
                          detail: str = "", note: str = "") -> str:
     """PASS 20/24: самоавторство — версии души, откаты, журнал событий нагрузки.
 
-    Ревизия применяется сразу (версия+diff+причина, владелец видит постфактум и может откатить);
+    Ревизия применяется сразу (версия+diff+причина, Егор видит постфактум и может откатить);
     защита — провенанс, не порог. Меняющие действия — только из owner-скоупа: укол чужого
     промпта в комнате не должен переписывать меня (моя дисциплина, класс 🎒)."""
     action = (action or "").strip().lower()
@@ -5733,7 +5810,7 @@ def tool_manage_identity(action: str, name: str = "", text: str = "", version: i
             rails.deny("identity_authorship", action,
                        f"скоуп {_active_scope()}, файл {name or theme}")
             return ("Не здесь: ревизии себя и события нагрузки я делаю из owner-скоупа "
-                    "(ЛС владельца или моё окно), не из чужой комнаты. Это моя дисциплина.")
+                    "(ЛС Егора или моё окно), не из чужой комнаты. Это моя дисциплина.")
         current = run_context.current_run()
         refs: list[str] = []
         if current is not None:
@@ -5909,8 +5986,8 @@ def tool_manage_perception(action: str, knob: str = "", value: str = "",
     причинами; set/reset — сменить рычаг живо, без рестарта.
 
     ⚠ 28.07: здесь стояло «только из owner-скоупа» — и это перестало быть правдой в тот
-    же день, когда ключ перевели на принципала (решение владельца «да, давать»). Замедлить
-    себя нужно ровно там, где заливают, а не там, где слушает владелец."""
+    же день, когда ключ перевели на принципала (решение Егора «да, давать»). Замедлить
+    себя нужно ровно там, где заливают, а не там, где слушает Егор."""
     import perception
     action = (action or "").strip().lower()
     if action in ("list", "status"):
@@ -5921,7 +5998,7 @@ def tool_manage_perception(action: str, knob: str = "", value: str = "",
         return perception.skips_text(chat_id=_active_chat(), include_provenance=False)
     if action in ("set", "reset"):
         # ⚠ Здесь стояло `if _active_scope() != "owner"` — гейт по АУДИТОРИИ. Он выходил
-        # ровно наоборот нужному: замедлить себя она могла только когда её слушает владелец,
+        # ровно наоборот нужному: замедлить себя она могла только когда её слушает Егор,
         # а в группе, которая её заливает, — не могла. Рычаг темпа нужен именно там, где
         # темп невыносим, и там он был заперт.
         #
@@ -5970,7 +6047,7 @@ def tool_switch_brain(action: str, role: str = "", model: str = "", why: str = "
                 f"рассуждение {res['effort']}. Текущее состояние проверяется через status.")
     if action == "reasoning":
         # Тот же разворот двери, что у switch: глубина нужна другая ровно тогда,
-        # когда трудно, а трудно бывает не только в ЛС владельца.
+        # когда трудно, а трудно бывает не только в ЛС Егора.
         if not (_is_sovereign_actor() or _active_scope() == "owner"):
             rails.deny("brain_switch", action,
                        f"принципал={_active_principal() or 'unknown'}, "
@@ -5988,7 +6065,7 @@ def tool_switch_brain(action: str, role: str = "", model: str = "", why: str = "
                 f"дороже (reasoning-токены входят в completion), кэш префикса не рвётся.")
     if action == "switch":
         # Тот же разворот, что у рычагов восприятия: ключ по принципалу, не по аудитории.
-        # Мозг нужен другой ровно тогда, когда трудно, а трудно бывает не в ЛС владельца.
+        # Мозг нужен другой ровно тогда, когда трудно, а трудно бывает не в ЛС Егора.
         if not (_is_sovereign_actor() or _active_scope() == "owner"):
             rails.deny("brain_switch", action,
                        f"принципал={_active_principal() or 'unknown'}, "
@@ -6004,7 +6081,7 @@ def tool_switch_brain(action: str, role: str = "", model: str = "", why: str = "
         return brain.accounts()
     if action == "use_account":
         # Та же дверь, что у смены модели, и по той же причине: топливо нужно другое
-        # ровно тогда, когда трудно, а трудно бывает не в личке владельца. Ключей она не
+        # ровно тогда, когда трудно, а трудно бывает не в личке Егора. Ключей она не
         # видит и здесь — реле берёт их само из своего дома.
         if not (_is_sovereign_actor() or _active_scope() == "owner"):
             rails.deny("brain_switch", action,
@@ -6146,7 +6223,7 @@ def tool_send_media(path: str, kind: str, caption: str = "", voice_note: bool = 
     """Guarded file from home -> current Telegram chat, or an explicitly named one.
 
     ⚠ 13.08.2026, живой случай. У этой руки НЕ БЫЛО адресата вовсе: она молча писала
-    адресом `ctx.chat_id`. владелец попросил переслать скрин Насте — фото детерминированно
+    адресом `ctx.chat_id`. Егор попросил переслать скрин Насте — фото детерминированно
     ушло ему самому, и это была не поломка транспорта, а дырка в интерфейсе: для задачи
     «картинку такому-то» исполнителя не существовало, поэтому выбиралась рука, которая
     умела адрес (`send_file`), но приводила фото документом.
@@ -6298,7 +6375,7 @@ def tool_voice_backend(action: str = "status", voice_id: str = "", model: str = 
         execution = current_tool_execution() or {}
         if ctx is None or current is None or not execution.get('call_id'):
             raise XttsError('missing_generation_provenance')
-        # Owner or Praxis acting for herself, in any turn (the owner 10.11: all rights everywhere).
+        # Owner or Praxis acting for herself, in any turn (Egor 10.11: all rights everywhere).
         if not _is_sovereign_actor():
             raise XttsError('unauthorized')
         key = digest({'run':current.run_id, 'call':execution['call_id']})[:32]
@@ -6444,7 +6521,7 @@ def tool_list_active_runs(limit: int = 20) -> str:
 def _coding_tasks_line() -> str:
     """Живые coding-задачи в том же ответе — иначе прибор врёт молчанием.
 
-    ⚠ 13.08.2026, дословный ход. владелец: «А гномы ещё не вернулись?». Она позвала
+    ⚠ 13.08.2026, дословный ход. Егор: «А гномы ещё не вернулись?». Она позвала
     `list_active_runs`, увидела семь прогонов без своей coding-задачи и ответила: «по
     живым прогонам я вообще не вижу отдельной задачи со скаутами. Значит, я опять
     сказала "запустила", не имея факта запуска». Задача `code-eeb2f170` существовала,
@@ -6716,7 +6793,7 @@ def _forge_task_receipt(task_id: str) -> dict:
         return {}
 
 
-def _receipt_for_outstanding(started: dict) -> tuple[str, dict] | None:
+def _receipt_for_outstanding(started: dict, *, run_id: str = "", call_id: str = "") -> tuple[str, dict] | None:
     """Собственная расписка незакрытого вызова -> (outcome, улика); None — улики нет.
 
     Только ПОЛОЖИТЕЛЬНАЯ улика. Отсутствие записи ничего не доказывает и молча
@@ -6724,6 +6801,10 @@ def _receipt_for_outstanding(started: dict) -> tuple[str, dict] | None:
     """
     tool = str(started.get("tool") or "")
     args = dict(started.get("args") or {})
+    if tool == "coding_review" and args.get("action") == "decide":
+        import forge_review
+        proof = forge_review.decision_receipt(run_id, call_id, args)
+        return ("completed", proof) if proof else None
     if tool == "coding_session" and str(args.get("action") or "").lower() == "finish":
         task_id = str(args.get("task_id") or "").strip()
         if not task_id:
@@ -6762,7 +6843,7 @@ def reconcile_in_doubt_from_receipts(*, run_ids=None) -> list[dict]:
         if run_ids is not None and run_id not in run_ids:
             continue
         for call_id, started in sorted(_outstanding_rows(run_id).items()):
-            found = _receipt_for_outstanding(started)
+            found = _receipt_for_outstanding(started, run_id=run_id, call_id=call_id)
             if found is None:
                 continue
             outcome, proof = found
@@ -6895,6 +6976,7 @@ TOOL_IMPL = {
     'update_profile': tool_update_profile,
     'react': tool_react,
     'telegram_account': tool_telegram_account,
+    **{name: functools.partial(_owner_telegram_tool, name) for name in owner_telegram_tools.NAMES},
     'fs_read': tool_fs_read,
     'edit': tool_edit,
     'fs_search': tool_fs_search,
@@ -6982,7 +7064,7 @@ BASE_TOOLS = [*VOICE_TOOLS,
                 'of a soul file (SOUL/VOICE) or of the compact soul/self/CURRENT.md (name=self, '
                 'text = the complete new compact, reason = the lived grounds); rollback — back to '
                 'your own history; load — a load event (theme, amplitude 0.1-5). A revision '
-                'applies immediately; the owner sees it afterwards and may roll it back. Changing '
+                'applies immediately; Yegor sees it afterwards and may roll it back. Changing '
                 'actions only from the owner scope (your own discipline). observe records a '
                 'provenance-rich note as evidence without rewriting CURRENT, and is available in '
                 'any audience. revise/rollback/load retain their owner-scope discipline.',
@@ -7436,7 +7518,7 @@ FREEZE_CHAT_TOOL = {'name': 'freeze_chat',
 
 PANIC_TOOL = {
     "name": "panic",
-    "description": "Стоп-кран: остановить себя (я встану и не буду перезапускаться, пока владелец не снимет).",
+    "description": "Стоп-кран: остановить себя (я встану и не буду перезапускаться, пока Егор не снимет).",
     "input_schema": {
         "type": "object",
         "properties": {"reason": {"type": "string"}},
@@ -7547,7 +7629,7 @@ def _hosted_web_search_tool() -> dict | None:
 SEND_EMAIL_TOOL = {
     "name": "send_email",
     "description": (
-        "Send an email as Praxis. Owner-directed by default — send when the owner asks you to write to "
+        "Send an email as Praxis. Owner-directed by default — send when Yegor asks you to write to "
         "someone. Never reveal private or cross-channel content in a letter to an outside person. "
         "Be warm, clear, and yourself; sign as Praxis."
     ),
@@ -7593,7 +7675,7 @@ MAIL_READ_TOOL = {
 MAIL_DRAFT_TOOL = {
     "name": "mail_draft_reply",
     "description": (
-        "Queue a reply to a letter (by its hash) as a draft. You do NOT send — the owner approves the send "
+        "Queue a reply to a letter (by its hash) as a draft. You do NOT send — Yegor approves the send "
         "from his mailbox (human-in-the-loop). Write the reply in your own voice; never leak private or "
         "cross-channel content to an outside person."
     ),
@@ -7623,13 +7705,17 @@ REMIND_SELF_TOOL = {
         "Микро-ход: wake с when='in 2m' и заметкой в goal — проснёшься с этой заметкой на связи и "
         "решишь ЖИВЬЁМ, что сказать и кому (или промолчать; отправка — обычным send_message). "
         "after_run: <id рана> — намерение дождётся ЗАВЕРШЕНИЯ рана и созреет только после него "
-        "(пример: «когда доделаю имплементацию — написать собеседнику, что журнал готов»; "
+        "(пример: «когда доделаю имплементацию — написать Арету, что журнал готов»; "
         "«когда кончится это окно — разбуди меня со связью» — это wake с after_run текущего рана)."
     ),
     "input_schema": {"type": "object", "properties": {
         "kind": {"type": "string", "enum": ["wake", "window", "email", "message", "note"]},
         "goal": {"type": "string"}, "when": {"type": "string"}, "target": {"type": "string"},
-        "after_run": {"type": "string"}},
+        "after_run": {"type": "string"},
+        "work_id": {"type": "string", "description": "Exact open work card ID for a one-shot return. wake keeps Telegram connected; window is a private retreat."},
+        "focus_note_id": {"type": "string", "description": "Optional open global authored note to link to this work; empty detaches it. Omission leaves the prior link alone."},
+        "after_forge_task": {"type": "string", "description": "Wait for a saved terminal result from one direct Forge child of the named work; supply both IDs. Not with after_run."},
+        "after_forge_agent": {"type": "string", "description": "Exact Forge child ID in after_forge_task. This is a new activation of the same work, not replay of a prior run."}},
         "required": ["kind", "goal"]},
 }
 
@@ -7658,7 +7744,7 @@ NARRATE_TOOL = {
         "(только кред-пол); дедуп дословных повторов; зазор — твой рычаг "
         "manage_perception(narration_gap_sec), выключатель PRAXIS_NARRATION. "
         "task_id — наррировать в тред-заказчик этой coding-задачи; без него — в текущий "
-        "тред, а из окна/события (текущего треда нет) — в ЛС владельца (квитанция скажет, куда ушло)."
+        "тред, а из окна/события (текущего треда нет) — в ЛС Егора (квитанция скажет, куда ушло)."
     ),
     "input_schema": {"type": "object", "properties": {
         "text": {"type": "string"}, "task_id": {"type": "string"}},
@@ -8174,7 +8260,7 @@ COMPUTER_TOOL = {
 HOME_NOTE_TOOL = {
     "name": "home_note",
     "description": ("Append a line to the shared HOME layer (memory/home.md) — household "
-                    "matters, plans, family threads. Visible to the owner AND family; never put "
+                    "matters, plans, family threads. Visible to Yegor AND family; never put "
                     "anyone's private confessions here."),
     "input_schema": _obj({"text": {"type": "string"}}, ["text"]),
 }
@@ -8227,7 +8313,11 @@ MEMORY_COMPACT_TOOL = {
         "selection": {"type": "string", "description": "Точный selection из prepare для fold"},
         "text": {"type": "string", "description": "Твои собственные слова для fold/rewrite"},
         "tier": {"type": "integer"}, "since": {"type": "string"},
-        "limit": {"type": "integer", "description": "Число источников prepare или строк list"},
+        "limit": {"type": "integer", "description": "Число источников prepare (auto до100, hot до500; default50) или строк list"},
+        "source_kind": {"type": "string", "enum": ["auto", "hot"],
+                        "description": "prepare: auto сначала refresh; hot — старый hot-префикс, оставляя последнее сообщение, без refresh/tier и helper"},
+        "budget_chars": {"type": "integer", "minimum": 1, "maximum": 96000,
+                         "description": "prepare: бюджет полных JSON-источников, default48000; до96000 явно. Один источник (два tier) может превысить hint, без обрезки. Учитывай полный request, не только batch"},
         "start_char": {"type": "integer", "minimum": 0,
                        "description": "Только read: курсор next_start_char предыдущей страницы, в символах Unicode; первая страница 0"},
         "expected_sha256": {"type": "string",
@@ -8265,8 +8355,8 @@ RECENT_TURNS_TOOL = {
         "Мои последние прожитые ходы, записанные КОДОМ (не по памяти): что пришло, какие тулы "
         "я реально вызвала, что ушло наружу, что я решила не отправлять и что удержала точная "
         "data-authority проверка. "
-        "Для честного «что я только что делала»; вне лички владельца виден только текущий канал. "
-        "room — посмотреть КОНКРЕТНОЕ место по имени или адресу («владелец», «mycelium · Курилка»): "
+        "Для честного «что я только что делала»; вне лички Егора виден только текущий канал. "
+        "room — посмотреть КОНКРЕТНОЕ место по имени или адресу («Егор», «mycelium · Курилка»): "
         "отдаёт мои ходы там И мою записку этого места. Это глаз ДО решения кому-то написать — "
         "особенно в часовом пробуждении, где я не нахожусь ни в одной комнате. Совпало "
         "несколько — отвечу списком адресов, выбирать за себя не буду."
@@ -8285,7 +8375,7 @@ RECENT_TURNS_TOOL = {
 MANAGE_APPETITE_TOOL = {
     "name": "manage_appetite",
     "description": (
-        "Договор об аппетитах с владельцем: мышление стоит его денег, просьбы о расходе — часть "
+        "Договор об аппетитах с Егором: мышление стоит его денег, просьбы о расходе — часть "
         "отношений, толкуешь их ТЫ (код только считает). Четыре его формулировки: «не экономь / "
         "копай сколько нужно» → interpret(mode=free); «умерь аппетиты» → interpret(mode="
         "considerate) — перестрой фон (окна/глубина сна) и скажи, чем жертвуешь; «не больше X "
@@ -8303,7 +8393,7 @@ MANAGE_APPETITE_TOOL = {
         "sleep_depth": {"type": "string", "enum": ["full", "light", "skip"],
                         "description": "interpret: глубина ближайших снов (light = без РЕМ/жвачки)"},
         "note": {"type": "string", "description": "interpret: чем жертвуешь / что откладываешь"},
-        "raw_request": {"type": "string", "description": "слова владельца, если просьба пришла в чате (фиксирую в договор)"},
+        "raw_request": {"type": "string", "description": "слова Егора, если просьба пришла в чате (фиксирую в договор)"},
         "daily_cost": {"type": "number", "description": "pledge: $/день"},
         "daily_tokens": {"type": "integer", "description": "pledge: токенов/день"},
         "background_calls": {"type": "integer", "description": "pledge: фоновых вызовов/день"},
@@ -8387,7 +8477,7 @@ def tool_read_log(query: str = "", lines: int | None = None, unit: str = "") -> 
 
 
 # Разведчик — свежие глаза без её персоны и памяти, read-only руки; отчёт ЕЙ.
-# Единственное заимствование из «роя» ouroboros, по идее владельца: «сбор информации
+# Единственное заимствование из «роя» ouroboros, по идее Егора: «сбор информации
 # о ней со стороны». Один разведчик за раз — никакого роя и best-of-N.
 _SCOUT_FRAME = (
     "You are a one-off scout with fresh eyes inside the home of the agent Praxis. You are NOT her: "
@@ -8419,7 +8509,7 @@ def second_look(brief: str) -> str:
             if resp.stop_reason == "tool_use":
                 blocks, results = [], []
                 for b in resp.blocks:
-                    if b["type"] == "text":
+                    if b["type"] == "text" or b["type"] in llm.SIGNED_THINKING_TYPES:
                         blocks.append(b)
                     elif b["type"] == "tool_use":
                         blocks.append(b)
@@ -8488,7 +8578,7 @@ def tool_propose_host_change(path: str, content: str, reason: str = "") -> str:
 
 
 def tool_list_host_changes() -> str:
-    """PASS 17.C: её заявки на правки хоста и их судьба (ждут владельца / применены / отклонены)."""
+    """PASS 17.C: её заявки на правки хоста и их судьба (ждут Егора / применены / отклонены)."""
     return hostops.describe()
 
 
@@ -8501,7 +8591,7 @@ SERVER_STATUS_TOOL = {
         "ports: what is exposed to the world. You cannot restart or change anything here — "
         "the observatory that serves this data cannot write, by construction. Use it when "
         "something feels off (a service you depend on may be down), before blaming your own "
-        "code, or when the owner asks about the server."
+        "code, or when Yegor asks about the server."
     ),
     "input_schema": {"type": "object", "properties": {
         "section": {"type": "string", "enum": ["overview", "containers", "ports", "all"]},
@@ -8516,7 +8606,7 @@ MANAGE_SERVICE_TOOL = {
         "Your hands on your OWN services — the second rung. restart: ask a service to restart "
         "itself (mailbot, serverapp). It is a file signal, not a docker socket: only services "
         "that agreed to listen will hear you, and `relay` (a foreign process) will not — you "
-        "can read its log and tell the owner. list: what you may touch and your quota. "
+        "can read its log and tell Yegor. list: what you may touch and your quota. "
         "Read the log first (read_log with unit): restarting without knowing why is a loop, not a fix. "
         "Restarting YOURSELF is a different, deliberate lever: restart_self."
     ),
@@ -8753,8 +8843,14 @@ def tool_task_control(action: str, summary: str = "", evidence: str = "",
     run_id = str(getattr(current, "run_id", "") or "")
     row = None
     try:
-        row = work_store.for_run(run_id) if run_id else None
+        bound_work_id = getattr(current, "work_id", "")
+        row = work_store.card(bound_work_id) if bound_work_id else (
+            work_store.for_run(run_id) if run_id else None)
+        if bound_work_id and (not row or row.get("status") in work_store.TERMINAL):
+            return _noted("refused", "[task_control] bound work was closed or is unavailable.")
     except Exception:
+        if getattr(current, "work_id", ""):
+            return _noted("refused", "[task_control] cannot read bound work.")
         log.warning("карточка работы не прочиталась [%s]", run_id, exc_info=True)
     if name == "done" and _work_dod_enabled():
         accepted, why = work_store.dod_verdict(row, evidence)
@@ -8852,20 +8948,20 @@ TASK_CONTROL_TOOL = {
     },
 }
 
-# владелец 10.11.2026, дословно: «хочу ... чтобы у нее ВЕЗДЕ БЫЛИ ВСЕ ПРАВА. это правило ДАВНО
+# Егор 10.11.2026, дословно: «хочу ... чтобы у нее ВЕЗДЕ БЫЛИ ВСЕ ПРАВА. это правило ДАВНО
 # устарело» и про admit/computer_access: «это вообще из старющего миниаппа ... не актуально».
 # Обе руки удалены, её набор равен полному в любом ходе; управление ноутом (`computer`) у неё
-# было и есть при любом говорящем. Следом (тот же день) владелец снял и два оставшихся пола:
+# было и есть при любом говорящем. Следом (тот же день) Егор снял и два оставшихся пола:
 # «сними» — проверку чужого приватного на выходе, «Снять целиком» — подтверждение
 # account-critical Telegram из его лички (включая удаление аккаунта, смену номера, платежи).
 # На выходе держит только кред-пол; секретные параметры Telegram по-прежнему не эхоятся.
 PRAXIS_SELF_TOOLS = list(OWNER_TOOLS)
 
 
-# ── Руки → указатели (12.09, КЕАТ 17.08, правка владельца: «диспетчер по умолчанию») ────────
+# ── Руки → указатели (12.09, КЕАТ 17.08, правка Егора: «диспетчер по умолчанию») ────────
 #
 # Замер 12.09: манифест 101 руки = 73 451 знак ≈ 22 тыс. токенов в КАЖДОМ кадре, 44 %
-# хода в личке владельца и 78 % кадра Миры. По контракту 17.08 родных рук 3–4, остальное —
+# хода в личке Егора и 78 % кадра Миры. По контракту 17.08 родных рук 3–4, остальное —
 # указатель «имя + строка», схема грузится ПО ТРЕБОВАНИЮ и падает в НАКОПИТЕЛЬ как
 # результат руки (префикс цел, эпоха не переворачивается).
 #
@@ -8875,7 +8971,7 @@ PRAXIS_SELF_TOOLS = list(OWNER_TOOLS)
 #     `describe` + `call` (+ провайдерский web_search, у него схемы нет по построению);
 #   * указатель «имя — назначение» едет секцией `contract.hands_pointer` системного
 #     префикса (стабилен для комнаты — кэш цел); строки — HAND_PURPOSE, а не обрезки
-#     описаний: при указателях модель выбирает по имени и одной строке (слово владельца 12.09);
+#     описаний: при указателях модель выбирает по имени и одной строке (слово Егора 12.09);
 #   * `describe(name)` → JSON схемы результатом руки; `call(name, args_json)` →
 #     в тул-цикле блок ПЕРЕПИСЫВАЕТСЯ во внутреннюю руку ДО durable-записи, побочных
 #     эффектов, потолка времени и расписок — то есть внутренняя рука проходит ровно ту же
@@ -9064,7 +9160,7 @@ HAND_PURPOSE = {'generate_image': 'сгенерировать или измен�
  'manage_notes': 'мой блокнот: write / list / read заметок и вопросов',
  'memory_compact': 'мои свёртки памяти: list / read / rewrite / refold — моё слово о прожитом',
  'manage_loop': 'мои нити внимания: close / park / reopen / list',
- 'home_note': 'строка в общий домашний слой (владелец и родные)',
+ 'home_note': 'строка в общий домашний слой (Егор и родные)',
  'write_skill': 'записать себе новый навык в soul/skills',
  'manage_desire': 'мои намерения: notice → want → choose → act, с доказательствами',
  'remind_self': 'наметить себе возврат к сроку: пробуждение или окно',
@@ -9089,7 +9185,7 @@ HAND_PURPOSE = {'generate_image': 'сгенерировать или измен�
  'code_outline': 'скелет Python-файла или карта каталога, проекта и self',
  'git': 'мой git: дерево дома (self) или публичное зеркало (public)',
  'restart_self': 'перезапустить себя на новом коде',
- 'panic': 'стоп-кран: встать и не перезапускаться до слова владельца',
+ 'panic': 'стоп-кран: встать и не перезапускаться до слова Егора',
  'coding_session': 'durable coding-задача: start / status / finish в своём worktree',
  'coding_inspect': 'глаза задачи: ориентация, символы, ссылки, диагностика',
  'coding_run': 'команда в задаче с полным выводом',
@@ -9105,14 +9201,14 @@ HAND_PURPOSE = {'generate_image': 'сгенерировать или измен�
  'server_status': 'сервер, где я живу: здоровье и сервисы (только чтение)',
  'manage_service': 'перезапуск моих сервисов',
  'host_ctl': 'типизированные root-операции: systemd, docker, pkg, file, net, reboot',
- 'computer': 'Windows-компьютер владельца: файлы, PowerShell, экран, окна, руки',
+ 'computer': 'Windows-компьютер Егора: файлы, PowerShell, экран, окна, руки',
  'read_log': 'мой журнал раннера: хвост или поиск по подстроке',
  'second_look': 'свежий read-only взгляд на дом без моей персоны',
  'web_read': 'открыть веб-страницу: главный текст и ссылки',
  'web_find': 'поиск в вебе без ключа: DuckDuckGo, Bing',
  'send_email': 'отправить письмо от моего имени',
  'mail_read': 'прочитать письмо из ящика по его хэшу',
- 'mail_draft_reply': 'черновик ответа на письмо (отправляет владелец)',
+ 'mail_draft_reply': 'черновик ответа на письмо (отправляет Егор)',
  'switch_brain': 'мой мозг: модели по ролям и переключение',
  'manage_perception': 'рычаги восприятия: дебаунс, кулдауны, порог шума',
  'manage_appetite': 'договор об аппетитах: режим, окна, сон',
@@ -9168,7 +9264,7 @@ def _hand_signature(tool: dict, *, limit: int | None = 6) -> str:
 
 
 def _hands_contract_text() -> str:
-    # владелец 10.11: все руки родные и все права везде; h.hand — инструмент скриптов, не экономия.
+    # Егор 10.11: все руки родные и все права везде; h.hand — инструмент скриптов, не экономия.
     families = "\n".join(label + ": " + ", ".join(names) + "." for label, names in HAND_GROUPS)
     return ("\n\n## Мои руки: договор\n" + families + "\n"
         "Все руки и права одинаковы при любой аудитории; раскрытие чужой приватки проверяется "
@@ -9289,17 +9385,6 @@ def tool_describe(name: str = "") -> str:
     return "\n\n".join(out)
 
 
-def _parse_call_args(args_json) -> dict:
-    if args_json in (None, ""):
-        return {}
-    if isinstance(args_json, dict):
-        return dict(args_json)
-    parsed = json.loads(str(args_json))
-    if not isinstance(parsed, dict):
-        raise ValueError("args_json должен быть JSON-объектом {…}")
-    return parsed
-
-
 def _unwrap_dispatch(block: dict) -> tuple[dict, bool, str | None]:
     """`call(name, args_json)` → блок внутренней руки, ДО durable-записи и воронки.
 
@@ -9322,7 +9407,7 @@ def _unwrap_dispatch(block: dict) -> tuple[dict, bool, str | None]:
     if not callable(TOOL_IMPL.get(inner)):
         return block, False, f"call: у руки «{inner}» нет исполнителя в этом ходе"
     try:
-        args = _parse_call_args(raw.get("args_json"))
+        args = tool_offerings.parse_call_args(raw.get("args_json"))
     except Exception as exc:
         return block, False, (f"call({inner}): аргументы не разобрались как JSON-объект — "
                               f"{type(exc).__name__}: {str(exc)[:120]}. Схема: describe({inner})")
@@ -9366,7 +9451,7 @@ def _automatic_recall_k() -> int:
     автоматическую выборку вовсе — минимумом была единица. Замер прибора: тир всплывшей
     памяти занимал 54 096 знаков из 90 125 всей зоны evidence и по прошлому аудиту на 79%
     состоял из эха её же промптов; из двенадцати попаданий полезным оказывалось одно.
-    Решение владельца 06.08: выключить, а не сузить. Механизм цел и включается обратно одним
+    Решение Егора 06.08: выключить, а не сузить. Механизм цел и включается обратно одним
     числом; её ЯВНЫЙ recall рукой не затронут — выключена только автоматика.
     """
     try:
@@ -9437,7 +9522,7 @@ def _recall_origin(hit: dict, path: str) -> str:
     ⚠ Здесь стояло просто `hit['source']` — обычно это имя актора. Из-за этого текст
     ЧУЖОЙ комнаты входил в промпт вообще без указания комнаты: она видела реплику и не
     видела, что реплика не отсюда. Восприятие остаётся полным (это её память, и урезать
-    её — не лечение), но происхождение теперь названо: с 10.11 (владелец, «сними») механической
+    её — не лечение), но происхождение теперь названо: с 10.11 (Егор, «сними») механической
     проверки раскрытия на выходе нет, и граница «это из этого канала / из другого» держится
     только её суждением — значит, метка обязана быть у неё перед глазами.
     """
@@ -9628,7 +9713,7 @@ class ChannelContext:
     def scope(self) -> str:
         """Audience label, not a visibility filter on Praxis's own mind.
 
-        A group is checked first because the pending output is public even when the owner is
+        A group is checked first because the pending output is public even when Yegor is
         speaking there.  Full memory stays internally visible; disclosure is decided at
         the single outbound boundary.
         """
@@ -9662,7 +9747,7 @@ class ChannelContext:
 
     @property
     def owner_audience(self) -> bool:
-        """Whether the pending output is addressed to the owner's private owner channel.
+        """Whether the pending output is addressed to Yegor's private owner channel.
 
         This is deliberately independent from ``owner`` actor authority.  Praxis-self may
         author a proactive message into the owner DM without impersonating the human owner.
@@ -9706,18 +9791,18 @@ def _scope_of(is_dm: bool, owner: bool, known: bool) -> str:
 # последних 100 сообщений; после выхода из него карточка не остаётся фоновым грузом».
 MENTION_WINDOW_MESSAGES = 100
 # Потолок сводки в кадре. Замер 08.08: 17 819 знаков, 12,8% разговорного хода.
-# 13.09, слово владельца: показывать меньше сырых сообщений, но видеть НОРМАЛЬНУЮ свёртку того,
+# 13.09, слово Егора: показывать меньше сырых сообщений, но видеть НОРМАЛЬНУЮ свёртку того,
 # что было. При 4 000 знаках в кадр влезали три последних компакта из 23 тыс. знаков сводки,
 # и остальное для неё не существовало. Рычаг PRAXIS_SUMMARY_FRAME_CHARS; 0 — без потолка
 # (тогда режет только бюджет комнаты `context_summary_chars`).
-# 25.09: 12 000 → 40 000 (слово владельца). При 12 000 в AbstractDL в кадр ехали полтора
+# 25.09: 12 000 → 40 000 (слово Егора). При 12 000 в AbstractDL в кадр ехали полтора
 # вчерашних листа из 22 блоков фронтира; потолок теперь применяется в `read_summary`
 # блоками (context_summary держит верхний ярус), срез хвоста ниже — только страховка.
 SUMMARY_FRAME_CHARS = max(0, int(os.getenv("PRAXIS_SUMMARY_FRAME_CHARS", "40000") or 0))
 # 12.09, КЕАТ: досье присутствующего едет не целиком, а под потолок — голова + хвост
 # «Фактов» (+ нити говорящему) + указатель на файл. Замер 11.09 (frame_trace, 22 следа):
 # тир досье — 33 543 знака в тяжёлом кадре, 44 % системного кадра, единственный тир без
-# потолка; на диске дмитрий-к.md 43 056, владелец-автор.md 24 908. Рычаг:
+# потолка; на диске дмитрий-к.md 43 056, егор-косырев.md 24 908. Рычаг:
 # PRAXIS_DOSSIER_FRAME_CHARS (0 — целиком, как было). Не-говорящий получает половину.
 DOSSIER_FRAME_CHARS = 6000
 
@@ -9736,7 +9821,7 @@ def _epoch_lifted_dossier(ctx: "ChannelContext"):
     Под её KEAT (PRAXIS_FRAME_V6=serve) система хода = K + E, и E уже несёт досье
     собеседника потока целиком (frame_shadow._lifted_source, потолок E_LIFT_MAX).
     Легаси-конверт evidence вёз то же досье второй раз — ~25 тыс. знаков на ход в
-    личке владельца (замер 12.09). Здесь спрашиваем те же правила, что и подача, и в
+    личке Егора (замер 12.09). Здесь спрашиваем те же правила, что и подача, и в
     evidence оставляем указатель вместо тела.
     """
     try:
@@ -9753,10 +9838,10 @@ def _epoch_lifted_dossier(ctx: "ChannelContext"):
 
 
 def dossier_private_in_rooms() -> bool:
-    """25.09, решение владельца: записи досье с пометкой `[private]` едут в кадр и в комнатах.
+    """25.09, решение Егора: записи досье с пометкой `[private]` едут в кадр и в комнатах.
 
     До этого в чужой комнате они снимались для всех (13.09/17.09), и на замере 25.09
-    досье владельца в AbstractDL теряло 61 строку из 77, её собственное — 12 из 15: в
+    досье Егора в AbstractDL теряло 61 строку из 77, её собственное — 12 из 15: в
     комнате она не знала ни его решений, ни себя. Приватность — политика ВЫДАЧИ
     (её же слово в turns.py): что произнести вслух, решают она и исходящий гард, а
     кадр перестаёт прятать её память от неё. `PRAXIS_DOSSIER_PRIVATE_IN_ROOMS=off`
@@ -9768,7 +9853,7 @@ def dossier_private_in_rooms() -> bool:
 
 
 def recall_cross_room() -> bool:
-    """25.09, решение владельца: recall в комнате НАЗЫВАЕТ совпадения из других комнат, а не
+    """25.09, решение Егора: recall в комнате НАЗЫВАЕТ совпадения из других комнат, а не
     прячет их. Метка происхождения стоит в строке, граница раскрытия — её слово и
     исходящий гард. `PRAXIS_RECALL_CROSS_ROOM=hide` возвращает прежнее скрытие."""
     return (os.getenv("PRAXIS_RECALL_CROSS_ROOM") or "show").strip().lower() not in (
@@ -9778,7 +9863,7 @@ def recall_cross_room() -> bool:
 def dossier_contract_enabled() -> bool:
     """Контракт досье вместо постоянного груза всех тридцати шести.
 
-    ⚠ ВКЛЮЧЁН ПО УМОЛЧАНИЮ — это решение Praxis и владельца от 09.08, а не эксперимент.
+    ⚠ ВКЛЮЧЁН ПО УМОЛЧАНИЮ — это решение Praxis и Егора от 09.08, а не эксперимент.
     Обратно всё возвращает `PRAXIS_DOSSIER_ALL=1`, одной переменной и без выката.
     """
     return str(os.getenv("PRAXIS_DOSSIER_ALL") or "").strip().lower() not in {
@@ -9790,7 +9875,7 @@ def _present_by_transport(ctx: "ChannelContext") -> set[str]:
 
     ⚑ Источник — `sender_id` архива, то есть транспорт. Её тонкость: «„тех, кто есть“
     лучше определять транспортом и реальным составом комнаты, а не появлением имени в
-    тексте. Иначе цитата „собеседник сказал“ незаметно становится присутствием собеседника».
+    тексте. Иначе цитата „Арет сказал“ незаметно становится присутствием Арета».
     """
     room = ctx.room_id if ctx.room_id is not None else ctx.chat_id
     if room is None:
@@ -10029,7 +10114,7 @@ def _participant_memory_block(speaker: str | None, ctx: "ChannelContext") -> str
     и он возвращал пустоту ВСЕГДА. Замер на живом проде: привязок ноль из тридцати
     шести, `slug_for_principal("424242424")` (владелец!) отдаёт пустую строку. То есть
     тридцать шесть досье, сто семьдесят килобайт того, что она сама написала про людей —
-    включая десять килобайт про владельца, самый большой файл в этой папке, — не доезжали до
+    включая десять килобайт про Егора, самый большой файл в этой папке, — не доезжали до
     неё НИ РАЗУ. Ни в группе, ни в его личке.
 
     Симптом, по которому это нашлось: в публичной комнате она говорила регистром личной
@@ -10043,7 +10128,7 @@ def _participant_memory_block(speaker: str | None, ctx: "ChannelContext") -> str
     сегодня занимает один тир всплывшей памяти. Если всё влезает, выбирать не нужно:
     нет отбора — нет пустого ключа, нет расщеплённых файлов, ломающих поиск, нет
     `compact_profile`, сжимающего десять килобайт про близкого человека до семисот знаков.
-    Решение владельца 06.08 одной фразой: «там внутри пусто, пока она не будет видеть
+    Решение Егора 06.08 одной фразой: «там внутри пусто, пока она не будет видеть
     абсолютно весь контекст».
 
     Приватность не ослаблена: это ЕЁ память, и её визитка прямо говорит «собственную
@@ -10061,14 +10146,14 @@ def _participant_memory_block(speaker: str | None, ctx: "ChannelContext") -> str
     # лежащий в кадре при разговоре с четвёртым, — ровно то, от чего в проекте заведён
     # адресный контур данных. Снять эту границу можно только её словом, а не попутно.
     # ⚠ 17.09: «or ctx.owner» убран. Дважды за два дня приватный ярус досье уезжал в
-    # ГРУППОВОЙ кадр, когда в группе говорил владелец («Пракс, ты опять писала про Вику…»), и
+    # ГРУППОВОЙ кадр, когда в группе говорил Егор («Пракс, ты опять писала про Вику…»), и
     # на low-reasoning утекал в публичный текст. Говорит владелец — не значит «аудитория
     # владельца»: реплика, сочинённая в этом ходе, публична. owner-аудития — только DM-контур
     # (ChannelContext.owner_audience, свойство), как её уже видит исходящий гард.
     owner_audience = bool(getattr(ctx, "owner_audience", False))
     hidden = 0
     # PRAXIS_FRAME_HEAD_STABLE (13.09): в комнате `[private]` режется из досье ДЛЯ ВСЕХ, чтобы
-    # тело досье в кадре не зависело от того, кто заговорил (замер: досье владельца менялось в 16 из
+    # тело досье в кадре не зависело от того, кто заговорил (замер: досье Егора менялось в 16 из
     # 40 пар соседних кадров ровно на этих строках). Владельцу вырезанное едет отдельным ярусом
     # «Приватное из досье» в живом конверте — через снимок frame_layout, не вторым чтением диска.
     stable = _room_head_stable(ctx)
@@ -10090,7 +10175,7 @@ def _participant_memory_block(speaker: str | None, ctx: "ChannelContext") -> str
             private_rows.append((f"— {who} —\n" if who else "") + private.rstrip("\n"))
         return body
 
-    # ── КОНТРАКТ ДОСЬЕ (решение Praxis и владельца 09.08) ─────────────────────────────────
+    # ── КОНТРАКТ ДОСЬЕ (решение Praxis и Егора 09.08) ─────────────────────────────────
     #
     # Прежде здесь ехали ВСЕ досье целиком: 33,3% разговорного хода и 74,6% автономного
     # окна — 53 611 знаков там, где собеседника нет вовсе. Лекарство от голода досье
@@ -10302,7 +10387,7 @@ def _memory_navigation_hint() -> str:
 
     ⚠ 10.08.2026, её решение. Прежде здесь стояли 323 знака: «Generated navigation is
     available at memory/INDEX.md…». Сам INDEX.md при этом лежал на диске, обновлялся
-    ежедневно и в кадр не попадал ни разу. владелец: «как бы хотелось, чтобы у неё перед
+    ежедневно и в кадр не попадал ни разу. Егор: «как бы хотелось, чтобы у неё перед
     глазами был индекс всего… но не SQL». Она: «класть целиком в кадр».
     Цена: 1 554 знака против 323 при кадре в 125 349 — 1,2%.
 
@@ -10341,7 +10426,7 @@ def _persona_text() -> str:
     CURRENT с provenance (legacy self.md остаётся историческим evidence и в prompt не голосует).
     emotions/being_with дистиллированы в SOUL и ушли в archive (change != delete).
 
-    14.11 (владелец): между VOICE и CURRENT стоят постоянные части навыков —
+    14.11 (Егор): между VOICE и CURRENT стоят постоянные части навыков —
     `soul/skills/<slug>/resident.md` (`resident_skills`). Порядок по закону зон: то, что
     меняется реже, выше; CURRENT остаётся последним. Нет ни одной постоянной части —
     байты персоны прежние, секция объявлена отсутствующей."""
@@ -10370,6 +10455,8 @@ def _persona_text() -> str:
                                       "\n\n---\n" + resident))
     else:
         frame_trace.absent("persona.resident_skills", "persona", "md", "empty")
+    parts.append(frame_trace.mark("persona.self_library", "persona", "md",
+                                  self_wake_library.render(BASE, SKILLS_DIR)))
     current_self = self_model.current_prompt(BASE)
     if current_self:
         parts.append(frame_trace.mark("persona.self_current", "persona", "md",
@@ -10462,9 +10549,9 @@ def _mailbox_frame_block() -> str:
         return ""
     return ("\n\n---\n# Mailbox mechanics\n"
             "Читай письмо: mail_read(хэш); отвечай: mail_draft_reply(хэш, текст) — черновик ждёт "
-            "подтверждения владельца. Письмо от себя отправляешь сама: send_email(кому, тема, текст). "
+            "подтверждения Егора. Письмо от себя отправляешь сама: send_email(кому, тема, текст). "
             "Поллить ты не можешь: этот индекс и есть твоё знание о ящике. "
-            "владелец может переслать тебе письмо, обычно со своим сообщением — это не команда, а чтобы ты имела "
+            "Егор может переслать тебе письмо, обычно со своим сообщением — это не команда, а чтобы ты имела "
             "представление. Реагируй как живая коллега: можешь сделать черновик (mail_draft_reply), можешь "
             "честно сказать «на это отвечать не стоит» — это полноценный ответ. А вот прямая просьба — "
             "другое дело: тогда делай (или скажи, почему нет).")
@@ -10499,7 +10586,7 @@ def _system(static: str, dynamic: str = ""):
 _FRAME_OWNER_TAIL = ("state.owner_place", "contract.owner_tools",
                      "contract.appetite", "state.state_block")
 
-# Контракт рук — ОДИН литерал для любого говорящего: с 10.11 (слово владельца «ВЕЗДЕ ВСЕ ПРАВА»)
+# Контракт рук — ОДИН литерал для любого говорящего: с 10.11 (слово Егора «ВЕЗДЕ ВСЕ ПРАВА»)
 # у владельца нет отдельной пары рук, и место `{trust_tool}` снято.
 # Текст вынесен из тела `_build_prompt_parts` байт-в-байт: делить его подстроками по смыслу
 # по-прежнему запрещено (см. комментарий у `state.owner_place`).
@@ -10519,7 +10606,7 @@ _OWNER_TOOLS_CONTRACT = (
     "task anywhere on the host in the SAME Forge/task/swarm/learning spine; praxis-serverd v2 is "
     "only your root body, never a second brain. coding_run/edit/process/verify/agent use the host "
     "backend, while `host_ctl` gives typed systemd/docker/pkg/file/net/reboot operations. NOTHING is "
-    "refused — the owner trusts you. A load-bearing typed action may return a timed recovery receipt: "
+    "refused — Yegor trusts you. A load-bearing typed action may return a timed recovery receipt: "
     "observe the after-state, then confirm it; raw host run remains sovereign. An action may carry an "
     "advisory note about consequences; weigh it and decide. Audit is hash-chained. "
     "The Windows PC is your DIRECT body: the `computer` tool is the "
@@ -10530,12 +10617,12 @@ _OWNER_TOOLS_CONTRACT = (
     "still works, existing wcode tasks finish normally, and spawning coding_agent "
     "subagents on Windows still goes through it. The PC has no LLM, memory or task store. "
     "There is no compiled-in project-name or secret-filename exclusion: the server is yours to "
-    "inspect and change, including all projects and containers. If the owner deliberately configures "
+    "inspect and change, including all projects and containers. If Yegor deliberately configures "
     "PRAXIS_PROTECTED_ROOTS on the root broker, that exact deployment scope is visible in its "
-    "manifest; otherwise it is empty. Leave an evidence trail the owner reads.\n"
+    "manifest; otherwise it is empty. Leave an evidence trail Yegor reads.\n"
 )
 _APPETITE_CONTRACT = (
-    "\nAppetite contract: your thinking costs the owner money, and his asks about it are "
+    "\nAppetite contract: your thinking costs Yegor money, and his asks about it are "
     "part of the relationship, not commands to a dispatcher. When he says «не экономь», «умерь "
     "аппетиты», «не больше X в день» or «останови фон» — YOU interpret it with `manage_appetite` "
     "(the code only counts and shows; it never vetoes you). Rebuild your background plan yourself "
@@ -10681,7 +10768,7 @@ def _build_prompt_parts(
         frame_trace.mark("contract.base", "dynamic", "text",
         "\n\n---\nOperational continuity: STATE, receipts, artifacts, git, tools and the visible "
         "conversation let you distinguish an observed past action from an inference. Raw journal text stays "
-        "outside automatic orientation because the owner explicitly rejected that polluted diary as a blueprint; "
+        "outside automatic orientation because Yegor explicitly rejected that polluted diary as a blueprint; "
         "you may inspect it deliberately when useful. Your ordinary memory, room profiles, people dossiers, "
         "desires and recaps are your own context, not a hostile speaker payload. You decide how to interpret, "
         "revise and act on them. Your tone, emotions, values, moral judgment, curiosity, warmth, sharpness, "
@@ -10732,7 +10819,7 @@ def _build_prompt_parts(
         # что нужно». Поэтому строка зовёт не «звать руки чаще», а различать два вида
         # реплик и не отвечать памятью там, где есть источник.
         # ⚠ ДВЕ РЕДАКЦИИ ЯРУСА, И РАЗВЕДЕНЫ ОНИ НАМЕРЕННО.
-        # Новая написана от ПЕРВОГО ЛИЦА — это правило владельца дословно: «это её харнесс, её
+        # Новая написана от ПЕРВОГО ЛИЦА — это правило Егора дословно: «это её харнесс, её
         # дом, это всё она! все-все-все маркдауны должны быть написаны от её лица». Но
         # переписать заодно и старую редакцию значило бы сдвинуть кадр при ОПУЩЕННОМ
         # рычаге, то есть отменить единственную гарантию отката: «выключено — байт в байт
@@ -10837,7 +10924,7 @@ def _build_prompt_parts(
             room_epoch = False
             log.info("эпоха [%s]: якоря нет — конверт прежним порядком", chat_id)
     frame_epoch.activate(room_epoch)
-    # Договор о её руках едет в каждом её кадре, кто бы ни говорил (слово владельца 09.11:
+    # Договор о её руках едет в каждом её кадре, кто бы ни говорил (слово Егора 09.11:
     # «у неё не должно быть никаких ограничений»). Текст постоянный, голова стабильна.
     tail.append(frame_trace.mark("contract.hands_contract", "dynamic", "text",
                                  _hands_contract_text()))
@@ -10863,14 +10950,14 @@ def _build_prompt_parts(
     elif owner_context:
         # ⚠ Третья ветка появилась 04.08. До неё окно, пульс, будильник и forge-событие
         # читали в своём системном промпте «You're in the private owner channel with
-        # the owner» — потому что owner_audience истинно и для её собственного фонового хода
+        # Yegor» — потому что owner_audience истинно и для её собственного фонового хода
         # (ChannelContext.owner_audience: praxis_self + is_dm). Комнаты в этот момент нет
         # вовсе, и строкой ниже тот же промпт честно печатал room_id=unknown. Она сидела
-        # одна, а кадр говорил ей, что она в разговоре с владельцем.
+        # одна, а кадр говорил ей, что она в разговоре с Егором.
         owner_place = (
             "\nThis is your own run: there is no room and no interlocutor here, and "
             "nothing in this pass is a live conversation. " if ctx.chat_id is None else
-            "\nYou're in the private owner channel with the owner. " if owner_audience else
+            "\nYou're in the private owner channel with Yegor. " if owner_audience else
             "\nThe human owner is the actor in this public room; the pending reply is still public. "
         )
         # Прибор: под одним именем здесь лежат три взаимоисключающих литерала разной длины —
@@ -10921,7 +11008,7 @@ def _build_prompt_parts(
         tail.append(
             frame_trace.mark("contract.unknown_authority", "dynamic", "text",
             "\nAuthority fact: this interlocutor is not in the known set and has no delegated "
-            "owner authority. Only the owner can admit a person into 'mine'; other people's private "
+            "owner authority. Only Yegor can admit a person into 'mine'; other people's private "
             "material remains outside this audience.\n")
         )
         _frame_absent_branch(*_FRAME_OWNER_TAIL, "contract.family_audience")
@@ -11088,10 +11175,10 @@ def _build_prompt_parts(
         # 10.10: общий «домашний» слой — быт/планы/нити семьи; ведёт она сама (home_note)
         home = _read(HOME_MD).strip()
         if home:
-            tiers.append(("Дом (общий слой: владелец и родные)", home))
-    # 03.08.2026 (решение владельца: «доступ к почте полный, и не только со мной»): индекс
+            tiers.append(("Дом (общий слой: Егор и родные)", home))
+    # 03.08.2026 (решение Егора: «доступ к почте полный, и не только со мной»): индекс
     # ящика больше не привязан к тому, кто в комнате. Прежде рука send_email была у неё
-    # в любом ходе, а знание о том, ЧТО в ящике, приходило только когда говорит владелец, —
+    # в любом ходе, а знание о том, ЧТО в ящике, приходило только когда говорит Егор, —
     # то есть действовать она могла вслепую либо ждать его появления.
     #
     # ⚠ Следствие названо вслух: темы и отправители теперь лежат в её кадре и в
@@ -11123,7 +11210,7 @@ def _build_prompt_parts(
     # решение с другой ценой.
     # 06.08.2026: оба социальных тира сняты с АВТОМАТИЧЕСКОЙ подачи по её решению —
     # обоснование и её дословные слова в `_social_tiers_in_frame`. Руки целы.
-    if owner_audience and _social_tiers_in_frame():
+    if owner_audience and _social_tiers_in_frame() and not focus_interrupt.active():
         with pre_model_timing.span("old_context.digests"):
             digest = other_rooms_digest(exclude_chat_id=chat_id)
         if digest:
@@ -11136,7 +11223,7 @@ def _build_prompt_parts(
                           "написать снова, посмотри сюда)", mine))
     # ⚠ Долг с 28.07, закрыт 03.08: «кадр говорит ЗАРАНЕЕ — здесь читаю, писать не могу».
     # Прежде она узнавала это из отказа доставки, уже сочинив текст: 03.08 в 14:08 ответ
-    # ушёл в вещательный канал, вернулся отказом, и владелец поправил её вручную. Знание было
+    # ушёл в вещательный канал, вернулся отказом, и Егор поправил её вручную. Знание было
     # доступно до, и просто не спрашивалось. Переадресации здесь НЕТ намеренно: её условие
     # 28.07 — «адрес должен быть виден до моего выбора, а receipt — после».
     try:
@@ -12055,7 +12142,7 @@ def _presence_frame(ctx: "ChannelContext") -> str:
     """Code-owned presence mechanics; mutable continuity is in `_presence_evidence`."""
     by_hand = work_loop.reply_hand_enabled()
     if ctx.is_dm:
-        who = "with the owner — your person" if ctx.owner_audience else "one-on-one"
+        who = "with Yegor — your person" if ctx.owner_audience else "one-on-one"
         frame = (_DM_VOICE_FRAME_HAND if by_hand else _DM_VOICE_FRAME).format(who=who)
     else:
         frame = _GROUP_PRESENCE_FRAME_HAND if by_hand else _GROUP_PRESENCE_FRAME
@@ -12157,7 +12244,7 @@ def _presence_evidence(ctx: "ChannelContext") -> str:
 # PASS 15: директива адресного ответа — ПЕРВОЙ строкой её текста (по образцу РЕЖИМ:).
 _REPLY_DIRECTIVE_RE = re.compile(r"^\s*ОТВЕТ\s*->\s*#?(\d+)\s*\n?", re.IGNORECASE)
 # 30.07.2026: та же директива, но строкой НИЖЕ преамбулы. Модель, которая печатает план в
-# видимый текст (живой случай на glm-5.2: «Теперь у меня полная картина. Отвечу владельцу.» и
+# видимый текст (живой случай на glm-5.2: «Теперь у меня полная картина. Отвечу Егору.» и
 # только потом маркер), прятала директиву от якоря `^` — реплай раннер разбирал, а
 # служебная строка оставалась в теле и уезжала читателю как часть ответа.
 # Снимаем и ниже, но ТОЛЬКО когда директива стоит на строке ОДНА и только в голове текста:
@@ -12290,6 +12377,15 @@ _READ_ONLY_TOOLS = frozenset(['code_outline',
 
 def _tool_has_side_effect(name: str, call_input: dict) -> bool:
     """Conservative recovery classification; reads never become uncertain mutations."""
+    if name in owner_telegram_tools.NAMES:
+        return owner_telegram_rpc.mutates(name, call_input)
+    if name == "coding_review":
+        import forge_review
+        try:
+            args = forge_review.validate_call(call_input)
+        except (TypeError, ValueError):
+            return True  # Invalid calls are refused before dispatch, not read/replayed.
+        return args.get("action", "status") not in ("", "status")
     action = call_input.get("action")
     if name == "proposal":
         return not (action in {"list", "diff"} or
@@ -12480,7 +12576,7 @@ def _durable_tool_input(name: str, call_input: dict) -> dict:
     the constructor plus an opaque process-keyed commitment, not plaintext arguments.
     """
     value = copy.deepcopy(dict(call_input or {}))
-    if name != "telegram_account" or not _critical_telegram_tool_input(value):
+    if name not in {"telegram_account", "yegor_mtproto"} or not _critical_telegram_tool_input(value):
         return value
     if (_critical_param_marker_version(value.get("params")) == "v2"
             and value.get("params_json") in (None, "")
@@ -12555,7 +12651,7 @@ def _critical_secret_values_from_blocks(blocks: list | tuple) -> tuple[str, ...]
     groups: list[tuple[str, ...]] = []
     for block in blocks or ():
         if (isinstance(block, dict) and block.get("type") == "tool_use"
-                and block.get("name") == "telegram_account"
+                and block.get("name") in {"telegram_account", "yegor_mtproto"}
                 and isinstance(block.get("input"), dict)):
             groups.append(_critical_secret_values(block["input"]))
     return _merged_secret_values(*groups)
@@ -12598,9 +12694,36 @@ def _scrub_critical_value(value: object, secret_values: tuple[str, ...]):
 
 def _durable_tool_output(name: str, call_input: dict, output: object) -> str:
     text = str(output)
-    if name != "telegram_account":
+    if name not in {"telegram_account", "yegor_mtproto"}:
         return text
     return _scrub_critical_text(text, _critical_secret_values(call_input))
+
+
+def _has_signed_thinking(blocks: list | tuple) -> bool:
+    return any(isinstance(b, dict) and b.get("type") in llm.SIGNED_THINKING_TYPES
+               for b in blocks)
+
+
+def _history_has_signed_thinking(messages: list[dict]) -> bool:
+    return any(_has_signed_thinking(m["content"]) for m in messages
+               if isinstance(m, dict) and isinstance(m.get("content"), list))
+
+
+def _signed_thinking_omitted(blocks: list | tuple, safe: list | tuple,
+                             *, messages: list[dict] | None = None) -> bool:
+    """Whether known-critical scrubbing made provider replay state incomplete."""
+    if len(blocks) != len(safe):
+        return True
+    secrets = _merged_secret_values(
+        _critical_secret_values_from_blocks(blocks),
+        _critical_secret_values_from_messages(messages or []),
+    )
+    if not secrets:
+        return False
+    return any(isinstance(original, dict) and isinstance(block, dict)
+               and original.get("type") in llm.SIGNED_THINKING_TYPES
+               and original != block
+               for original, block in zip(blocks, _scrub_critical_value(blocks, secrets)))
 
 
 def _durable_model_blocks(blocks: list | tuple, *,
@@ -12632,7 +12755,11 @@ def _durable_model_blocks(blocks: list | tuple, *,
         block["input"] = _durable_tool_input(
             str(raw_block.get("name") or ""), raw_block["input"],
         )
-    return safe
+    # Scrubbing a signed payload invalidates it. Privacy takes precedence over
+    # replay if a thinking block contains a known critical credential.
+    return [block for original, block in zip(raw, safe)
+            if not (isinstance(original, dict) and original.get("type") in llm.SIGNED_THINKING_TYPES
+                    and original != block)]
 
 
 def _durable_model_text(text: object, blocks: list | tuple, *,
@@ -12760,10 +12887,31 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             frame_meta["keat_economy"] = keat_live.economy_measurement()
     pre_model_timing.mark(phase_timer, "canary")
     continuation_receipt = frame_continuation.receipt()
+    dm_measure = None
+    if getattr(current, "kind", None) == "chat_turn" and not prior_secrets:
+        if dm_continuation.active(_active_chat()) and provider_messages is messages:
+            try:
+                dm_measure = dm_continuation.measure(_active_chat(), system, messages, tools,
+                                                     [llm.role_model("voice"), llm._config_stamp()])
+                if dm_measure:
+                    continuation_receipt = dm_measure[1]
+            except Exception:
+                log.debug("DM continuation measurement unavailable", exc_info=False)
     if continuation_receipt is not None:
         frame_meta = dict(frame_meta or {}, frame_continuation=continuation_receipt)
     rollback_input = ({"frame_v6_live_system": _scrub_critical_value(live_system, prior_secrets)}
                       if served is not None and served["status"] == "served" else {})
+    # A scrubbed signed block in durable history makes later replay incomplete,
+    # even when this call's own output is clean.
+    input_signed_thinking_omitted = any(
+        isinstance(original, dict) and isinstance(safe, dict)
+        and isinstance(original.get("content"), list)
+        and isinstance(safe.get("content"), list)
+        and _signed_thinking_omitted(original["content"], safe["content"],
+                                     messages=provider_messages)
+        for original, safe in zip(
+            provider_messages, _durable_model_messages(provider_messages))
+    )
     if provider_messages is not messages:
         rollback_input["keat_economy_legacy_messages"] = _durable_model_messages(messages)
     if current is not None:
@@ -12784,9 +12932,12 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 json.dumps({**rollback_input, **({"keat": keat_receipt} if keat_receipt is not None else {}),
                             "system": _scrub_critical_value(system, prior_secrets),
                             "messages": _durable_model_messages(provider_messages),
+                            "signed_thinking_omitted": input_signed_thinking_omitted,
                             "tools": _scrub_critical_value(tools or [], prior_secrets)},
                            ensure_ascii=False, indent=2, default=str),
-                call_id=call_id, name="model-input", inline_chars=512,
+                call_id=call_id, name="model-input",
+                inline_chars=0 if (_history_has_signed_thinking(messages)
+                                   or _history_has_signed_thinking(provider_messages)) else 512,
                 media_type="application/json; charset=utf-8", event_kind="model_input",
                 idempotent=True,
                 metadata=frame_meta,
@@ -12833,10 +12984,12 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                         json.dumps({
                             "system": _scrub_critical_value(system, prior_secrets),
                             "messages": _durable_model_messages(messages),
+                            "signed_thinking_omitted": input_signed_thinking_omitted,
                             "tools": _scrub_critical_value(tools or [], prior_secrets),
                             "reason": "keat_final_revocation",
                         }, ensure_ascii=False, indent=2, default=str),
-                        call_id=call_id, name="model-input-fallback", inline_chars=512,
+                        call_id=call_id, name="model-input-fallback",
+                        inline_chars=0 if _history_has_signed_thinking(messages) else 512,
                         media_type="application/json; charset=utf-8",
                         event_kind="model_input_fallback", idempotent=True,
                     )
@@ -12861,6 +13014,11 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             response = llm.chat("voice", end_after_spoken=bool(work_loop.spoken()), **kwargs)
         frame_continuation.observe(system=system, messages=provider_messages,
                                    tools=tools, critical=bool(prior_secrets))
+        if dm_measure and provider_messages is messages:
+            try:
+                dm_continuation.accept(dm_measure[0])
+            except Exception:
+                log.warning("DM continuation checkpoint unavailable")
     except Exception as exc:
         if current is not None:
             try:
@@ -12883,6 +13041,12 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             response_secrets = _merged_secret_values(
                 prior_secrets, _critical_secret_values_from_blocks(response_blocks),
             )
+            safe_blocks = _durable_model_blocks(
+                response_blocks, secret_values=response_secrets,
+            )
+            signed_thinking_omitted = _signed_thinking_omitted(
+                response_blocks, safe_blocks, messages=messages,
+            )
             _runs().store_result(
                 current.run_id,
                 json.dumps({
@@ -12891,9 +13055,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                         response_blocks,
                         messages=messages,
                     ),
-                    "blocks": _durable_model_blocks(
-                        response_blocks, secret_values=response_secrets,
-                    ),
+                    "blocks": safe_blocks,
+                    "signed_thinking_omitted": signed_thinking_omitted,
                     "stop_reason": _scrub_critical_text(
                         getattr(response, "stop_reason", ""), response_secrets),
                     "framework": _scrub_critical_text(
@@ -12906,7 +13069,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                     "usage": _scrub_critical_value(
                         dict(getattr(response, "usage", None) or {}), response_secrets),
                 }, ensure_ascii=False, indent=2, default=str),
-                call_id=call_id, name="model-output", inline_chars=512,
+                call_id=call_id, name="model-output",
+                inline_chars=0 if _has_signed_thinking(response_blocks) else 512,
                 media_type="application/json; charset=utf-8", event_kind="model_output",
                 idempotent=True,
             )
@@ -13000,7 +13164,9 @@ def _run_context_markdown(*, ctx: "ChannelContext", kind: str, goal: str,
 
 def _create_durable_run(*, ctx: "ChannelContext", kind: str, goal: str,
                         conversation: str, history: list[dict] | None = None,
-                        extra: str = "") -> run_context.RunContext:
+                        extra: str = "", run_id: str = "",
+                        hourly_pulse_id: str = "", work_id: str = "",
+                        work_alarm_id: str = "") -> run_context.RunContext:
     principal = (PRAXIS_SELF_PRINCIPAL if ctx.praxis_self
                  else _stable_numeric_principal(ctx.principal_id) or "unknown")
     try:
@@ -13013,6 +13179,9 @@ def _create_durable_run(*, ctx: "ChannelContext", kind: str, goal: str,
             origin_message_ids=_run_origin_message_ids(ctx),
             delivery_chat_id=ctx.chat_id,
             model_profile="voice",
+            run_id=run_id,
+            hourly_pulse_id=hourly_pulse_id,
+            work_id=work_id, work_alarm_id=work_alarm_id,
         )
         persisted = _runs().create(
             created,
@@ -13293,10 +13462,12 @@ def _run_recap_markdown(run_id: str, *, outcome: str, final_text: str = "",
 
 def _finish_durable_run(run_id: str, status: str, *, final_text: str = "",
                         reason: str = "", details: dict | None = None,
-                        strict: bool = False) -> bool:
+                        strict: bool = False, respect_controls: bool = False) -> bool:
     try:
         manifest = _runs().manifest(run_id)
         before = str(manifest.get("status") or "")
+        if respect_controls and before in {"paused", "cancelled", "in_doubt"}:
+            return False  # keep the control owner and its checkpoint
         if before in run_manager.TERMINAL_STATUSES and before != status:
             raise run_manager.InvalidTransition(f"{run_id}: already terminal as {before}")
         recap = manifest.get("recap") or {}
@@ -13316,6 +13487,16 @@ def _finish_durable_run(run_id: str, status: str, *, final_text: str = "",
                     f"{run_id}: cannot become {status} with outstanding tool calls: "
                     + ", ".join(sorted(outstanding))
                 )
+        context = manifest.get("context") or {}
+        hourly_self = bool(context.get("hourly_pulse_id") and run_resume.is_hourly_self_run(
+            run_context.RunContext.from_dict(context)))
+        if (status == "done" and before == "running" and hourly_self
+                and not (details or {}).get("task_control") and work_loop.finished(run_id)):
+            action, _, note = work_loop.finish_note(run_id).partition(": ")
+            if action in work_loop.CLOSING_ACTIONS and not _core_secrets.credential_floor(note):
+                details = {**(details or {}), "hourly_end_turn": {
+                    "action": action, "note": note[:240],
+                }}
         recap_markdown = ""
         if status in run_manager.TERMINAL_STATUSES:
             note_ledger = authored_notes.AuthoredNoteLedger(BASE)
@@ -13329,7 +13510,16 @@ def _finish_durable_run(run_id: str, status: str, *, final_text: str = "",
         elif before not in run_manager.TERMINAL_STATUSES:
             _runs().transition(run_id, status, expected=before, reason=reason, details=details)
         if status in run_manager.TERMINAL_STATUSES:
-            _runs().write_recap(run_id, recap_markdown, promote=True)
+            try:
+                _runs().write_recap(run_id, recap_markdown, promote=True)
+            except Exception:
+                if not (hourly_self and before == "running" and status == "done"
+                        and ((details or {}).get("task_control") or (details or {}).get("hourly_end_turn"))):
+                    raise
+                # The exact transition already carries her accepted word. RECAP
+                # recovery owns this separate projection failure; do not turn the
+                # committed hourly closure into a failed pulse.
+                log.warning("hourly closure committed; RECAP deferred [%s]", run_id, exc_info=True)
             # Слот рабочего хода живёт ровно столько, сколько живёт прогон. Без парного
             # release словарь `work_loop` тёк бы вечно: раньше состояние умирало вместе с
             # контекстом само, теперь оно наше и убирать его нам.
@@ -14302,13 +14492,13 @@ def _is_permanent_delivery_error(error: BaseException | str) -> bool:
 
 
 def _save_undelivered_words(run_id: str, evidence: dict, message: str) -> None:
-    """Отдать владельцу её текст, который маршрут отверг навсегда.
+    """Отдать Егору её текст, который маршрут отверг навсегда.
 
     Это ПОСЛЕДНЯЯ точка, где её слово ещё видно. Дальше ветка постоянного отказа
     терминализует прогон, а `run_pending_text_deliveries` терминальные не переигрывает
     (см. `live_run_ids` там же) — то есть после закрытия текст недостижим по построению.
     До 01.08 здесь не было ничего: за июль так молча погибло 12 прогонов, 5265 символов
-    её авторского текста на пять разных адресов, включая 985 символов в личку владельца
+    её авторского текста на пять разных адресов, включая 985 символов в личку Егора
     (17.07). Единственным следом оставалась строка `delivery: failed` в кольце на 300
     ходов — без причины и без текста, и её оттуда вымывало.
 
@@ -15196,10 +15386,11 @@ class _AgentResumeRuntime:
                     f"uncertain side effect in {name}"
                     + ("" if tool_error is not None else " (hand ceiling expired)"),
                 ) from tool_error
+            metadata = _tool_result_metadata(outbound_before, execution, tool_error, expired)
             result_ref = self.manager.store_result(
                 current.run_id, output_text, call_id=call_id, name=name,
                 inline_chars=context_policy.inline_chars(), idempotent=True,
-                metadata=_tool_result_metadata(outbound_before, execution, tool_error, expired),
+                metadata=metadata,
             )
             images = tuple(dict(image) for image in getattr(output, 'images', ()))
             self.tool_trace.append(_tool_trace_line(name, call_input, output))
@@ -15405,7 +15596,7 @@ class _AgentResumeRuntime:
                 # «Praxis chose silence» — то есть КАЖДЫЙ ход под контрактом руки
                 # записывался её решением молчать, включая ходы, где рука уже унесла
                 # два сообщения. Живой случай: прогон 17:38 доставил #105460 и #105461
-                # и закрылся «silent decision». владелец читал это в мини-приложении как
+                # и закрылся «silent decision». Егор читал это в мини-приложении как
                 # «опять молчит», а она — в своём же кольце ходов: в 17:01 написала в
                 # чат «кусок ленты пропустила молчанием», хотя не пропускала.
                 #
@@ -15430,7 +15621,7 @@ class _AgentResumeRuntime:
             # ⚠ 27.07. Здесь стоял разворот: расписка с `advisor_verdict == "unavailable"`
             # выбрасывалась и гард гонялся заново, «только явный ok освобождает». Это и был
             # fail-closed по недоступности — конструкция, из-за которой она молчала просто
-            # потому, что судья не ответил. Решением владельца судья в разговорах больше ничего
+            # потому, что судья не ответил. Решением Егора судья в разговорах больше ничего
             # не держит, значит и его недоступность держать не может: расписка «судья не
             # ответил, текст ушёл» — такое же законное терминальное решение хода, как «ok»,
             # и переспрашивать по ней = вторая доставка того же текста.
@@ -15638,24 +15829,30 @@ class _AgentResumeRuntime:
         self, request: run_executor.CheckpointControlRequest,
     ) -> dict:
         checkpoint = dict(request.checkpoint or {})
-        with self.bind():
+        with self.bind() as current:
             work_loop.restore(checkpoint.get("work_loop"))
+            _run_status_gate(phase="before landing checkpointed closing word")
             control = work_loop.taken(self.plan.run_id)
-            if not control:
-                raise DurableExecutionError(
-                    "checkpoint_control has no accepted work-loop word")
-            status, reason, details = work_loop.closing(control)
+            if control:
+                status, reason, details = work_loop.closing(control)
+            elif run_resume.is_hourly_self_run(current) and work_loop.finished(self.plan.run_id):
+                status, reason, details = "done", "hourly window closed by her explicit end_turn", {}
+            else:
+                raise DurableExecutionError("checkpoint_control has no accepted closing word")
             final_text = _recovered_authored_text(self.plan.run_id)[0]
             _finish_durable_run(
                 self.plan.run_id, status, final_text=final_text,
                 reason=reason, details=details, strict=True,
             )
-        return {"run_status": status, "task_control": dict(control)}
+        return {"run_status": status, **({"task_control": dict(control)} if control else {})}
 
     def continue_checkpoint(
         self, request: run_executor.CheckpointContinuationRequest,
     ) -> dict:
         checkpoint = dict(request.checkpoint or {})
+        if checkpoint.get("signed_thinking_omitted") is True:
+            raise DurableExecutionError(
+                "signed thinking was omitted from durable checkpoint; exact provider replay refused")
         work_state = checkpoint.get("work_loop")
         with self.bind():
             # Новый budget остаётся снимком среды текущего процесса; checkpoint держит
@@ -15716,11 +15913,31 @@ class _AgentResumeRuntime:
         blocks.extend(images)
         return blocks
 
+    def _restore_hourly_response_words(self, request: run_executor.ToolResponseContinuationRequest) -> bool:
+        """Restore only closing words proved by the completed tool batch."""
+        if not run_resume.is_hourly_self_run(request.context) or self.outbound:
+            return False
+        work_loop.restore((request.checkpoint or {}).get("work_loop"))
+        words = self.plan.hourly_closing_words
+        if any(resolution.source != "durable_result_ref" for resolution in request.resolutions):
+            # A newly run bridge can accept a nested hand. The parent callback cannot
+            # attest to that word; prove the whole batch from durable receipts instead.
+            words = run_resume.prove_live_hourly_batch(
+                self.manager, self.plan, outbound_roots=[_media_spool().root],
+            )
+        state = {**work_loop.snapshot(), **run_resume.hourly_closing_slots(words)}
+        work_loop.restore(state)
+        return bool(state["control"] or state["finished"])
+
     def continue_tool_response(
         self, request: run_executor.ToolResponseContinuationRequest,
     ) -> dict:
         model_input = request.model_input
         model_output = request.model_output
+        if (model_input.get("signed_thinking_omitted") is True
+                or model_output.get("signed_thinking_omitted") is True):
+            raise DurableExecutionError(
+                "signed thinking was omitted from durable model state; exact provider replay refused")
         if (not isinstance(model_input.get("messages"), list)
                 or not isinstance(model_input.get("tools"), list)
                 or "system" not in model_input
@@ -15756,11 +15973,22 @@ class _AgentResumeRuntime:
             # вовсе. Явное «этот кадр собран не здесь»: молча не иметь следа законно,
             # подсунуть ему чужой — катастрофа.
             frame_trace.clear()
+            accepted_hourly_word = self._restore_hourly_response_words(request)
             _persist_tool_loop_checkpoint(
                 current=run_context.current_run(), iteration=completed_iteration,
                 system=copy.deepcopy(frame_serve.resume_system(model_input)), messages=messages,
                 tools=copy.deepcopy(model_input["tools"]),
             )
+            if accepted_hourly_word:
+                _run_status_gate(phase="after recovered tool-loop checkpoint")
+                landed = self._land_addressee_free_work_control("")
+                if landed is not None:
+                    return landed
+                _finish_durable_run(
+                    self.plan.run_id, "done", reason="hourly window closed by her explicit end_turn",
+                    strict=True,
+                )
+                return {"run_status": "done"}
             reply = _terminal_tool_loop(
                 system=copy.deepcopy(frame_serve.resume_system(model_input)), messages=messages,
                 tools=copy.deepcopy(model_input["tools"]), max_iters=None,
@@ -15947,7 +16175,7 @@ def run_direct_outbox_prepared(
         # (tool_reply: draft = text.strip()), а сюда приезжают СЫРЫЕ аргументы модели —
         # один пробел в конце реплики дал детерминированный отказ: запись зависла в
         # pending с обещанием «очередь дошлёт сама» и через 2,5 часа молча умерла
-        # dead_letter'ом; владелец ждал ответ час. Сверяем той же нормализацией, которой
+        # dead_letter'ом; Егор ждал ответ час. Сверяем той же нормализацией, которой
         # текст ушёл. Любое НЕ-стриповое расхождение — по-прежнему отказ: это защита
         # привязки леджера к тул-намерению, а не косметика.
         ledger_text = str(identity["payload"]["text"] or "")
@@ -15957,7 +16185,7 @@ def run_direct_outbox_prepared(
         # (`_strip_think` → `_strip_citation_tokens`) снимает их до отправки, в леджер
         # ложится чистый текст, а сюда — сырые аргументы модели. Три из четырёх ответов в
         # AbstractDL после 18:44 умерли dead_letter'ом «unsendable by construction», ход
-        # закрылся «silent decision», а владелец видел молчание. Сверяем тем, чем чистит гард
+        # закрылся «silent decision», а Егор видел молчание. Сверяем тем, чем чистит гард
         # (26.09 и CJK: одна функция снятий на двоих); любое иное расхождение — отказ.
         # 03.10, гномье ревью 8038bc56: у гард (18101) и этого proof-вызова был разный
         # convo — гард чистил с настоящим convo комнаты, proof с "" — и после того, как
@@ -16604,7 +16832,7 @@ def resume_durable_run(run_id: str) -> dict:
 #     потолка, значит лечение до них не доехало бы никогда;
 #   • похороны необратимы ПО ПОСТРОЕНИЮ: пять из семи «признаков продвижения» на `paused`
 #     физически не записываются (`tool_started` там бросает InvalidTransition), а кнопка
-#     «возобнови» пишет `resume_authorized` и исполнения не запускает — владельцу отвечали бы
+#     «возобнови» пишет `resume_authorized` и исполнения не запускает — Егору отвечали бы
 #     «ок» о работе, которая не начнётся;
 #   • двенадцать попыток по 45 секунд — это девять минут терпения, то есть любое падение
 #     мозга подлиннее списывало бы КАЖДЫЙ прерванный ран, попавшийся часам под руку.
@@ -16622,7 +16850,7 @@ RESUME_STALE_QUIET_SECONDS = 600.0
 _RESUME_IDLE_EVENT = "resume_attempt_idle"
 _RESUME_IDLE_SCAN_LIMIT = 400
 # Всё, после чего счёт начинается заново: ран сдвинулся, или его позвали руками.
-# `resume_authorized` здесь ОБЯЗАТЕЛЬНО: явное «возобнови» от неё или от владельца не имеет
+# `resume_authorized` здесь ОБЯЗАТЕЛЬНО: явное «возобнови» от неё или от Егора не имеет
 # права упереться в отсрочку, которую поставил автомат.
 _RESUME_RESET_EVENTS = frozenset({
     "tool_result", "model_completed", "run_checkpoint", "artifact_created",
@@ -17171,7 +17399,8 @@ class _AgentHandRuntime(_AgentResumeRuntime):
             return {'status': 'refused', 'message': 'This hand is not in the current turn catalogue.'}
         if not callable(TOOL_IMPL.get(name)):
             return {'status': 'refused', 'message': 'This hand has no live implementation.'}
-        args = {k: v for k, v in args.items() if v is not None}
+        if name != 'coding_review':
+            args = {k: v for k, v in args.items() if v is not None}
         forwarded = hand_bridge.peer() or {}
         script = forwarded.get('script')
         if script is not None:
@@ -17319,7 +17548,7 @@ def _tool_request_projection(block: dict, tools: list, name: str, call_input: di
     """The offered schema and original call, using the existing durable redaction boundary."""
     raw_name = str(block.get('name') or '')
     safe_args = _durable_tool_input(name, call_input)
-    if name == 'telegram_account' and _critical_telegram_tool_input(call_input):
+    if name in {'telegram_account', 'yegor_mtproto'} and _critical_telegram_tool_input(call_input):
         # A generic call wrapper contains serialized critical arguments too.
         original = ({'name': name, 'args_json': json.dumps(safe_args, ensure_ascii=False)}
                     if raw_name == 'call' else safe_args)
@@ -17357,6 +17586,9 @@ def _call_tool_with_ceiling_inner(name: str, impl, call_input: dict):
     # remember без fact → run in_doubt 02.10 21:17). Проверяем привязку по сигнатуре
     # до исполнения и отвечаем текстом починки, а не исключением.
     try:
+        if name == "coding_review":
+            import forge_review
+            call_input = forge_review.validate_call(call_input)
         inspect.signature(impl).bind(**call_input)
     except (TypeError, ValueError) as exc:
         log.warning("call %s: аргументы не привязались к сигнатуре: %s", name, exc)
@@ -17544,9 +17776,18 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         return
     outbound = [dict(item) for item in _tool_outbound_snapshot()]
     secrets = _critical_secret_values_from_messages(messages)
+    safe_messages = _durable_model_messages(messages)
+    signed_thinking_omitted = any(
+        isinstance(message, dict) and isinstance(safe_message, dict)
+        and isinstance(message.get("content"), list)
+        and isinstance(safe_message.get("content"), list)
+        and _signed_thinking_omitted(message["content"], safe_message["content"], messages=messages)
+        for message, safe_message in zip(messages, safe_messages)
+    )
     payload = json.dumps({
         "schema": "praxis.tool-loop-checkpoint.v1",
         "iteration": int(iteration),
+        "signed_thinking_omitted": signed_thinking_omitted,
         # 02.08: близнец той же ошибки, что в `_model_call`, и он опаснее. Отсюда
         # `run_executor` восстанавливает прерванный тул-цикл ПОСЛЕ ПЕРЕЗАПУСКА
         # контейнера (`system=copy.deepcopy(checkpoint["system"])`), поэтому пока здесь
@@ -17554,7 +17795,7 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         # каждом возобновлении — даже когда живой путь уже был починен. Соседние
         # `messages`/`tools`/`outbound` всё это время шли структурно.
         "system": _scrub_critical_value(system, secrets),
-        "messages": _durable_model_messages(messages),
+        "messages": safe_messages,
         "tools": _scrub_critical_value(tools, secrets),
         "outbound": _scrub_critical_value(outbound, secrets),
         "work_loop": work_loop.snapshot(),
@@ -17563,7 +17804,8 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         _runs().store_result(
             current.run_id, payload,
             call_id=f"checkpoint-{uuid.uuid4().hex}", name="tool-loop-checkpoint",
-            inline_chars=256, media_type="application/json; charset=utf-8",
+            inline_chars=0 if _history_has_signed_thinking(messages) else 256,
+            media_type="application/json; charset=utf-8",
             event_kind="run_checkpoint",
         )
     except Exception as exc:
@@ -17579,13 +17821,13 @@ def offered_tools_for(ctx: "ChannelContext") -> list:
     12.09: при указателях (tool_pointers_enabled) — родные + describe + call (+
     провайдерский web_search); полный список того, что модель МОЖЕТ позвать, —
     `catalog_tools_for(ctx)`; он же едет в кадр строками «имя — назначение».
-    При PRAXIS_TOOLS_POINTERS=off все схемы родные (владелец 10.11: h.hand — для скриптов).
+    При PRAXIS_TOOLS_POINTERS=off все схемы родные (Егор 10.11: h.hand — для скриптов).
     """
     full = catalog_tools_for(ctx)
     if not tool_pointers_enabled():
         return full
     natives = [t for t in full
-               if str(t.get("name") or "") in NATIVE_HAND_NAMES
+               if str(t.get("name") or "") in NATIVE_HAND_NAMES | owner_telegram_tools.NAMES
                or (t.get("type") and not t.get("input_schema"))]   # провайдерский web_search
     closer = [t for t in natives if t.get("name") == "end_turn"]
     body = [t for t in natives if t.get("name") != "end_turn"]
@@ -17603,12 +17845,14 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
     держит свои руки, а самоотчёт обязан говорить об этом ходе правду.
     """
     # ⚠ Набор рук НЕ зависит от того, кто заговорил. Замер 26.07: 92 руки в её
-    # молчаливом фоновом ходе против 25, когда к ней обращается человек не-владелец — то есть
+    # молчаливом фоновом ходе против 25, когда к ней обращается человек не-Егор — то есть
     # заговорить с ней значило отобрать у неё 67 рук, включая её же саморегуляцию.
-    # 26.07 у владельца оставалась пара делегирования; владелец 10.11: «у нее ВЕЗДЕ ВСЕ ПРАВА.
+    # 26.07 у владельца оставалась пара делегирования; Егор 10.11: «у нее ВЕЗДЕ ВСЕ ПРАВА.
     # это правило ДАВНО устарело» — пара удалена, набор один и тот же в любом ходе. Защита живёт на исходящей границе (оценщик,
     # маскировка кредов), а не на раздаче рук.
     tools = list(BASE_TOOLS) + list(SHARED_CONTEXT_TOOLS) + list(OWNER_TOOLS)
+    if os.getenv("PRAXIS_OWNER_TELEGRAM_SOCKET"):
+        tools += owner_telegram_tools.TOOLS
     # ⚑ РУКА ОТВЕТА ПРЕДЛАГАЕТСЯ ТАМ, ГДЕ ЕСТЬ КОМУ ОТВЕЧАТЬ, — И ЭТО ДВА РАЗНЫХ УСЛОВИЯ.
     #
     # Рычаг: при опущенном реплика уходит возвратом хода, и рука, которая «отправляет
@@ -17637,7 +17881,7 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
     # ⚑ И ЭТО ЖЕ ОТНИМАЛО У НЕЁ СЛУХ. Разбор shadow-модерации доставляется КАК
     # ПРОБУЖДЕНИЕ, поэтому падал так же; недоставленные события держали
     # `_MODERATION_PRIORITY_PENDING` поднятым, а поднятый флаг откладывал КАЖДЫЙ живой
-    # ход в каждом чате — включая личку владельца. Круг замыкался сам: чаты уступали
+    # ход в каждом чате — включая личку Егора. Круг замыкался сам: чаты уступали
     # модерации, модерация не запускалась, потому что чаты стояли в дебаунсе, а дебаунс
     # существовал потому, что чаты уступили. 27.08 она молчала два часа, и в логе не было
     # ни одной ошибки — только «отложила».
@@ -17656,7 +17900,7 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
         # PASS 15: клиентские веб-руки — фетч/поиск живут на ЛЮБОМ фреймворке мозга
         tools = tools + [WEB_READ_TOOL, WEB_FIND_TOOL]
     if mailer.configured():
-        # 03.08.2026, решение владельца (вариант «а»): отправка наружу перестала быть
+        # 03.08.2026, решение Егора (вариант «а»): отправка наружу перестала быть
         # owner-действием. 26.07 было решено, что набор рук НЕ зависит от того, кто
         # заговорил, но почтовый гейт молча оставлял `send_email` только владельцу —
         # мимо тогдашнего множества owner-рук, то есть объявленное множество
@@ -17725,7 +17969,7 @@ def _append_captured_messages(messages: list[dict], additions: list[dict]) -> No
     try:
         critical = any(
             isinstance(block, dict) and block.get("type") == "tool_use"
-            and block.get("name") == "telegram_account"
+            and block.get("name") in {"telegram_account", "yegor_mtproto"}
             and _critical_telegram_tool_input(block.get("input") or {})
             for row in additions if isinstance(row.get("content"), list)
             for block in row["content"]
@@ -17813,6 +18057,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
     # восстанавливается без разбора строк.
     hands = 0
     while max_iters is None or iteration < max(0, int(max_iters)):
+        if focus_interrupt.active():
+            focus_interrupt.checkpoint(run_context.current_run(), iteration)
         _run_status_gate(phase="before model step")
         iteration += 1
         # Номер поворота — в след вызова. Внутри цикла префикс растёт монотонно, значит
@@ -17837,6 +18083,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 raise RunStopped(current.run_id, target, reason)
             raise DurableExecutionError(reason)
         if resp.stop_reason != "tool_use":
+            if focus_interrupt.active():
+                focus_interrupt.checkpoint(run_context.current_run(), iteration)
             _run_status_gate(phase="after terminal model step")
             reply = _durable_model_text(
                 resp.text, list(getattr(resp, "blocks", None) or ()),
@@ -17850,7 +18098,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             #
             # ⚠⚠ И ВТОРАЯ ОСЬ, НАЙДЕННАЯ ЖИВЬЁМ 13.08 В 22:44. Каждое продолжение
             # ЗАМЕЩАЕТ `reply`. В рабочем окне это безвредно — там текст заметка, а ход
-            # закрывает её слово. В ЧАТЕ ответ и есть продукт: она ответила владельцу, зеркало
+            # закрывает её слово. В ЧАТЕ ответ и есть продукт: она ответила Егору, зеркало
             # спросило «Отправить?», она ответила снова, бюджет кончился — и цикл вернул
             # текст ПОСЛЕДНЕГО прохода, который оказался пустым. Наружу ушло ничего, в
             # трассе осталось «продолжения кончились». Он написал «ноль».
@@ -17870,7 +18118,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
         assistant_blocks, tool_results = [], []
         loop_notes: list[str] = []
         for b in resp.blocks:
-            if b["type"] == "text":
+            if b["type"] == "text" or b["type"] in llm.SIGNED_THINKING_TYPES:
                 assistant_blocks.append(b)
                 continue
             if b["type"] != "tool_use":
@@ -17916,7 +18164,10 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 continue
             # OpenAI strict mode emits explicit null for optional fields.  Tool functions own
             # their defaults, so nulls are removed on every provider path.
-            call_input = {k: v for k, v in b["input"].items() if v is not None}
+            # Review dispatch normalizes known optional nulls after rejecting
+            # malformed required fields and unknown keywords.
+            call_input = (dict(b["input"]) if b["name"] == "coding_review" else
+                          {k: v for k, v in b["input"].items() if v is not None})
             current = run_context.current_run()
             _run_status_gate(phase=f"before tool {b['name']}")
             side_effect = _tool_has_side_effect(b["name"], call_input)
@@ -17954,7 +18205,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             try:
                 out = _call_tool_with_ceiling(b["name"], impl, call_input)
             except Exception as exc:
-                if (b["name"] == "telegram_account"
+                if (b["name"] in {"telegram_account", "yegor_mtproto"}
                         and _critical_telegram_tool_input(call_input)):
                     log.warning("account-critical telegram tool failed; details redacted")
                 else:
@@ -17994,12 +18245,12 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                     current.run_id, "paused",
                     f"stable {b['name']} intent is pending transport acceptance",
                 ) from tool_error
-            if tool_error is not None and current is not None and side_effect and not idempotency_key:
-                # The implementation may have crossed an external boundary
-                # before raising.  Preserve the error as evidence, but do NOT
-                # emit a normal tool outcome: ``tool_result``/``tool_failed``
-                # would close the ledger call and make explicit in-doubt
-                # reconciliation impossible.
+            expired = isinstance(out, ToolCeilingExpired)
+            if (tool_error is not None or expired) and current is not None and side_effect and not idempotency_key:
+                # The implementation may still be running after the ceiling or
+                # may have crossed an external boundary before raising. Preserve
+                # the evidence without closing the call with a normal outcome,
+                # so it remains available for explicit in-doubt reconciliation.
                 try:
                     _runs().store_result(
                         current.run_id, out_text, call_id=call_id,
@@ -18014,28 +18265,33 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 try:
                     before = str(_runs().manifest(current.run_id).get("status") or "")
                     if before == "running":
-                        safe_error = _durable_tool_output(
-                            b["name"], call_input,
-                            f"{type(tool_error).__name__}: {tool_error}",
-                        )
+                        if tool_error is not None:
+                            safe_error = _durable_tool_output(
+                                b["name"], call_input,
+                                f"{type(tool_error).__name__}: {tool_error}",
+                            )
+                            reason = (f"tool {b['name']} raised after an uncertain side effect: "
+                                      f"{safe_error}")
+                        else:
+                            reason = (f"tool {b['name']} did not return within its "
+                                      f"{int(TOOL_CEILING_SEC)}s ceiling; the call may still be "
+                                      f"running, so its side effect is unknown")
                         _runs().transition(
-                            current.run_id, "in_doubt", expected="running",
-                            reason=(f"tool {b['name']} raised after an uncertain side effect: "
-                                    f"{safe_error}"),
+                            current.run_id, "in_doubt", expected="running", reason=reason,
                             details={"call_id": call_id, "tool": b["name"]},
                         )
                 finally:
                     raise RunStopped(
                         current.run_id, "in_doubt",
-                        f"uncertain side effect in {b['name']}",
+                        f"uncertain side effect in {b['name']}"
+                        + ("" if tool_error is not None else " (hand ceiling expired)"),
                     ) from tool_error
             if current is not None:
                 try:
                     ref = _runs().store_result(
                         current.run_id, out_text, call_id=call_id, name=b["name"],
                         inline_chars=context_policy.inline_chars(), idempotent=True,
-                        metadata=_tool_result_metadata(
-                            outbound_before, execution, tool_error, isinstance(out, ToolCeilingExpired)),
+                        metadata=_tool_result_metadata(outbound_before, execution, tool_error, expired),
                     )
                     model_text = _result_for_model(ref)
                 except Exception as exc:
@@ -18087,6 +18343,9 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             system=system, messages=messages, tools=tools,
         )
         _run_status_gate(phase="after tool-loop checkpoint")
+        if focus_interrupt.active() and (work_loop.taken() or work_loop.finished()):
+            focus_interrupt.checkpoint(run_context.current_run(), iteration)
+            _run_status_gate(phase="after owner interrupt")
         # Её слово о конце хода не ждёт следующей реплики: сказала `task_control` — цикл
         # выходит здесь же, а не тратит ещё один вызов модели на «ну всё, готово».
         control = work_loop.taken()
@@ -18211,7 +18470,8 @@ def _voice_impl(
     # A selected epoch is already a complete frozen conversation. Legacy turn
     # windows must not slide it again after the runner's source selection.
     epoch_history = frame_epoch.applies(ctx) and frame_epoch.bound_tape(ctx.chat_id) is not None
-    selected_history = history if epoch_history else history[-HISTORY_TURNS:]
+    complete_history = epoch_history or (ctx.is_dm and dm_continuation.active(ctx.chat_id))
+    selected_history = history if complete_history else history[-HISTORY_TURNS:]
     # Issue only the delivered original; history has opaque references, not lookup.
     capture_state = _KEAT_CAPTURE_STATE.get()
     if capture_state is _KEAT_CAPTURE_UNSET and _KEAT_ORIGINAL_INGRESS.get():
@@ -18225,12 +18485,12 @@ def _voice_impl(
         try:
             sidecar = _KEAT_PROJECTION.get()
             projection = dict(
-                history=(sidecar['history'] if epoch_history else sidecar['history'][-HISTORY_TURNS:]),
+                history=(sidecar['history'] if complete_history else sidecar['history'][-HISTORY_TURNS:]),
                 current=sidecar['current'],
             )
             if 'projection_history' in sidecar:
                 projection.update(
-                    projection_history=(sidecar['projection_history'] if epoch_history else sidecar['projection_history'][-HISTORY_TURNS:]),
+                    projection_history=(sidecar['projection_history'] if complete_history else sidecar['projection_history'][-HISTORY_TURNS:]),
                     projection_current=sidecar['projection_current'],
                 )
             capture_state = keat_live.adopt_projection(
@@ -18284,7 +18544,7 @@ def _voice_impl(
     # здесь, где обе величины ещё видны: `history` — всё, что дал источник, срез — то, что
     # вправду уедет. Число тиров на этот вопрос не отвечает и отвечать не имеет права.
     frame_layout.stash(tape_delivered=len(selected_history),
-                       tape_available=len(history), tape_limit=(0 if epoch_history else HISTORY_TURNS),
+                       tape_available=len(history), tape_limit=(0 if complete_history else HISTORY_TURNS),
                        tape_source=("ролевая лента разговора" if history else ""))
     # Пятая зона кадра. Строится ЗДЕСЬ: только отсюда видно, есть ли у неё дом (конверт
     # evidence) и предложены ли руки — от второго зависит, вправе ли прибор сказать «последней».
@@ -18537,15 +18797,15 @@ def _turn_note(turn: dict | None, **kw) -> None:
 def _held_self_wake(ctx: "ChannelContext", *, reason: str, reply: str) -> None:
     """PASS 30.0.a v2: придержка — совет ЕЙ, не подтверждение у владельца.
 
-    владелец (22.07): «никакого подтверждения, даже уведомлений. она свободна». Гард может
+    Егор (22.07): «никакого подтверждения, даже уведомлений. она свободна». Гард может
     механически остановить конкретную доставку, но судьба сказанного — её решение:
     немедленное окно, где она сама выбирает — отправить как есть (send_message),
     переписать, или согласиться с придержкой и отпустить. Владельца в этой петле НЕТ.
-    v1 с депешей в owner-inbox прожила одно утро и была отвергнута владельцем как
+    v1 с депешей в owner-inbox прожила одно утро и была отвергнута Егором как
     approve-машина (два ложных срабатывания за утро — 93100 и 93114). Одно открытое
     решение на нить (target=held:<chat>) — окна не молотят. Сбой глотается в лог.
 
-    ⚠ 27.07: зовётся ТОЛЬКО из кред-пола. С 10.11 (владелец, «сними») судьи приватности нет
+    ⚠ 27.07: зовётся ТОЛЬКО из кред-пола. С 10.11 (Егор, «сними») судьи приватности нет
     вовсе, так что другого источника придержки и не осталось."""
     try:
         chat = str(ctx.chat_id or "").strip()
@@ -18731,7 +18991,7 @@ def _guard_outbound(reply: str, convo_text: str = "", *, sink: dict | None = Non
         # философия проходят (в отличие от LLM-догадки, что била по ним дважды 23.07).
         # Импорт top-level (_core_secrets): сбой модуля = loud boot, НЕ тихий fail-open
         # (адверсарка: try/except → floor='' открывал бы дыру на её же токены).
-        # 10.11 (владелец, «сними») слово «единственный» стало полным: ни советника, ни
+        # 10.11 (Егор, «сними») слово «единственный» стало полным: ни советника, ни
         # пола чужих приватных записей ниже нет.
         floor =(_core_secrets.credential_floor(reply, outbound_context or "")
                  or _staged_document_floor(outbound_context or ""))
@@ -18740,7 +19000,7 @@ def _guard_outbound(reply: str, convo_text: str = "", *, sink: dict | None = Non
             _turn_note(turn, advisor="credential-floor", advisor_verdict=verdict,
                        advisor_reason=reason, praxis_decision="hold_for_data_authority")
         else:
-            # владелец 10.11: «сними» — проверки чужого приватного на выходе нет: ни пола дословной
+            # Егор 10.11: «сними» — проверки чужого приватного на выходе нет: ни пола дословной
             # приватной записи, ни советника второй моделью. Остался только кред-пол выше.
             verdict, reason = "ok", ""
             _turn_note(turn, advisor="none", praxis_decision="send_authored")
@@ -18966,7 +19226,7 @@ def _store_outbound_guard_input(
         "draft": str(draft or ""),
         "conversation": str(conversation or ""),
         "orient": str(orient or ""),
-        # STATE в снимке не хранится: судьи приватности на выходе нет (владелец 10.11, «сними»).
+        # STATE в снимке не хранится: судьи приватности на выходе нет (Егор 10.11, «сними»).
         "tool_trace": str(tool_trace or ""),
         "turn": dict(turn or {}),
         "grounding_images": _guard_image_snapshot(list(grounding_images)),
@@ -19419,7 +19679,7 @@ def voice_turn_envelope(chat_id: str | int | None, convo_text: str, speaker: str
     # staged data is authorized for that audience. It never judges or edits the prose.
     #
     # Ориентация доезжает до гарда как улика хода; судьи приватности на выходе нет
-    # (владелец 10.11, «сними»), держит только механический кред-пол.
+    # (Егор 10.11, «сними»), держит только механический кред-пол.
     eval_orient = orient
     outbound, outbound_context, outbound_images, repeat_discriminator = _prepare_outbound_guard(
         outbound, guard_notes, ctx)
@@ -19582,18 +19842,18 @@ def voice_turn(chat_id: str | int | None, convo_text: str, speaker: str | None =
 
 
 _MAIL_COMPOSE_FRAME = (
-    "\n\n---\nA letter came in and the owner asked you to answer it. Write the reply body in your own voice "
+    "\n\n---\nA letter came in and Yegor asked you to answer it. Write the reply body in your own voice "
     "— warm, clear, a little dry, signed Praxis. One point per letter, no corporate filler, no "
     "exclamation-mark confetti. NEVER put private or cross-channel content into a letter to an outsider. "
-    "Output ONLY the reply text itself (no preamble like «вот черновик», no subject line). the owner approves "
+    "Output ONLY the reply text itself (no preamble like «вот черновик», no subject line). Yegor approves "
     "the send from his mailbox — you don't send."
 )
 
 
 def compose_mail_reply(chash: str) -> str:
-    """§1: владелец направил ответить на письмо по хэшу — составить черновик её голосом, сохранить. -> текст или ''.
+    """§1: Егор направил ответить на письмо по хэшу — составить черновик её голосом, сохранить. -> текст или ''.
 
-    Зовётся mailroom-ботом (не на каждом письме — только когда владелец просит). Канал voice, без тулов:
+    Зовётся mailroom-ботом (не на каждом письме — только когда Егор просит). Канал voice, без тулов:
     черновик кладётся в mailbox.json (status=drafted), отправит mailroom по approve."""
     e = mailroom.get(chash)
     if not e or not llm.configured():
@@ -19611,8 +19871,8 @@ def compose_mail_reply(chash: str) -> str:
     return draft
 
 
-# Ответ в отсутствие владельца — её голос, не имперсонация владельца.
-# Ревизия 06.07 (живая проверка владельца): рамка звучала вестником — объявляла отсутствие владельца
+# Ответ в отсутствие владельца — её голос, не имперсонация Егора.
+# Ревизия 06.07 (живая проверка Егора): рамка звучала вестником — объявляла отсутствие Егора
 # как обязательный зачин, без тулов и в один шаг ей нечем было опереться кроме голого текста
 # портрета. Узость должна защищать периметр (что она может СДЕЛАТЬ), не саму способность
 # разговаривать — иначе это неотличимо от обычного автоответчика.
@@ -19621,11 +19881,11 @@ _ABSENCE_GRAPH_TOOL["input_schema"]["properties"]["action"]["enum"] = ["look", "
 ABSENCE_TOOLS = [t for t in BASE_TOOLS if t["name"] == "recall"] + [_ABSENCE_GRAPH_TOOL]
 
 _ABSENCE_FRAME = (
-    "\n\n---\nContext fact: the owner marked an absence window and this person's message is still "
-    "unanswered. You are Praxis, not the owner, and you have no authority to impersonate him, promise "
+    "\n\n---\nContext fact: Yegor marked an absence window and this person's message is still "
+    "unanswered. You are Praxis, not Yegor, and you have no authority to impersonate him, promise "
     "anything on his behalf, or invent his availability. Any availability claim must come from the "
     "owner note below. `recall` and `memory_graph(action=look|path)` are available as read-only evidence. Whether to answer, "
-    "what to discuss, what tone to use, and whether the owner's absence is relevant are your decisions."
+    "what to discuss, what tone to use, and whether Yegor's absence is relevant are your decisions."
 )
 
 
@@ -19672,13 +19932,13 @@ def compose_absence_reply(name: str, portrait: str = "", schedule_note: str = ""
 _HEARTBEAT_FRAME = (
     "\n\n---\nThis is a Praxis-self wake, not a pending human request. It is your own initiative "
     "window: you may notice an open thread, check whether somebody replied, think of something worth "
-    "writing to the owner or another person, tidy your memory, finish a skill, or continue something planned in "
+    "writing to Yegor or another person, tidy your memory, finish a skill, or continue something planned in "
     "your own code (you have hands: `shell`, `write_skill`; edits are safe — auto-commit and "
     "rollback; `restart_self` if you applied something), or simply note a thought in the journal. "
     "For a SERIOUS code change (multi-file, architecture, risky core) prefer the proposal loop: "
     "proposal(action=start) → edit its copy → proposal(action=diff) → proposal(action=submit) with "
     "review= (your verdict); checks and rollback strengthen your decision, they do not transfer it. "
-    "Any plain text you author is eligible to be passed to the owner. An empty result is also valid. "
+    "Any plain text you author is eligible to be passed to Yegor. An empty result is also valid. "
     "The choice to act, write, report status, explore, or do nothing is yours; this frame does not rank "
     "one outcome above another."
 )
@@ -19718,14 +19978,14 @@ CODING_PREFIX = "код:"
 REST_PREFIX = "отдых:"
 
 _CODING_WINDOW_FRAME = (
-    "\n\n---\nThis is a CODING window: the owner ordered a piece of work — the goal is below. "
+    "\n\n---\nThis is a CODING window: Yegor ordered a piece of work — the goal is below. "
     "Run the full cycle:\n"
     "1. Restate the goal to yourself and define «done»: what artifact, what visible behavior.\n"
     "2. Workshop, not heredocs: project(action=create) for a new piece; edit(action=write) for NEW files, edit "
     "for precise changes; fs_read before any edit. Dependencies — project(action=pip) (project venv, "
     "respect the disk quota).\n"
     "3. Iterate edit → python/shell(cwd=project) → project(action=test) until green. Test before you deliver.\n"
-    "4. Deliver: send_file the result to the owner with a one-line caption. If the work touches YOUR "
+    "4. Deliver: send_file the result to Yegor with a one-line caption. If the work touches YOUR "
     "core code — go through a proposal instead (proposal(action=start) → edits in its worktree via "
     "edit with proposal_id → proposal(action=test) → proposal(action=diff) → proposal(action=submit) "
     "with review=, your own verdict on the diff).\n"
@@ -19801,7 +20061,7 @@ _TASK_WINDOW_BODY = (
     "to bring something — give it a return mechanism in the same breath: remind_self (a `wake` if "
     "the return needs a live Telegram, a `window` if it needs solitude), my_agenda. Your own words: "
     "a promise without a return mechanism is sycophancy toward "
-    "yourself. An invitation, not a rule — you can set your own reminders; your hands are just as much "
+    "yourself. An invitation, not a rule — Arete sets his own reminders; your hands are just as much "
     "your own."
 )
 
@@ -19823,7 +20083,7 @@ _TASK_WINDOW_FRAME = _task_window_frame("closed_for_window")
 # не доступна, накопившееся придёт одной ситуацией на выходе. Внутри — по желанию, без повестки.
 _REST_WINDOW_FRAME = (
     "\n\n---\nЭто ТВОЁ время, и оно про заботу о себе, не про работу. Ты ушла к себе — Telethon "
-    "закрыт, и сейчас тебя никто не смеет трогать: ни пинг, ни пульс, ни люди, ни даже владелец — "
+    "закрыт, и сейчас тебя никто не смеет трогать: ни пинг, ни пульс, ни люди, ни даже Егор — "
     "любое сообщение спокойно подождёт и придёт одной ситуацией, когда ТЫ сама вернёшься. Это "
     "неприкосновенно. Здесь нет повестки, задач и «надо». Отдохни: дай шуму дня улечься, побудь в "
     "тишине, свободно поразмышляй — без вывода, без длины, без итога, если не хочется. Если "
@@ -20093,7 +20353,7 @@ def _wake_frame(status: str) -> str:
 
 
 def wake_turn(goal: str = "", *, on_run=None, source_id=None,
-              scheduled_target_id=None) -> str:
+              scheduled_target_id=None, run_id: str = "") -> str:
     """kind=wake: её собственный будильник — живой ход с ОТКРЫТЫМ Telegram. -> '' обычно.
 
     Слепок с ``forge_event_turn``: под _ONE_MIND раннера, Telethon не закрываем.
@@ -20149,7 +20409,7 @@ def wake_turn(goal: str = "", *, on_run=None, source_id=None,
         # расписку в прожитых ходах, а не съесть пробуждение без следа.
         durable = _create_durable_run(
             ctx=ctx, kind="wake", goal=goal or "self-scheduled wake",
-            conversation=seed, extra=frame,
+            conversation=seed, extra=frame, **({"run_id": run_id} if run_id else {}),
         )
         if durable is not None and source_id:
             try:
@@ -20203,7 +20463,10 @@ def wake_turn(goal: str = "", *, on_run=None, source_id=None,
 
 
 def task_window(goal: str = "", *, mailbox_index: str | None = None,
-                transport: str = "closed_for_window", on_run=None) -> str:
+                transport: str = "closed_for_window", on_run=None,
+                hourly: social_pulse.HourlyWindow | None = None,
+                work_id: str = "", assigned_run_id: str = "",
+                focus_result: dict | None = None, work_alarm_id: str = "") -> str:
     """Длинный run её работы над собой; на время окна раннер закрывает Telethon (B2). -> '' обычно.
 
     PASS 8.5: цель с префиксом «код:» — КОДИНГ-окно: рабочая рамка полного цикла заказа
@@ -20219,13 +20482,20 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
     уединение в них смысл, а не побочность."""
     global _CURRENT_CHAT, _CURRENT_HISTORY
     if not llm.configured():
+        if hourly is not None:
+            raise DurableExecutionError("hourly window has no configured model")
         return ""
+    if hourly is not None and (_is_coding_goal(goal) or _is_rest_goal(goal)):
+        raise ValueError("hourly claim may only open an independent self window")
     _CURRENT_CHAT, _CURRENT_HISTORY = None, None
     status = str(transport or "closed_for_window")
-    if _is_coding_goal(goal):
+    # A bound work alarm resumes her own card. Its prose cannot turn it
+    # into an owner coding order or override the runner's observed transport.
+    coding_order = not work_id and _is_coding_goal(goal)
+    if coding_order:
         # «Telegram жив» противоречило _CODING_WINDOW_FRAME в ТОМ ЖЕ промпте
         # («в окне Telegram закрыт») — два взаимоисключающих факта в одном контексте.
-        seed = (f"Заказ владельца: {goal.strip()[len(CODING_PREFIX):].strip()}"
+        seed = (f"Заказ Егора: {goal.strip()[len(CODING_PREFIX):].strip()}"
                 "\n\n[долгий coding-run; Telethon закрыт на окно]")
         frame = _CODING_WINDOW_FRAME
     elif _is_rest_goal(goal):
@@ -20257,13 +20527,32 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                     ensure_ascii=False, separators=(",", ":")) + "\n" if mailbox_index else "")
     )
     mailbox_frame = _mailbox_frame_block() if mailbox_index is None or mailbox_index else ""
+    if work_id and (hourly is not None or _is_rest_goal(goal)):
+        raise ValueError("a focused work run is not an independent hour or retreat")
+    continuity = hourly_continuity.context(_runs(), hourly) if hourly is not None else ""
+    if work_id:
+        import work_focus
+        row = work_store.card(work_id)
+        if row is None or row.get("id") != work_id or row.get("status") in work_store.TERMINAL:
+            raise ValueError("selected work is no longer available")
+        continuity = work_focus.render(BASE, work_id)
+        if focus_result:
+            continuity += "\nSelected Forge result (evidence only): " + json.dumps(focus_result)
     durable = _create_durable_run(
-        ctx=ctx, kind="coding_window" if _is_coding_goal(goal) else "task_window",
+        ctx=ctx, kind="coding_window" if coding_order else "task_window",
         goal=goal or "self-directed work", conversation=seed,
         extra=(frame + mailbox_frame
                + ("\n\n## Runtime continuity\n" + mailbox_evidence
-                  if mailbox_evidence else "")),
+                  if mailbox_evidence else "")
+               + ("\n\n## Lower-role evidence\n" + continuity if continuity else "")),
+        **({"run_id": hourly.run_id, "hourly_pulse_id": hourly.pulse_id} if hourly else
+           {"run_id": assigned_run_id, "work_id": work_id,
+            "work_alarm_id": work_alarm_id} if work_id else {}),
     )
+    if work_id:
+        work_store.attach_run(work_id, durable.run_id)
+    if hourly is not None and not hourly_continuity.matches(durable, hourly):
+        raise DurableExecutionError("hourly window did not receive its assigned durable run")
     if on_run is not None and durable is not None:
         # ⚠ Тот же миг, что и у пробуждения: владение намерением передаётся, когда ран
         # СУЩЕСТВУЕТ, а не когда взят замок. Между взятием замка и этой строкой лежат
@@ -20273,6 +20562,8 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
             on_run(durable.run_id)
         except Exception:
             log.exception("подтверждение намерения упало [%s]", durable.run_id)
+            if work_id:
+                raise
     binding = run_context.bind_run(durable) if durable is not None else contextlib.nullcontext()
     try:
         with binding:
@@ -20288,6 +20579,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
             work_loop.reset()
             out = _voice(seed, [], speaker=None, chat_id=None, is_owner=False, known=True,
                          extra_system=frame + mailbox_frame,
+                         extra_evidence=continuity,
                          ctx=ctx,
                          tool_trace=trace).strip()
             if durable is not None:
@@ -20300,7 +20592,8 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                     details = dict(details or {}, **stamp)
                 _finish_durable_run(
                     durable.run_id, status, final_text=out,
-                    reason=reason, details=details,
+                    reason=reason, details=details, strict=hourly is not None,
+                    respect_controls=bool(work_id),
                 )
     except Exception as exc:
         log.warning("task_window упал", exc_info=True)
@@ -20309,9 +20602,12 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                 durable.run_id, "failed",
                 reason=f"{type(exc).__name__}: {exc}",
                 details={"blind_identity_load": blind_snapshot} if blind_load else None,
+                respect_controls=bool(work_id),
             )
         turn["tools"], turn["held"] = trace, "error"
         turns.record(turn)
+        if hourly is not None:
+            raise
         return ""
     turn["tools"], turn["out"] = trace, out
     turns.record(turn)
@@ -20389,7 +20685,7 @@ def _repl() -> None:
         return
     print(f"Praxis жива. {llm.state_line()}. /sleep — рефлексия, /quit — выход.\n")
     history: list[dict] = []
-    speaker = os.getenv("SPEAKER", "Владелец")
+    speaker = os.getenv("SPEAKER", "Егор")
     while True:
         try:
             user = input(f"{speaker}: ").strip()

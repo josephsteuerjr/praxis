@@ -116,7 +116,10 @@ PARAGRAPH = ("Он сказал, что архитектура памяти об
 # спросили про архитектуру, в кадре не было ни одного факта о себе, зато было чужое
 # слово «DeepSeek» из ленты — им она и ответила. Число перемерено, а не обещано.
 # 14.11 edition: generic owner caption replaces the personal name (+3 characters).
-PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 721, 1190, 1947, 968
+# 04.12 edition: the feed counter is labelled as the occasion of this turn, as the live core
+# does since 15.11 («повод этого хода: », +18 characters) — it was read as the size of the
+# whole current block. Measured again: 721 -> 739 and 1947 -> 1965.
+PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 739, 1190, 1965, 968
 # Третье слагаемое живёт константой рядом с остальными, а не выводится в тесте: если гуттер
 # реплики однажды подорожает, это обязано краснить именно здесь.
 PRICE_REPLY = 2

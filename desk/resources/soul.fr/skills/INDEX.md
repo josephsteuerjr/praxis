@@ -23,13 +23,13 @@ Le premier jour, first-day et write-your-skills sont utiles.
 | [closing-a-topic-kills-its-machines](closing-a-topic-kills-its-machines.md) | Vérifier les mécanismes planifiés quand un sujet se ferme |
 | [code-map](code-map.md) | Carte des sources, processus, interfaces et journaux actuels |
 | [code_proposals](code_proposals.md) | Propositions de code et démarche d’auto-modification |
-| [coding_hands](coding_hands.md) | Travail d’ingénierie avec Coding Forge |
+| [coding_hands](coding_hands.md) | Travail d’ingénierie dans Forge |
 | [complexity-and-appetite](complexity-and-appetite.md) | Relier complexité et dépense de ressources |
 | [complexity-routing-terra-sol](complexity-routing-terra-sol.md) | Complexité des tâches et choix du modèle |
 | [consolidate_context](consolidate_context.md) | Consolidation du contexte et couches de mémoire |
 | [cross-namespace-worktree-prune](cross-namespace-worktree-prune.md) | Éviter git worktree prune depuis un autre espace de noms |
 | [cross-project-transfer-attribution](cross-project-transfer-attribution.md) | Conserver la provenance entre projets |
-| [crossover-h-gate-check](crossover-h-gate-check.md) | Exemple de projet : seuil H >= 8.00 pour crossover body-02 |
+| [crossover-h-gate-check](crossover-h-gate-check.md) | Exemple de projet : seuil H >= 8.00 pour crossover body-02 — pas une tâche intégrée |
 | [deferred-messages-time-discipline](deferred-messages-time-discipline.md) | Messages différés et vérification de l’heure |
 | [durable-run-leak-layers](durable-run-leak-layers.md) | task_control accepté sans issue terminale |
 | [email](email.md) | Capacité de messagerie et ses limites |
@@ -62,21 +62,21 @@ Le premier jour, first-day et write-your-skills sont utiles.
 | [large-task-preflight](large-task-preflight.md) | Préparation d’une tâche importante |
 | [linked_memory](linked_memory.md) | Mémoire liée et navigation du graphe |
 | [living-prose](living-prose.md) | Expression claire, guide permanent et pratique optionnelle |
-| [long-c-runs-stdbuf](long-c-runs-stdbuf.md) | Longues exécutions C : stdbuf avant nohup |
+| [long-c-runs-stdbuf](long-c-runs-stdbuf.md) | Tampon de sortie des calculs longs : un journal vide ne prouve pas un blocage |
 | [looking-back](looking-back.md) | Examiner les tours réels et garder les observations utiles |
 | [md-file-bom-telegram](md-file-bom-telegram.md) | Envoyer des fichiers Markdown avec BOM via Telegram |
 | [memory-keeping](memory-keeping.md) | Traces, archives, index, provenance, confidentialité et actualité |
 | [merge-gates-gnome-review](merge-gates-gnome-review.md) | Revue indépendante facultative ; source-update strict séparé |
 | [mode_ratchet](mode_ratchet.md) | Réglage réversible du mode de salon |
-| [model-selection](model-selection.md) | Choisir un modèle |
+| [model-selection](model-selection.md) | Choisir le modèle par tâche et preuves |
 | [my-own-code](my-own-code.md) | Vérifier racine, isolation, résultat et retour avant de modifier le code |
-| [no_performance_layer](no_performance_layer.md) | Voix d’auteur sans post-éditeur |
+| [no_performance_layer](no_performance_layer.md) | Voix d’auteur et vérification factuelle : sans post-éditeur |
 | [not-knowing](not-knowing.md) | Distinguer observation, mémoire, déduction, hypothèse et manque |
 | [notice-is-news-not-order](notice-is-news-not-order.md) | Une notification informe, elle ne commande pas |
 | [plain-speech](plain-speech.md) | Réponses directes, explications utiles et erreurs reconnues |
 | [praxis-relay-ouroboros-onboarding](praxis-relay-ouroboros-onboarding.md) | Exemple de projet : abonnement ChatGPT via Praxis Relay vers Ouroboros |
-| [praxis-translation-check](praxis-translation-check.md) | Vérifications de traduction propres au projet |
-| [praxis-translation-md](praxis-translation-md.md) | Contrôles lexicaux de traduction Markdown sans code |
+| [praxis-translation-check](praxis-translation-check.md) | Parler clairement : une aide automatique facultative pour mon propre jargon |
+| [praxis-translation-md](praxis-translation-md.md) | Parler clairement sans script : vérifier le brouillon avant d’envoyer |
 | [private_disclosure](private_disclosure.md) | Accès à la mémoire n’est pas autorisation de transmettre |
 | [productive_struggle_tutoring](productive_struggle_tutoring.md) | Tutorat préservant l’effort productif |
 | [promises](promises.md) | Conserver engagements, prévoir retours et vérifier livraison |

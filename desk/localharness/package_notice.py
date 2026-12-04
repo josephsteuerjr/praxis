@@ -62,8 +62,11 @@ def version(value):
 def observe(tree: Path, program: Path, config: dict):
     manifest=read(program/'python-app.json')
     if manifest.get('format')=='helene-python-app.v1' and version(manifest.get('version')):
-        # Python delivery records its identity without a legacy QA passport.
-        passport={**manifest,'platform':'windows'}
+        # Python delivery records its identity without a legacy QA passport. The platform is
+        # the one its build passport names (windows-x86_64, linux-x86_64, fedora-x86_64,
+        # macos-arm64 …): the release's platform notes are chosen by it. A tree without
+        # the passport keeps the old answer. Until 3.1.0 every package said 'windows' here.
+        passport={**manifest,'platform':str(read(program/'helene-build.json').get('platform') or 'windows')}
     else:
         passport=read(program/'helene-build.json')
         if passport.get('complete') is not True: return

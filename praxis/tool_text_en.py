@@ -1,6 +1,6 @@
 """Английский текст схем рук — накладкой поверх её собственных литералов (15.09.2026).
 
-ЗАЧЕМ. Слово владельца 15.09: «надо по-английски (официально глм русский не поддерживает) — и
+ЗАЧЕМ. Слово Егора 15.09: «надо по-английски (официально глм русский не поддерживает) — и
 так, чтобы у неё не обрывались ходы… чтобы понимала». Замер того же дня по ЖИВОМУ набору из
 101 руки: 55 описаний содержали кириллицу, 253 параметра из 390 не были описаны ВООБЩЕ, и
 целиком готовыми оказались 7 рук. Живой промах в тот же час: `search_chats` получила
@@ -173,7 +173,7 @@ EN: dict[str, dict] = {
               "(manage_perception(narration_gap_sec)), the switch is PRAXIS_NARRATION. "
               "task_id narrates into the thread that ordered this coding task; without it "
               "into the current thread, and from a window or event (no current thread) "
-              "into the owner's DM — the receipt says where it went."),
+              "into Yegor's DM — the receipt says where it went."),
         "p": {"text": "the process line",
               "task_id": "narrate into the thread that ordered this coding task, optional"},
     },
@@ -349,7 +349,9 @@ EN: dict[str, dict] = {
               "compact_id": "compact id for read/rewrite or targeted prepare",
               "selection": "exact selection returned by prepare, required for fold",
               "text": "your own recap for fold/rewrite", "tier": "compact tier",
-              "since": "ISO date for list", "limit": "sources for prepare or rows for list",
+              "since": "ISO date for list", "limit": "prepare source count (auto up to100, hot up to500; default50) or list rows",
+              "source_kind": "prepare only: auto prioritizes refresh; hot selects oldest hot prefix, keeps latest message, bypasses refresh/tier and helper",
+              "budget_chars": "prepare only: complete JSON source budget, default48000; explicitly up to96000. One source (two for tiers) may exceed hint, never clipped. Account for the full request, not just this batch",
               "start_char": "read only: next_start_char of the preceding page in Unicode characters; first page 0",
               "expected_sha256": "read only: sha256 of the full UTF-8 text from the first page; required when start_char > 0"},
     },
@@ -396,7 +398,7 @@ EN: dict[str, dict] = {
               "when": "'in 0m' for now (default), 'today 23:00' and so on"},
     },
     "manage_appetite": {
-        "d": ("The appetite agreement with the owner: thinking costs his money, requests about "
+        "d": ("The appetite agreement with Yegor: thinking costs his money, requests about "
               "spending are part of the relationship, and YOU interpret them (the code only "
               "counts). His four formulations: 'do not save / dig as deep as needed' -> "
               "interpret(mode=free); 'moderate your appetites' -> interpret(mode=considerate) "
@@ -411,7 +413,7 @@ EN: dict[str, dict] = {
               "windows": "interpret: whether to open autonomous windows (your plan)",
               "sleep_depth": "interpret: depth of the next sleeps (light = no REM, no rumination)",
               "note": "interpret: what you sacrifice or postpone",
-              "raw_request": "the owner's words if the request came in chat",
+              "raw_request": "Yegor's words if the request came in chat",
               "daily_cost": "pledge: dollars per day",
               "daily_tokens": "pledge: tokens per day",
               "background_calls": "pledge: background calls per day"},
@@ -423,8 +425,8 @@ EN: dict[str, dict] = {
         "d": ("Your latest lived turns as recorded BY CODE, not from memory: what arrived, "
               "which tools you actually called, what went out, what you decided not to send, "
               "and what the exact data-authority check held back. For an honest 'what was I "
-              "just doing'; outside the owner's DM only the current channel is visible. room "
-              "looks at ONE specific place by name or address ('the owner', 'mycelium'): it "
+              "just doing'; outside Yegor's DM only the current channel is visible. room "
+              "looks at ONE specific place by name or address ('Yegor', 'mycelium'): it "
               "returns your turns there AND your own note about that place. This is the eye "
               "BEFORE deciding to write to someone, especially in an hourly wake where you "
               "are in no room at all."),
@@ -469,7 +471,7 @@ EN: dict[str, dict] = {
 
     "panic": {
         "d": ("Emergency stop: stop yourself (you will go down and will not restart until "
-              "the owner lifts it)."),
+              "Yegor lifts it)."),
         "p": {"reason": "why you are pulling the stop"},
     },
     "switch_brain": {

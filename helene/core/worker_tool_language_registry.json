@@ -1096,6 +1096,141 @@
         }
       ],
       "variant": "DELEGATE_TOOL"
+    },
+    {
+      "sha256": "5d16a37836d3b2422be6d144452d2f7a3fdc337c179ccfb44388018b3805c211",
+      "variant": "CONTEXT_DELEGATE_TOOL",
+      "descriptions": [
+        {
+          "path": [
+            "description"
+          ],
+          "present": true,
+          "source": "Spawn a child fresh-context worker, poll/stop agent descendants, or disposition their exact terminal result. The parent identity comes from your worker request, never from model arguments. Detached process/verification jobs are task-scoped, separately stopped. disposition requires the full result_sha256 returned by poll. To execute a queued editing child, wait explicitly yields your shared-root writer slot, blocks all your other work, and returns its full terminal result before you regain ownership. First settle detached jobs.",
+          "key": "worker.schema.delegate_tool.tool"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "action",
+            "description"
+          ],
+          "present": true,
+          "source": "spawn a child, list descendants, poll/stop one, disposition its exact result, or wait while yielding the writer slot.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.action"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "agent_id",
+            "description"
+          ],
+          "present": true,
+          "source": "Child or descendant agent selected for this action.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.agent_id"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "result_sha256",
+            "description"
+          ],
+          "present": true,
+          "source": "Full result hash from poll; required for disposition.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.result_sha256"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "disposition",
+            "description"
+          ],
+          "present": true,
+          "source": "integrated, irrelevant or deferred: how the exact child result was handled.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.disposition"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "brief",
+            "description"
+          ],
+          "present": true,
+          "source": "Concrete assignment for the child.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.brief"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "role",
+            "description"
+          ],
+          "present": true,
+          "source": "scout and reviewer inspect; worker may edit and execute.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.role"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "model",
+            "description"
+          ],
+          "present": true,
+          "source": "Optional per-agent model; omitted keeps the voice-role default.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.model"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "max_iters",
+            "description"
+          ],
+          "present": true,
+          "source": "Model-turn ceiling for the child; omitted uses the runtime default.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.max_iters"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "phase",
+            "description"
+          ],
+          "present": true,
+          "source": "Child's stage in this work.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.phase"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "success_criteria",
+            "description"
+          ],
+          "present": true,
+          "source": "Observable child-assignment criteria.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.success_criteria"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "sources",
+            "description"
+          ],
+          "present": true,
+          "source": "Select only a subset of the exact source revisions already granted to you; omitted carries no source bytes.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.sources"
+        }
+      ]
     }
   ],
   "checkpoint": [

@@ -209,24 +209,24 @@ class TestFormationMarker(unittest.TestCase):
         import formation
         import people
 
-        candidate = {"subject": "Алекс", "kind": "person",
+        candidate = {"subject": "Егор", "kind": "person",
                      "text": "любит строгое происхождение памяти",
                      "visibility": "private", "salience": 2,
                      "confidence": "observed"}
         formation._apply_supported(candidate, "clm-0123456789abcdef")
-        text = people.read_text("алекс")
+        text = people.read_text("егор")
         self.assertIn("[source:clm-0123456789abcdef|observed]", text)
 
     def test_apply_supported_inferred_marker(self):
         import formation
         import people
 
-        candidate = {"subject": "Морган", "kind": "person",
+        candidate = {"subject": "Арет", "kind": "person",
                      "text": "пишет длинные письма",
                      "visibility": "public", "salience": 1,
                      "confidence": "inferred"}
         formation._apply_supported(candidate, "clm-fedcba9876543210")
-        text = people.read_text("Морган")
+        text = people.read_text("арет")
         self.assertIn("[source:clm-fedcba9876543210|inferred]", text)
 
     def test_append_fact_keeps_pipe_in_source_ref(self):

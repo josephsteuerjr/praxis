@@ -601,10 +601,14 @@ def _honest_group_context(agent_mod, tree: Path) -> None:
             count = int(loaded.get("message_count") or 0) if isinstance(loaded, dict) else 0
         except (OSError, ValueError, TypeError):
             count = 0
-        return ("Карты комнаты в этом продукте нет: переписка лежит одним архивом "
+        # 03.12.2026: рука с именем read_chat у модели отсутствует (fetch_context и
+        # read_chat — имена функций транспорта, не рук); ленту комнаты открывает
+        # read_other_chat. Ориентир по теме и соседним темам стоит в начале хода
+        # (room_orientation.py), карта комнаты этой рукой по-прежнему не строится.
+        return ("Карты комнаты этим продукт не строит: переписка лежит одним архивом "
                 f"memory/groups/{chat_id}.jsonl, а не в раскладке group_context. "
-                f"Сообщений в комнате: {count}. Читай ленту рукой fetch_context "
-                "или read_chat — они читают тот самый архив.")
+                f"Сообщений в комнате: {count}. Читай ленту рукой read_other_chat — "
+                "она читает тот самый архив.")
 
     _group_context.__name__ = getattr(original, "__name__", "tool_group_context")
     _group_context.__doc__ = getattr(original, "__doc__", "")

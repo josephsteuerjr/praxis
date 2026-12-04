@@ -20,13 +20,13 @@
 | [closing-a-topic-kills-its-machines](closing-a-topic-kills-its-machines.md) | 话题关闭后检查相关自动机制 |
 | [code-map](code-map.md) | 当前源代码、进程、界面和日志地图 |
 | [code_proposals](code_proposals.md) | 代码提案与自我修改流程 |
-| [coding_hands](coding_hands.md) | 通过 Coding Forge 进行工程工作 |
+| [coding_hands](coding_hands.md) | 在 Forge 中开展工程工作 |
 | [complexity-and-appetite](complexity-and-appetite.md) | 关联任务复杂度与资源消耗 |
-| [complexity-routing-terra-sol](complexity-routing-terra-sol.md) | 任务复杂度与模型路由 |
+| [complexity-routing-terra-sol](complexity-routing-terra-sol.md) | 任务复杂度与模型选择 |
 | [consolidate_context](consolidate_context.md) | 上下文整合与记忆层次 |
 | [cross-namespace-worktree-prune](cross-namespace-worktree-prune.md) | 避免从不同命名空间运行 git worktree prune |
 | [cross-project-transfer-attribution](cross-project-transfer-attribution.md) | 跨项目迁移时保留来源 |
-| [crossover-h-gate-check](crossover-h-gate-check.md) | 项目示例：crossover body-02 的 H >= 8.00 验收 |
+| [crossover-h-gate-check](crossover-h-gate-check.md) | 项目示例：crossover body-02 的 H >= 8.00 验收——不是内置任务 |
 | [deferred-messages-time-discipline](deferred-messages-time-discipline.md) | 延后消息与时段检查 |
 | [durable-run-leak-layers](durable-run-leak-layers.md) | task_control 已接受但没有终态结果 |
 | [email](email.md) | 邮件能力及其边界 |
@@ -59,21 +59,21 @@
 | [large-task-preflight](large-task-preflight.md) | 大型任务预检 |
 | [linked_memory](linked_memory.md) | 关联记忆与图谱导航 |
 | [living-prose](living-prose.md) | 清楚自然的表达、常驻指引与可选练习 |
-| [long-c-runs-stdbuf](long-c-runs-stdbuf.md) | 长时间 C 运行：在 nohup 前使用 stdbuf |
+| [long-c-runs-stdbuf](long-c-runs-stdbuf.md) | 长计算的输出缓冲：空日志不能证明卡死 |
 | [looking-back](looking-back.md) | 查看真实回合，保留有用观察 |
 | [md-file-bom-telegram](md-file-bom-telegram.md) | 通过 Telegram 发送带 BOM 的 Markdown 文件 |
 | [memory-keeping](memory-keeping.md) | 记录、归档、索引、来源、隐私与时效 |
 | [merge-gates-gnome-review](merge-gates-gnome-review.md) | 可选独立审查，严格 source-update 流程另计 |
 | [mode_ratchet](mode_ratchet.md) | 可逆的房间模式控制 |
-| [model-selection](model-selection.md) | 选择模型 |
+| [model-selection](model-selection.md) | 按任务和证据选择模型 |
 | [my-own-code](my-own-code.md) | 修改代码前核实任务根、隔离、结果和真实回退 |
-| [no_performance_layer](no_performance_layer.md) | 无需后编辑器的自主表达 |
+| [no_performance_layer](no_performance_layer.md) | 自主表达与事实检查：无需后编辑器 |
 | [not-knowing](not-knowing.md) | 区分观察、记忆、推导、猜测和数据缺失 |
 | [notice-is-news-not-order](notice-is-news-not-order.md) | 通知是信息，不是命令 |
 | [plain-speech](plain-speech.md) | 直接回答、有用解释与明确承认错误 |
 | [praxis-relay-ouroboros-onboarding](praxis-relay-ouroboros-onboarding.md) | 项目示例：通过 Praxis Relay 为 Ouroboros 接入 ChatGPT 订阅 |
-| [praxis-translation-check](praxis-translation-check.md) | 项目专用翻译检查 |
-| [praxis-translation-md](praxis-translation-md.md) | 无需代码的 Markdown 词典翻译检查 |
+| [praxis-translation-check](praxis-translation-check.md) | 清晰表达：针对自己术语的可选自动辅助 |
+| [praxis-translation-md](praxis-translation-md.md) | 不用脚本的清晰表达：发送前检查草稿 |
 | [private_disclosure](private_disclosure.md) | 读取记忆不等于获得发送授权 |
 | [productive_struggle_tutoring](productive_struggle_tutoring.md) | 保留有效自主努力的辅导 |
 | [promises](promises.md) | 保存承诺、安排续办并验证交付 |

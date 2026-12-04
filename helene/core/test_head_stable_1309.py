@@ -384,7 +384,12 @@ class PrivateDossierLinesMoveToTheOwnerTier(unittest.TestCase):
         sentinel = "развёлся в марте"
         public = "любит чай"
         budget = None
-        for limit in range(16000, 40001, 100):
+        # 03.12.2026: окно поиска считается от фактического размера головы (персона + system),
+        # а не от фиксированных 16–40 тысяч: персона издания теперь несёт карту тела (слово
+        # владельца), и прежнее окно целиком лежало ниже головы. Проверяемый инвариант тот же.
+        with mock.patch.dict(os.environ, LEVER):
+            head = sum(len(part) for part in frame_for(room_ctx(owner=True, principal="42"))[:2])
+        for limit in range(max(16000, head - 4000), head + 24001, 100):
             with mock.patch.dict(os.environ, {**LEVER, "PRAXIS_CONTEXT_BUDGET": str(limit)}):
                 candidate = frame_for(room_ctx(owner=True, principal="42"))
             if public in candidate[2]:

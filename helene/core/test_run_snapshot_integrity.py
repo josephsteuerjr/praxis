@@ -1435,7 +1435,7 @@ class FrameDidNotMove(unittest.TestCase):
     def test_the_gutter_is_applied_only_inside_render(self):
         """Автоматический часовой: снимок пишется из ТОЙ ЖЕ строки, что едет в промпт.
 
-        `extra` на 11987 / 13122 / 13896 — один МАТЕРИАЛ с промптом, но другой
+        `extra` — один МАТЕРИАЛ с промптом, но другой
         ОБЪЕКТ (конкатенация создаёт новую строку).  Значит писатель снимка
         физически не может дотянуться до кадра — но только пока гуттер
         накладывается ВНУТРИ `run_snapshot.render`, на локальную копию.
@@ -1443,11 +1443,8 @@ class FrameDidNotMove(unittest.TestCase):
         source = Path(agent.__file__).read_text(encoding="utf-8").split("\n")
         callers = [index for index, line in enumerate(source)
                    if "## Runtime continuity" in line or "## Lower-role evidence" in line]
-        # Три места: 11987 (`## Lower-role evidence`), 13122 и 13896
-        # (`## Runtime continuity`).  Четвёртое совпадение — `# Runtime continuity
-        # for this run` на 11908 — сюда не входит: там одна решётка, и это чисто
-        # промптовый блок, снимка он не касается вовсе.
-        self.assertEqual(len(callers), 3, "материал кадра переехал — пересобрать часового")
+        # Один блок голоса, один адресного ответа, два рабочего окна.
+        self.assertEqual(len(callers), 4, "материал кадра переехал — пересобрать часового")
         for index in callers:
             window = "\n".join(source[max(0, index - 6):index + 6])
             self.assertNotIn("run_snapshot", window,

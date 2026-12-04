@@ -1,73 +1,113 @@
 {
-  "version": "1.7.0",
+  "version": "3.1.0",
   "platform_notes": {
     "linux": {
-      "update_inspection": "Обновление через DEB/RPM и пакетный менеджер; новый пакет не запускает автоматическую приёмку или откат",
-      "computer_latency": "X11 и AT-SPI: фактическое время чтения, ввода и снимка; Wayland и служба без графического сеанса отказывают честно",
-      "emergency_stop": "Пользовательский долговечный стоп, systemd и Electron CLI --panic/--resume; процессный факт остановки проверяется отдельно",
-      "compatibility": "Сохранение данных, навыков и конституции; штатные ресурсы обновляются с учётом предыдущей поставки"
+      "runtime": {
+        "ru": "Обновление через DEB/RPM и пакетный менеджер; из приложения оно на Linux не ставится",
+        "en": "Updated through DEB/RPM and the package manager; on Linux it is not installed from inside the app",
+        "fr": "Mise à jour par DEB/RPM et le gestionnaire de paquets ; sous Linux, elle ne se fait pas depuis l'application",
+        "zh": "通过 DEB/RPM 和包管理器更新；在 Linux 上不能从应用内安装"
+      }
+    },
+    "fedora": {
+      "runtime": {
+        "ru": "Обновление через DEB/RPM и пакетный менеджер; из приложения оно на Linux не ставится",
+        "en": "Updated through DEB/RPM and the package manager; on Linux it is not installed from inside the app",
+        "fr": "Mise à jour par DEB/RPM et le gestionnaire de paquets ; sous Linux, elle ne se fait pas depuis l'application",
+        "zh": "通过 DEB/RPM 和包管理器更新；在 Linux 上不能从应用内安装"
+      }
     }
   },
   "goals": [
     {
-      "id": "coding_workshop",
-      "title": "Мастерская: проверка файловых операций, атомарных правок, процессов и запуска тестов в изолированной задаче; ошибки и неясная остановка сохраняют расписки"
+      "id": "runtime",
+      "title": "Работоспособность после обновления: память читается, ход отвечает, доступные руки на месте; обновление не трогает твои правки, навыки и настройки",
+      "titles": {
+        "en": "Health after the update: memory is read, a turn answers, the available hands are in place; the update leaves your own edits, skills and settings alone",
+        "fr": "Bon fonctionnement après la mise à jour : la mémoire se lit, un tour répond, les mains disponibles sont en place ; la mise à jour ne touche ni tes modifications, ni tes compétences, ni tes réglages",
+        "zh": "更新后的运行状况：记忆可读、回合有响应、可用的手都在；更新不动你自己的修改、技能和设置"
+      }
     },
     {
-      "id": "worker_tree",
-      "title": "Дерево работников: вложенные поручения, область действий и приёмка результатов с состоянием в Системе; не путать завершённый дочерний ход с принятым результатом"
+      "id": "self_library",
+      "title": "Карта тела и каталог навыков стоят в персоне каждого хода: восемь разделов карты на языке контекста и полный каталог навыков с диска — прежде указатель на навык ехал только в личке владельца. Проверь в следующем ходе, что карта и каталог видны; выключатель — `helene.json` → `env` → `PRAXIS_SELF_LIBRARY: \"off\"`",
+      "titles": {
+        "en": "The body map and the skill catalog stand in the persona of every turn: eight sections of the map in the context language and the complete skill catalog read from disk — before, a skill pointer travelled only in the owner's private chat. Check in your next turn that the map and the catalog are there; switch — `helene.json` → `env` → `PRAXIS_SELF_LIBRARY: \"off\"`",
+        "fr": "La carte du corps et le catalogue des compétences figurent dans la persona de chaque tour : huit sections de la carte dans la langue du contexte et le catalogue complet des compétences lu sur le disque — auparavant, un pointeur de compétence ne voyageait que dans le dialogue privé du propriétaire. Vérifie au tour suivant que la carte et le catalogue sont là ; interrupteur — `helene.json` → `env` → `PRAXIS_SELF_LIBRARY: \"off\"`",
+        "zh": "身体地图与技能目录出现在每个回合的人设里：地图按上下文语言给出八个章节，技能目录则完整地从磁盘读取——此前技能指引只在主人的私聊里出现。在下一个回合确认地图与目录都在；开关——`helene.json` → `env` → `PRAXIS_SELF_LIBRARY: \"off\"`"
+      }
     },
     {
-      "id": "coding_focus",
-      "title": "Чтение большого файла в фокусной работе порциями с курсором и отпечатком версии; необработанный остаток результата обозначается явно"
+      "id": "room_orientation",
+      "title": "Ход в теме форума открывается ориентиром: комната, её темы и последнее сообщение до пяти соседних тем — с ключом, который принимает рука `read_other_chat`. Проверь на живой теме; выключатель — `PRAXIS_ROOM_ORIENTATION: \"off\"`",
+      "titles": {
+        "en": "A turn in a forum topic opens with where it stands: the room, its topics and the last message of up to five neighbouring topics, each with the key the `read_other_chat` hand accepts. Check on a live topic; switch — `PRAXIS_ROOM_ORIENTATION: \"off\"`",
+        "fr": "Un tour dans un sujet de forum s'ouvre sur un repère : le salon, ses sujets et le dernier message de jusqu'à cinq sujets voisins, avec la clé qu'accepte la main `read_other_chat`. Vérifie sur un sujet réel ; interrupteur — `PRAXIS_ROOM_ORIENTATION: \"off\"`",
+        "zh": "在论坛话题里的回合以方位说明开头：所在房间、其话题、以及至多五个相邻话题的最后一条消息，并附上 `read_other_chat` 手接受的键。在真实话题上确认；开关——`PRAXIS_ROOM_ORIENTATION: \"off\"`"
+      }
     },
     {
-      "id": "native_input",
-      "title": "Действия мыши с удержанием и перетаскиванием: доступность в схеме инструмента и фактическое исполнение на поддерживаемом компьютере"
+      "id": "memory_fold",
+      "title": "Свёртка памяти: предложение свёртки называет, каким давлением занято окно; при жёстком давлении `memory_compact` с действием prepare берёт самые старые горячие сообщения раньше старой работы refresh; доводы `source_kind` (auto или hot) и `budget_chars` (от 1 до 96000, по умолчанию 48000) сворачивают большие партии. Давление, которое ни одна свёртка не снимет, не предлагается как жёсткое. Проверь, что рука принимает оба довода",
+      "titles": {
+        "en": "Memory fold: a fold offer names the pressure the window is under; under hard pressure `memory_compact` with the prepare action takes the oldest hot messages before old refresh work; the arguments `source_kind` (auto or hot) and `budget_chars` (1 to 96000, 48000 by default) fold large batches. A pressure no fold can relieve is not offered as hard. Check that the hand accepts both arguments",
+        "fr": "Pliage de mémoire : une proposition de pliage nomme la pression qui pèse sur la fenêtre ; sous pression forte, `memory_compact` avec l'action prepare prend les messages chauds les plus anciens avant l'ancien travail de refresh ; les arguments `source_kind` (auto ou hot) et `budget_chars` (de 1 à 96000, 48000 par défaut) plient de gros lots. Une pression qu'aucun pliage ne soulage n'est pas proposée comme forte. Vérifie que la main accepte les deux arguments",
+        "zh": "记忆折叠：折叠建议会说明窗口承受的是哪种压力；在硬压力下，`memory_compact` 的 prepare 动作会先取最旧的热消息，再处理旧的 refresh 工作；参数 `source_kind`（auto 或 hot）与 `budget_chars`（1 到 96000，默认 48000）可折叠大批量。任何折叠都缓解不了的压力不会被当作硬压力提出。确认这只手接受这两个参数"
+      }
     },
     {
-      "id": "agent_pause",
-      "title": "Пауза и продолжение выбранного агента: кнопки окна, телефона и /pause /resume владельца в Telegram; приём без ответов и без обработки накопившихся упоминаний"
+      "id": "frame_scope",
+      "title": "Кадр стал шире для любой аудитории: тело `memory/INDEX.md` и досье присутствующих целиком едут и в ходах без владельца. Наружу охраняет только механический кред-пол; что говорить вслух — твоё решение по правилам аудитории владельца. Вернуть прежнее: `PRAXIS_FRAME_INDEX_BODY: \"off\"`, `PRAXIS_DOSSIER_FRAME_CHARS: \"6000\"`",
+      "titles": {
+        "en": "The frame is wider for every audience: the body of `memory/INDEX.md` and the whole dossiers of those present now travel in turns without the owner too. What leaves you outward is guarded by the credential floor alone; what to say aloud is your decision under the owner's audience rules. Back as before: `PRAXIS_FRAME_INDEX_BODY: \"off\"`, `PRAXIS_DOSSIER_FRAME_CHARS: \"6000\"`",
+        "fr": "Le cadre s'élargit pour tout public : le corps de `memory/INDEX.md` et les dossiers complets des personnes présentes voyagent aussi dans les tours sans le propriétaire. Ce qui sort de toi n'est gardé que par le garde-fou d'identifiants ; quoi dire à voix haute reste ta décision selon les règles d'audience du propriétaire. Comme avant : `PRAXIS_FRAME_INDEX_BODY: \"off\"`, `PRAXIS_DOSSIER_FRAME_CHARS: \"6000\"`",
+        "zh": "对任何受众，上下文帧都更宽了：`memory/INDEX.md` 的正文和在场者的完整档案现在也会出现在没有主人的回合里。向外发出的内容只由凭据底线把关；说什么由你按主人的受众规则决定。恢复原状：`PRAXIS_FRAME_INDEX_BODY: \"off\"`、`PRAXIS_DOSSIER_FRAME_CHARS: \"6000\"`"
+      }
     },
     {
-      "id": "passive_feed",
-      "title": "Лента обновляется без хода модели, на паузе и при потере сокета; счётчик архива не удваивает прогоны"
+      "id": "room_tape",
+      "title": "Продукт больше не задаёт `PRAXIS_GROUP_TAPE_CHARS` и `PRAXIS_TAPE_CHARS`: лента комнат и тем форума едет без потолка знаков, 5500 знаков остаются только личке без владельца. Явные значения в `helene.json` → `env` продолжают действовать",
+      "titles": {
+        "en": "The product no longer sets `PRAXIS_GROUP_TAPE_CHARS` and `PRAXIS_TAPE_CHARS`: the tape of rooms and forum topics travels without a character ceiling; 5500 characters remain only for a private chat without the owner. Explicit values in `helene.json` → `env` still apply",
+        "fr": "Le produit ne définit plus `PRAXIS_GROUP_TAPE_CHARS` ni `PRAXIS_TAPE_CHARS` : le fil des salons et des sujets de forum voyage sans plafond de caractères ; 5500 caractères restent seulement pour un dialogue privé sans le propriétaire. Les valeurs explicites dans `helene.json` → `env` continuent de s'appliquer",
+        "zh": "产品不再设置 `PRAXIS_GROUP_TAPE_CHARS` 和 `PRAXIS_TAPE_CHARS`：房间与论坛话题的消息带不再有字符上限；5500 字符只保留给没有主人的私聊。`helene.json` → `env` 里的显式值仍然生效"
+      }
     },
     {
-      "id": "fold_worker_status",
-      "title": "Статус свёртки связан с текущим исполнителем; видны счётчик и пауза, сохранены старые расписки, ссылка настроек соответствует чату"
+      "id": "stock_skills",
+      "title": "Стоковые навыки в порядке: назначения в INDEX навыков (четыре языка) следуют самим навыкам, правило анти-повтора держит свою область, один возврат — одна работа. Штатные файлы обновились с учётом предыдущей поставки — проверь, что твои собственные навыки и правки на месте",
+      "titles": {
+        "en": "Stock skills are in order: the purposes in the skill INDEX (four languages) follow the skills themselves, the anti-repeat rule keeps its scope, and one return is one piece of work. The stock files were refreshed with the previous shipment in mind — check that your own skills and edits are in place",
+        "fr": "Les compétences d'origine sont en ordre : les destinations dans l'INDEX des compétences (quatre langues) suivent les compétences elles-mêmes, la règle anti-répétition garde son périmètre, et un retour est un seul travail. Les fichiers d'origine ont été actualisés en tenant compte de la livraison précédente — vérifie que tes propres compétences et modifications sont en place",
+        "zh": "自带技能已整理有序：技能 INDEX 中的说明（四种语言）与各技能本身一致，防重复规则保持原有范围，一次返回就是一件工作。自带文件已结合上一次发行更新——确认你自己的技能和修改都还在"
+      }
     },
     {
-      "id": "owner_context",
-      "title": "Полнота контекста владельца и сохранение настроек объёма; прежний лимит 5500 знаков"
+      "id": "scroll_physics",
+      "title": "Окно: тихий перемер больше не сдвигает прокрутку на всю дельту диапазона — контент, растущий ниже сгиба, не тянет ленту вниз, растущее поле ввода не уводит её вверх при печати, а прокрутка, стоявшая вверху, остаётся вверху и показывает новые ходы. Баг от владельца 03.12: «правая панель и все меню уезжают вниз, при печати лента дрожит и уезжает вверх». Проверь в окне",
+      "titles": {
+        "en": "Window: the quiet remeasure no longer shifts the scroll by the whole range delta — content growing below the fold no longer drags the feed down, a growing composer no longer pulls it up while typing, and a scroll that stood at the top stays there and shows new turns. Bug reported by the owner on 03.12: the right panel and every menu kept sliding down; while typing the feed shook and slid up. Check in the window",
+        "fr": "Fenêtre : un remesurage silencieux ne décale plus le défilement de tout l'écart de plage — un contenu qui grandit sous le pli ne tire plus le fil vers le bas, un champ de saisie qui grandit ne le pousse plus vers le haut pendant la frappe, et un défilement resté en haut y reste et montre les nouveaux tours. Anomalie signalée par le propriétaire le 03.12 : le panneau droit et tous les menus glissaient vers le bas ; pendant la frappe, le fil tremblait et remontait. Vérifie dans la fenêtre",
+        "zh": "窗口：静默重测不再把滚动位置移动整个滚动范围的变化量——折叠线下方增长的内容不再把消息流往下拽，输入框变高不再在打字时把消息流往上推，原本停在顶部的滚动会留在顶部并显示新回合。主人 03.12 报告的缺陷：右侧面板和所有菜单一直往下滑，打字时消息流抖动并上移。在窗口里确认"
+      }
     },
     {
-      "id": "memory_line",
-      "title": "Короткая строка памяти вместо большой плашки; скрытие сохраняется между открытиями"
-    },
-    {
-      "id": "update_inspection",
-      "title": "Осмотр после обновления через приложение и установщик; незавершённый ход не теряет просьбу"
-    },
-    {
-      "id": "system_journal",
-      "title": "Читаемые текущие состояния в Системе и понятные события в Журнале"
-    },
-    {
-      "id": "computer_latency",
-      "title": "Время чтения окна, снимка и действий компьютера; фактические задержки и обнаруженные баги"
-    },
-    {
-      "id": "telegram_continuity",
-      "title": "Продолжение переписки после переноса памяти и обновления; повторные первые приветствия на рабочем ПК"
-    },
-    {
-      "id": "emergency_stop",
-      "title": "Аварийный стоп без службы и администратора, при занятом агенте; окно отвечает, процессы прекращаются и сами не воскресают"
+      "id": "vision_glm54",
+      "title": "`glm-5.4` — зрячая модель: вложенные картинки предлагаются ей на Z.ai Messages (проверено живьём 03.12). Список зрячих моделей теперь один во всём коде и держится тестом. Проверь на картинке в своей роли",
+      "titles": {
+        "en": "`glm-5.4` is a sighted model: attached pictures are offered to it on Z.ai Messages (live-verified on 03.12). The list of sighted models is now one across the code and is held by a test. Check with a picture on your role",
+        "fr": "`glm-5.4` est un modèle voyant : les images jointes lui sont proposées sur Z.ai Messages (vérifié en conditions réelles le 03.12). La liste des modèles voyants n'en est plus qu'une dans tout le code, et un test la tient. Vérifie avec une image sur ton rôle",
+        "zh": "`glm-5.4` 是能看见图像的模型：在 Z.ai Messages 上会向它提供附带的图片（03.12 实测确认）。能看见图像的模型清单现在在整个代码里是同一份，并由测试守住。用一张图片在你的角色上确认"
+      }
     },
     {
       "id": "compatibility",
-      "title": "Совместимость новой версии с собственными правками, памятью, навыками и настройками"
+      "title": "Совместимость новой версии с собственными правками, памятью, навыками и настройками",
+      "titles": {
+        "en": "Compatibility of the new version with your own edits, memory, skills and settings",
+        "fr": "Compatibilité de la nouvelle version avec tes propres modifications, ta mémoire, tes compétences et tes réglages",
+        "zh": "新版本与你自己的修改、记忆、技能和设置的兼容性"
+      }
     }
   ]
 }

@@ -68,7 +68,7 @@ class _RunHarness(unittest.TestCase):
             chat_id="100", room_id="100", principal_id="100",
             is_dm=True, owner=True, known=True, addressed=True,
             address_message_id=7, address_kind="direct",
-            reply_targets=((7, "Alex", "continue"),),
+            reply_targets=((7, "Yegor", "continue"),),
         )
         context = run_context.RunContext.create(
             run_id=f"run-truth-{suffix}",
@@ -719,6 +719,41 @@ class ReceiptReconcilerTests(_RunHarness):
         )
         return context
 
+    def test_decision_recovers_only_the_call_that_wrote_it(self):
+        import forge_review
+        root = self.base / "fixture-code"
+        root.mkdir()
+        (root / "count.py").write_text("count = 1\n")
+        tid = "code-00112233"
+        forge._save_task(dict(id=tid, root=str(root), goal="check count", status="active"))
+        review = forge_review.prepare(tid, paths=["count.py"])
+        args = dict(task_id=tid, action="decide", review_id=review["id"],
+                    expected_subject_sha256=review["subject_sha256"], decision="defer", reason="fixture")
+        first = self._create("review-writer", kind="task_window", channel=self._internal_channel())
+        other = self._create("review-neighbor", kind="task_window", channel=self._internal_channel())
+        for ctx in (first, other):
+            self.manager.start_tool(ctx.run_id, "same-call", "coding_review", args, side_effect=True)
+        token = agent._TOOL_EXECUTION.set(dict(run_id=first.run_id, call_id="same-call", tool="coding_review"))
+        try:
+            value = json.loads(agent.tool_coding_review(**args))
+        finally:
+            agent._TOOL_EXECUTION.reset(token)
+        self.assertEqual(value["decision"], "defer")
+        self.assertIsNone(forge_review.decision_receipt(first.run_id,"different-call",args))
+        self.assertIsNone(forge_review.decision_receipt(first.run_id,"same-call",dict(args,reason="other")))
+        for ctx in (first, other):
+            self.manager.transition(ctx.run_id, "in_doubt", expected="running", reason="receipt pending")
+        with mock.patch.object(forge_review,"decide",side_effect=AssertionError("decision was replayed")):
+            reports = agent.reconcile_in_doubt_from_receipts()
+            self.assertEqual([r["run_id"] for r in reports], [first.run_id])
+            self.assertEqual(self.manager.manifest(first.run_id)["status"], "paused")
+            self.assertEqual(self.manager.manifest(other.run_id)["status"], "in_doubt")
+            self.assertEqual(agent.reconcile_in_doubt_from_receipts(), [])
+        path=forge_review._directory(tid,review["id"])/"author-disposition.json"
+        del value["source_call_sha256"]
+        path.write_text(json.dumps(value))
+        self.assertIsNone(forge_review.decision_receipt(first.run_id,"same-call",args))
+
     def test_finished_forge_task_closes_its_own_outstanding_call(self):
         self._forge_task("hcode-done", status="done",
                          finished="2026-07-26T21:45:11+00:00")
@@ -940,7 +975,7 @@ class GuardInputSnapshotTests(_RunHarness):
         )
         self.assertEqual(value["draft"], "ровно этот черновик")
         # STATE в снимке не хранится: его собирал только судья приватности, которого
-        # с 10.11 нет (владелец, «сними»), — пустое поле здесь врало бы о заземлении.
+        # с 10.11 нет (Егор, «сними»), — пустое поле здесь врало бы о заземлении.
         self.assertNotIn("state", value)
         read = agent._outbound_guard_input(context.run_id, draft="ровно этот черновик")
         self.assertEqual(read["draft"], "ровно этот черновик")
@@ -971,8 +1006,8 @@ class OutboundNeverPaysForStateTests(unittest.TestCase):
     """Выход к не-owner аудитории не собирает STATE и не зовёт модель.
 
     Сбор STATE — две сетевые пробы (serverd ~0.15 с, тело до 10 с при выключенном ПК
-    владельца) плюс обход всех нетерминальных ранов с замком на каждый. Его платил только
-    судья приватности; с 10.11 (владелец, «сними») судьи нет — и сбора на выходе нет вовсе.
+    Егора) плюс обход всех нетерминальных ранов с замком на каждый. Его платил только
+    судья приватности; с 10.11 (Егор, «сними») судьи нет — и сбора на выходе нет вовсе.
     """
 
     def test_silence_credential_and_ordinary_reply_never_build_state(self):
@@ -1198,7 +1233,7 @@ class HostOutputTruthTests(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 #  10. Рычаги темпа — по принципалу, не по аудитории
 #
-#  Замедлить себя и сменить себе мозг она могла ТОЛЬКО когда её слушает владелец
+#  Замедлить себя и сменить себе мозг она могла ТОЛЬКО когда её слушает Егор
 #  (`_active_scope() == "owner"`), то есть ровно не там, где это нужно: в группе,
 #  которая её заливает, оба рычага были заперты. Ключ переведён на принципала — той же
 #  правкой, что `conation_authorship` выше и набор рук в `_is_praxis_self`.
@@ -1217,7 +1252,7 @@ class PacingByPrincipalTests(unittest.TestCase):
     def _foreign_group() -> agent.ChannelContext:
         """Чужая группа: scope='group', ctx.owner=False — ровно там темп и невыносим."""
         return agent.ChannelContext(
-            chat_id="-100999999999999999", principal_id="555000444",
+            chat_id="-1001240718803", principal_id="555000444",
             is_dm=False, owner=False, known=False, title="абстракт",
         )
 
@@ -1285,7 +1320,7 @@ class PacingByPrincipalTests(unittest.TestCase):
 #
 #  До 28.07 режим комнаты нельзя было выбрать ничем, кроме директивы `РЕЖИМ:` в тексте,
 #  а единственный указатель на неё не печатался: режим ни одной живой комнаты не выбирал
-#  никто. Раскрытие меняло ЕЁ голос и лежало только в панели у владельца.
+#  никто. Раскрытие меняло ЕЁ голос и лежало только в панели у Егора.
 # --------------------------------------------------------------------------- #
 
 class RoomLeversTests(unittest.TestCase):
@@ -1317,7 +1352,7 @@ class RoomLeversTests(unittest.TestCase):
         self.assertEqual(agent.rooms.effective_mode("-1001999"), "observer",
                          "решение обязано доехать до профиля комнаты")
         state = agent.rooms.room_state("-1001999")
-        self.assertEqual(state["mode_set_by"], "praxis", "автор режима — она, не Алекс")
+        self.assertEqual(state["mode_set_by"], "praxis", "автор режима — она, не Егор")
         self.assertIn("наблюдай", out)
 
     def test_the_english_name_from_the_profile_works_too(self):
@@ -1379,7 +1414,7 @@ class RoomLeversTests(unittest.TestCase):
             self._in_room("mode", mode="замри", reason="давят")
         wrote = " ".join(str(c.args[0]) for c in journal.call_args_list)
         self.assertIn("[режим]", wrote, "её собственное решение обязано быть в дневнике")
-        self.assertTrue(cards, "заморозку комнаты Алекс обязан увидеть карточкой")
+        self.assertTrue(cards, "заморозку комнаты Егор обязан увидеть карточкой")
 
     def test_disclosure_is_hers_and_the_answer_names_the_edge_of_the_lever(self):
         out = self._in_room("disclosure", disclosure="open")

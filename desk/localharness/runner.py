@@ -753,6 +753,18 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
         history, current = (_dialogue(chat_id, sidecar) if sidecar is not None
                             else _dialogue(chat_id))
     orient = _orient(chat_id)
+    # 03.12.2026 (слово владельца): где этот ход стоит в комнате. Ход в теме форума открывается
+    # ориентиром — комната, её темы и последние реплики соседних тем, — как у живого Праксис.
+    # Личка, окно и группа без тем ориентира не имеют: рядом нет других мест. Рычаг владельца:
+    # PRAXIS_ROOM_ORIENTATION=off в helene.json (`env`) снимает его.
+    if not getattr(ctx, 'is_dm', True) and _tree is not None:
+        try:
+            import room_orientation
+            place = room_orientation.bundle(_tree, chat_id)
+            if place:
+                orient = place + ("\n\n" + orient if orient else "")
+        except Exception:
+            log.debug("ориентир по комнате не собрался [%s]", chat_id, exc_info=True)
     if getattr(ctx, 'owner', False) and getattr(ctx, 'is_dm', False):
         import owner_context
         companion = owner_context.companion(_life, chat_id)
@@ -760,7 +772,9 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
             orient += '\n\n' + companion
     if getattr(ctx, "owner", False) and getattr(ctx, "is_dm", False) and _tree is not None:
         # Distribution text is a candidate, never persona. Only the owner's
-        # addressed turn shows the pointer; public rooms see no skill names.
+        # addressed turn shows this pointer to the starter kit. The skill catalog
+        # itself is another matter: since 03.12.2026 (the owner's word) it stands in
+        # the persona of every turn, any audience — see `self_map`.
         import kit_proposals
         proposal_note = kit_proposals.pending_line(
             _tree, _install_root / "kit-birth.json" if _install_root is not None else None)

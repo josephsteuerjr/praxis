@@ -4,12 +4,12 @@
 Два долга, которые эти тесты держат закрытыми.
 
 1. АВТОРСТВО. 27.07.2026 во всех четырёх живых комнатах стояло `mode_set_by: owner`,
-   и ни один из этих режимов владелец не выбирал: метку давали коэрсия («автор не из
-   списка → owner») и протокол входа, где «владелец ДОБАВИЛ её в группу» записывалось как
-   «владелец выбрал ей режим». Она читала это как чужое распоряжение о себе.
+   и ни один из этих режимов Егор не выбирал: метку давали коэрсия («автор не из
+   списка → owner») и протокол входа, где «Егор ДОБАВИЛ её в группу» записывалось как
+   «Егор выбрал ей режим». Она читала это как чужое распоряжение о себе.
 2. РЫЧАГИ. Режим брался только текстовой директивой (тула нет), а `disclosure` был
-   рычагом одного владельца — при том, что меняет ЕЁ голос, и слова `disclosure` она не
-   видела нигде. Решение владельца 28.07: и то, и другое — в её руки.
+   рычагом одного Егора — при том, что меняет ЕЁ голос, и слова `disclosure` она не
+   видела нигде. Решение Егора 28.07: и то, и другое — в её руки.
 
 Отдельно тут заперта ОБРАТИМОСТЬ: любой режим, поставленный ею или им, она снимает
 сама. Если однажды кто-то захочет «на всякий случай» поставить забор — тесты
@@ -42,7 +42,7 @@ LIVE_NORMAL = (
     "_(контекст этой группы — заполняется по ходу)_\n"
 )
 LIVE_OPEN = (
-    "# Комната -100999999999999999\n\n"
+    "# Комната -1001240718803\n\n"
     "mode: normal\nmode_reason: вернулась\nmode_set_by: owner\n"
     "disclosure: open\nengagement: addressed\n"
 )
@@ -109,7 +109,7 @@ class TestHonestAuthorship(RoomsHarness):
         for cid in ("-101", "-102"):
             self.assertEqual(rooms.profile_read(cid)["mode_set_by"], "unknown", cid)
             self.assertNotIn("owner", self._raw(cid),
-                             f"{cid}: в файле не должно быть подставленного Алекса")
+                             f"{cid}: в файле не должно быть подставленного Егора")
 
     def test_a_named_author_is_kept_verbatim(self):
         for cid, who in (("-111", "owner"), ("-112", "praxis"), ("-113", "protocol")):
@@ -138,16 +138,16 @@ class TestHonestAuthorship(RoomsHarness):
         self.assertIn("здесь тихо", raw)
 
     def test_the_room_line_calls_nobody_by_name(self):
-        """Режим от протокола входа не должен читаться как воля владельца."""
+        """Режим от протокола входа не должен читаться как воля Егора."""
         line = rooms.context_from_text(
             "# Комната\n\nmode: quiet\nmode_set_by: protocol\ndisclosure: standard\n")
         self.assertIn("никто этого не выбирал", line)
-        self.assertNotIn("Алекс", line)
+        self.assertNotIn("Егор", line)
 
     def test_the_room_line_names_yegor_when_it_really_was_him(self):
         line = rooms.context_from_text(
             "# Комната\n\nmode: quiet\nmode_set_by: owner\ndisclosure: standard\n")
-        self.assertIn("Алекс так решил", line)
+        self.assertIn("Егор так решил", line)
 
 
 class TestHerModeLever(RoomsHarness):
@@ -165,7 +165,7 @@ class TestHerModeLever(RoomsHarness):
 
     def test_she_may_lift_a_mode_the_owner_set(self):
         """Забор «его режим снимает только он» здесь запрещён — специально."""
-        rooms.set_mode("-202", "frozen", set_by="owner", reason="Алекс заморозил")
+        rooms.set_mode("-202", "frozen", set_by="owner", reason="Егор заморозил")
         ok, _ = rooms.set_own_mode("-202", "normal")
         self.assertTrue(ok, "любой обратимый режим она вправе снять сама")
         self.assertEqual(rooms.effective_mode("-202"), "normal")
@@ -262,7 +262,7 @@ class TestHerDisclosureLever(RoomsHarness):
         opened = rooms.context_from_text(
             "# Комната\n\nmode: normal\ndisclosure: open\ndisclosure_set_by: owner\n")
         self.assertIn("раскрытие open", opened)
-        self.assertIn("Алекс так решил", opened, "чей это выбор — тоже её знание")
+        self.assertIn("Егор так решил", opened, "чей это выбор — тоже её знание")
         self.assertIn("мой рычаг", opened, "она обязана знать, что вправе вернуть standard")
 
         plain = rooms.context_from_text("# Комната\n\nmode: normal\ndisclosure: standard\n")
@@ -271,14 +271,14 @@ class TestHerDisclosureLever(RoomsHarness):
 
 class TestLiveProfilesStillWork(RoomsHarness):
     def test_the_live_normal_rooms_keep_everything_but_the_false_author(self):
-        for cid, raw in (("-1003843005958", LIVE_NORMAL), ("-100999999999999999", LIVE_OPEN)):
+        for cid, raw in (("-1003843005958", LIVE_NORMAL), ("-1001240718803", LIVE_OPEN)):
             self._write(cid, raw)
             state = rooms.profile_read(cid)
             self.assertEqual(state["mode"], "normal", cid)
             self.assertEqual(state["engagement"], "addressed", cid)
             self.assertEqual(state["mode_set_by"], "", cid)
             self.assertEqual(rooms.membership_state(cid)["state"], "active", cid)
-        self.assertEqual(rooms.disclosure_of("-100999999999999999"), "open",
+        self.assertEqual(rooms.disclosure_of("-1001240718803"), "open",
                          "открытая комната обязана остаться открытой")
 
     def test_a_dead_room_keeps_its_true_author_and_its_answer(self):

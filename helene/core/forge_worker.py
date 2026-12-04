@@ -27,6 +27,7 @@ import run_context
 import forge_runtime
 import frame_language
 import tool_language
+from forge_tools import source_selection_schema
 
 
 def _now() -> str:
@@ -66,7 +67,10 @@ def _chat_with_transport_retry(request: dict, *, request_path: Path, system: str
     for attempt in range(retries + 1):
         _control(request_path)  # Pause/Stop may arrive during a failed call or retry delay.
         try:
-            with llm.single_provider_attempt():
+            role = request.get("role", "worker")
+            if role == "worker" and request.get("source_update"):
+                role = "merger"
+            with llm.single_provider_attempt(), llm.forge_address(role, unit_cache_scope(request)):
                 return llm.chat("voice", system=system, messages=messages, tools=tools,
                                 model=str(request.get("model") or "").strip() or None,
                                 **(call_options or {}))
@@ -263,6 +267,18 @@ DELEGATE_TOOL = {
     }, ["action"]),
 }
 
+# Resume compares the exact offered schema. Legacy started units must keep
+# DELEGATE_TOOL byte-for-byte; only requests with a v1 context get this schema.
+CONTEXT_DELEGATE_TOOL = {
+    **DELEGATE_TOOL,
+    "input_schema": _obj({**DELEGATE_TOOL["input_schema"]["properties"],
+        "phase": {"type": "string", "description": "Child's stage in this work."},
+        "success_criteria": {"type": "array", "items": {"type": "string"},
+                             "description": "Observable child-assignment criteria."},
+        "sources": source_selection_schema(nested=True),
+    }, ["action"]),
+}
+
 CHECKPOINT_TOOL = {
     "name": "checkpoint",
     "description": "Commit the current task working tree as a recoverable checkpoint.",
@@ -270,17 +286,85 @@ CHECKPOINT_TOOL = {
 }
 
 
+def _context_packet(request: dict) -> dict | None:
+    packet = request.get("worker_context")
+    if packet is not None and (not isinstance(packet, dict) or packet.get("schema") != 1):
+        raise forge_runtime.ContinuationRefused("unsupported ordinary worker context schema")
+    return packet
+
+
+def _context_frame(request: dict) -> str:
+    """The admitted context of this worker, in the language of its frame (the catalog: worker.context.*)."""
+    packet = _context_packet(request)
+    T = frame_language.text
+    task_id = request.get("task_id") or T('worker.context.unrecorded')
+    if packet is None:
+        lines = [T('worker.context.gap.legacy')]
+    elif packet.get("governing") is None:
+        lines = [T('worker.context.gap.parent')]
+    else:
+        governing = packet["governing"]
+        lines = [T('worker.context.title'),
+                 T('worker.context.goal', v0=governing["goal"] or T('worker.context.not_recorded')),
+                 T('worker.context.source', v0=governing["source"]),
+                 T('worker.context.criteria', v0=json.dumps(governing["success_criteria"], ensure_ascii=False)
+                   if governing["success_criteria"] else T('worker.context.none_recorded')),
+                 T('worker.context.verify', v0=json.dumps(governing["verify_commands"], ensure_ascii=False)
+                   if governing["verify_commands"] else T('worker.context.none_recorded')),
+                 T('worker.context.base', v0=governing["base_commit"] or T('worker.context.unavailable_base')),
+                 T('worker.context.backend', v0=governing['scope'],
+                   v1=governing['isolation'] or T('worker.context.not_recorded'))]
+        if governing["isolation_note"]:
+            lines.append(T('worker.context.isolation_note', v0=governing["isolation_note"]))
+    ancestry = (packet or {}).get("ancestor_path")
+    path = " → ".join([task_id, *(ancestry or []), request.get("id") or T('worker.context.unrecorded')])
+    if packet is None and request.get("parent_unit_id"):
+        path = T('worker.context.unverified_path', v0=task_id, v1=request['parent_unit_id'], v2=request.get('id'))
+    lines.extend([T('worker.context.address', v0=request.get('root') or T('worker.context.unrecorded')),
+                  T('worker.context.path', v0=path),
+                  T('worker.context.parent', v0=json.dumps((packet or {}).get("parent_assignment"), ensure_ascii=False)),
+                  T('worker.context.stage', v0=request.get("phase") or T('worker.context.not_specified')),
+                  T('worker.context.assignment', v0=json.dumps(request.get("success_criteria") or [], ensure_ascii=False)),
+                  T('worker.context.owns', v0=json.dumps(request.get("owns") or [], ensure_ascii=False)),
+                  T('worker.context.selected')])
+    return "\n".join(lines)
+
+
+def _initial_message(request: dict, packet: dict | None) -> str:
+    brief = str(request.get("brief") or "Execute the brief.")
+    if packet is None:
+        return brief  # preserve the legacy wire shape
+    sources = packet["sources"]
+    if not sources:
+        return brief + frame_language.text('worker.context.no_sources')
+    return (brief + frame_language.text('worker.context.selected_sources') + "\n"
+            + json.dumps(sources, ensure_ascii=False))
+
+
+def _context_binding(request: dict) -> str:
+    # Source/assignment binding survives the successor's new execution id and
+    # creation time. Journal independently checks role, workspace and run binding.
+    fields = ("worker_context", "brief", "parent_unit_id", "phase", "success_criteria", "owns", "node_id")
+    return hashlib.sha256(json.dumps({key: request.get(key) for key in fields},
+                                     ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def unit_cache_scope(request: dict) -> str:
+    # prompt_cache_key must stay stable across the turns of ONE fresh context, but two
+    # concurrent scouts/reviewers must not share affinity merely because their role matches.
+    identity = f"{request.get('task_id') or ''}:{request.get('id') or ''}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+
 def _system(request: dict) -> str:
     role=request['role']
-    identity=f"{request.get('task_id') or ''}:{request.get('id') or ''}"
     return frame_language.text('worker.system',role=role,
-        cache_scope=hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16],
-        goal=request.get('goal'),brief=request.get('brief'),
+        cache_scope=unit_cache_scope(request),
         stance=frame_language.text('worker.stance.'+role),
-        orientation=forge.inspect(request['task_id'],'orientation'))
+        context=_context_frame(request))
 
 
-def _dispatch(request: dict, name: str, args: dict) -> str:
+def _dispatch(request: dict, name: str, args: dict, *, durable_wait: bool = False) -> str:
     task_id = request["task_id"]
     clean = {k: v for k, v in (args or {}).items() if v is not None}
     if any(key.startswith('_') or key in {'task_id', 'root'} for key in clean):
@@ -298,6 +382,8 @@ def _dispatch(request: dict, name: str, args: dict) -> str:
     }:
         return f"{role}: inspect action refused (read-oriented role)."
     if name == "inspect":
+        if str(clean.get("action") or "").strip().lower() == "orientation":
+            return _context_frame(request)
         return forge.inspect(task_id, **clean)
     if name == "edit":
         return editor.edit(task_id=task_id, _parent_request_path=request.get("_verified_request_path", ""), **clean)
@@ -317,6 +403,8 @@ def _dispatch(request: dict, name: str, args: dict) -> str:
         action = str(clean.pop("action", "spawn"))
         if action == "spawn":
             clean.pop("agent_id", None)  # only Forge mints a child identity
+        if durable_wait:
+            clean["_durable_wait"] = True
         return forge.agent(task_id, action, _parent_request_path=request.get("_verified_request_path", ""),
                            **clean)
     if name == "checkpoint":
@@ -410,7 +498,13 @@ def _loop(journal, request_path, request, adapter):
             report_token = tool_report.attach(report)
             tool_error = None
             try:
-                output = dispatch(request, call["name"], args)
+                if adapter is not None:
+                    output = adapter.dispatch(request, call["name"], args)
+                elif (request.get("role") == "worker" and call["name"] == "delegate"
+                      and args.get("action") == "wait" and set(args) == {"action", "agent_id"}):
+                    output = _dispatch(request, call["name"], args, durable_wait=True)
+                else:
+                    output = dispatch(request, call["name"], args)
             except Exception as exc:
                 output = f"Tool error {type(exc).__name__}: {exc}"
                 tool_error = exc
@@ -482,12 +576,26 @@ def _loop(journal, request_path, request, adapter):
             journal.save("finalize" if state["reply"] or summarizing or response.stop_reason != "end_turn"
                          else "summary_ready", "finishing")
             continue
-        blocks = [block for block in response.blocks if block.get("type") in {"text", "tool_use"}]
+        replay_types = {"text", "tool_use"} | getattr(llm, "SIGNED_THINKING_TYPES", frozenset())
+        blocks = [block for block in response.blocks if block.get("type") in replay_types]
         calls = [block for block in blocks if block.get("type") == "tool_use"]
         if any(not call.get("id") or not call.get("name") for call in calls):
             raise ValueError("model tool call missing identity")
         journal.save("tools_ready", "ready", pending={"assistant": _assistant(response, blocks),
                      "calls": calls, "next_call": 0, "results": []})
+
+
+def _admit_wait_launch(request_path: Path, request: dict) -> None:
+    receipt_path = request_path.parent / "resume.json"
+    receipt = forge_runtime._read(receipt_path, {})
+    if not request.get("wait_launch_id") and not (isinstance(receipt, dict) and receipt.get("wait_event_sha256")):
+        return
+    # Serialize with Popen and PID publication, before generic control/error
+    # paths can claim a terminal result for the original logical unit.
+    with forge._mutation_lock(request["task_id"]):
+        receipt = forge_runtime._read(receipt_path, {})
+        if not isinstance(receipt, dict) or not forge_runtime.owns_wait_launch(request_path.parent, receipt):
+            raise forge_runtime.ContinuationRefused("replacement PID and birth have not been published")
 
 
 def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=None) -> int:
@@ -496,6 +604,11 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
         raise ValueError("choose one trusted adapter")
     adapter = adapter if adapter is not None else reviewer
     request = {**request, "_verified_request_path": str(request_path.resolve())}
+    try:
+        _admit_wait_launch(request_path, request)
+    except (OSError, ValueError, TimeoutError) as exc:
+        print(f"Continuation refused: {exc}", flush=True)
+        return 2
     journal = None
     bindings = contextlib.ExitStack()
     try:
@@ -517,24 +630,26 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
             bindings.enter_context(run_context.bind_run(context))
         _control(request_path)
         role = request.get("role") or "worker"
+        packet = _context_packet(request) if adapter is None else None
         call_options = adapter.prepare(llm, request) if adapter is not None else None
         if adapter is not None:
             tools = list(adapter.tools)
         else:
-            tools = [INSPECT_TOOL, SIGNAL_TOOL, DELEGATE_TOOL]
+            tools = [INSPECT_TOOL, SIGNAL_TOOL, CONTEXT_DELEGATE_TOOL if packet is not None else DELEGATE_TOOL]
             if role == "worker":
                 tools += [EDIT_TOOL, RUN_TOOL, RUN_COMMAND_TOOL, PROCESS_TOOL, VERIFY_TOOL, CHECKPOINT_TOOL]
         adapter_id = (type(adapter).__module__ + "." + type(adapter).__qualname__) if adapter is not None else ""
         state = journal.start(request, {
             "next_boundary": "model_ready", "iteration": 0,
             "max_iters": max(0, int(request.get("max_iters") or 0)),
-            "messages": [{"role": "user", "content": str(request.get("brief") or "Execute the brief.")}],
+            "messages": [{"role": "user", "content": _initial_message(request, packet)}],
             # Raw schemas remain the continuation authority check. Presentation
             # is frozen separately, so changing language or catalogues cannot
             # rewrite an existing execution or invalidate its raw tool identity.
             "tools": tools, "model_tools": tool_language.apply(tools),
             "frame_language": frame_language.language(),
             "call_options": call_options, "adapter_id": adapter_id,
+            **({"ordinary_context_sha256": _context_binding(request)} if packet is not None else {}),
             "trace": [], "pending": {}, "reply": "", "model": "", "stopped_himself": False,
         })
         # Old journals predate language selection and used English worker prose.
@@ -574,7 +689,13 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
         print(f"{request['id']} {data['status']}; tools={len(trace)}", flush=True)
         return 0
     except forge_runtime.ContinuationRefused as exc:
-        # Do not overwrite a previous checkpoint or settle a still-live writer.
+        # Only the admitted replacement can attest a refusal before consuming
+        # the wait receipt. No error result replaces the old journal.
+        if journal is not None:
+            receipt = forge_runtime._read(request_path.parent / "resume.json", {}) or {}
+            if receipt.get("wait_event_sha256") and forge_runtime.owns_wait_launch(request_path.parent, receipt):
+                forge_runtime.atomic_json(request_path.parent / "wait-restart-refused.json", {
+                    "wait_launch_id": receipt["wait_launch_id"], "reason": str(exc)})
         print(f"Continuation refused: {exc}", flush=True)
         return 2
     except Exception as exc:

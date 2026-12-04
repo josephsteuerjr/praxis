@@ -1,6 +1,6 @@
-"""След её собственной реплики в личке владельца — её память, а не отчёт ему.
+"""След её собственной реплики в личке Егора — её память, а не отчёт ему.
 
-01.08 она дважды за утро поздоровалась с владельцем: два часовых пульса подряд (03:30 и
+01.08 она дважды за утро поздоровалась с Егором: два часовых пульса подряд (03:30 и
 05:30 UTC) выбрали написать, и второй не знал о первом. Внутри пульса Telethon разорван,
 буфер лички не читается вовсе (chat_id=None), `said_recently` из боевого кода не зовётся —
 единственным каналом «что я уже сказала и кому» остаётся леджер нитей. А в нём по личке
@@ -45,7 +45,7 @@ class OwnerTraceTests(unittest.TestCase):
 
     def test_owner_dm_leaves_a_trace_she_can_read(self):
         """Без этой записи внутри пульса у неё нет ни одного способа узнать,
-        что она уже писала владельцу."""
+        что она уже писала Егору."""
         self._create("424242424", self.now - 60, "Доброе утро, солнце.")
         text = fu.LEDGER.context()
         self.assertIn("424242424", text, "следа по личке владельца снова нет")
@@ -104,7 +104,7 @@ class ScratchClockTests(unittest.TestCase):
 
 class RepeatEchoIsAdviceNotFenceTests(unittest.TestCase):
     """`said_recently` существует, ничего не запрещает и до 01.08 из боевого кода не
-    вызывался ни разу. 26.07 владелец получил одно и то же дважды за семь минут, 01.08 —
+    вызывался ни разу. 26.07 Егор получил одно и то же дважды за семь минут, 01.08 —
     «доброе утро» дважды за утро. Теперь шов отправки хотя бы говорит вслух."""
 
     def test_the_seam_asks_before_the_note_is_written(self):
@@ -160,7 +160,14 @@ class SendsDigestSeesHerAutonomousVoiceTests(unittest.TestCase):
         self._orig = fu.LEDGER.path
         fu.LEDGER.path = Path(self.tmp.name) / "followups.json"
         self.addCleanup(lambda: setattr(fu.LEDGER, "path", self._orig))
-        self.now = time.time()
+        import datetime as dt
+        from unittest.mock import patch
+        import praxis_time
+
+        # The fixture's recent sends must all be on the same local day.
+        noon = praxis_time.now().replace(hour=12, minute=0, second=0, microsecond=0)
+        self.enterContext(patch.object(praxis_time, '_source', return_value=noon.astimezone(dt.UTC)))
+        self.now = noon.timestamp()
         # ⚠ ВТОРОЙ ИСТОЧНИК, КОТОРЫЙ ЗДЕСЬ НЕ ИЗОЛИРОВАЛСЯ, И ЭТО СТОИЛО КРАСНОГО ГЕЙТА.
         #
         # `my_sends_today_digest()` читает ДВА источника: след нитей (он изолирован строкой
@@ -196,7 +203,7 @@ class SendsDigestSeesHerAutonomousVoiceTests(unittest.TestCase):
     def test_a_tool_send_reaches_the_digest(self):
         import agent
 
-        self._sent("-100999999999999999", "Поправка про рабочий движок.")
+        self._sent("-1001240718803", "Поправка про рабочий движок.")
         digest = agent.my_sends_today_digest()
         self.assertIn("Поправка про рабочий движок", digest,
                       "отправка туром снова не видна в обзоре «кому я уже писала»")
@@ -206,8 +213,8 @@ class SendsDigestSeesHerAutonomousVoiceTests(unittest.TestCase):
         права вытеснить настоящее сообщение: в обзоре одна строка на место."""
         import agent
 
-        self._sent("-100999999999999999", "Настоящее сообщение.", at=self.now - 600)
-        self._sent("-100999999999999999", "чиню тест, вернусь через минуту",
+        self._sent("-1001240718803", "Настоящее сообщение.", at=self.now - 600)
+        self._sent("-1001240718803", "чиню тест, вернусь через минуту",
                    purpose="tool:narrate", at=self.now - 60)
         digest = agent.my_sends_today_digest()
         self.assertIn("Настоящее сообщение", digest)
@@ -216,7 +223,7 @@ class SendsDigestSeesHerAutonomousVoiceTests(unittest.TestCase):
     def test_yesterday_stays_out(self):
         import agent
 
-        self._sent("-100999999999999999", "вчерашнее", at=self.now - 36 * 3600)
+        self._sent("-1001240718803", "вчерашнее", at=self.now - 36 * 3600)
         self.assertNotIn("вчерашнее", agent.my_sends_today_digest())
 
     def test_one_place_one_line_and_the_freshest_wins(self):
@@ -224,8 +231,8 @@ class SendsDigestSeesHerAutonomousVoiceTests(unittest.TestCase):
         последнее сказанное. Иначе восемь строк заняла бы одна оживлённая комната."""
         import agent
 
-        self._sent("-100999999999999999", "первое", at=self.now - 900)
-        self._sent("-100999999999999999", "последнее", at=self.now - 120)
+        self._sent("-1001240718803", "первое", at=self.now - 900)
+        self._sent("-1001240718803", "последнее", at=self.now - 120)
         digest = agent.my_sends_today_digest()
         self.assertEqual(len([ln for ln in digest.splitlines() if ln.startswith("- ")]), 1)
         self.assertIn("последнее", digest)

@@ -42,7 +42,7 @@ FULL_TEXT_CHARS = 4000
 MAX_SEARCH_RESULTS = 50
 MAX_READ_RECORDS = 50_000
 # ⚠ Санитарный потолок, а НЕ настройка поведения. Здесь стояло 40_000, и оно молча
-# переписывало политику комнаты: владелец выставил `context_summary_chars=24000`, раннер
+# переписывало политику комнаты: Егор выставил `context_summary_chars=24000`, раннер
 # просит вдвое (48000), а код отдавал 40000 — то есть 120 строк из 200, которые ей уже
 # разрешены, и 80 сообщений её собственного места за бортом. Побочно это делало мёртвой
 # верхнюю половину её же ручки: 20000, 24000 и 40000 давали байт-в-байт одно и то же.
@@ -944,7 +944,7 @@ def _format_message(row: dict, *, max_text: int = 1200,
     cap = max(80, int(max_text))
     if len(body) > cap:
         # Обрез посреди фразы БЕЗ пометки — молчаливая ложь о полноте: срез выглядит
-        # как всё сообщение целиком. Живой случай 24.07: собеседник прислал два вердикта
+        # как всё сообщение целиком. Живой случай 24.07: Арет прислал два вердикта
         # одним сообщением на 2709 символов, она увидела 1200 и честно ответила
         # «приняла первый вердикт» — второй лежал в отрезанной половине, и ничто
         # на неё не указывало. Полный текст всегда есть в архиве.
@@ -998,7 +998,7 @@ def context_rows(peer_id: str | int, *, topic_id: int | None, limit: int = 80,
     answer to it are archived with ``topic_id=None`` while every later reply is archived
     under ``topic_id=<root>``.  Filtering on the column alone therefore dropped the two
     messages the thread is *about*, and the resulting slice looked complete: nothing
-    marked it partial.  Observed 2026-07-23 in -100999999999999999, where she said «у меня в
+    marked it partial.  Observed 2026-07-23 in -1001240718803, where she said «у меня в
     топик попал только твой ответ, без сообщения #93708» and another agent had to paste
     the missing message back by hand.
 
@@ -1066,15 +1066,15 @@ def context_rows(peer_id: str | int, *, topic_id: int | None, limit: int = 80,
     # группы (`topic_id=None`) на сотню тысяч сообщений, из которых в её архиве 2609.
     # Проснувшись в общем чате, она резервировала ЕГО — и остаток соседям выходил
     # нулевым, то есть живое обсуждение под постом не попадало в кадр НИКОГДА.
-    # 03.08 в 21:37 владелец спросил в общий чат «о чём они говорят?» — про обсуждение под
+    # 03.08 в 21:37 Егор спросил в общий чат «о чём они говорят?» — про обсуждение под
     # постом #96051, которого она не видела ни строкой, и ответила по последнему, что
     # было в общем чате: разговору суточной давности.
     #
-    # Решение владельца 04.08: в не-форуме брать хронологический хвост МЕСТА. Гарантия
+    # Решение Егора 04.08: в не-форуме брать хронологический хвост МЕСТА. Гарантия
     # «увидеть меньше прежнего нельзя» этим не нарушается — она была про форум, где
     # `whole_room` не включается вовсе.
     if whole_room:
-        # Хронологический хвост МЕСТА — решение владельца 04.08. Но с ограниченным полом:
+        # Хронологический хвост МЕСТА — решение Егора 04.08. Но с ограниченным полом:
         # у зеркальной беды та же цена. Общий чат AbstractDL — под сотню тысяч сообщений
         # и ревёт постоянно; проснувшись под постом канала, она получила бы хвост из
         # одного общего чата и потеряла бы ту самую ветку, в которой отвечает.
@@ -1116,7 +1116,7 @@ def context_rows(peer_id: str | int, *, topic_id: int | None, limit: int = 80,
             root_line = _format_message(root_row, thread_word=word)
 
     # Свежие сообщения — это те, на которые она сейчас отвечает, и резать их общим
-    # потолком тела хуже всего: 24.07 собеседник прислал два вердикта одним сообщением на
+    # потолком тела хуже всего: 24.07 Арет прислал два вердикта одним сообщением на
     # 2709 символов, она увидела 1200 и ответила «приняла первый вердикт». Поэтому
     # последним FULL_TEXT_TAIL строкам даём широкий потолок, остальным — обычный.
     # Широкий потолок ограничен долей бюджета: иначе четыре длинных свежих реплики
@@ -1360,8 +1360,20 @@ def epoch_life_signature(row: dict):
     return str(mid), "in", (sender + ": " + text).strip()
 
 
-def epoch_occurrence_row(occurrence: dict) -> dict:
-    """Render exact stored text once: no text cap, strip or NUL deletion."""
+EPOCH_DELETED_LATER = "[later deleted in Telegram]"
+
+
+def epoch_occurrence_row(occurrence: dict, *, deleted_later: bool = False,
+                         elsewhere: bool = False) -> dict:
+    """Render exact stored text once: no text cap, strip or NUL deletion.
+
+    `deleted_later`: the message's current Telegram revision is a deletion. Its exact bytes
+    stay as evidence, but the row is never her delivered turn and never live speech: a
+    folded tombstone otherwise left the deleted text standing alone (AbstractDL #125916,
+    13.11.2026, rendered as her latest `reply` the next day; she apologised for it).
+    `elsewhere`: her own message from another topic of a whole-room selection — her words as
+    evidence (the envelope names the topic), not her turn in this conversation.
+    """
     if "gap" in occurrence:
         line = "[ARCHIVE GAP; exact bytes hex=" + occurrence["raw_hex"] + "]"
         return dict(self=False, service=True, line=line, role_line=line)
@@ -1374,9 +1386,21 @@ def epoch_occurrence_row(occurrence: dict) -> dict:
             else media + ("\n" if media and text else "") + text)
     line = head + "\n" + body
     own = row.get("kind") == "message" and row.get("outgoing") is True
-    return {"self": own, "line": line, "role_line": body if own else line,
-            "archive_occurrence": {key: occurrence[key] for key in ("offset", "sha256")},
-            "archive_residual": True}
+    deleted_later = bool(deleted_later and row.get("kind") == "message")
+    if deleted_later:
+        line += "\n" + EPOCH_DELETED_LATER
+        own = False
+    elsewhere = bool(elsewhere and own)
+    if elsewhere:
+        own = False
+    rendered = {"self": own, "line": line, "role_line": body if own else line,
+                "archive_occurrence": {key: occurrence[key] for key in ("offset", "sha256")},
+                "archive_residual": True}
+    if deleted_later:
+        rendered["deleted_later"] = True
+    if elsewhere:
+        rendered["other_topic"] = True
+    return rendered
 
 
 

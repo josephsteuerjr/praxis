@@ -208,18 +208,18 @@ class TestWakeKeepsTheLineOpen(unittest.TestCase):
         self.assertEqual(self.windows[0][1].get("transport"), "closed_for_window")
 
     def test_a_recurring_wake_honours_the_owners_background_pause(self):
-        """«Останови фон» — слово владельца, и мой новый вид не смеет его молча сузить.
+        """«Останови фон» — слово Егора, и мой новый вид не смеет его молча сузить.
 
         Рекуррентное окно этот рычаг держит с 18.4. Если рекуррентное пробуждение его не
         держит, то один и тот же её замысел, выраженный другим видом, обходит рычаг, о
-        котором владельцу сказано словами в манифесте рельсов, — и он думает, что фон стоит,
+        котором Егору сказано словами в манифесте рельсов, — и он думает, что фон стоит,
         пока фон идёт.
         """
         import appetite
         marked: list[str] = []
         tasks.mark_fired = lambda tid: marked.append(tid)
         orig_hold = appetite.background_hold
-        appetite.background_hold = lambda: "Алекс попросил остановить фон"
+        appetite.background_hold = lambda: "Егор попросил остановить фон"
         try:
             asyncio.run(mtproto_runner._fire_task(
                 {"id": "r1", "kind": "wake", "goal": "ежедневный обзор",
@@ -234,7 +234,7 @@ class TestWakeKeepsTheLineOpen(unittest.TestCase):
         import appetite
         tasks.mark_fired = lambda tid: None
         orig_hold = appetite.background_hold
-        appetite.background_hold = lambda: "Алекс попросил остановить фон"
+        appetite.background_hold = lambda: "Егор попросил остановить фон"
         try:
             asyncio.run(mtproto_runner._fire_task(
                 {"id": "r2", "kind": "wake", "goal": "довести обещанное"}))
@@ -384,7 +384,7 @@ class TestTheLockAnswersHonestly(unittest.TestCase):
         """Поведение, а не внутренности: тик обязан пройти насквозь."""
         import absence
         orig = {k: getattr(absence, k) for k in ("due", "window", "schedule_note")}
-        absence.due = lambda: [{"chat_id": "77", "name": "Морган"}]
+        absence.due = lambda: [{"chat_id": "77", "name": "Арет"}]
         absence.window = lambda: {"until": 1}
         absence.schedule_note = lambda: "нет до вечера"
         self.addCleanup(lambda: [setattr(absence, k, v) for k, v in orig.items()])
@@ -430,7 +430,7 @@ class TestAbsenceWaitsWithoutFreezingTheClock(unittest.TestCase):
         mtproto_runner._ONE_MIND = mtproto_runner._OneMind()
         self.addCleanup(lambda: setattr(mtproto_runner, "_ONE_MIND", self._lock))
         self._orig = {k: getattr(absence, k) for k in ("due", "window", "schedule_note")}
-        absence.due = lambda: [{"chat_id": "77", "name": "Морган"}]
+        absence.due = lambda: [{"chat_id": "77", "name": "Арет"}]
         absence.window = lambda: {"until": 1}
         absence.schedule_note = lambda: "нет до вечера"
         self.addCleanup(lambda: [setattr(absence, k, v) for k, v in self._orig.items()])
@@ -487,7 +487,7 @@ class TestTheNightCycleTakesItsTurn(unittest.TestCase):
 
     Свернуть прожитое в долгую память, выкопать новые основания, заново спросить «всё ещё
     так?» про характер — это не разговор, но и не мелочь: живой ход в четыре утра шёл
-    поверх переписываемой памяти. Раньше туда попадал только ночной вопрос владельца; с
+    поверх переписываемой памяти. Раньше туда попадал только ночной вопрос Егора; с
     появлением будильника способов стало больше.
 
     Как и у отсутствия, «под замком» здесь не значит «ждать замка»: заботу зовут часы, и

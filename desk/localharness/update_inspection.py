@@ -57,6 +57,51 @@ def valid_request(value):
         and {c['id'] for c in checks} == {g['id'] for g in value['goals']})
 
 
+def title_in(goal: dict, language: str) -> str:
+    """A goal's title in the agent's context language.
+
+    `title` is the Russian original and stays the fallback: a manifest without `titles`
+    (every release before 3.1.0), a language it does not carry, or an empty line there.
+    """
+    titles = goal.get('titles')
+    chosen = titles.get(language) if isinstance(titles, dict) else None
+    return chosen.strip() if isinstance(chosen, str) and chosen.strip() else goal['title']
+
+
+def note_in(notes, goal: dict, language: str) -> str:
+    """The platform note of a goal in the agent's context language, '' when there is none.
+
+    A note is a bare string (Russian, as in every release before 3.1.0) or a dict by language.
+    A bare Russian note is not appended to a title in another language.
+    """
+    note = notes.get(goal["id"]) if isinstance(notes, dict) else None
+    if isinstance(note, dict):
+        note = note.get(language)
+    elif language != "ru":
+        note = None
+    return note.strip() if isinstance(note, str) and note.strip() else ""
+
+
+def platform_notes(manifest: dict, platform) -> dict:
+    """Notes of the exact platform, else of its family: linux-x86_64 and fedora-x86_64 have their own."""
+    table = manifest.get("platform_notes")
+    if not isinstance(table, dict):
+        return {}
+    name = str(platform or "")
+    if name in table:
+        return table[name] if isinstance(table[name], dict) else {}
+    family = name.split("-")[0] if name else ""
+    return table.get(family) if isinstance(table.get(family), dict) else {}
+
+
+def _language() -> str:
+    try:
+        import frame_language
+        return str(frame_language.language() or "ru")
+    except Exception:
+        return "ru"
+
+
 def ensure(tree, receipt: dict, goals_path: Path | None = None) -> dict:
     with _REQUEST_LOCK:
         return _ensure(tree, receipt, goals_path)
@@ -75,12 +120,20 @@ def _ensure(tree, receipt: dict, goals_path: Path | None = None) -> dict:
         write(target.parent / "update-inspections" / f"{archive_key}.json", previous)
     manifest = read(goals_path or Path(__file__).resolve().parents[1] / "resources/update-inspection.json")
     goals = manifest.get("goals") if manifest.get("version") == receipt.get("to_version") else None
+    notes = {}
     if not valid_goals(goals):
         goals = [{"id": "runtime", "title": "Работоспособность, память, доступные руки и совместимость со своими правками"}]
     else:
-        notes = (manifest.get('platform_notes') or {}).get(receipt.get('platform')) if isinstance(manifest.get('platform_notes'), dict) else None
-        if isinstance(notes, dict):
-            goals = [{**goal, 'title': goal['title'] + ('; ' + notes[goal['id']] if isinstance(notes.get(goal['id']), str) else '')} for goal in goals]
+        notes = platform_notes(manifest, receipt.get('platform'))
+    # The release writes its goals once, in Russian; `titles` carries the other context
+    # languages. The request keeps only what the agent reads: each title in its own language,
+    # with the note of its platform in the same language.
+    language = _language()
+    titled = []
+    for goal in goals:
+        note = note_in(notes, goal, language)
+        titled.append({"id": goal["id"], "title": title_in(goal, language) + ("; " + note if note else "")})
+    goals = titled
     request = {"id": key, "state": "pending", "version": receipt.get("to_version"), "from_version": receipt.get("from_version"),
                "at": time.time(), "platform": receipt.get('platform'), "goals": goals, "summary": "", "checks": []}
     write(target, request)

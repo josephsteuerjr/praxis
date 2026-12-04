@@ -1,4 +1,4 @@
-"""25.09 — память комнаты (слово владельца: «как следует поднять горячий контекст комнаты»,
+"""25.09 — память комнаты (слово Егора: «как следует поднять горячий контекст комнаты»,
 «сделать приватные данные более доступными»).
 
 Что здесь прибито:
@@ -44,7 +44,7 @@ def _rows(n: int, *, gap_sec: int = 3600) -> list[dict]:
 
 class GroupHotWindowHasItsOwnBounds(unittest.TestCase):
     def test_room_bounds_are_wider_than_the_dm_ones(self):
-        lo, hi, hard, cap = ml.hot_bounds("-100999999999999999")
+        lo, hi, hard, cap = ml.hot_bounds("-1001240718803")
         self.assertEqual((lo, hi, hard, cap),
                          (ml.GROUP_HOT_LO, ml.GROUP_HOT_HI, ml.GROUP_HOT_HARD_HI, ml.GROUP_HOT_TOKEN_CAP))
         self.assertGreater(lo, ml.HOT_LO)
@@ -55,7 +55,7 @@ class GroupHotWindowHasItsOwnBounds(unittest.TestCase):
         self.assertLess(hi, hard)
 
     def test_dm_defaults_are_150_250_300(self):
-        # слово владельца 25.09: «150–250 максимум»; рычаги PRAXIS_HOT_* остаются
+        # слово Егора 25.09: «150–250 максимум»; рычаги PRAXIS_HOT_* остаются
         if any(os.getenv(k) for k in ("PRAXIS_HOT_LO", "PRAXIS_HOT_HI", "PRAXIS_HOT_HARD_HI",
                                      "PRAXIS_HOT_TOKEN_CAP")):
             self.skipTest("пороги заданы окружением")
@@ -81,11 +81,11 @@ class GroupHotWindowHasItsOwnBounds(unittest.TestCase):
         rows = _rows(n)
         dm = ml.plan_hot_fold(rows, tape_chars=ml.tape_chars_for("424242424"), place="424242424")
         self.assertTrue(dm["due"], dm)
-        group = ml.plan_hot_fold(rows, tape_chars=ml.tape_chars_for("-100999999999999999"),
-                                 place="-100999999999999999")
+        group = ml.plan_hot_fold(rows, tape_chars=ml.tape_chars_for("-1001240718803"),
+                                 place="-1001240718803")
         self.assertFalse(group["due"], group)
         self.assertEqual(group["reason"], "within_window")
-        big = ml.plan_hot_fold(_rows(ml.GROUP_HOT_HI + 10), tape_chars=0, place="-100999999999999999")
+        big = ml.plan_hot_fold(_rows(ml.GROUP_HOT_HI + 10), tape_chars=0, place="-1001240718803")
         self.assertTrue(big["due"], big)
         # сколько остаётся горячим после свёртки комнаты — по GROUP_HOT_LO, не по HOT_LO
         self.assertGreaterEqual((ml.GROUP_HOT_HI + 10) - big["fold"], ml.GROUP_HOT_LO - 1)
@@ -315,7 +315,7 @@ class RecallNamesForeignRoomsInsteadOfHiding(unittest.TestCase):
 
 
 class FoldIsOfferedNotForced(unittest.TestCase):
-    """Слово владельца 25.09: «минимум 150, при 250 или 400 свёртка — отдельная задача, которая ей
+    """Слово Егора 25.09: «минимум 150, при 250 или 400 свёртка — отдельная задача, которая ей
     ПРЕДЛАГАЕТСЯ»."""
 
     def setUp(self) -> None:
@@ -392,11 +392,15 @@ class FoldIsOfferedNotForced(unittest.TestCase):
         self.assertIn("-100777", ml.fold_offers())
 
     def test_state_evidence_shows_the_offer(self):
-        ml._note_fold_offer("-100777", {"count": 410, "tokens": 5, "fold": 160})
+        ml._note_fold_offer("-100777", {"count": 20, "tokens": 999999, "reason": "token_cap", "hard": True})
         block = agent.build_state_evidence_block(self_only=True)
         self.assertIn("fold_offers", block)
         self.assertIn("-100777", block)
-        self.assertIn("fold(selection,text)", block)
+        self.assertIn("Предложения авторской свёртки памяти", block)
+        self.assertIn("может вернуть refresh, который не уменьшает hot", block)
+        self.assertIn('"tokens":999999', block)
+        self.assertIn('"reason":"token_cap"', block)
+        self.assertNotIn("СТРОГОЕ НАПОМИНАНИЕ", block)
 
 
 def contextlib_all(patches):
@@ -409,7 +413,7 @@ def contextlib_all(patches):
 
 class OwnerDmTurnsAreLabelledInRecall(unittest.TestCase):
     HITS = [
-        {"path": "memory/self/turns-2026-09.jsonl", "text": "вошло: «Алекс: у меня диагноз»", "source": "Praxis"},
+        {"path": "memory/self/turns-2026-09.jsonl", "text": "вошло: «Егор: у меня диагноз»", "source": "Praxis"},
         {"path": "memory/people/x.md", "text": "факт", "source": "x"},
     ]
 

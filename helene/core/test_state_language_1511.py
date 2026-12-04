@@ -106,7 +106,9 @@ class StateLanguage(unittest.TestCase):
     def test_actual_evidence_envelope_keeps_typed_keys_and_authored_content(self):
         empty=SimpleNamespace(state_line=lambda **kw:'')
         core=ModuleType('core');core.processes=SimpleNamespace(state_line=lambda:RAW)
-        built=functions('agent.py',['build_state_evidence_block'],
+        # 03.12.2026: the fold offers of the live Praxis memory-headroom port are projected by
+        # the builder's own helper; the note is one reviewed catalog entry in every language.
+        built=functions('agent.py',['build_state_evidence_block','_fold_offer_places'],
             NOT_HERS_LABELS=set(),build_runner_counters=lambda:{'calls':1},
             build_frame_tail=lambda:None,_notices_block=lambda **kw:RAW,
             pre_model_timing=SimpleNamespace(span=lambda name:nullcontext()),
@@ -126,8 +128,9 @@ class StateLanguage(unittest.TestCase):
                 fold=next(row for row in rows if row['label']=='fold_offers')['content']
                 self.assertEqual(fold['places'][0]['place'],'room-RAW')
                 self.assertEqual(fold['places'][0]['hot'],10)
-                self.assertIn('memory_compact(prepare, place)',fold['note'])
-                self.assertIn('fold(selection,text)',fold['note'])
+                self.assertEqual(fold['places'][0]['keep'],5)
+                self.assertEqual(fold['note'],frame_language.text('owned.agent.f2a5f19663d5'))
+                self.assertIn('memory_compact(prepare,place)',fold['note'])
                 if language!='ru':self.assertNotRegex(fold['note'],'[А-Яа-яЁё]')
                 self.assertEqual(next(row['content'] for row in rows if row['label']=='background_processes'),RAW)
 

@@ -396,7 +396,6 @@ def _fingerprint() -> str:
 
 NO_PURPOSE = "назначение не написано"
 
-
 def _skills_list(index_path: Path | None = None) -> list[dict]:
     """Список навыков = ДИСК. INDEX.md даёт только описания, и только там, где совпал адрес.
 
@@ -418,6 +417,11 @@ def _skills_list(index_path: Path | None = None) -> list[dict]:
 
     Обратное расхождение (индекс называет то, чего на диске нет) не молчит тоже:
     `orphans` в снимке. Врать в обе стороны одинаково нельзя.
+
+    03.12.2026 (адверсарное ревью): назначение — ОДНА строка таблицы. Прежние выражения
+    `[^|]+` и `[^\\]]+` переходили перевод строки: пустая ячейка назначения съедала следующую
+    строку INDEX как назначение. Потолка длины нет и не будет: слово владельца того же дня —
+    «потолки не резать»; назначение едет целиком, каким его написали.
     """
     import re
     index = Path(index_path) if index_path is not None else SKILLS_INDEX
@@ -429,8 +433,8 @@ def _skills_list(index_path: Path | None = None) -> list[dict]:
     except OSError:
         text = ""
     # Обе прежние формы остаются понятными, но ключ теперь — файл, а не подпись.
-    for pattern in (r"^\|\s*\[([^\]]+)\]\(([^)]+)\)\s*\|\s*([^|]+)\|",
-                    r"^-\s*\[([^\]]+)\]\(([^)]+)\)(?:\s*[—–-]\s*(.*))?$"):
+    for pattern in (r"^\|\s*\[([^\]\n]+)\]\(([^)\n]+)\)\s*\|\s*([^|\n]+)\|",
+                    r"^-\s*\[([^\]\n]+)\]\(([^)\n]+)\)(?:\s*[—–-]\s*(.*))?$"):
         for m in re.finditer(pattern, text, re.M):
             slug = str(m.group(2) or "").rsplit("/", 1)[-1].removesuffix(".md").strip()
             if not slug:
@@ -480,19 +484,8 @@ def _skills_list(index_path: Path | None = None) -> list[dict]:
     return out
 
 
-@frame_language.pinned
-def skill_navigation(index_path: Path) -> str:
-    """Owner-only locator over the actual files; INDEX supplies titles, never existence.
-
-    This is an internal map, not the body of a skill or an outbound disclosure.
-    The caller owns the audience check. Missing index text cannot erase disk paths.
-    """
-    index = Path(index_path)
-    rows = _skills_list(index)
-    if not index.parent.is_dir() and not rows:
-        return frame_language.text('skills.unreadable')
-    header = frame_language.text('skills.no_index' if not index.is_file() else 'skills.navigation')
-    lines = [header]
+def _rows_lines(rows: list[dict]) -> list[str]:
+    lines = []
     for row in rows:
         slug = row["name"]
         path = row.get('path') or f"soul/skills/{slug}.md"
@@ -500,7 +493,37 @@ def skill_navigation(index_path: Path) -> str:
             lines.append(frame_language.text('skills.orphan_row', title=row['title'], path=path))
         else:
             lines.append(f"- {row['title']} · {path} — {row['line']}")
-    return "\n".join(lines)
+    return lines
+
+
+@frame_language.pinned
+def navigation_rows(index_path: Path, *, unread: str = "") -> list[str]:
+    """The rows of the skill locator over the actual files, without its header.
+
+    `unread` stands in place of every INDEX purpose — for a linked INDEX.md that is
+    deliberately not read through. The index itself is never listed as a skill (03.12.2026,
+    adversarial review: listed through a link, it showed as a skill named INDEX).
+    """
+    rows = [dict(row, line=unread) if unread and not row.get("orphan") and row.get("source") != "kit"
+            else row for row in _skills_list(Path(index_path)) if row["name"] != "INDEX"]
+    return _rows_lines(rows)
+
+
+@frame_language.pinned
+def skill_navigation(index_path: Path) -> str:
+    """Locator over the actual files; INDEX supplies titles, never existence.
+
+    This is an internal map, not the body of a skill or an outbound disclosure.
+    The caller owns the audience check (since 3 December 2026 the edition's own
+    caller, `skill_navigation.owner_map`, shows it in every turn by the owner's
+    word). Missing index text cannot erase disk paths.
+    """
+    index = Path(index_path)
+    rows = _skills_list(index)
+    if not index.parent.is_dir() and not rows:
+        return frame_language.text('skills.unreadable')
+    header = frame_language.text('skills.no_index' if not index.is_file() else 'skills.navigation')
+    return "\n".join([header] + _rows_lines(rows))
 
 
 @frame_language.pinned

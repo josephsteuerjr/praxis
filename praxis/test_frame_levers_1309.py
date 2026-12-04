@@ -1,4 +1,4 @@
-"""Рычаги кадра после ночи 12→13.09 в AbstractDL (слово владельца 13.09).
+"""Рычаги кадра после ночи 12→13.09 в AbstractDL (слово Егора 13.09).
 
 * лента ГРУППЫ — свой потолок `PRAXIS_GROUP_TAPE_CHARS` (0 = потолок комнаты), а не общий
   `PRAXIS_TAPE_CHARS`: 5 500 знаков в комнате на тысячу человек = 10 сообщений за 19 минут;
@@ -33,7 +33,7 @@ class TapeLevers(unittest.TestCase):
             self.assertEqual(memory_life.tape_chars_for("-100999999999999999"), 0)
             self.assertEqual(memory_life.tape_chars_for("424242424"), 5500)
             self.assertEqual(memory_life.tape_chars_for("-100123__topic__7"), 0)
-        self.assertTrue(memory_life.is_group_place("-888888888888888"))
+        self.assertTrue(memory_life.is_group_place("-4301095307"))
         self.assertFalse(memory_life.is_group_place("412244782"))
 
     def test_no_char_pressure_for_a_group_at_zero(self):
@@ -104,7 +104,7 @@ class TapeLevers(unittest.TestCase):
 class SummaryLever(unittest.TestCase):
     def test_summary_frame_chars_is_a_lever_with_a_wider_default(self):
         import agent
-        # 25.09: 12 000 → 40 000 (слово владельца; см. test_room_memory_2509)
+        # 25.09: 12 000 → 40 000 (слово Егора; см. test_room_memory_2509)
         self.assertEqual(agent.SUMMARY_FRAME_CHARS, 40000)
         with mock.patch.dict(os.environ, {"PRAXIS_SUMMARY_FRAME_CHARS": "3000"}):
             self.assertEqual(max(0, int(os.getenv("PRAXIS_SUMMARY_FRAME_CHARS", "40000") or 0)), 3000)

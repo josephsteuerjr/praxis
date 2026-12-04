@@ -284,8 +284,10 @@ def _history_plan(forge, directory: Path, action: str, boundary: dict, host_bind
     identity = _history_identity(directory)
     request = json.loads(_bytes(directory/'request.json'))
     pid = int(request.get('supervisor_pid') or 0); born = str(request.get('supervisor_started_at') or '')
-    if pid and (not born or forge._pid_alive(pid,born)):
+    if pid and born and forge._pid_alive(pid,born):
         raise HistoryRefusal('forge_history_stop_required')
+    # A legacy PID without birth evidence can remain unknown at preparation.
+    # The snapshot proves no exit; a later same-host kernel reboot must do so.
     if (directory/HISTORY_PROOF).exists():
         raise HistoryRefusal('forge_history_invalid_existing_proof')
     if action == 'prepare_recovery':
@@ -403,7 +405,6 @@ def recovery_control(forge, task_id: str, action: str, agent_id: str, expected_g
         return {'status':'refused','action':action,'task_id':task_id,
                 'diagnostic':getattr(error,'diagnostic',{'code':'forge_history_unavailable'}),
                 'reason':frame_language.text('forge.history.refused')}
-
 
 def reconcile_unit(forge, task_id: str, kind: str, unit_id: str, *, actor: str,
                    reason: str, host_binding: str) -> dict:

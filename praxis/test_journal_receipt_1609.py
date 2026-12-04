@@ -5,7 +5,7 @@
 обращённое к модели. Дневник же писался с УЖЕ СКЛЕЕННОЙ строки и резал её на 300-м знаке,
 поэтому в запись попадало около шестидесяти знаков сказанного и следом машинный хвост:
 
-    - 02:01 (s2) [ответ] Отправила → owner Example (…, message_id=4130): Хорошо-хорошо,
+    - 02:01 (s2) [ответ] Отправила → Yegor Kosyrev (…, message_id=4130): Хорошо-хорошо,
       не спрашиваю)) Кандидатов приняла, очередь пу Если это всё — зови `end_turn`; …
 
 Этот дневник читает она сама. Класс тот же, что у «решила промолчать»: запись говорила не
@@ -60,7 +60,7 @@ class _LifelikeBridge:
 
     def __call__(self, chat_id, text, reply_to=""):
         self.calls.append((str(chat_id), str(text), str(reply_to)))
-        return f"Отправила → Алекс (chat_id={chat_id}, message_id=901): {text}"
+        return f"Отправила → Егор (chat_id={chat_id}, message_id=901): {text}"
 
 
 class _RefusingBridge:

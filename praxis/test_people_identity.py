@@ -1,8 +1,8 @@
 """Один человек — одно досье: ключ имени против расщепления памяти о людях.
 
-01.08.2026 на живом дереве лежало ПЯТЬ файлов на одного владельца («владелец», «владелец-автор»,
-«владелец-автор-example_profile», «owner-Example», «owner-Example-example_profile»)
-и три на Моргана. Плодил их не сбой, а механизм: имя файла делалось из того ярлыка, под
+01.08.2026 на живом дереве лежало ПЯТЬ файлов на одного Егора («егор», «егор-косырев»,
+«егор-косырев-tatarskiy_e4pochmak», «yegor-kosyrev», «yegor-kosyrev-tatarskiy_e4pochmak»)
+и три на Арета. Плодил их не сбой, а механизм: имя файла делалось из того ярлыка, под
 которым человек пришёл в конкретный ход, — её слова, display-имени Telegram или подписи
 квитанции с хэндлом.
 
@@ -34,18 +34,18 @@ def _clean() -> None:
 
 class IdentityKey(unittest.TestCase):
     def test_folds_one_name_across_scripts(self):
-        self.assertEqual(people.identity_key("Алекс"), people.identity_key("Alex"))
-        self.assertEqual(people.identity_key("Алекс Миллер"),
-                         people.identity_key("Alex Miller"))
+        self.assertEqual(people.identity_key("Егор"), people.identity_key("Yegor"))
+        self.assertEqual(people.identity_key("Егор Косырев"),
+                         people.identity_key("Yegor Kosyrev"))
 
     def test_handle_tail_is_a_caption_not_a_name(self):
-        self.assertEqual(people.identity_key("Alex Miller (@example_profile)"),
-                         people.identity_key("Alex Miller"))
-        self.assertEqual(people.identity_key("Алекс Миллер (@example_profile)"),
-                         people.identity_key("Alex Miller"))
+        self.assertEqual(people.identity_key("Yegor Kosyrev (@tatarskiy_e4pochmak)"),
+                         people.identity_key("Yegor Kosyrev"))
+        self.assertEqual(people.identity_key("Егор Косырев (@tatarskiy_e4pochmak)"),
+                         people.identity_key("Yegor Kosyrev"))
 
     def test_diacritics_fold(self):
-        self.assertEqual(people.identity_key("Mórgan"), people.identity_key("Морган"))
+        self.assertEqual(people.identity_key("Arête"), people.identity_key("Арете"))
 
     def test_transliteration_variants_fold(self):
         self.assertEqual(people.identity_key("Хабиб"), people.identity_key("Khabib"))
@@ -54,10 +54,10 @@ class IdentityKey(unittest.TestCase):
         self.assertEqual(people.identity_key("Maxim"), people.identity_key("Максим"))
 
     def test_different_letters_stay_different(self):
-        """Стойка «молча не сливаю»: Example и Exampel — не одно написание."""
-        self.assertNotEqual(people.identity_key("Alex Miller"),
-                            people.identity_key("Alex Miles"))
-        self.assertNotEqual(people.identity_key("Моргана"), people.identity_key("Морган"))
+        """Стойка «молча не сливаю»: Kosyrev и Kosyrew — не одно написание."""
+        self.assertNotEqual(people.identity_key("Yegor Kosyrev"),
+                            people.identity_key("Yegor Kosyrew"))
+        self.assertNotEqual(people.identity_key("Арет"), people.identity_key("Арете"))
         self.assertNotEqual(people.identity_key("Анна"), people.identity_key("Ана"))
 
     def test_empty_is_empty(self):
@@ -70,36 +70,36 @@ class SlugByIdentity(unittest.TestCase):
         _clean()
 
     def test_finds_single_card(self):
-        _mk("alex-miller", "Alex Miller")
-        self.assertEqual(people.slug_by_identity("Алекс Миллер"), "alex-miller")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
+        self.assertEqual(people.slug_by_identity("Егор Косырев"), "yegor-kosyrev")
 
     def test_ambiguity_returns_nothing(self):
         """Два досье с одним ключом — уже расщепление; угадывать здесь нельзя."""
-        _mk("alex-miller", "Alex Miller")
-        _mk("алекс-миллер", "Алекс Миллер")
-        self.assertEqual(people.slug_by_identity("Алекс Миллер"), "")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
+        _mk("егор-косырев", "Егор Косырев")
+        self.assertEqual(people.slug_by_identity("Егор Косырев"), "")
 
     def test_matches_alias_line(self):
-        _mk("alex-miller", "Alex Miller")
-        people.add_alias("alex-miller", "Алекс")
-        self.assertEqual(people.slug_by_identity("Alex"), "alex-miller")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
+        people.add_alias("yegor-kosyrev", "Егор")
+        self.assertEqual(people.slug_by_identity("Yegor"), "yegor-kosyrev")
 
 
 class ResolveDoesNotSplit(unittest.TestCase):
     def setUp(self):
         _clean()
-        _mk("alex-miller", "Alex Miller")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
 
     def test_russian_name_without_any_alias(self):
-        """До 01.08 «владелец» резолвился в себя и заводил второе досье."""
-        self.assertEqual(graph.resolve("Алекс Миллер"), "alex-miller")
+        """До 01.08 «Егор» резолвился в себя и заводил второе досье."""
+        self.assertEqual(graph.resolve("Егор Косырев"), "yegor-kosyrev")
 
     def test_receipt_label_with_handle(self):
-        self.assertEqual(graph.resolve("Alex Miller (@example_profile)"), "alex-miller")
-        self.assertEqual(graph.resolve("Алекс Миллер (@example_profile)"), "alex-miller")
+        self.assertEqual(graph.resolve("Yegor Kosyrev (@tatarskiy_e4pochmak)"), "yegor-kosyrev")
+        self.assertEqual(graph.resolve("Егор Косырев (@tatarskiy_e4pochmak)"), "yegor-kosyrev")
 
     def test_different_spelling_still_gets_its_own_node(self):
-        self.assertEqual(graph.resolve("Alex Miles"), "alex-miles")
+        self.assertEqual(graph.resolve("Yegor Kosyrew"), "yegor-kosyrew")
 
     def test_topic_nodes_untouched(self):
         self.assertEqual(graph.resolve("переезд из самары"), "переезд-из-самары")
@@ -111,23 +111,23 @@ class ResolveDoesNotSplit(unittest.TestCase):
 class RememberLandsOnOneCard(unittest.TestCase):
     def setUp(self):
         _clean()
-        _mk("alex-miller", "Alex Miller")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
 
     def test_russian_name_does_not_spawn_a_second_dossier(self):
-        agent.tool_remember("Алекс Миллер", "любит горы")
-        self.assertFalse(people.path_for("алекс-миллер").exists(),
+        agent.tool_remember("Егор Косырев", "любит горы")
+        self.assertFalse(people.path_for("егор-косырев").exists(),
                          "написание имени не должно заводить второе досье")
-        self.assertIn("любит горы", people.read_text("alex-miller"))
+        self.assertIn("любит горы", people.read_text("yegor-kosyrev"))
 
     def test_receipt_label_does_not_spawn_a_third(self):
-        agent.tool_remember("Alex Miller (@example_profile)", "строит Praxis")
-        self.assertFalse(people.path_for("alex-miller-example_profile").exists())
-        self.assertIn("строит Praxis", people.read_text("alex-miller"))
+        agent.tool_remember("Yegor Kosyrev (@tatarskiy_e4pochmak)", "строит Praxis")
+        self.assertFalse(people.path_for("yegor-kosyrev-tatarskiy_e4pochmak").exists())
+        self.assertIn("строит Praxis", people.read_text("yegor-kosyrev"))
 
     def test_open_loop_lands_on_the_same_card(self):
-        agent.tool_remember("Алекс Миллер", "хочет уехать из Самары", open_loop=True)
-        self.assertFalse(people.path_for("алекс-миллер").exists())
-        self.assertIn("Самары", people.read_text("alex-miller"))
+        agent.tool_remember("Егор Косырев", "хочет уехать из Самары", open_loop=True)
+        self.assertFalse(people.path_for("егор-косырев").exists())
+        self.assertIn("Самары", people.read_text("yegor-kosyrev"))
 
     def test_genuinely_new_person_still_gets_a_card(self):
         agent.tool_remember("Марина Светлова", "пишет стихи")
@@ -143,40 +143,40 @@ class HerDetectorSeesTheClass(unittest.TestCase):
 
     def test_cross_script_pair_is_now_scored(self):
         import sleep
-        _mk("alex-miller", "Alex Miller")
-        _mk("алекс-миллер", "Алекс Миллер")
-        score, why = sleep._pair_score("alex-miller", "алекс-миллер")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
+        _mk("егор-косырев", "Егор Косырев")
+        score, why = sleep._pair_score("yegor-kosyrev", "егор-косырев")
         self.assertEqual(score, 1.0)
         self.assertIn("одно имя в двух написаниях", why)
 
     def test_pair_reaches_the_candidate_list(self):
         import sleep
-        _mk("alex-miller", "Alex Miller")
-        _mk("алекс-миллер", "Алекс Миллер")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
+        _mk("егор-косырев", "Егор Косырев")
         pairs = {frozenset((c["keep"], c["absorb"])) for c in sleep.dossier_dup_candidates()}
-        self.assertIn(frozenset(("alex-miller", "алекс-миллер")), pairs)
+        self.assertIn(frozenset(("yegor-kosyrev", "егор-косырев")), pairs)
 
     def test_nightly_pass_still_only_proposes(self):
         """Стойка «молча не сливаю»: обнаружение выросло, полномочия — нет."""
         import sleep
-        _mk("alex-miller", "Alex Miller")
-        _mk("алекс-миллер", "Алекс Миллер")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
+        _mk("егор-косырев", "Егор Косырев")
         merged, proposed = sleep.svs_dossier_pass(allow_merge=False)
         self.assertEqual(merged, 0)
         self.assertGreaterEqual(proposed, 1)
-        self.assertTrue(people.path_for("алекс-миллер").exists())
-        self.assertTrue(people.path_for("alex-miller").exists())
+        self.assertTrue(people.path_for("егор-косырев").exists())
+        self.assertTrue(people.path_for("yegor-kosyrev").exists())
 
     def test_different_spelling_still_below_merge_bar(self):
         import sleep
-        _mk("alex-miller", "Alex Miller")
-        _mk("alex-miles", "Alex Miles")
-        score, _ = sleep._pair_score("alex-miller", "alex-miles")
+        _mk("yegor-kosyrev", "Yegor Kosyrev")
+        _mk("yegor-kosyrew", "Yegor Kosyrew")
+        score, _ = sleep._pair_score("yegor-kosyrev", "yegor-kosyrew")
         self.assertLess(score, sleep.MERGE_MIN_SCORE)
 
 
 class AddressBookSpeaksHerLanguage(unittest.TestCase):
-    """01.08 08:31: «„владелец“ пока нет в моей адресной книге» — через два часа после
+    """01.08 08:31: «„Егор“ пока нет в моей адресной книге» — через два часа после
     того, как она дважды ему написала."""
 
     def setUp(self):
@@ -184,9 +184,9 @@ class AddressBookSpeaksHerLanguage(unittest.TestCase):
         self._backup = {k: dict(v) for k, v in self._rows.items()}
         self._rows.clear()
         self._rows["424242424"] = {
-            "id": "424242424", "display_name": "Alex Miller",
-            "username": "example_profile",
-            "aliases": ["Miller", "Alex", "Alex Miller", "example_profile"],
+            "id": "424242424", "display_name": "Yegor Kosyrev",
+            "username": "tatarskiy_e4pochmak",
+            "aliases": ["Kosyrev", "Yegor", "Yegor Kosyrev", "tatarskiy_e4pochmak"],
             "contact": True, "dialog": True, "interactions": 1192, "last_seen": 0,
         }
 
@@ -195,11 +195,11 @@ class AddressBookSpeaksHerLanguage(unittest.TestCase):
         self._rows.update(self._backup)
 
     def test_russian_first_name_finds_the_latin_row(self):
-        found = telegram_contacts.candidates("Алекс")
+        found = telegram_contacts.candidates("Егор")
         self.assertEqual([r["id"] for r in found], ["424242424"])
 
     def test_exact_latin_still_wins_its_own_tier(self):
-        found = telegram_contacts.candidates("Alex Miller")
+        found = telegram_contacts.candidates("Yegor Kosyrev")
         self.assertEqual([r["id"] for r in found], ["424242424"])
 
     def test_stranger_is_still_not_found(self):

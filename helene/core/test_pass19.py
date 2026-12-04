@@ -372,8 +372,14 @@ class TestHotWindow(Pass19Base):
             len(life.iter_events(chat_id="7", kinds={"conversation_message"})), 6,
             "raw events were deleted during compaction",
         )
-        # Acting-authored recap does not synthesize a separate episode map.
-        self.assertEqual(list(life.EPISODES_DIR.glob("7/*.md")), [])
+        # An acting-authored fold keeps one episode artifact over exactly the folded sources —
+        # the provenance of the gap — and names its compact. So does the live core since its
+        # memory-headroom work; the mirror's own test no longer asks for "no episode".
+        episodes = [life.read_artifact_meta(path) for path in sorted(life.EPISODES_DIR.glob("7/*.md"))]
+        self.assertEqual([ep["source_event_ids"] for ep in episodes], [[row["id"] for row in raw[:3]]])
+        self.assertEqual([ep["compact_id"] for ep in episodes], [meta["id"]])
+        self.assertEqual([ep["status"] for ep in episodes], ["closed"])
+        self.assertIn(result["compact_id"], life.context_summary("7"))
 
     def test_open_episode_waits_then_hard_cut_is_visible(self):
         from unittest.mock import patch

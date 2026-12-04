@@ -19,8 +19,8 @@ from pathlib import Path
 import group_context
 import telegram_routes as tr
 
-ROOM = "-100999999999999999"      # обычная супергруппа
-FORUM = "-100888888888888888"     # настоящий форум
+ROOM = "-1001240718803"      # обычная супергруппа
+FORUM = "-1004301095307"     # настоящий форум
 
 
 class Base(unittest.TestCase):
@@ -178,7 +178,7 @@ class TestReadingOnePlace(Base):
                 self.assertIn(body, new, body[:40])
 
     def test_an_empty_registry_reads_the_whole_room_not_a_branch(self):
-        """Молчание реестра — «мы не спрашивали», а не «здесь ветки». Решение владельца 06.08.
+        """Молчание реестра — «мы не спрашивали», а не «здесь ветки». Решение Егора 06.08.
 
         ⚠ ЭТОТ ТЕСТ НАЗЫВАЛСЯ `..._reads_exactly_as_before` и держал ОБРАТНУЮ политику:
         пока про комнату ничего не доказано, лента сжималась до ветки. Замер 06.08 показал

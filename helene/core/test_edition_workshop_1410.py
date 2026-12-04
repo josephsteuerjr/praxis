@@ -36,6 +36,7 @@ class EditionWorkshop(unittest.TestCase):
         directory.mkdir(parents=True)
         (directory / "request.json").write_text(json.dumps({
             "id": ident, "task_id": self.task_id, "parent_unit_id": parent,
+            "root": str(self.root.resolve()),
             "role": "worker", "brief": "work", "created": "now",
             "status": "running", "supervisor_pid": 71, "supervisor_started_at": "born",
         }), encoding="utf-8")

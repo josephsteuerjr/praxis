@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from pathlib import Path
+
+log = logging.getLogger("helene.reflection")
 
 
 class Reflection:
     def __init__(self, tree):
         self.path = Path(tree)/'memory/.state/reflection.json'
+        self._pulse_refused = None
 
     def state(self):
         try:
@@ -123,7 +127,20 @@ class Reflection:
         sleep = heartbeat.parse_hours(__import__('os').getenv('PRAXIS_SLEEP_WINDOW', '4-6'))
         if heartbeat.hour_in(heartbeat.local_now().hour, sleep):
             return
-        pulse_id = social_pulse.begin()
+        # Журнал импульса (memory/.state/social_pulse.json) ядро с испорченным файлом не
+        # обнуляет, а отказывает: не доказаны времена, значит час не начинается. Отказ
+        # повторялся бы каждые полминуты с целым трейсеком; называем его один раз.
+        try:
+            pulse_id = social_pulse.begin()
+        except ValueError as exc:
+            refusal = type(exc).__name__ + ': ' + str(exc)
+            if self._pulse_refused != refusal:
+                self._pulse_refused = refusal
+                log.error("свой час не начинается: журнал импульса не прочитался (%s). Файл %s не "
+                          "обнуляется — починить или убрать его, час продолжится сам",
+                          refusal, getattr(social_pulse, 'STATE_PATH', ''))
+            return
+        self._pulse_refused = None
         if pulse_id is None:
             return
         try:

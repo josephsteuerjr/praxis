@@ -1,6 +1,7 @@
 """Complete compact pages must survive the durable 4000-character model view."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import tempfile
@@ -152,13 +153,14 @@ class CompactReadPages(PageAssertions, unittest.TestCase):
         self.backend.assert_called_once_with(COMPACT, ROOM)
 
     def test_missing_unknown_and_unreadable_compacts_keep_existing_responses(self):
+        import frame_language
         self.assertEqual(agent.tool_memory_compact("read", place=ROOM), "Для read нужен compact_id.")
         for reason in ("unknown_compact", "compact_unreadable"):
             self.backend.side_effect = None
             self.backend.return_value = {"ok": False, "reason": reason}
-            response = read()
-            self.assertIn(COMPACT, response)
-            self.assertIn(reason, response)
+            # The edition words this receipt through its frame catalog.
+            self.assertEqual(read(), frame_language.text(
+                "memory.result.compact_missing", id=COMPACT, reason=reason))
 
     def test_paging_cannot_mutate_a_compact(self):
         with mock.patch.object(ml, "rewrite_compact_text") as rewrite:
@@ -167,7 +169,10 @@ class CompactReadPages(PageAssertions, unittest.TestCase):
             rewrite.assert_not_called()
         with mock.patch.object(ml, "prepare_authored_fold", return_value={"ok": True}) as prepare:
             self.assertEqual(json.loads(agent.tool_memory_compact("prepare", ROOM)), {"ok": True})
-            prepare.assert_called_once_with(ROOM, limit=50, compact_id="")
+            prepare.assert_called_once_with(ROOM, limit=50, compact_id="", source_kind="auto", budget_chars=48000)
+            prepare.reset_mock()
+            agent.tool_memory_compact("prepare", ROOM, source_kind="hot", budget_chars=96000, limit=500)
+            prepare.assert_called_once_with(ROOM, limit=500, compact_id="", source_kind="hot", budget_chars=96000)
 
     def test_schema_and_english_description_explain_the_same_cursor(self):
         tool = agent.MEMORY_COMPACT_TOOL
@@ -184,7 +189,109 @@ class CompactReadPages(PageAssertions, unittest.TestCase):
             self.assertEqual(coverage[field], [])
 
 
+class FoldOfferProjection(unittest.TestCase):
+    def test_pressure_reasons_reach_the_frame_and_legacy_offers_remain_readable(self):
+        offers = {
+            ROOM: {
+                'count': 12, 'tokens': 999, 'keep': 5, 'hi': 10, 'hard_hi': 20,
+                'hard': True, 'since': '2026-11-29T00:00:00Z', 'reason': 'token_cap',
+                'pressure': {'hard': True, 'hard_reasons': ['token_cap'], 'other_reasons': []},
+            },
+            'legacy': {
+                'count': 3, 'keep': 1, 'hi': 2, 'hard_hi': 4,
+                'hard': False, 'since': '2026-11-28T00:00:00Z',
+            },
+        }
+        rows = agent._fold_offer_places(offers)
+        current = next(row for row in rows if row['place'] == ROOM)
+        self.assertEqual(current['reason'], 'token_cap')
+        self.assertEqual(current['pressure']['hard_reasons'], ['token_cap'])
+        self.assertNotIn('count', current['pressure'])
+        self.assertNotIn('hard', current['pressure'])
+        self.assertEqual(current['tokens'], 999)
+        legacy = next(row for row in rows if row['place'] == 'legacy')
+        self.assertNotIn('reason', legacy)
+        self.assertNotIn('tokens', legacy)
+        self.assertNotIn('pressure', legacy)
+
+
 class CanonicalCompactRead(PageAssertions, Base):
+    def test_oversized_hot_prepare_survives_durable_result_byte_cursor(self):
+        self._msg(1, 'canonical source')
+        # Explicit hot must retain the newest event; only the first is eligible.
+        self._msg(2, 'latest stays hot')
+        state = ml.rebuild_state(ROOM)
+        hot_before = state['hot']
+        events_before = {p: p.read_bytes() for p in ml.EVENTS_DIR.glob('*.jsonl')}
+        # Canonical provenance caps conversation text at 20000 chars. Inject a
+        # synthetic hot row at the state boundary to exercise the defensive
+        # single-source oversize path without weakening that independent guard.
+        source = dict(hot_before[0], line=('Я🐺漢字e\u0301"\\' * 15000) + '\nХВОСТ\t  \n')
+        synthetic = dict(state, hot=[source, hot_before[1]])
+        self.assertGreater(len(source['line']), 96000)
+        with mock.patch.object(ml, '_rebuild_state_locked', return_value=synthetic):
+            response = agent.tool_memory_compact(
+                'prepare', place=ROOM, source_kind='hot', limit=500, budget_chars=96000)
+        prepared = json.loads(response)
+        self.assertTrue(prepared['ok'], prepared)
+        self.assertEqual(prepared['kind'], 'hot')
+        self.assertEqual(prepared['sources'], [source])
+        self.assertEqual(prepared['sources'][0]['line'], source['line'])
+        self.assertEqual(prepared['sources'][0]['id'], source['id'])
+        self.assertTrue(prepared['shown_complete'])
+        self.assertTrue(prepared['over_size_hint'])
+        self.assertEqual(prepared['budget_chars'], 96000)
+        self.assertEqual(prepared['source_chars'],
+                         len(json.dumps(source, ensure_ascii=False)))
+        self.assertGreater(prepared['source_chars'], prepared['budget_chars'])
+        self.assertEqual(prepared['remaining_unselected'], 0)
+        self.assertEqual(prepared['hot'], 2)
+
+        raw = response.encode('utf-8')
+        digest = hashlib.sha256(raw).hexdigest()
+        manager = RunManager(self.tmp / 'runs')
+        context = manager.create(RunContext.create(
+            kind='computer', goal='synthetic oversized hot prepare',
+            principal_id='telegram:1', scope='owner'), '# Synthetic prepare\n')
+        ref = manager.store_result(context.run_id, response,
+                                   call_id='oversized-prepare', inline_chars=4000)
+        self.assertTrue(ref['inline']['truncated'])
+        self.assertEqual(ref['size'], len(raw))
+        self.assertEqual(ref['sha256'], digest)
+        self.assertEqual((manager.path(context.run_id) / ref['path']).read_bytes(), raw)
+        self.assertIn('[ResultRef ', agent._result_for_model(ref))
+
+        # Reopen durable storage, not a cached response. Non-aligned byte pages
+        # deliberately cross UTF-8 characters; text previews are not lossless.
+        reader = RunManager(self.tmp / 'runs')
+        gathered, offset, pages = bytearray(), 0, 0
+        while True:
+            page = reader.read_result(context.run_id, ref['result_id'],
+                                      byte_offset=offset, byte_limit=4093)
+            self.assertEqual(page['size'], len(raw))
+            self.assertEqual(page['sha256'], digest)
+            self.assertEqual(page['offset'], offset)
+            chunk = base64.b64decode(page['data_base64'], validate=True)
+            self.assertEqual(page['bytes'], len(chunk))
+            self.assertEqual(page['next_offset'], offset + len(chunk))
+            self.assertGreater(len(chunk), 0)
+            gathered.extend(chunk)
+            offset = page['next_offset']
+            pages += 1
+            if page['eof']:
+                break
+            self.assertLess(offset, len(raw))
+        recovered = bytes(gathered)
+        self.assertGreater(pages, 2)
+        self.assertEqual(offset, len(raw))
+        self.assertEqual(recovered, raw)
+        self.assertEqual(hashlib.sha256(recovered).hexdigest(), digest)
+        self.assertEqual(json.loads(recovered)['sources'], prepared['sources'])
+        self.assertEqual(json.loads(recovered)['sources'][0]['line'], source['line'])
+        self.assertEqual(ml.rebuild_state(ROOM)['hot'], hot_before)
+        self.assertEqual({p: p.read_bytes() for p in ml.EVENTS_DIR.glob('*.jsonl')}, events_before)
+        self.assertEqual(list(ml.COMPACTS_DIR.glob('**/*.json')), [])
+
     def test_real_compact_pages_preserve_canonical_bytes_and_sources(self):
         meta = self._compact([self._msg(1, "источник"), self._msg(2, "продолжение")],
                              summary=("Моя память🐺漢字\n" * 1800) + "последние слова")

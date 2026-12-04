@@ -29,7 +29,7 @@ import llm  # noqa: E402
 import people  # noqa: E402
 import tool_offerings  # noqa: E402
 
-ROOM_ID = "-100999999999999999"
+ROOM_ID = "-1001240718803"
 LEVER = {"PRAXIS_FRAME_HEAD_STABLE": "1"}
 
 
@@ -69,7 +69,7 @@ def dispatch(ctx: agent.ChannelContext, tool_name: str, **arguments):
 class HeadIsByteStableAcrossSpeakers(unittest.TestCase):
     def test_lever_off_keeps_the_old_frame_and_its_speaker_dependence(self):
         # Регрессия на умолчание: без рычага владелец и чужой по-прежнему дают РАЗНЫЕ system,
-        # а руки (владелец 10.11: «ВЕЗДЕ ВСЕ ПРАВА») у всех говорящих одни и те же.
+        # а руки (Егор 10.11: «ВЕЗДЕ ВСЕ ПРАВА») у всех говорящих одни и те же.
         self.assertNotIn("PRAXIS_FRAME_HEAD_STABLE", os.environ)
         owner = frame_for(room_ctx(owner=True))
         guest = frame_for(room_ctx(owner=False, known=False))
@@ -174,7 +174,7 @@ class AuthorityTravelsInTheSituationLine(unittest.TestCase):
 
     def test_unknown_owner_and_family_get_their_authority_facts(self):
         self.assertIn("не в известном наборе", self._line("unknown", owner=False))
-        self.assertIn("впустить в «свои» может только Алекс", self._line("unknown", owner=False))
+        self.assertIn("впустить в «свои» может только Егор", self._line("unknown", owner=False))
         self.assertIn("полномочия владельца", self._line("owner", owner=True))
         self.assertIn("FAMILY", self._line("family", owner=False))
         self.assertIn("знакомый", self._line("known", owner=False))
@@ -232,7 +232,7 @@ class RuntimeAuthorizationDispatch(unittest.TestCase):
         self.guest = room_ctx(owner=False, known=False, principal="202")
 
     def test_removed_trust_hands_are_not_dispatchable_and_the_computer_is_hers(self):
-        # владелец 10.11: admit/computer_access — остатки старого мини-аппа, удалены; «управление
+        # Егор 10.11: admit/computer_access — остатки старого мини-аппа, удалены; «управление
         # ноутом должно быть и было у всех».
         for ctx in (self.owner, self.guest):
             self.assertFalse({"admit", "computer_access"} & set(names(ctx)))
@@ -256,7 +256,7 @@ class PrivateDossierLinesMoveToTheOwnerTier(unittest.TestCase):
         (self.people / "guest.md").write_text(
             "# Гость\n\ntelegram_id: 42\n\n- любит чай\n- [private] развёлся в марте\n"
             "  и просил не обсуждать\n- пишет по вечерам\n", encoding="utf-8")
-        # 25.09: решение владельца — приватные записи в комнатах ОСТАЮТСЯ в кадре
+        # 25.09: решение Егора — приватные записи в комнатах ОСТАЮТСЯ в кадре
         # (PRAXIS_DOSSIER_PRIVATE_IN_ROOMS=on по умолчанию). Этот класс проверяет
         # прежнее снятие под рычагом «off»; новое поведение — test_room_memory_2509.
         env_off = mock.patch.dict(os.environ, {"PRAXIS_DOSSIER_PRIVATE_IN_ROOMS": "off"})
@@ -384,7 +384,8 @@ class PrivateDossierLinesMoveToTheOwnerTier(unittest.TestCase):
         sentinel = "развёлся в марте"
         public = "любит чай"
         budget = None
-        for limit in range(16000, 40001, 100):
+        persona_chars = len(agent._persona_text())
+        for limit in range(persona_chars + 10000, persona_chars + 40001, 100):
             with mock.patch.dict(os.environ, {**LEVER, "PRAXIS_CONTEXT_BUDGET": str(limit)}):
                 candidate = frame_for(room_ctx(owner=True, principal="42"))
             if public in candidate[2]:

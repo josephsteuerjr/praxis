@@ -4,7 +4,7 @@ Praxis — контур доказуемых изменений собствен
 Смелая правка ядра идёт через отдельную рабочую копию, проверку и откат:
   start_proposal → git-worktree на ветке proposal/<id> (живой код не трогается)
   → её правки руками (shell) в этой копии → submit_proposal → тесты гоняются
-  автоматически в песочнице → мёрж её собственного решения → карточка владельцу постфактум
+  автоматически в песочнице → мёрж её собственного решения → карточка Егору постфактум
   → мягкий перезапуск на новом коде (bootguard страхует
   preflight'ом и откатом, как всегда).
 
@@ -15,8 +15,8 @@ Praxis — контур доказуемых изменений собствен
 
 Зелёные и красные проверки остаются доказательством для review и rollback, но
 не становятся скрытым approval gate: завершив собственное ревью, Praxis мёржит решение сама
-во всех зонах и предупреждает владельца постфактум. Таймаут гейта — не доказательство, а его
-отсутствие: мёрж ждёт, пока прогон уложится (24.09, слово владельца: «это уязвимость» — правка,
+во всех зонах и предупреждает Егора постфактум. Таймаут гейта — не доказательство, а его
+отсутствие: мёрж ждёт, пока прогон уложится (24.09, слово Егора: «это уязвимость» — правка,
 из-за которой тест виснет, иначе вливалась как «пропущено»). ``override_reason`` остаётся полезным явным
 объяснением, когда известна причина красного результата, но его отсутствие не делегирует
 решение о мёрже наружу. Immune verdict — второе мнение, а не внешний судья.
@@ -383,7 +383,7 @@ def reviewer_gate(reviewer: str) -> dict:
     """Контракт гномьего ревью для submit: вердикт гнома, 'skip: причина' или пусто.
 
     Возвращает {'status': 'ok'|'skip'|'missing', 'note': …, 'verdict': …}.
-    Пусто и «skip» без записанной причины — 'missing': слово владельца 27.09 (#43744) —
+    Пусто и «skip» без записанной причины — 'missing': слово Егора 27.09 (#43744) —
     гном обязан быть пунктом мёржа наравне с тестами, и право пропуска = записанное
     основание, не молчание."""
     r = str(reviewer or "").strip()
@@ -410,7 +410,7 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
     PASS 16.4: review — её собственный вердикт по диффу (обязателен; пустой/отписочный —
     отказ с подсказкой посмотреть proposal_diff); checked — чем проверено (тесты/запуск/глазами).
     ``override_reason`` is the explicit, durable way to proceed despite red tests.
-    28.09 (#43746 → слово владельца #43744): reviewer= — гномье ревью как гейт самой рельсы:
+    28.09 (#43746 → слово Егора #43744): reviewer= — гномье ревью как гейт самой рельсы:
     вердикт reviewer-юнита (coding_agent role=reviewer) либо 'skip: <причина>'. Пустой
     reviewer при автомёрже — отказ завершаться, как с красными тестами; BLOCKED без
     override_reason — тоже. forge.finish подставляет вердикт гнома из леджера задачи сам."""
@@ -447,7 +447,7 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
     if rg["status"] == "missing":
         _deny("proposal_reviewer", "submit", f"{pid}: гномье ревью {rg['note']}")
         return ("Не отправляю: гномье ревью " + rg["note"] + ". Обязательный пункт мёржа "
-                "наравне с тестами (слово владельца 27.09): прогони адверсарный ревьюер со свежим "
+                "наравне с тестами (слово Егора 27.09): прогони адверсарный ревьюер со свежим "
                 "контекстом — coding_agent(role=\"reviewer\") по диффу, а в Forge-задаче finish "
                 "подставит его вердикт сам — и передай результат в reviewer=, либо "
                 "reviewer=\"skip: <записанная причина>\". «Я сама прочитала дифф» — не замена: "
@@ -506,7 +506,7 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
                 f"\"{pid}\", …) с тем же ревью — гейт прогонится заново.")
 
     if should_automerge(zone):
-        # 26.09 immunity contract (по слову владельца): красные тесты — блок, не предупреждение.
+        # 26.09 immunity contract (по слову Егора): красные тесты — блок, не предупреждение.
         # Sovereign contract сохраняется: моё завершённое review — решение о мёрже, но
         # решение не может игнорировать красный гейт. ``override_reason`` — осознанный
         # именованный обход блока (provenance), а не молчаливая выдача красного в master.
@@ -517,7 +517,7 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
                      "тесты красные, override_reason не дан. Стоит в proposed — "
                      "исправь тесты или дай осознанный override_reason.")
             return (f"Предложение {pid} «{title.strip()}» НЕ смёржено (зона {zone}): "
-                    f"гейт красный ({state0}). Иммунитет по слову владельца от 26.09: "
+                    f"гейт красный ({state0}). Иммунитет по слову Егора от 26.09: "
                     "красные тесты блокируют автомёрж. Исправь тесты/код или передай "
                     "override_reason с объяснением, почему красное в этом диффе не относится к нему.")
         res = apply(pid, by="auto", override_reason=override_reason)
@@ -535,12 +535,12 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
             elif override_reason:
                 proof = f"красные тесты; объяснение: {override_reason}"
             else:
-                proof = "тесты красные; владельцу уйдёт предупреждение постфактум"
+                proof = "тесты красные; Егору уйдёт предупреждение постфактум"
             return (f"Предложение {pid} «{title.strip()}» ({how}), {proof} — смёржила сама. "
                     f"{res['msg']}")
         return f"Предложение {pid} ({how}), но технически не смёржилось: {res['msg']}."
     return (f"Предложение {pid} «{title.strip()}» не получило известную risk-зону {zone!r}; "
-            "это неисправность классификатора, а не запрос владельцу на мёрж.")
+            "это неисправность классификатора, а не запрос Егору на мёрж.")
 
 
 def diff_text(pid: str, cap: int | None = 12000) -> str:
@@ -626,7 +626,7 @@ def _cleanup(pid: str, drop_branch: bool, *, spare_live_work: bool = False) -> b
     """Убрать оболочку. -> False, если внутри лежит незакоммиченная работа.
 
     `spare_live_work` включает АВТОМАТИЧЕСКИЙ уборщик и только он. `apply` и `reject` —
-    это её решение или решение владельца по конкретному предложению, названное вслух; там
+    это её решение или решение Егора по конкретному предложению, названное вслух; там
     уборка санкционирована, и подменять её догадкой о содержимом дерева нельзя.
     Разница ровно в том, кто распорядился: человек или расписание.
     """
@@ -724,7 +724,7 @@ def reconcile() -> dict:
             "spared": spared}
 
 
-def apply(pid: str, by: str = "owner", override_reason: str = "") -> dict:
+def apply(pid: str, by: str = "egor", override_reason: str = "") -> dict:
     """Merge the reviewed proposal into the live tree and request a soft restart.
 
     ``by`` records authorship for the receipt; it is not an approval role. Red tests stay
@@ -772,7 +772,7 @@ def apply(pid: str, by: str = "owner", override_reason: str = "") -> dict:
     _cleanup(pid, drop_branch=True)
     _update(pid, status="merged", decided_by=by, notified=(by != "auto"),
             override_reason=override_reason)
-    actor = "сама, после собственного review" if by == "auto" else "владелец одобрил"
+    actor = "сама, после собственного review" if by == "auto" else "Егор одобрил"
     _journal(f"«{title}» ({pid}) смёржено ({actor})"
              + (f"; override: {override_reason}" if override_reason else "")
              + " — перезапущусь на новом коде.")
@@ -781,7 +781,7 @@ def apply(pid: str, by: str = "owner", override_reason: str = "") -> dict:
     return {"ok": True, "msg": "смёржено; перезапуск на новом коде запрошен"}
 
 
-def reject(pid: str, reason: str = "", by: str = "owner") -> dict:
+def reject(pid: str, reason: str = "", by: str = "egor") -> dict:
     """Отклонить: копия и ветка убираются, причина — ей в дневник (отказ — тоже сигнал)."""
     t = get(pid)
     if not t:
@@ -791,7 +791,7 @@ def reject(pid: str, reason: str = "", by: str = "owner") -> dict:
     _cleanup(pid, drop_branch=True)
     _update(pid, status="rejected", decided_by=by, reason=(reason or "").strip())
     title = t.get("title") or t.get("why") or pid
-    _journal(f"владелец отклонил «{title}» ({pid})" + (f": {reason.strip()}" if reason.strip() else " (без причины)")
+    _journal(f"Егор отклонил «{title}» ({pid})" + (f": {reason.strip()}" if reason.strip() else " (без причины)")
              + ". Это сигнал, не поражение — учту.")
     log.info("proposal %s rejected: %s", pid, (reason or "")[:80])
     return {"ok": True, "msg": "отклонено"}
@@ -832,7 +832,7 @@ def list_text() -> str:
                      "timed_out": "таймаут/пропущены", "not_run": "—"}.get(state, state)
         out.append(f"#{t['id']} [{mark}] «{t.get('title') or t.get('why') or '—'}» "
                    f"({t.get('diffstat') or 'без диффа'}; тесты: {test_mark})"
-                   + (f" — ответ владельца: {t['reason']}" if t.get("reason") else ""))
+                   + (f" — ответ Егора: {t['reason']}" if t.get("reason") else ""))
     return "\n".join(out)
 
 

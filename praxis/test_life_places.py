@@ -26,10 +26,10 @@ import memory_life as ml
 import memory_provenance
 import telegram_routes as tr
 
-ROOM = "-100999999999999999"
+ROOM = "-1001240718803"
 A = f"{ROOM}__topic__100"
 B = f"{ROOM}__topic__200"
-FORUM = "-100888888888888888"
+FORUM = "-1004301095307"
 
 
 class Base(unittest.TestCase):
@@ -418,7 +418,7 @@ class TestRetiringTheOldStates(Base):
 
     def test_a_place_of_its_own_is_never_touched(self):
         self._say(ROOM, "корневой ключ")
-        self._say("555000100", "личка Алекса")
+        self._say("555000100", "личка Егора")
         out = ml.retire_split_states()
         self.assertEqual(out["moved"], [])
         self.assertEqual(len(out["kept"]), 2)

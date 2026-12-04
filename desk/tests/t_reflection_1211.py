@@ -1,5 +1,5 @@
 """Real durable pulse scheduling and batched intentions without model calls."""
-import copy, json, os, sys, tempfile, threading, types, unittest
+import copy, json, os, sys, tempfile, threading, time, types, unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 ROOT=Path(__file__).resolve().parents[2]
@@ -133,6 +133,23 @@ class ReflectionTests(unittest.TestCase):
                  patch.object(appetite,'background_hold',return_value=hold),patch.object(social_pulse,'begin') as begin:
                 invoke=Mock();self.reflection.tick(invoke)
                 begin.assert_not_called();invoke.assert_not_called()
+
+    def test_damaged_pulse_ledger_is_refused_quietly_and_the_hour_waits_for_repair(self):
+        # The core refuses a ledger whose times cannot be proven instead of resetting it (3.12).
+        ledger=self.tree/'memory/.state/social_pulse.json';ledger.parent.mkdir(parents=True)
+        ledger.write_text('{"last_started_at": 1, "runs": [{"started_at": "not a time"}]}',encoding='utf-8')
+        self.call(reflection='on')
+        invoke=Mock()
+        with patch.object(appetite,'background_hold',return_value=False), \
+             patch.object(social_pulse,'STATE_PATH',ledger), self.assertLogs('helene.reflection',level='ERROR') as named:
+            for _ in range(4): self.reflection.tick(invoke)
+            self.assertEqual(ledger.read_text(encoding='utf-8'),'{"last_started_at": 1, "runs": [{"started_at": "not a time"}]}')
+            self.assertEqual(len(named.records),1);self.assertIn('invalid pulse claim',named.records[0].getMessage())
+            invoke.assert_not_called()
+            ledger.write_text(json.dumps({'last_started_at':time.time()}),encoding='utf-8')   # repaired by hand
+            with patch.object(social_pulse,'begin',wraps=social_pulse.begin) as begin:self.reflection.tick(invoke)
+            self.assertEqual(begin.call_count,1)                            # the next tick consults the ledger again
+            invoke.assert_not_called()                                     # a fresh claim: the hour is not due yet
 
     def test_praxis_pulse_claim_is_durable_and_no_catchup_storm(self):
         path=self.tree/'pulse.json';now=[10000.0];calls=[]

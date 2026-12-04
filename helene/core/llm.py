@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import contextvars as _cv
 import contextlib
 import threading
@@ -966,7 +967,8 @@ def _image_payload(block: dict) -> tuple[str, str]:
     return mime, base64.b64encode(path.read_bytes()).decode("ascii")
 
 
-def messages_to_anthropic(messages: list, *, scope: str | None = None) -> list:
+def messages_to_anthropic(messages: list, *, scope: str | None = None,
+                       replay_thinking: bool = True) -> list:
     """Наша история -> Anthropic; локальные image/path превращаются в base64 source."""
     out: list[dict] = []
     for m in messages or []:
@@ -985,6 +987,8 @@ def messages_to_anthropic(messages: list, *, scope: str | None = None) -> list:
                     "type": "base64", "media_type": mime, "data": data}})
             elif _is_image_block(b):
                 raise ValueError("non-canonical image block reached anthropic adapter")
+            elif not replay_thinking and isinstance(b, dict) and b.get("type") in SIGNED_THINKING_TYPES:
+                continue  # Provider/model fallback must not inherit Kimi's signed state.
             else:
                 blocks.append(b)
         out.append(dict(message, content=blocks))
@@ -1098,19 +1102,27 @@ def blocks_from_openai(msg) -> list:
 # server_tool_use, text(dumps the RAW search-result JSON as "Output: ..."), tool_result,
 # text(the actual clean synthesized answer)] — three "text"-typed blocks, two of them scaffolding.
 # Naively joining every text block (as real Anthropic responses safely allow) leaked raw JSON into
-# replies (observed live 05.07, see soul/skills/web_search_reader.md). Any block type besides
-# text/tool_use means "opaque server-side work happened here" — text at or before the LAST such
-# block is narration/result-dump, never her voice; only text strictly after it is genuine reply.
+# replies (observed live 05.07, see soul/skills/web_search_reader.md). An unrecognized block
+# marks opaque server-side work. Only text after the LAST such block is genuine reply.
 # When no such block is present (the overwhelming common case, incl. every existing client tool_use
 # turn), this is a no-op and every text block is kept exactly as before.
-_KNOWN_BLOCK_TYPES = ("text", "tool_use", "thinking", "redacted_thinking")
+# Thinking blocks are the replay state of a thinking model, not a server-tool
+# boundary: every text stays, wherever the thinking stands (the mirror drops the
+# text before a thinking block on models other than K3.1 Pro).
+_KNOWN_BLOCK_TYPES = frozenset({"text", "tool_use", "thinking", "redacted_thinking"})
+_SIGNED_THINKING_FIELDS = {"thinking": ("thinking", "signature"),
+                           "redacted_thinking": ("data",)}
+SIGNED_THINKING_TYPES = frozenset(_SIGNED_THINKING_FIELDS)
 
 
-def _blocks_from_anthropic(resp) -> list:
+def _blocks_from_anthropic(resp, *, preserve_thinking: bool | None = None) -> list:
+    if preserve_thinking is None:
+        preserve_thinking = str(getattr(resp, "model", "") or "").strip().lower() == "k3.1-pro"
+    known_types = _KNOWN_BLOCK_TYPES | SIGNED_THINKING_TYPES if preserve_thinking else _KNOWN_BLOCK_TYPES
     raw = getattr(resp, "content", None) or []
     last_opaque = -1
     for i, b in enumerate(raw):
-        if getattr(b, "type", None) not in _KNOWN_BLOCK_TYPES:
+        if getattr(b, "type", None) not in known_types:
             last_opaque = i
     blocks = []
     for i, b in enumerate(raw):
@@ -1121,6 +1133,12 @@ def _blocks_from_anthropic(resp) -> list:
             blocks.append({"type": "text", "text": b.text})
         elif t == "tool_use":
             blocks.append({"type": "tool_use", "id": b.id, "name": b.name, "input": b.input})
+        elif preserve_thinking and t in SIGNED_THINKING_TYPES:
+            fields = {key: getattr(b, key, None) for key in _SIGNED_THINKING_FIELDS[t]}
+            # Only replay complete provider state; never synthesize a signature.
+            if all(isinstance(value, str) and (key == "thinking" or value)
+                   for key, value in fields.items()):
+                blocks.append({"type": t, **fields})
     return blocks
 
 
@@ -1337,17 +1355,34 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
 def _call_anthropic(cli, model: str, *, system, messages, tools, max_tokens, thinking,
                     reasoning_effort: str | None = None) -> LLMResponse:
     scope = _continuation_scope(cli, "anthropic", model)
+    # K3.1 Pro: Preserved Thinking is always on and has no request `thinking`
+    # field; the depth goes through output_config.effort and the signed blocks
+    # come back on the wire (26.11).
+    kimi = model.strip().lower() == "k3.1-pro"
     kw: dict = {"model": model, "max_tokens": max_tokens,
-                "messages": messages_to_anthropic(messages, scope=scope)}
+                "messages": messages_to_anthropic(messages, scope=scope,
+                                          replay_thinking=kimi)}
     if system:
         kw["system"] = system
     anthropic_tools = tools_to_anthropic(tools)
     if anthropic_tools:
         kw["tools"] = anthropic_tools
     controls = _anthropic_controls(cli, model, thinking, reasoning_effort)
+    if controls is None and kimi:
+        # The model names Kimi whatever the host is, and its Messages contract holds:
+        # an explicit budget is not sent as `thinking` (it only keeps the output ceiling),
+        # the depth of the role goes through output_config.effort (low/high/max).
+        controls = {}
+        if thinking:
+            kw["max_tokens"] = max(int(max_tokens), int(thinking) + 1024)
+        elif reasoning_effort and str(reasoning_effort).strip().lower() in ("low", "high", "max"):
+            kw["extra_body"] = {"output_config": {"effort": str(reasoning_effort).strip().lower()}}
     if controls is not None:
         kw.update(controls)
         if kw.get("thinking", {}).get("budget_tokens"):
+            kw["max_tokens"] = max(int(max_tokens), int(thinking) + 1024)
+        elif thinking and kimi:
+            # No budget is sent for K3.1 Pro; the output ceiling keeps its room.
             kw["max_tokens"] = max(int(max_tokens), int(thinking) + 1024)
     elif thinking:
         kw["thinking"] = {"type": "enabled", "budget_tokens": int(thinking)}
@@ -1404,8 +1439,9 @@ def _call_anthropic(cli, model: str, *, system, messages, tools, max_tokens, thi
         # model without an error. Preserve what the response says: usage/brain telemetry
         # downstream is explicitly defined as the actually observed backend, not config.
         log.warning("llm: запросила %s/%s, ответ пришёл от %s", "anthropic", model, actual_model)
+    blocks = _blocks_from_anthropic(resp, preserve_thinking=kimi)
     return _guard_answer(LLMResponse(
-        text=text_of(resp), blocks=_blocks_from_anthropic(resp),
+        text="".join(b["text"] for b in blocks if b["type"] == "text").strip(), blocks=blocks,
         stop_reason=str(getattr(resp, "stop_reason", None) or "error"),
         usage=_usage,
         framework="anthropic", model=actual_model,
@@ -2227,7 +2263,18 @@ _CACHE_MARKS = (
 #: Технические свежие контексты Forge не проходят через agent.build_system_parts и потому
 #: объявляют отдельный структурный адрес по роли. Держать их в `_CACHE_MARKS` нельзя:
 #: там тест требует, чтобы каждому ПРОЗОВОМУ маркеру соответствовал живой основной кадр.
-_CACHE_STRUCTURAL_TAGS = ("forge_scout", "forge_worker", "forge_reviewer")
+_CACHE_STRUCTURAL_TAGS = ("forge_scout", "forge_worker", "forge_reviewer", "forge_merger")
+_FORGE_ADDRESS = _cv.ContextVar("forge_cache_address", default=None)
+
+
+@contextlib.contextmanager
+def forge_address(role: str, unit_scope: str):
+    """Bind the actual unit identity across dispatch, retry and usage accounting."""
+    token = _FORGE_ADDRESS.set((role, unit_scope))
+    try:
+        yield
+    finally:
+        _FORGE_ADDRESS.reset(token)
 _CACHE_TAGS = tuple(dict.fromkeys(
     [tag for _, tag in _CACHE_MARKS] + list(_CACHE_STRUCTURAL_TAGS)))
 _CACHE_ROOM_RE = re.compile(r"room_id=(-?\d+)")
@@ -2265,6 +2312,10 @@ def cache_address(model: str, sys_text: str) -> str:
     """Стабильный адрес разговора для `prompt_cache_key`. Пусто — значит не шлём."""
     if (os.getenv("PRAXIS_CACHE_KEY") or "").strip().lower() in ("off", "0", "no", "false"):
         return ""
+    unit = _FORGE_ADDRESS.get()
+    if unit:
+        role, scope = unit
+        return f"praxis:{model or '?'}:forge_{role}:-:{scope}"
     text = sys_text or ""
     if not text:
         return ""
@@ -2315,6 +2366,19 @@ def _max_tokens_field(cli) -> str:
         host = ""
     direct_openai = host == "openai.com" or host.endswith(".openai.com")
     return "max_completion_tokens" if direct_openai else "max_tokens"
+
+
+class SpeedRequestRejected(RuntimeError):
+    """A request-local rejection; it is not a hold on the ordinary Relay route."""
+
+
+class SpeedStreamRejected(TornStreamError):
+    """The speed request ended after output; preserve evidence without fallback."""
+
+
+class SpeedRouteUnavailable(SpeedRequestRejected):
+    """The actual versioned POST returned 404, not the ordinary route."""
+    status_code = 404
 
 
 def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinking,
@@ -2522,7 +2586,12 @@ def _stream_transport_error(exc: Exception) -> bool:
     return False
 
 
-def _openai_from_stream(stream, model: str) -> LLMResponse:
+# A versioned Relay speed request owns retries on the Relay side. Its named
+# terminal is not permission to retry or buy a second response in Core.
+_SPEED_RELAY_FAILURES = frozenset({"upstream_error", "speed_request_rejected", "upstream_torn"})
+
+
+def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLMResponse:
     """Собрать ответ из SSE-чанков openai-протокола (delta.content + delta.tool_calls)."""
     parts: list[str] = []
     tools_acc: dict[int, dict] = {}
@@ -2535,6 +2604,15 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
     transport_error = None
     import model_preview
     model_preview.restart()
+    speed = {}
+
+    def reject_speed():
+        if not (parts or tools_acc):
+            raise SpeedRequestRejected("Upstream rejected the Praxis speed request")
+        partial = _openai_stream_result(parts, tools_acc, "error", u_in, u_out, u_cached, model,
+                                        observation={**observations.receipt(), **speed})
+        raise SpeedStreamRejected("The Praxis speed stream failed after output began", partial=partial)
+
     try:
         for chunk in stream:
             if _service_tier_present(chunk):
@@ -2543,6 +2621,9 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
             progress = model_progress.packet_of(chunk)
             if progress:model_progress.emit(progress)
             observations.merge(provider_observation.packet_of(chunk))
+            tier = getattr(chunk, "service_tier", None)
+            if tier in ("default", "fast", "priority", "ultrafast"):
+                speed["service_tier"] = tier
             # 25.09: терминал реле — ДО choices и content. Диагностика лимита подписки
             # приходила текстом в content и читалась как ответ модели (см.
             # RelayTerminalError); типизированный код становится типизированной ошибкой,
@@ -2555,6 +2636,8 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
                         try:close()
                         except Exception:pass
                     raise RunawayGenerationError(metrics=progress)
+                if speed_route and term["code"] in _SPEED_RELAY_FAILURES:
+                    reject_speed()
                 typed = _terminal_error(term)
                 if typed is not None:
                     raise typed
@@ -2567,6 +2650,9 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
             if not chs:
                 continue
             ch = chs[0]
+            reason = getattr(ch, "finish_reason", None)
+            if speed_route and reason in _SPEED_RELAY_FAILURES:
+                reject_speed()
             d = getattr(ch, "delta", None)
             if d is not None:
                 for key in reasoning:
@@ -2594,8 +2680,8 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
                             slot["args"] += fn.arguments
                             if slot["name"] == "reply":
                                 model_preview.feed("reply_args", fn.arguments)
-            if getattr(ch, "finish_reason", None):
-                finish = ch.finish_reason
+            if reason:
+                finish = "error" if reason in ("upstream_torn", "upstream_error") else reason
     except Exception as exc:
         if not _stream_transport_error(exc):
             raise
@@ -2876,6 +2962,8 @@ def _call(framework: str, model: str, *, _resolved: bool = False, **kw) -> LLMRe
 
 
 def _fallbackable(e: Exception) -> bool:
+    if isinstance(e, (SpeedRequestRejected, SpeedStreamRejected)):
+        return False
     if isinstance(e, BrokenChannelError):
         # Вырожденный ответ канала — повод уйти на другой фреймворк. Оба вида: и пустота,
         # и оборванный стрим. Различаются они не здесь, а в повторе по СВОЕМУ каналу.
@@ -3113,6 +3201,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
     # Keep the caller's original image tape available to a different fallback leg.
     # Sanitising one text-only leg must not blind a later natively sighted leg.
     image_messages = messages
+    # The caller's tape as it came: a natively sighted fallback leg reads the pixels themselves.
+    original_messages = messages
     # Узкий взгляд — ДО маршрутизации: если картинку удалось описать одним обращением,
     # дальше едет обычная текстовая лента, и подмены модели не происходит вовсе.
     prepass_omitted = False
@@ -3273,7 +3363,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
             # Реле назвало лимит/вход кодом: эндпойнт закрываем до часа восстановления и
             # говорим об этом словами — при смене состояния, не на каждый ход.
             _journal_hold_once(role, fw, _hold_endpoint(fw, e))
-        if end_after_spoken and isinstance(e, (BrokenChannelError, RelayTerminalError)):
+        if end_after_spoken and isinstance(e, (BrokenChannelError, RelayTerminalError, SpeedRequestRejected)):
             # Конец хода, а не смерть канала: сказанное уже доставлено, и любая смерть
             # продолжения закрывает ход сказанным — в том числе терминал реле и
             # синтетический отказ по удержанию (A1 F1: иначе запасная модель переисполняла
@@ -3347,12 +3437,16 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
             raise
         # Route each effective leg independently from the original image tape. A
         # fallback framework may use only its own explicit vision_models entry.
-        fallback_image_stats = dict(image_stats) if prepass_omitted else {}
+        # A natively sighted fallback leg reads the pixels themselves (the mirror, 28.11); every
+        # other leg gets the tape the primary leg was given: descriptions, or no pixels.
+        fallback_sighted = accepts_images(model=resolved_fb_model)
+        fallback_image_stats = {} if fallback_sighted else (dict(image_stats) if prepass_omitted else {})
         resolved_fb_model, fallback_messages, fallback_vision_used, fallback_omitted = (
-            _route_image_leg(role, other, resolved_fb_model, image_messages,
+            _route_image_leg(role, other, resolved_fb_model,
+                             original_messages if fallback_sighted else image_messages,
                              fallback_image_stats)
         )
-        fallback_omitted = fallback_omitted or prepass_omitted
+        fallback_omitted = fallback_omitted or (prepass_omitted and not fallback_sighted)
         # Vision substitution can collapse two same-account legs even when their
         # configured text models differed. Never retry the failed effective channel.
         if _same_channel(fw, model, other, resolved_fb_model):
@@ -3463,6 +3557,10 @@ def _call_trace(role: str, model: str, *, ok: bool, cached: int, prompt: int,
                 sys_sha8: str = "", sys_len: int = 0, cc: int = -1,
                 images: dict | None = None, service_tier_requested=_TIER_UNSET, service_tier_actual=_TIER_UNSET) -> None:
     """Одна строка на вызов: доля кэша рядом с исходом. Никогда не роняет вызов.
+
+    `service_tier_requested` / `service_tier_actual` — скоростная линия этой ноги
+    (auto/default/priority — «Быстрый» на подписочном маршруте): что ушло на провод
+    и что подтвердила модель. Нога, которая тиров не касалась, полей не несёт.
 
     `tools` рядом с `cached` — отпечаток набора рук этого вызова. Схемы едут ВЫШЕ
     system и в `prompt_cache_key` не входят (`cache_address` ниже): без отпечатка

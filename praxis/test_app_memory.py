@@ -53,7 +53,7 @@ class TestMapReadCutsOnCharacterBoundary(unittest.TestCase):
 
     def test_short_map_is_whole_and_not_marked_truncated(self):
         """Карта короче потолка отдаётся целиком и без флага обрезки."""
-        raw = "# PEOPLE\n\n- [алекс](../people/алекс.md) Алекс\n".encode("utf-8")
+        raw = "# PEOPLE\n\n- [егор](../people/егор.md) Егор\n".encode("utf-8")
         content, truncated = praxis_app._bounded_map_text(raw, limit=4096)
         self.assertFalse(truncated)
         self.assertEqual(content, raw.decode("utf-8"))
@@ -98,7 +98,7 @@ class TestMemoryMapRendererIsBuiltNotConcatenated(unittest.TestCase):
     def test_only_http_targets_ever_become_real_links(self):
         """href ставится ровно в одной ветке — под проверкой схемы http(s).
 
-        Цели внутри карт относительные («../people/владелец.md»); такой файл аппу не отдаёт
+        Цели внутри карт относительные («../people/егор.md»); такой файл аппу не отдаёт
         ни один маршрут, поэтому живой ссылкой он быть не должен, а чужая схема
         (javascript:, data:) не должна попасть в href вовсе.
         """

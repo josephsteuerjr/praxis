@@ -10,7 +10,7 @@ from unittest import mock
 import telegram_followups as followups
 
 
-ABSTRACT_DL = -100999999999999999
+ABSTRACT_DL = -1001240718803
 OWNER_ID = 555000100
 VIKA_ID = 555000333
 
@@ -46,7 +46,7 @@ class FollowUpLedgerTests(unittest.TestCase):
         """Нить в AbstractDL — та самая комната, где случился инцидент 27.07."""
         arguments = dict(
             target_ref=str(ABSTRACT_DL),
-            target_label="AbstractDL Chat (@abstractdl_chat, id 999999999999999)",
+            target_label="AbstractDL Chat (@abstractdl_chat, id 1240718803)",
             target_peer_id=ABSTRACT_DL, target_user_id=None,
             sent_message_id=sent_message_id, request_text="", sent_at=0,
         )
@@ -68,19 +68,19 @@ class FollowUpLedgerTests(unittest.TestCase):
         self.assertFalse(followups.wants_followup("Напиши Жене привет"))
         self.assertEqual(
             followups.request_from_owner_buffer([
-                "Алекс: старое", "Praxis: хорошо",
-                "Алекс: Напиши Жене и дай знать, что он ответит",
+                "Егор: старое", "Praxis: хорошо",
+                "Егор: Напиши Жене и дай знать, что он ответит",
             ]),
             "Напиши Жене и дай знать, что он ответит",
         )
         self.assertEqual(followups.request_from_owner_buffer([
-            "Алекс: сообщи, когда ответит", "Praxis: уже отправила", "Алекс: спасибо",
+            "Егор: сообщи, когда ответит", "Praxis: уже отправила", "Егор: спасибо",
         ]), "", "authority comes from the latest owner line, not a stale request")
         self.assertEqual(followups.request_from_owner_buffer([
-            "Алекс: Напиши Жене привет",
+            "Егор: Напиши Жене привет",
         ], explicit_only=False), "Напиши Жене привет")
         self.assertEqual(followups.request_from_owner_buffer([
-            "Алекс: Напиши Жене привет, но не надо сообщать, если она ответит",
+            "Егор: Напиши Жене привет, но не надо сообщать, если она ответит",
         ], explicit_only=False), "")
 
     def test_explicit_expiry_detection_is_narrow(self):
@@ -360,10 +360,10 @@ class FollowUpLedgerTests(unittest.TestCase):
         self.assertNotEqual(deleted.get("notice_skipped"),
                             "ответ удалён до отправки отчёта")
 
-    # --- 27.07: след нити ≠ почта владельцу ------------------------------------
+    # --- 27.07: след нити ≠ почта Егору ------------------------------------
 
     def test_trace_is_not_owner_mail(self):
-        """Нить без заказчика — её память. Ответ по ней владельцу не уходит."""
+        """Нить без заказчика — её память. Ответ по ней Егору не уходит."""
         trace = self.ledger.create(
             target_ref="@vika", target_label="Вика (@vika_test, id 555000333)",
             target_peer_id=555000333, target_user_id=555000333,
@@ -377,7 +377,7 @@ class FollowUpLedgerTests(unittest.TestCase):
         self.assertEqual(matched["status"], "answered",
                          "ответ обязан закрыть нить: это её память об уже сказанном")
         self.assertEqual(self.ledger.pending_notifications(), [],
-                         "след в почту Алексу не превращается")
+                         "след в почту Егору не превращается")
 
         ordered = self.ledger.create(
             target_ref="@vika", target_label="Вика (@vika_test, id 555000333)",
@@ -400,25 +400,25 @@ class FollowUpLedgerTests(unittest.TestCase):
         matched = self.ledger.observe_incoming(
             peer_id=ABSTRACT_DL, sender_id=OWNER_ID, message_id=94244,
             text="да, вот так и есть", reply_to_message_id=94243,
-            sender_name="Alex Miller", sender_is_owner=True, received_at=120,
+            sender_name="Yegor Kosyrev", sender_is_owner=True, received_at=120,
         )
         self.assertEqual(matched["id"], thread["id"], "матч обязан состояться")
         self.assertEqual(matched["status"], "answered",
                          "она должна знать, что ответ пришёл")
-        self.assertEqual(matched["notice_skipped"], "ответил сам владелец")
+        self.assertEqual(matched["notice_skipped"], "ответил сам Егор")
         self.assertEqual(matched["notice_skipped_at"], 120)
         self.assertEqual(self.ledger.pending_notifications(), [],
                          "пересылать человеку его собственную реплику нечего")
-        self.assertIn("письма не будет: ответил сам владелец", self.ledger.context())
+        self.assertIn("письма не будет: ответил сам Егор", self.ledger.context())
 
-        # Контрольная сторона границы: ответил НЕ владелец — письмо обязано уйти.
+        # Контрольная сторона границы: ответил НЕ Егор — письмо обязано уйти.
         other = self._group_thread(
             94250, request_text="сообщи, когда ответит",
             notify_owner=True, notice_source="owner")
         self.ledger.observe_incoming(
             peer_id=ABSTRACT_DL, sender_id=555000333, message_id=94251,
-            text="ответ Морган", reply_to_message_id=94250,
-            sender_name="Морган", sender_is_owner=False, received_at=130,
+            text="ответ Ареты", reply_to_message_id=94250,
+            sender_name="Арет", sender_is_owner=False, received_at=130,
         )
         self.assertEqual([x["id"] for x in self.ledger.pending_notifications()],
                          [other["id"]])
@@ -428,10 +428,10 @@ class FollowUpLedgerTests(unittest.TestCase):
         matched = self.ledger.observe_incoming(
             peer_id=ABSTRACT_DL, sender_id=OWNER_ID, message_id=94244,
             text="ответ", reply_to_message_id=94243,
-            sender_name="Alex Miller", received_at=120,
+            sender_name="Yegor Kosyrev", received_at=120,
         )
         self.assertEqual(matched["id"], named["id"])
-        self.assertEqual(matched["response"]["sender_name"], "Alex Miller")
+        self.assertEqual(matched["response"]["sender_name"], "Yegor Kosyrev")
 
         anonymous = self._group_thread(94250)
         matched = self.ledger.observe_incoming(
@@ -477,7 +477,7 @@ class FollowUpLedgerTests(unittest.TestCase):
 
         self.ledger.observe_incoming(
             peer_id=ABSTRACT_DL, sender_id=555, message_id=94244, text="ответ",
-            reply_to_message_id=94243, sender_name="Морган", received_at=120)
+            reply_to_message_id=94243, sender_name="Арет", received_at=120)
         self.assertEqual([x["id"] for x in self.ledger.pending_notifications()],
                          [thread["id"]])
 
@@ -487,7 +487,7 @@ class FollowUpLedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.pending_notifications(), [],
                          "выключила — нить остаётся её следом")
 
-        # владелец ответил сам → отчёта нет; но если она решит иначе — она автор.
+        # Егор ответил сам → отчёта нет; но если она решит иначе — она автор.
         owner_thread = self._group_thread(
             94250, notify_owner=True, notice_source="owner")
         self.ledger.observe_incoming(
@@ -518,7 +518,7 @@ class FollowUpLedgerTests(unittest.TestCase):
         orphan = {"id": "answered-no-order", "status": "answered", "notified_at": None}
         owner_answered = {
             "id": "answered-by-owner", "status": "answered", "notified_at": None,
-            "notify_owner": True, "notice_skipped": "ответил сам владелец",
+            "notify_owner": True, "notice_skipped": "ответил сам Егор",
         }
         ordered = {
             "id": "answered-ordered", "status": "answered", "notified_at": None,
@@ -546,7 +546,7 @@ class FollowUpLedgerTests(unittest.TestCase):
     def test_context_names_its_caps_and_who_ordered_the_report(self):
         trace = self._group_thread(
             1, sent_excerpt="Поправка: мой рабочий движок gpt-5.6-sol",
-            request_text="слова Алекса, а не мои")
+            request_text="слова Егора, а не мои")
         ordered = self._group_thread(2, notify_owner=True, notice_source="owner")
         mine = self._group_thread(3, notify_owner=True, notice_source="praxis")
 
@@ -556,17 +556,17 @@ class FollowUpLedgerTests(unittest.TestCase):
         self.assertIn(f"гаснет через {followups.TRACE_TTL_SEC / 3600:.0f}ч", text)
         self.assertIn("заказанный отчёт не гаснет никогда", text)
 
-        self.assertIn("отчёт владельцу: нет — это мой след", self._row(text, trace["id"]))
+        self.assertIn("отчёт Егору: нет — это мой след", self._row(text, trace["id"]))
         # ⚠ 04.08: ярлык был «повод отправки», и под ним печатался ЕЁ СОБСТВЕННЫЙ
         # отправленный текст — единственное место кадра, отвечающее на вопрос «что я уже
         # сказала этому человеку», называло её речь причиной. Теперь два разных факта
         # подписаны по-разному, и здесь же проверяется, что чужая просьба не выдаётся
-        # за её слова (сам тест заводит request_text = «слова владельца, а не мои»).
+        # за её слова (сам тест заводит request_text = «слова Егора, а не мои»).
         self.assertIn("я сказала: «Поправка: мой рабочий движок",
                       self._row(text, trace["id"]))
-        self.assertNotIn("я сказала: «слова Алекса", self._row(text, trace["id"]))
-        self.assertIn("отчёт владельцу: заказан им словами", self._row(text, ordered["id"]))
-        self.assertIn("отчёт владельцу: мой — я включила сама", self._row(text, mine["id"]))
+        self.assertNotIn("я сказала: «слова Егора", self._row(text, trace["id"]))
+        self.assertIn("отчёт Егору: заказан им словами", self._row(text, ordered["id"]))
+        self.assertIn("отчёт Егору: мой — я включила сама", self._row(text, mine["id"]))
 
     def test_context_names_the_truncation_it_actually_applies(self):
         """Раннер отдаёт текст целиком, доверяя леджеру НАЗВАТЬ оба реза.
@@ -599,13 +599,13 @@ class FollowUpLedgerTests(unittest.TestCase):
 
     def test_explicit_only_is_the_default_for_the_owner_buffer(self):
         """Все 11 owner-записей прода — вот такие; отчёта он не заказывал ни разу."""
-        for line in ("Алекс: им отправить", "Алекс: [Голосовое]",
-                     "Алекс: предложи Вике помощь с эксельками, если ей нужно"):
+        for line in ("Егор: им отправить", "Егор: [Голосовое]",
+                     "Егор: предложи Вике помощь с эксельками, если ей нужно"):
             with self.subTest(line=line):
                 self.assertEqual(followups.request_from_owner_buffer([line]), "")
         self.assertEqual(
             followups.request_from_owner_buffer(
-                ["Алекс: Напиши Жене и дай знать, что он ответит"]),
+                ["Егор: Напиши Жене и дай знать, что он ответит"]),
             "Напиши Жене и дай знать, что он ответит")
 
 

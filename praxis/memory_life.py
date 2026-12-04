@@ -50,14 +50,14 @@ _COMPACT_REFRESH_META_KEYS = frozenset({
 LEGACY_SUMMARIES_DIR = MEM_DIR / ".summaries"
 DIALOGUES_DIR = MEM_DIR / "dialogues"
 
-# 25.09, слово владельца: «100 сообщений максимум — это кошмар… я же ясно говорил — 150–250».
+# 25.09, слово Егора: «100 сообщений максимум — это кошмар… я же ясно говорил — 150–250».
 # Умолчания личек 50/100/125 → 150/250/300 (потолок токенов 24 000 → 40 000, чтобы окно не
 # сворачивалось раньше по токенам); комнаты — ниже, свои.
 HOT_LO = max(2, int(os.getenv("PRAXIS_HOT_LO", "150") or 150))
 HOT_HI = max(HOT_LO + 1, int(os.getenv("PRAXIS_HOT_HI", "250") or 250))
 HOT_HARD_HI = max(HOT_HI + 1, int(os.getenv("PRAXIS_HOT_HARD_HI", "300") or 300))
 HOT_TOKEN_CAP = max(1000, int(os.getenv("PRAXIS_HOT_TOKEN_CAP", "40000") or 40000))
-# 25.09, слово владельца: «нужно как следует поднять горячий контекст комнаты». Пороги
+# 25.09, слово Егора: «нужно как следует поднять горячий контекст комнаты». Пороги
 # горячего окна для КОМНАТ — свои. Лента эпохи начинается с якоря последней свёртки,
 # и при 50/100 после каждой свёртки у неё оставалось ~50 строк — несколько часов
 # AbstractDL; всё, что раньше, ехало только сводкой, а та резалась до 12 000 знаков.
@@ -71,7 +71,7 @@ GROUP_HOT_HARD_HI = max(GROUP_HOT_HI + 1,
 GROUP_HOT_TOKEN_CAP = max(1000, int(os.getenv("PRAXIS_GROUP_HOT_TOKEN_CAP", "64000") or 64000))
 # 12.09, КЕАТ 17.08: лента разговора в кадре — ≤ TAPE_CHARS знаков; вытесненное уходит в
 # компакт (сводку) тем же сворачиванием, что и раньше, только порог — в знаках ленты, а
-# не только в числе сообщений и токенах. Замер 12.09: лента в личке владельца — 43,5 тыс.
+# не только в числе сообщений и токенах. Замер 12.09: лента в личке Егора — 43,5 тыс.
 # знаков при договорённых 5 500. 0 — выключено (прежние пороги). TAPE_KEEP — какую долю
 # потолка оставлять горячей после свёртки, чтобы не сворачивать на каждом сообщении.
 TAPE_CHARS = max(0, int(os.getenv("PRAXIS_TAPE_CHARS", "5500") or 0))
@@ -115,7 +115,7 @@ def hot_bounds(place: str | int | None) -> tuple[int, int, int, int]:
     return HOT_LO, HOT_HI, HOT_HARD_HI, HOT_TOKEN_CAP
 
 
-# 25.09, слово владельца: «минимум 150, при 250 или 400 свёртка — отдельная задача, которая ей
+# 25.09, слово Егора: «минимум 150, при 250 или 400 свёртка — отдельная задача, которая ей
 # ПРЕДЛАГАЕТСЯ». Мягкий порог (число строк на границе эпизода) больше не сворачивает сам:
 # пишется предложение (`memory/.state/fold_offers.json`), его видит кадр (STATE, ярлык
 # fold_offers) и снимает рука `memory_compact(action=fold)` или сама свёртка. Жёсткие
@@ -1096,7 +1096,7 @@ def hot_records(chat_id: str | int, limit: int | None = None) -> list[dict]:
     """Горячий слой КАК ЗАПИСИ, а не как склейка строк.
 
     Буфер раннера (`_buf`) — строковое зеркало этого же слоя, и по нему авторство уже
-    не восстановить: «Praxis: …» и «владелец: …» отличаются только префиксом, многострочное
+    не восстановить: «Praxis: …» и «Егор: …» отличаются только префиксом, многострочное
     сообщение неотличимо от двух подряд, а процитированная чужая реплика выглядит как
     настоящая. Здесь автор и направление лежат ПОЛЯМИ, потому что их записали в момент
     события, — и поэтому отсюда можно построить разговор с ролями, ничего не угадывая.
@@ -1300,14 +1300,14 @@ def _json_obj(raw: str) -> dict:
         return {}
 
 
-# 13.09, слово владельца после ночи в абстракте: «показывать меньше сообщений, НО научить модель
+# 13.09, слово Егора после ночи в абстракте: «показывать меньше сообщений, НО научить модель
 # нормально компактировать: оставлять искромётные реплики, колоритно пересказывать, чтобы это
 # была не постная какашка, а то, что позволяет понимать смысл сказанного бог знает когда».
 # Прежний промпт просил «4–10 concise lines» — и получал протокол заседания: кто о чём
 # «обсуждал», без единой живой фразы. В кадр из компакта попадает ТОЛЬКО поле summary
 # (`_compact_recap` читает «## Суть»), поэтому вся хроника, включая дословные реплики,
 # обязана лежать в нём, а не в open_threads/claims.
-# 25.09, слово владельца: «нужно, чтобы ОНА писала компакт… и могла переписать все компакты под
+# 25.09, слово Егора: «нужно, чтобы ОНА писала компакт… и могла переписать все компакты под
 # себя, на свой вкус». Свёртку больше не пишет хроникёр с отдельным промптом: system —
 # её собственная персона (SOUL + CURRENT, как в кадре хода) и её правила записи памяти;
 # задача сформулирована от первого лица и адресована ей самой. Правила по умолчанию —
@@ -1543,7 +1543,7 @@ def _foreign_self(summary: str, authors: set[str]) -> str | None:
     """Имя другого автора окна (или движка), которое сводка назвала «я», или None.
 
     Живые формы: «Я — Hope (@ai_sapience_bot)», «Я (torvn77) вёл обсуждение», «Я — Sol, мозг
-    и голос Praxis», «Я — собеседник (голос Praxis)». Сверяется с авторами этого окна и с именами
+    и голос Praxis», «Я — Арете (голос Praxis)». Сверяется с авторами этого окна и с именами
     движков, цитаты «…» не проверяются: «я — ИИ», «я — не оракул» и чужое «Я — Hope» в
     кавычках не ловятся."""
     text = _QUOTED.sub(" ", summary or "")
@@ -1554,7 +1554,7 @@ def _foreign_self(summary: str, authors: set[str]) -> str | None:
         if name in authors or name in _BRAIN_NAMES:
             return m.group(1)
         tail = text[m.end():m.end() + 40].casefold().lstrip(" ,()")
-        if tail.startswith(("голос praxis", "мозг")):  # «Я — собеседник (голос Praxis)», «Я — Sol, мозг…»
+        if tail.startswith(("голос praxis", "мозг")):  # «Я — Арете (голос Praxis)», «Я — Sol, мозг…»
             return m.group(1)
     return None
 
@@ -2332,7 +2332,7 @@ def compact_if_due(chat_id: str | int, *, force: bool = False) -> dict:
 # не трогает. Но `_parse_place_compacts` перечитывал и перепроверял ВСЕ файлы места заново
 # на каждый вызов, а вызывается он из обоих графов, то есть из каждой сборки кадра.
 #
-# Замер 16.09 в боевом контейнере, место `-100999999999999999` (2080 файлов, 13 МБ):
+# Замер 16.09 в боевом контейнере, место `-1001240718803` (2080 файлов, 13 МБ):
 #     вызов целиком                         1,25 с
 #       из них чтение байтов                0,16 с
 #       отпечаток (stat + sha хвоста)       0,12 с
@@ -2647,7 +2647,7 @@ def is_state_file(path: Path) -> bool:
     """Это состояние разговора, а не чужой файл в том же каталоге?
 
     ⚠ `.state/life` — общий каталог. В нём лежит, например, `formation.request.json` —
-    заявка владельца на переплавку, которую НИЧЕМ не восстановишь: она не производная от
+    заявка Егора на переплавку, которую НИЧЕМ не восстановишь: она не производная от
     ленты. Прежний фильтр смотрел только на имя, `_safe` переписывал точку в
     подчёркивание, и заявка опознавалась как «расщеплённый ключ разговора». Смотрим
     внутрь файла: состояние — это `hot`-список и строковый `chat_id` (адверсарка 25.07).
@@ -3661,17 +3661,31 @@ def _prefix_conflict(inputs: list[dict], provable: list[dict]) -> dict | None:
         return {"kind": "reordered", "id": order[0] if order else ""}
     return None
 
-def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: str = "") -> dict:
-    """Expose a complete bounded source selection; retaining it does not fold anything."""
+def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: str = "",
+                          source_kind: str = "auto", budget_chars: int = 48000) -> dict:
+    """Expose complete sources, never generate a recap.
+
+    Explicit hot mode bypasses refresh debt and the legacy helper planner, not
+    source/conflict checks. Larger batches are opt-in; existing defaults stay put.
+    A single source (two for tiers) may exceed the hint, never be clipped.
+    """
+    if source_kind not in {"auto", "hot"}:
+        return {"ok": False, "reason": "invalid_source_kind", "sources": []}
+    if source_kind == "hot" and compact_id:
+        return {"ok": False, "reason": "hot_conflicts_with_compact_id", "sources": []}
+    budget = max(1, min(96000, int(budget_chars)))
     chat = str(adopt_place(chat_id))
     with _state_write_guard(chat):
         state = _rebuild_state_locked(chat)
         hot = _drop_unprovable_inputs(list(state.get("hot") or []), chat)
-        plan = plan_hot_fold(hot, force=False, tape_chars=tape_chars_for(chat), place=chat)
+        plan = ({"fold": max(0, len(hot) - 1), "continued": True}
+                if source_kind == "hot" else
+                plan_hot_fold(hot, force=False, tape_chars=tape_chars_for(chat), place=chat))
         kind = "hot"
         rows = hot[:int(plan.get("fold") or 0)]
         candidate = None
-        refresh = _refresh_snapshot(chat)
+        refresh = (_refresh_snapshot(chat) if source_kind == "auto" else
+                   {"unresolved_groups": []})
         group = (_refresh_group(refresh, refresh["artifact_group"].get(compact_id, ""))
                  if compact_id else next(iter(refresh.get("unresolved_groups") or []), None))
         if compact_id and not group:
@@ -3690,7 +3704,7 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
                 reconciled = _rebuild_state_locked(chat)
                 return {"ok": True, "reason": "refresh_reconciled", "sources": [],
                         "hot": len(reconciled["hot"])}
-        if not rows:
+        if not rows and source_kind == "auto":
             candidate = _tier_fold_candidate(chat, state)
             if candidate:
                 kind, rows = "tier", candidate["inputs"]
@@ -3700,9 +3714,10 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
         selected = []
         used = 0
         minimum = 2 if candidate else 1
-        for row in rows[:max(minimum, min(100, int(limit or 50)))]:
+        count_cap = 500 if source_kind == "hot" else 100
+        for row in rows[:max(minimum, min(count_cap, int(limit or 50)))]:
             size = len(json.dumps(row, ensure_ascii=False))
-            if len(selected) >= minimum and used + size > 48000:
+            if len(selected) >= minimum and used + size > budget:
                 break
             selected.append(row)
             used += size
@@ -3733,7 +3748,8 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
             tmp.replace(path)
         return {"ok": True, "selection": selection, "place": chat, "kind": kind,
                 "sources": selected, "shown_complete": True,
-                "source_chars": used, "over_size_hint": used > 48000,
+                "source_chars": used, "budget_chars": budget,
+                "over_size_hint": used > budget,
                 "remaining_unselected": len(rows) - len(selected), "hot": len(hot),
                 "instruction": "Read every selected source; write your own recap in this turn, then fold with this selection and text. Only this selection is covered; surrounding whitespace is normalized."}
 

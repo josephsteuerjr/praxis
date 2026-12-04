@@ -11,7 +11,7 @@ import llm
 import tool_offerings
 
 
-ROOM_ID = "-100999999999999999"
+ROOM_ID = "-1001240718803"
 
 
 def room_ctx(*, owner: bool, known: bool = True) -> agent.ChannelContext:
@@ -46,7 +46,7 @@ class CachePrefixStability(unittest.TestCase):
         )
 
     def test_every_speaker_gets_the_identical_tool_schemas(self):
-        # владелец 10.11: «ВЕЗДЕ ВСЕ ПРАВА» — owner-пары больше нет, поэтому схемы рук в комнате
+        # Егор 10.11: «ВЕЗДЕ ВСЕ ПРАВА» — owner-пары больше нет, поэтому схемы рук в комнате
         # совпадают байт-в-байт при любом говорящем, и кэш не делится на говорящих.
         owner = agent.catalog_tools_for(room_ctx(owner=True))
         for other in (agent.catalog_tools_for(room_ctx(owner=False)),

@@ -15,8 +15,6 @@ room-profile может явно включить engagement=reflective: тог�
 Перед запуском нужен логин: python mtproto_login.py (см. README).
 """
 from __future__ import annotations
-from room_identity import root_chat_id as configured_root_chat_id
-
 import asyncio, concurrent.futures, contextvars, datetime, functools, hashlib, inspect, json, logging, mimetypes, os, re, tempfile, threading, time, types
 from collections import defaultdict, deque
 from contextvars import ContextVar
@@ -28,7 +26,11 @@ from dotenv import load_dotenv
 
 import praxis_time
 import agent
+import owner_telegram_rpc
 import bufstore
+import dm_continuation
+import focus_interrupt
+import contextvars
 import context_envelope
 import formation
 import frame_epoch
@@ -38,6 +40,7 @@ import group_context
 import llm
 import memory_life
 import media as media_core
+import moderation_edit_advisory
 import moderation_shadow
 import owner_delivery
 import perception
@@ -113,7 +116,7 @@ BUF_MAXLEN = max(int(os.getenv("PRAXIS_BUF_MAXLEN", "160")),
                  memory_life.HOT_HARD_HI + 25, group_context.MAX_HOT + 25)
 SCHED_TICK = float(os.getenv("PRAXIS_SCHED_TICK", "60"))  # период проверки due-задач (локально, без модели)
 CLOCK_TICK = float(os.getenv("PRAXIS_CLOCK_TICK", "2"))   # PASS 4: удар «её часов» (и период флаша буферов)
-# Кому позволен стоп-кран (владелец + хосты чужих пространств, напр. Хоуп). Owner всегда можно.
+# Кому позволен стоп-кран (Егор + хосты чужих пространств, напр. Хоуп). Owner всегда можно.
 PANIC_IDS = {int(x) for x in os.getenv("PRAXIS_PANIC_IDS", "").replace(" ", "").split(",")
              if x.lstrip("-").isdigit()}
 # PASS 10.7: новичок-протокол — сколько сообщений предыстории читать при входе в группу
@@ -270,6 +273,8 @@ class _OneMind(asyncio.Lock):
         super().__init__()
         self._parked = 0
         self._generation = 0
+        self._recipient = None
+        self._handover_finished = None
 
     async def acquire(self) -> bool:  # type: ignore[override]
         # A busy period begins only when the lock is completely idle.  If waiters already
@@ -278,9 +283,36 @@ class _OneMind(asyncio.Lock):
             self._generation += 1
         self._parked += 1
         try:
-            return await super().acquire()
+            while True:
+                finished = self._handover_finished
+                if finished is not None and self._recipient is not asyncio.current_task():
+                    await finished.wait()
+                    continue
+                await super().acquire()
+                if self._handover_finished is None or self._recipient is asyncio.current_task():
+                    return True
+                # A reservation was made after this waiter had joined the FIFO.
+                super().release()
         finally:
             self._parked -= 1
+
+    async def yield_to(self, recipient):
+        """Park the current owner. The ordinary chat task must acquire this same lock."""
+        if not self.locked() or self._recipient is not None:
+            raise RuntimeError("focus cannot hand over an unowned or reserved lock")
+        finished = self._handover_finished = asyncio.Event()
+        self._recipient = recipient
+        self.release()
+        try:
+            await asyncio.shield(recipient)
+        except asyncio.CancelledError:
+            if not recipient.cancelled():
+                raise
+        finally:
+            self._recipient = asyncio.current_task()
+            await self.acquire()
+            self._recipient = self._handover_finished = None
+            finished.set()
 
     def free_now(self) -> bool:
         """True — захват вернётся не отдав управление (никто не держит и не ждёт)."""
@@ -293,6 +325,8 @@ class _OneMind(asyncio.Lock):
 
 
 _ONE_MIND = _OneMind()
+_FOCUS_YIELD = None
+_OFFLINE_WORKER = None
 # One visible defer per intention and continuous _ONE_MIND ownership period.  The scheduler
 # may retry the same due wake/window every few seconds; those retries are transport churn,
 # not thousands of distinct decisions by Praxis.  ``generation`` advances only when the
@@ -654,7 +688,7 @@ def _cooldown(is_dm: bool, room_mode: str = "normal", *, addressed: bool = False
     return base
 
 
-# ⚠ 07.10: ПРИОРИТЕТНЫЙ ПРЕФИКС. Просьба владельца: сообщение с «!» в начале —
+# ⚠ 07.10: ПРИОРИТЕТНЫЙ ПРЕФИКС. Просьба Егора: сообщение с «!» в начале —
 # срочное, его кадр обязан подняться следующим ходом, минуя кулдаун, с меткой
 # «требуется действие». Префикс — часть текста: буферы, память и реплаи видят
 # его как есть; вырезаем ТОЛЬКО для решения о пробуждении и баннера в кадре.
@@ -955,13 +989,13 @@ async def _buf_push_admitted(chat_id: str, line: str, *, record_life=True, **kwa
 
 def _group_native_persistence_enabled(chat_id: str) -> bool:
     """Select split native persistence only for the fully ready exact canary pair."""
-    if str(chat_id) != configured_root_chat_id():
+    if str(chat_id) != '-1001240718803':
         return False
     try:
         import keat_readiness
         import keat_runtime
         return bool(
-            keat_runtime.staged('group', configured_root_chat_id()) and
+            keat_runtime.staged('group', '-1001240718803') and
             keat_readiness.receipt()['serve_ready'])
     except Exception:
         return False
@@ -1007,7 +1041,7 @@ def _persist_sent_reply(chat_id, chunks, message_ids, *, is_dm):
                 logical_send=dict(id=batch_id, index=index, count=len(chunks)),
                 root_chat_id=(chat_id if not is_dm else None),
                 principal_id=(_self_id if not is_dm else None),
-                ordinary_root=(not is_dm and str(chat_id) == configured_root_chat_id()))
+                ordinary_root=(not is_dm and str(chat_id) == '-1001240718803'))
 
 
 async def _persist_sent_reply_admitted(chat_id, chunks, message_ids, *, is_dm):
@@ -1028,7 +1062,7 @@ async def _persist_sent_reply_admitted(chat_id, chunks, message_ids, *, is_dm):
                 logical_send=dict(id=batch_id, index=index, count=len(chunks)),
                 root_chat_id=(chat_id if not is_dm else None),
                 principal_id=(_self_id if not is_dm else None),
-                ordinary_root=(not is_dm and str(chat_id) == configured_root_chat_id()))
+                ordinary_root=(not is_dm and str(chat_id) == '-1001240718803'))
             if not ok:
                 log.error("Accepted outbound chunk remains an archive/run residual [%s] #%s",
                           chat_id, mid)
@@ -1341,7 +1375,11 @@ def _dm_dialogue(chat_id: str, *, occurrence_sidecar: dict | None = None) -> tup
     try:
         # 12.09: окно то же, что у сплошной ленты (PRAXIS_LAST_N), и потолок в знаках
         # (PRAXIS_TAPE_CHARS) — то, что не влезло, лежит в сводке и достаётся recall.
-        rows = memory_life.tape_window(memory_life.hot_records(chat_id, _hot_window()))
+        if occurrence_sidecar is not None and dm_continuation.enabled():
+            rows, dm_source = dm_continuation.select(chat_id, memory_life.hot_records(chat_id), _hot_window())
+        else:
+            dm_source = None
+            rows = memory_life.tape_window(memory_life.hot_records(chat_id, _hot_window()))
     except Exception:
         log.warning("роли разговора не собрались [%s] — иду сплошным текстом", chat_id,
                     exc_info=True)
@@ -1349,13 +1387,13 @@ def _dm_dialogue(chat_id: str, *, occurrence_sidecar: dict | None = None) -> tup
     if not rows:
         return [], ""
     # ⚠ Подпись снимается с ОБЕИХ сторон, и это не симметрия ради красоты.
-    # 03.08 21:44 она ответила владельцу в личке, говоря о нём в ТРЕТЬЕМ ЛИЦЕ: «вы сейчас
-    # чините ровно то, от чего владельцу стало не по себе» — обращаясь при этом к нему.
+    # 03.08 21:44 она ответила Егору в личке, говоря о нём в ТРЕТЬЕМ ЛИЦЕ: «вы сейчас
+    # чините ровно то, от чего Егору стало не по себе» — обращаясь при этом к нему.
     # Причина ровно здесь: свою реплику я от подписи освободил, а его — нет, и роль
-    # `user` приезжала с текстом «the owner (@example_profile): …». Пока весь
+    # `user` приезжала с текстом «Yegor Kosyrev (@tatarskiy_e4pochmak): …». Пока весь
     # разговор был одним блобом, имя читалось как стенограмма. Когда роль `user` СТАЛА
     # собеседником, имя перед его же словами превращает его в пересказываемое третье
-    # лицо: кадр говорит «мне докладывают слова владельца», а не «владелец говорит мне».
+    # лицо: кадр говорит «мне докладывают слова Егора», а не «Егор говорит мне».
     # В личке собеседник ровно один, и кто он — уже сказано ролью, `speaker` и рамкой
     # присутствия. В ГРУППЕ подпись остаётся: там говорящих много, и без имени реплика
     # безадресна.
@@ -1372,6 +1410,8 @@ def _dm_dialogue(chat_id: str, *, occurrence_sidecar: dict | None = None) -> tup
         admitted = [(rows[i], turns[i]) for g, turn in zip(batches, logical_turns)
                     if turn[1].strip() for i in g]
         if history and current and admitted:
+            if dm_source is not None:
+                occurrence_sidecar["_dm_source"] = dm_source
             captured = [bool((r.get("meta") or {}).get("keat_occurrence"))
                         for r, _ in admitted]
             first = 0 if all(captured) else max(
@@ -1489,7 +1529,7 @@ def _dm_allowed(sender_id, *, family: bool) -> bool:
     ⚠ ЗНАКОМЫЕ НЕ ПРОХОДЯТ, и это названо, а не подразумевается: под `whitelist`
     отвечает она владельцу, семье и тем, кто назван по id. Человек из её досье, но
     не из семьи и не из списка, ответа не получит — его сообщение будет записано, а
-    ход не родится. Решение владельца 12.09: рычаг есть, умолчание — open.
+    ход не родится. Решение Егора 12.09: рычаг есть, умолчание — open.
     """
     if _dm_policy() == "open":
         return True
@@ -2071,7 +2111,7 @@ def _group_context_frozen(chat_id: str, policy: dict, *, epoch_sink=None) -> tup
         # ~45 строк при потолке в 200 сообщений. Поэтому «длиннее» — это про символы.
         # В не-форуме лента должна покрывать РАЗГОВОР места, а не хвост одной ветки:
         # там веток нет, есть одна комната, и в оживлённой комнате 45 строк — это
-        # десять минут. Решение владельца 04.08.
+        # десять минут. Решение Егора 04.08.
         max_chars = max(8_000, summary_chars * 2)
         if scope.whole_room:
             max_chars = max(WHOLE_ROOM_CONTEXT_CHARS, summary_chars * 3)
@@ -2209,7 +2249,7 @@ def _note_address_overwritten(chat_id: str, old: GroupWake, new: GroupWake) -> N
     Пробуждение на комнату одно. Пока держится кулдаун, второе обращение перезаписывает
     первое, и проход пойдёт по последнему. Сообщение остаётся в контексте комнаты, но
     перестаёт быть обращением: вместе с ним уходят `speaker`, `kind` и `owner` — то есть
-    обращение владельца, вытесненное чужим, идёт в проход БЕЗ его полномочий.
+    обращение Егора, вытесненное чужим, идёт в проход БЕЗ его полномочий.
 
     Здесь ничего не чинится, только считается. Какой ход правильный, когда двое обратились
     подряд, — вопрос не механический; чинить его вслепую значит выбрать за неё. Сколько это
@@ -2633,13 +2673,13 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         # authority for one occurrence: at the enrolled root it instead means
         # the entire coordinate space must fail closed.
         if type(mid) is not int or mid <= 0:
-            if str(peer_id) == configured_root_chat_id():
+            if peer_id == '-1001240718803':
                 import keat_live
                 await asyncio.to_thread(keat_live.invalidate_native, peer_id, None)
             return
         message_id = mid
     except (TypeError, ValueError, OverflowError):
-        if str(peer_id) == configured_root_chat_id():
+        if peer_id == '-1001240718803':
             import keat_live
             await asyncio.to_thread(keat_live.invalidate_native, peer_id, None)
         return
@@ -2648,7 +2688,7 @@ async def on_edited(event, *, _admission_completion=None) -> None:
     # immutable native occurrence. In particular, edit_date is not authority to
     # keep old bytes alive: some edit update shapes omit it, and such an update
     # must fail closed for KEAT while retaining the legacy handler's old no-op.
-    if str(peer_id) == configured_root_chat_id():
+    if peer_id == '-1001240718803':
         import keat_live
         await asyncio.to_thread(keat_live.invalidate_native, peer_id, message_id)
 
@@ -2946,13 +2986,14 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         )
     except Exception:
         log.debug("buf_meta не записалась [%s]", chat_id, exc_info=True)
+    hot_projected = False
     if persisted:
         try:
-            await asyncio.to_thread(
+            revision_projection = await asyncio.to_thread(
                 memory_life.note_message_revision,
                 chat_id, int(mid), f"{name}{reply_mark}: {body}", actor=name, ts=message_ts,
             )
-            _sync_buffer_from_hot(chat_id)
+            hot_projected = _sync_buffer_from_hot(chat_id)
         except Exception:
             log.exception("edit hot projection failed [%s] #%s", chat_id, mid)
     if _revision_is_stale(_buffer_revision_source(chat_id, int(mid)), source_id, chat_id=chat_id):
@@ -2968,6 +3009,14 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         _arm(chat_id)
     log.info("EDIT [%s] %s (id=%s): #%s archived=%s",
              chat_id, name, sender_id, mid, added)
+    if added and hot_projected and peer_id == str(moderation_edit_advisory.TARGET_PEER_ID):
+        try:
+            if (revision_projection.get("matched")
+                    and not getattr(event, "out", False) and not getattr(msg, "out", False)):
+                moderation_edit_advisory.submit(message_id=mid, sender_id=sender_id,
+                                                source_id=source_id, text=text)
+        except Exception:
+            log.warning("local edit advisory handoff failed [%s] #%s", chat_id, mid)
 
 
 @client.on(getattr(events, "MessageDeleted", events.NewMessage)())
@@ -3138,7 +3187,7 @@ def _known_forum(peer_id, message, chat_obj=None) -> bool | None:
     ⚑ ЗАЧЕМ ЭТА ФУНКЦИЯ ВООБЩЕ ПОЯВИЛАСЬ.
     `route_for_message` умеет главное с 25.07: `is_forum is False` → обычная супергруппа
     это ОДНА комната, и цепочка ответов не становится ключом хранения. Там же записан
-    живой случай ровно из этой комнаты: «observed 23.07.2026 in -100999999999999999: „у меня в
+    живой случай ровно из этой комнаты: «observed 23.07.2026 in -1001240718803: „у меня в
     топик попал только твой ответ, без сообщения #93708"».
 
     Но знание в эту функцию не доезжало. Раннер копил свидетельства о природе комнаты в
@@ -3148,8 +3197,8 @@ def _known_forum(peer_id, message, chat_obj=None) -> bool | None:
     псевдоветки `<peer>__topic__<корень>`.
 
     Цена этого разрыва, живьём 16.08: лента комнаты в кадре была ПОЛНОЙ (53 упоминания
-    собеседника, 47 корневых строк, 182 тредовых), а адрес хода говорил
-    `origin_chat_id: "-100999999999999999__topic__98994"` — псевдоветка из одного сообщения.
+    Арета, 47 корневых строк, 182 тредовых), а адрес хода говорил
+    `origin_chat_id: "-1001240718803__topic__98994"` — псевдоветка из одного сообщения.
     Она ответила про ветку и сказала «контекста до этого сообщения в ветке нет»: для
     ветки это правда, для комнаты — нет.
 
@@ -3558,10 +3607,38 @@ def _note_room_mode_skip(peer_id, chat_id, mode: str, *, stage: str,
     )
 
 
+def _chat_health_kind(event):
+    """Local update metadata only; never resolve a peer or read a dialog."""
+    if bool(event.is_private):
+        return "owner_dm" if event.chat_id == OWNER_ID else "dm"
+    if bool(getattr(getattr(event, "chat", None), "broadcast", False)):
+        return "broadcast"
+    return "room" if bool(getattr(event, "is_group", False)) else "unknown"
+
+
+async def _note_chat_health(stage, kind):
+    # Health must never suppress existing intake/notices, including corrupt disk.
+    try:
+        await asyncio.to_thread(perception.note_chat_activity, stage, kind=kind)
+    except Exception:
+        log.exception("chat availability: %s observation failed", stage)
+
+
+async def _complete_chat_health(outcome, availability):
+    # A normal window is only completion, not evidence of model exposure.
+    if outcome is True and availability:
+        try:
+            await asyncio.to_thread(perception.acknowledge_chat_availability, availability[0])
+        except Exception:
+            log.exception("chat availability: completion persistence failed")
+
+
 @client.on(events.NewMessage(incoming=True))
 @_with_inflight_new_message
 async def on_new(event) -> None:
     intake_arrived = time.perf_counter()
+    health_kind = _chat_health_kind(event)
+    await _note_chat_health("raw", health_kind)
     msg = event.message
     text = msg.message or ""
     media = _media_tag(msg)
@@ -3606,7 +3683,7 @@ async def on_new(event) -> None:
             # ⚠ 03.08.2026, долг с 28.07. Природа «могу ли я сюда писать» лежит здесь
             # ровно так же бесплатно: `broadcast` — поле того же объекта, сети не будет.
             # Живьём 03.08 в 14:08 она ответила в вещательный канал AbstractDL, и узнала
-            # об этом ПОСЛЕ — из отказа доставки и из поправки владельца вручную. Знание было
+            # об этом ПОСЛЕ — из отказа доставки и из поправки Егора вручную. Знание было
             # доступно ДО, и просто не спрашивалось.
             if chat_obj is not None and getattr(chat_obj, "broadcast", None) is not None:
                 await asyncio.to_thread(
@@ -3616,7 +3693,7 @@ async def on_new(event) -> None:
         except Exception:
             log.debug("реестр маршрутов: живое свидетельство не записалось [%s]",
                       peer_id, exc_info=True)
-        # ⚠ ВЕЩАТЕЛЬНЫЙ КАНАЛ ЕЙ ЗАКРЫТ. Решение владельца 06.08: она живёт в ЧАТЕ канала, а
+        # ⚠ ВЕЩАТЕЛЬНЫЙ КАНАЛ ЕЙ ЗАКРЫТ. Решение Егора 06.08: она живёт в ЧАТЕ канала, а
         # не в самом канале. Запись канала и так приезжает в связанное обсуждение
         # авторством канала — то есть ровно так, как её видит человек. Отдельное место
         # для той же записи даёт ей второй экземпляр одного события и комнату, в которой
@@ -3950,7 +4027,7 @@ async def on_new(event) -> None:
               name=buffer_name,
               source_id=mid, ts=message_ts,
               capture_live=(not bool(media or ref) and
-                            (is_private or (str(peer_id) == configured_root_chat_id() and
+                            (is_private or (peer_id == '-1001240718803' and
                              chat_id == peer_id and room_nature is False and
                              keat_group_principal is not None))),
               root_chat_id=(peer_id if not is_private else None),
@@ -3959,6 +4036,7 @@ async def on_new(event) -> None:
     if not await reconcile_current_input():
         return  # deletion or failed revision has no speaking admission
     intake_recorded = time.perf_counter()
+    await _note_chat_health("saved", health_kind)
     # ⚠ ГЕЙТ ЛИЧЕК СТОИТ ЗДЕСЬ, А НЕ ВЫШЕ — И ЭТО СУТЬ, А НЕ ОФОРМЛЕНИЕ.
     # Сообщение записано строкой выше: горячий слой и `memory/life` его держат.
     # Гейт, поставленный рядом с `social.category`, возвращался бы раньше записи —
@@ -4002,9 +4080,9 @@ async def on_new(event) -> None:
             log.exception("group archive не записал [%s] #%s", chat_id, mid)
     if mid is not None:
         try:
-            # Имя и «это сам владелец» известны ровно здесь и уже посчитаны выше: в модуле
+            # Имя и «это сам Егор» известны ровно здесь и уже посчитаны выше: в модуле
             # леджера OWNER_ID неизвестен вовсе. 27.07 02:31 раннер напечатал в лог
-            # «получен ответ #94244 от the owner» — и это знание никуда дальше не
+            # «получен ответ #94244 от Yegor Kosyrev» — и это знание никуда дальше не
             # ехало: в письмо шла метка ЧАТА, а то, что ответил сам адресат письма, не
             # проверял никто.
             matched = telegram_followups.LEDGER.observe_incoming(
@@ -4030,7 +4108,7 @@ async def on_new(event) -> None:
         _recent_senders[chat_id].append((time.time(), name, sender_id))
     # §2: прямое обращение — упоминание/реплай ей. Для группы его provenance живёт
     # отдельно в immutable GroupWake; rolling _meta остаётся только снимком последнего сообщения.
-    # 9.6: голое имя из adressed УБРАНО (владелец: «на имя — ещё осторожнее») — оно не будит
+    # 9.6: голое имя из adressed УБРАНО (Егор: «на имя — ещё осторожнее») — оно не будит
     # и не поднимает флаг «к тебе обратились»; имя остаётся просто словом в буфере.
     suppress_boundary_reply = bool(
         not is_private and replied and _consume_boundary_reply(
@@ -4039,6 +4117,11 @@ async def on_new(event) -> None:
     # буферы/память/реплаи пишут текст КАК ЕСТЬ, а флаг уходит в meta, чтобы ход
     # миновал кулдаун и открылся баннером «требуется действие».
     priority_msg, _priority_text = split_priority(text)
+    if (_FOCUS_YIELD is not None and is_private and is_owner and chat_id == str(OWNER_ID)
+            and not msg.out and focus_interrupt.original(msg, OWNER_ID)
+            and focus_interrupt.fingerprint(msg) == _FOCUS_YIELD.signal):
+        _FOCUS_YIELD.native_mid = int(mid)
+        priority_msg = True
     _meta[chat_id] = {"entity": event.chat_id, "peer_id": peer_id,
                       "topic_id": route.topic_id, "sender_id": sender_id,
                       "origin_message_id": (int(mid) if mid is not None else None),
@@ -4062,6 +4145,7 @@ async def on_new(event) -> None:
                    "name" if named else "")
     notices_started = time.perf_counter()
     if notice_kind:
+        await _note_chat_health("signal", health_kind)
         try:
             from core import notices as core_notices
             await asyncio.to_thread(
@@ -4708,8 +4792,8 @@ def _outbox_run_call(entry: dict) -> tuple[str, str]:
 def _announce_direct_outbox_dead_letter(entry: dict, error: BaseException | str) -> None:
     """Мёртвая запись очереди обязана родить расписку, а не только строку WARNING.
 
-    ⚠ 17.08, живой инцидент: реплика ей в личку владельца умерла dead_letter'ом через
-    2,5 часа ретраев — ни записки владельцу, ни следа в прогоне. владелец узнал об отказе
+    ⚠ 17.08, живой инцидент: реплика ей в личку Егора умерла dead_letter'ом через
+    2,5 часа ретраев — ни записки владельцу, ни следа в прогоне. Егор узнал об отказе
     по часу тишины, а RECAP прогона продолжал говорить Delivery `sent`. Слово не
     имеет права исчезать беззвучно: текст сохраняется распиской владельцу (тот же
     механизм, что у постоянного отказа Telegram в run_delivery_failed), а прогон
@@ -4819,7 +4903,7 @@ def _run_is_settled(run_id: str) -> bool:
 def _run_cancel_requested(run_id: str) -> bool:
     """Владелец попросил отмену — висящие отправки этого прогона не имеют будущего.
 
-    ⚠ 21.09, живой инцидент из записки «почему архивы уходили» (20.09). В 16:46 владелец
+    ⚠ 21.09, живой инцидент из записки «почему архивы уходили» (20.09). В 16:46 Егор
     нажал «прервать» в Пульте; `request_cancel` честно не терминализовал прогон с
     незакрытым вызовом, а единственный способ узнать исход висящего send-намерения
     машинерия знала один — ИСПОЛНИТЬ его. В 19:24:14 файл дошёл (message_id 4444),
@@ -4922,7 +5006,7 @@ async def _announce_late_acceptance(entry: dict) -> None:
     ⚠ 21.09, из записки «почему архивы уходили» (20.09). Крупные отправки валились по
     потолку ожидания, ход уходил в paused/in_doubt, считая файл НЕ ушедшим, — а повтор
     доводил его до приёмки. Квитанция file_ready улетала в owner_delivery с
-    transports=("pwa",) — то есть владельцу в Пульт; ей не возвращалось ничего: тул-результат
+    transports=("pwa",) — то есть Егору в Пульт; ей не возвращалось ничего: тул-результат
     модели не доезжал (ход мёртв), в журнал и буфер не попадало ни строки. Она честно
     отвечала «ничего не отправляю», пока файлы приезжали. Эта строка — возврат знания
     тому, кто отправлял: файл ушёл, ход считал его упавшим. Только для записей рук
@@ -5507,9 +5591,11 @@ async def _run_pass(chat_id: str) -> None:
     addressed = bool(meta.get("addressed", False)) if is_dm else bool(wake.addressed)
     # ⚠ 07.10: приоритетный префикс («!») минует кулдаун. Ум остаётся один
     # (_ONE_MIND не тронут: занят — ход встанет в очередь за живым), но срочная
-    # реплика не ждёт своего темпа: «следующим ходом» — часть просьбы владельца.
+    # реплика не ждёт своего темпа: «следующим ходом» — часть просьбы Егора.
     priority_pass = bool(meta.get("priority")) if is_dm else bool(
         getattr(wake, "priority", False))
+    if _FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta):
+        priority_pass = True
     if not priority_pass:
         cd = _cooldown(is_dm, meta.get("room_mode", "normal"), addressed=addressed)
         if elapsed < cd:
@@ -5554,6 +5640,8 @@ async def _run_pass(chat_id: str) -> None:
     # сообщение в тот же чат отменяет таск ровно на этом await. Держим свою уборку сами.
     try:
         mind_requested = time.perf_counter()
+        if _FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta):
+            _FOCUS_YIELD.offered.put_nowait(asyncio.current_task())
         await _ONE_MIND.acquire()
     except BaseException:
         _passing.discard(chat_id)
@@ -5721,7 +5809,7 @@ async def _run_pass(chat_id: str) -> None:
             reply_targets=reply_targets,  # 15: карта адресных ответов на момент триггера
             envelope=_envelope,           # пункт 4: теневой замер, никем не читается
             telegram_root_group=bool(not is_dm and route.topic_id is None and
-                                     str(route.peer_id) == configured_root_chat_id() and
+                                     route.peer_id == '-1001240718803' and
                                      chat_id == route.peer_id and
                                      meta.get('room_nature') is False),
         )
@@ -5768,7 +5856,10 @@ async def _run_pass(chat_id: str) -> None:
         topic_token = _TURN_TOPIC_ROUTE.set(route)
         try:
             if is_dm:
-                if priority_pass:
+                if (_FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta)
+                        and str(meta.get("origin_text", "")).strip() == _priority_prefix()):
+                    topic_orient = "Владелец позвал тебя из фокуса. Ты снова с ним в личке.\n\n" + topic_orient
+                elif priority_pass:
                     # ⚠ 07.10: баннер приоритета — первый элемент кадра: «сработал
                     # приоритет, требуются срочные действия». Суть — теми же словами,
                     # как прислал человек (без префикса).
@@ -5778,14 +5869,15 @@ async def _run_pass(chat_id: str) -> None:
                         "её срочной. Прочитай её как просьбу, требующую действия "
                         "сейчас; не откладывай на окно и не своди к наблюдению.\n\n"
                         + topic_orient)
-                envelope, cancellation_seen = await _await_despite_cancellation(
-                    _voice_turn_with_typing(
-                        entity, chat_id, last_n, speaker,
-                        ctx=ctx, orient=topic_orient, media_refs=turn_media,
-                        history=turn_history, current_text=turn_current,
-                        occurrence_sidecar=turn_occurrences or None,
+                with dm_continuation.bind(turn_occurrences.pop("_dm_source", None)):
+                    envelope, cancellation_seen = await _await_despite_cancellation(
+                        _voice_turn_with_typing(
+                            entity, chat_id, last_n, speaker,
+                            ctx=ctx, orient=topic_orient, media_refs=turn_media,
+                            history=turn_history, current_text=turn_current,
+                            occurrence_sidecar=turn_occurrences or None,
+                        )
                     )
-                )
             else:
                 # в группе без «печатает…»: тишина ([молчу]) — частый честный исход, не изображаем набор
                 # Якорь эпохи привязывается к ходу здесь: сборщик кадра (agent) читает его из
@@ -6118,6 +6210,8 @@ async def _run_pass(chat_id: str) -> None:
         if (finished_inbox is not None and remaining_wake is not None
                 and finished_inbox.was_read(remaining_wake.message_id)):
             _group_wakes[chat_id] = replace(remaining_wake, unread_during_turn=False)
+        if _FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta):
+            _FOCUS_YIELD.finished_pass(meta, delivery_run_id)
         _ONE_MIND.release()
         if delivery_run_id:
             _TEXT_SENDING.discard(delivery_run_id)
@@ -6268,7 +6362,7 @@ async def _maybe_compact(chat_id: str) -> None:
             # состояние поглощающее, перезакрепиться нечем. Замер 31.07: свёрнутый блок
             # стоял на 449-й позиции, успешных срезов за 8 часов — ноль, а старое уходило
             # слепым вытеснением deque вместо осознанной свёртки — в трёх горячих местах,
-            # включая личку владельца.
+            # включая личку Егора.
             # Ищем блок ЦЕЛИКОМ: совпадение всего свёрнутого куска подделать нечем, а
             # голову — можно. Не нашли — не режем, как и раньше.
             lines = list(buf)
@@ -6380,9 +6474,134 @@ async def _note_one_mind_defer(stage: str, goal: str) -> None:
     _ONE_MIND_DEFERRED[key] = generation
 
 
+class _FocusYield:
+    """A bell changes scheduling only. The native Telegram reader owns all chat admissions."""
+    def __init__(self, loop, work_id):
+        self.loop = loop
+        self.work_id = work_id
+        self.parent_run_id = None
+        self.token = None
+        self.signal = None
+        self.native_mid = None
+        self.offered = None
+        self.chat_run = ""
+
+    def watch(self, **args):
+        return owner_telegram_rpc.request("focus_watch", {"chat": _self_id, **args}, timeout=10)
+
+    async def open(self):
+        if _self_id and OWNER_ID:
+            result = await asyncio.to_thread(self.watch)
+            self.token = result.get("token")
+            if self.token is None:
+                log.warning("focus bell unavailable at open")
+
+    def checkpoint(self, run_id, iteration):
+        if not self.token:
+            if _self_id and OWNER_ID:
+                self.token = self.watch().get("token")
+            return
+        result = self.watch(token=self.token)
+        if result.get("expired"):
+            new = self.watch()
+            self.token = new.get("token")
+            return
+        signal = result.get("signal")
+        if signal is None or signal == self.signal:
+            return
+        self.signal = signal
+        self.parent_run_id = run_id
+        agent._run_event_strict("focus_parked", work_id=self.work_id, completed_iteration=iteration)
+        # Only the code thread blocks. No run or tool authority is copied into the event loop.
+        future = contextvars.Context().run(asyncio.run_coroutine_threadsafe, self.handover(), self.loop)
+        run = future.result()
+        agent._run_event_strict("focus_returned", interrupt_run_id=run, completed_iteration=iteration)
+
+    def addressed(self, chat, meta):
+        return (self.native_mid is not None and chat == str(OWNER_ID)
+                and meta.get("is_dm") and meta.get("is_owner")
+                and meta.get("sender_id") == OWNER_ID
+                and int(meta.get("origin_message_id") or 0) >= self.native_mid)
+
+    def finished_pass(self, meta, run_id):
+        if run_id:
+            self.chat_run = run_id
+            self.answered_mid = int(meta.get("origin_message_id") or 0)
+            self.awaiting_question = str(meta.get("origin_text", "")).strip() == _priority_prefix()
+
+    async def handover(self):
+        global _FOCUS_YIELD
+        self.native_mid, self.chat_run = None, ""
+        self.offered = asyncio.Queue()
+        self.answered_mid = 0
+        self.awaiting_question = False
+        _FOCUS_YIELD = self
+        try:
+            await client.connect()
+            await client.catch_up()
+            # A revoked or edited knock cannot leave the original worker parked.
+            source = None
+            async for msg in client.iter_messages(OWNER_ID):
+                if int(msg.date.timestamp()) < self.signal[0]:
+                    break
+                if (not msg.out and focus_interrupt.original(msg, OWNER_ID)
+                        and focus_interrupt.fingerprint(msg) == self.signal):
+                    source = msg.id
+                    break
+            if source is None:
+                return ""
+            # The existing reader may coalesce a later message in the same DM.
+            # It must reach the normal lock acquisition with authentic source metadata.
+            admission_deadline = time.monotonic() + RECONNECT_TIMEOUT_SEC
+            while True:
+                try:
+                    task = await asyncio.wait_for(self.offered.get(), timeout=10)
+                except TimeoutError:
+                    if _SHUTDOWN.is_set():
+                        return self.chat_run
+                    if self.parent_run_id:
+                        parent = await asyncio.to_thread(agent._runs().manifest, self.parent_run_id)
+                        if parent.get("status") != "running" or (parent.get("control") or {}).get("action"):
+                            return self.chat_run
+                    if self.awaiting_question:
+                        # A bare bell summoned the conversation. The owner can now say why.
+                        continue
+                    current = await client.get_messages(OWNER_ID, ids=source)
+                    if (current is None or not focus_interrupt.original(current, OWNER_ID)
+                            or focus_interrupt.fingerprint(current) != self.signal
+                            or _SHUTDOWN.is_set()):
+                        return ""
+                    if self.native_mid is None and _life_source_persisted(str(OWNER_ID), source):
+                        # Already handled by the regular reader before this handoff.
+                        return ""
+                    if time.monotonic() >= admission_deadline:
+                        log.warning("focus handover admission expired")
+                        return ""
+                    continue
+                await _ONE_MIND.yield_to(task)
+                if self.awaiting_question:
+                    continue
+                if self.chat_run:
+                    latest = (_meta.get(str(OWNER_ID)) or {}).get("origin_message_id") or 0
+                    if int(latest) <= self.answered_mid:
+                        break
+                elif _debounce.get(str(OWNER_ID)) is task:
+                    break
+            return self.chat_run
+        except Exception:
+            log.exception("focus handover did not observe an ordinary owner pass")
+            return ""
+        finally:
+            _FOCUS_YIELD = None
+            await client.disconnect()
+
+
 async def _task_window(goal: str, *, mailbox_index: str | None = None,
                        on_open=None, on_run=None,
-                       keep_transport: bool = False) -> bool | None:
+                       keep_transport: bool = False,
+                       hourly: social_pulse.HourlyWindow | None = None,
+                       work_id: str = "", assigned_run_id: str = "",
+                       focus_result: dict | None = None, work_alarm_id: str = "") -> bool | None:
     """Её долгий run над собой под единым замком. Два режима связи, и они разные по смыслу.
 
     ПО УМОЛЧАНИЮ (её ретрит: focus, rest, кодинг, намеченное окно) — старый канон,
@@ -6408,6 +6627,9 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
     теперь приходит сразу и отвечается следующим ходом.
 
     -> True/False по исходу, None если замок занят живым ходом (пульс тогда отложится)."""
+    if hourly is not None and not keep_transport:
+        raise ValueError("hourly dispatch requires the live transport path")
+    global _OFFLINE_WORKER
     if _ONE_MIND.locked():
         # Она одна: идёт живой ход — окно не открываем поверх него. Часы не блокируем.
         # Формулировка нарочно без числа: у этой функции два вызывающих с разными
@@ -6426,9 +6648,20 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
         # остаётся due и вернётся на следующем тике, а не теряется тихо.
         if on_open is not None:
             try:
-                await on_open()
+                claimed = await on_open()
+                if work_id and claimed is not True:
+                    return False
             except Exception:
                 log.exception("mark-on-open таск-окна упал")
+                if work_id:
+                    return False
+        elif work_id:
+            raise ValueError("specific work needs a claimed occurrence")
+        work_kwargs = ({"work_id": work_id, "assigned_run_id": assigned_run_id,
+                        "work_alarm_id": work_alarm_id}
+                       if work_id else {})
+        if focus_result is not None:
+            work_kwargs["focus_result"] = focus_result
         ok = False
         if keep_transport:
             # Окно без разрыва связи. Замок _ONE_MIND по-прежнему держит «её одну», но
@@ -6446,25 +6679,41 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
                 log.debug("не смог прочитать состояние транспорта", exc_info=True)
                 live = "unknown"
             try:
+                if hourly is not None:
+                    await asyncio.to_thread(social_pulse.bind_window, hourly)
                 await asyncio.to_thread(agent.task_window, goal,
                                         mailbox_index=mailbox_index,
-                                        transport=live, on_run=on_run)
+                                        transport=live, on_run=on_run,
+                                        **({"hourly": hourly} if hourly else {}), **work_kwargs)
                 ok = True
             except Exception:
                 log.exception("таск-окно (без разрыва) упало")
             return ok
-        _EXPECT_DISCONNECT.set()  # 13.1: намеренный disconnect; main() должен его пережить
+        bell = _FocusYield(asyncio.get_running_loop(), work_id)
+        if not agent._is_rest_goal(goal):
+            await bell.open()
+        _EXPECT_DISCONNECT.set()  # Main loop retains this intentionally closed window.
         try:
             await client.disconnect()
         except Exception:
             log.exception("disconnect перед окном")
         try:
-            await asyncio.to_thread(agent.task_window, goal, mailbox_index=mailbox_index,
-                                    transport="closed_for_window", on_run=on_run)
+            with focus_interrupt.bind(None if agent._is_rest_goal(goal) else bell.checkpoint):
+                _OFFLINE_WORKER = asyncio.create_task(asyncio.to_thread(
+                    agent.task_window, goal, mailbox_index=mailbox_index,
+                    transport="closed_for_window", on_run=on_run, **work_kwargs))
+                try:
+                    await asyncio.shield(_OFFLINE_WORKER)
+                except asyncio.CancelledError:
+                    await asyncio.shield(_OFFLINE_WORKER)
+                    raise
             ok = True
         except Exception:
             log.exception("таск-окно упало")
         finally:
+            _OFFLINE_WORKER = None
+            if bell.token:
+                await asyncio.to_thread(bell.watch, token=bell.token, close=True)
             # restart_self уже вышел бы из процесса (bootguard поднимет); иначе переподключаемся
             # сами, и накопленный backlog приезжает одной ситуацией. _EXPECT_DISCONNECT снимаем
             # ТОЛЬКО после успешного connect — иначе пусть main() ждёт/сдастся по таймауту, а не
@@ -6479,7 +6728,7 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
 
 
 async def _wake_pass(goal: str, *, on_open=None, on_run=None, source_id=None,
-                     scheduled_target_id=None) -> bool | None:
+                     scheduled_target_id=None, run_id: str = "") -> bool | None:
     """kind=wake: её будильник поднимает ОБЫЧНЫЙ ход — Telethon НЕ закрываем.
 
     Отличие от ``_task_window`` ровно одно и оно всё: здесь нет disconnect. Поэтому пока
@@ -6510,7 +6759,8 @@ async def _wake_pass(goal: str, *, on_open=None, on_run=None, source_id=None,
         try:
             await asyncio.to_thread(agent.wake_turn, goal, on_run=on_run,
                                     source_id=source_id,
-                                    scheduled_target_id=scheduled_target_id)
+                                    scheduled_target_id=scheduled_target_id,
+                                    **({"run_id": run_id} if run_id else {}))
             return True
         except Exception:
             log.exception("пробуждение упало")
@@ -6816,8 +7066,8 @@ async def _resolve_entity(ref):
         # Кандидаты строятся ОДИН раз, числом вперёд и без дублей.
         # Числовая СТРОКА, отданная Telethon как есть, до всякого поиска чата уходит в
         # `utils.parse_phone` — и там она НОМЕР ТЕЛЕФОНА. Проверено на прод-интерпретаторе
-        # 26.07: parse_phone('-100500') -> '100500', parse_phone(configured_root_chat_id()) ->
-        # '100999999999999999'. Дальше `_get_entity_from_string` делает
+        # 26.07: parse_phone('-100500') -> '100500', parse_phone('-1001240718803') ->
+        # '1001240718803'. Дальше `_get_entity_from_string` делает
         # `contacts.GetContactsRequest(0)` — ПОЛНУЮ выгрузку адресной книги, и так на
         # каждый промах. Хуже: `for cand in (ref, ref_s)` при уже-строковом `ref` давал
         # два одинаковых кандидата, то есть две выгрузки за вызов; третий заход
@@ -6886,7 +7136,7 @@ async def _resolve_entity(ref):
     matches = [(name_lower, ent) for name_lower, ent in (_dialog_name_cache or []) if q in name_lower]
     if not matches:
         # 01.08.2026: тот же ключ имени, что в адресной книге и в досье людей —
-        # иначе «владелец» не находит диалог с «the owner», хотя это один человек и
+        # иначе «Егор» не находит диалог с «Yegor Kosyrev», хотя это один человек и
         # один открытый диалог. Складываются только написания одного имени; поиск
         # по подстроке сохранён, чтобы группы резолвились как раньше.
         q_key = telegram_contacts.identity_key(ref_s)
@@ -7033,8 +7283,8 @@ def _telegram_account_gate() -> str | None:
 def _telegram_account_principal(value: object = None) -> str | None:
     """Чья расписка ляжет под операцию на аккаунте.
 
-    ⚠ Решение владельца 26.07 (вариант 1): в её ходе действует ОНА, кто бы ни заговорил.
-    Прежде здесь проходили только владелец и её фоновый ход, поэтому стоило человеку
+    ⚠ Решение Егора 26.07 (вариант 1): в её ходе действует ОНА, кто бы ни заговорил.
+    Прежде здесь проходили только Егор и её фоновый ход, поэтому стоило человеку
     заговорить — и её собственный аккаунт становился для неё закрыт. Пропуск даёт
     `_telegram_account_gate` (он и есть решение о праве); здесь остаётся честная
     подпись: действие принадлежит ей, а не собеседнику.
@@ -7091,7 +7341,7 @@ async def _telegram_registry_entity_resolver(value, expected_type: str,
 def _install_telegram_dispatcher() -> telegram_registry.TelegramAccountDispatcher:
     """Bind installed TL schema dispatch to the already-connected account client."""
     global _TELEGRAM_DISPATCHER
-    # владелец 10.11 («снять целиком»): подтверждения фразой из лички владельца нет — account-
+    # Егор 10.11 («снять целиком»): подтверждения фразой из лички владельца нет — account-
     # critical запросы идут тем же путём, их параметры и результаты не эхом в расписки.
     _TELEGRAM_DISPATCHER = telegram_registry.TelegramAccountDispatcher(
         caller=client,
@@ -8059,7 +8309,7 @@ def _sync_followups(action: str = "list", followup_id: str = "",
         return (f"Отменила follow-up {followup_id}." if telegram_followups.LEDGER.cancel(followup_id)
                 else f"Не нашла активный follow-up {followup_id}.")
     if action in ("watch", "unwatch"):
-        # Её рука. Отчёт владельцу больше не заводится автоматически (см. _sync_send_message):
+        # Её рука. Отчёт Егору больше не заводится автоматически (см. _sync_send_message):
         # раз так, у неё обязана остаться возможность его ПОПРОСИТЬ — иначе снятие
         # автоматизма стало бы отнятой способностью. Раньше она могла только гасить чужое
         # решение (шесть раз и гасила), теперь она автор нити.
@@ -8067,9 +8317,9 @@ def _sync_followups(action: str = "list", followup_id: str = "",
         item = telegram_followups.LEDGER.set_notice(followup_id, on, source="praxis")
         if item is None:
             return f"Не нашла живую нить {followup_id}."
-        return (f"Отчёт владельцу по {followup_id} " + (
+        return (f"Отчёт Егору по {followup_id} " + (
             "включила — когда ответят, ему уйдёт письмо; возрастной срок с нити снят."
-            if on else "выключила — нить остаётся моим следом, владельцу не уйдёт."))
+            if on else "выключила — нить остаётся моим следом, Егору не уйдёт."))
     return "action должен быть list | watch | unwatch | cancel."
 
 
@@ -8144,7 +8394,7 @@ def _project_direct_outbox_acceptance(proof: dict, entry: dict) -> str:
     # леджер контактов, социальный пульс и след нити с отчётом. Реплика в разговоре, где
     # человек только что написал сам, ничего из этого не означает.
     #
-    # Решение владельца 15.08, дословно: «ни ограничений, ни пульса пока что». Голосовой шов
+    # Решение Егора 15.08, дословно: «ни ограничений, ни пульса пока что». Голосовой шов
     # сегодня в пульс и контакты не пишет вовсе (у обоих по одному вызывающему на всё
     # дерево — этот), и перенос ответа в руку НЕ ДОЛЖЕН включить их молча: это было бы
     # изменение поведения под видом рефакторинга.
@@ -8172,13 +8422,13 @@ def _project_direct_outbox_acceptance(proof: dict, entry: dict) -> str:
     said_text = str((entry.get("payload") or {}).get("text") or "").strip()
     is_owner_peer = bool(OWNER_ID) and str(peer_id) == str(OWNER_ID)
     if message_id is not None and str(entry.get("kind") or "") == "text" and not is_reply:
-        # ⚠ 27.07: здесь были слиты два разных понятия, и из-за этого владельцу в ЛС уехала
+        # ⚠ 27.07: здесь были слиты два разных понятия, и из-за этого Егору в ЛС уехала
         # его же реплика из AbstractDL под заголовком «AbstractDL Chat ответил(а)».
         # Разделяю:
         #   СЛЕД нити — ЕЁ память, и он заводится ВСЕГДА. Внутри часового пульса Telethon
         #   разорван, и эта запись — единственное, по чему она через час понимает, что уже
-        #   сказала и кому (см. докстринг FollowUpLedger.context). владельцу след не уходит.
-        #   ОТЧЁТ владельцу — отдельное свойство нити и уходит, только когда его КТО-ТО
+        #   сказала и кому (см. докстринг FollowUpLedger.context). Егору след не уходит.
+        #   ОТЧЁТ Егору — отдельное свойство нити и уходит, только когда его КТО-ТО
         #   заказал: он словами или она сама (telegram_account watch_reply).
         # До сегодня заказчика не было ни у одной ветки: 32 записи на проде, заказано
         # словами 0, писем ему 17 (89% его личного ящика от неё), шесть она гасила руками.
@@ -8210,7 +8460,7 @@ def _project_direct_outbox_acceptance(proof: dict, entry: dict) -> str:
                 # «кому я писала», чтобы строка процесса не вытесняла письмо человеку.
                 purpose=str(entry.get("purpose") or ""),
             )
-            log.info("FOLLOW-UP %s: слежу за нитью %s message_id=%s (отчёт владельцу: %s)",
+            log.info("FOLLOW-UP %s: слежу за нитью %s message_id=%s (отчёт Егору: %s)",
                      item.get("id"), projection.get("target_label") or peer_id, message_id,
                      "заказан им словами" if item.get("notify_owner")
                      else "нет — это мой след")
@@ -8223,7 +8473,7 @@ def _project_direct_outbox_acceptance(proof: dict, entry: dict) -> str:
     # narrate, то есть всё, что она говорит ПО СВОЕЙ ИНИЦИАТИВЕ — из пульса, из окна, по
     # будильнику) не клала никуда. Последствий два, и оба видны живьём 26.07:
     #   * следующий проход по этому чату не находит её ответа в контексте и отвечает то же
-    #     самое заново — владелец получил «встала… прочитала коммиты» дважды за семь минут;
+    #     самое заново — Егор получил «встала… прочитала коммиты» дважды за семь минут;
     #   * сказанное не попадает в её память жизни: через час она не может вспомнить, что
     #     это говорила, потому что в разговоре её слов нет.
     # Дыра старше сегодняшнего дня, но до 26.07 в неё почти не попадали: пульс не мог
@@ -8305,7 +8555,7 @@ def _durable_outbox_projection(execution: dict, live: dict) -> dict:
     заходе:
 
       * ``pulse_id`` берётся из ContextVar социального пульса — у resume-исполнителя он пуст;
-      * ``followup_request`` собирается из ЖИВОГО буфера владельца — а буфер за секунды другой;
+      * ``followup_request`` собирается из ЖИВОГО буфера Егора — а буфер за секунды другой;
       * ``target_label`` / ``target_user_id`` — из живого резолва.
 
     Итог 23.07 (`run-…-ac7b7431`): пауза `_DIRECT_OUTBOX_PAUSE` попадает в
@@ -8428,7 +8678,7 @@ def _frozen_refusal(peer_id, who: str) -> str | None:
 
     Заморозка резала только входящие («сообщения оттуда до меня не доходят»), а исходящие
     шли как ни в чём не бывало: 25.09 статусы по LRX уезжали в личку 412244782, которую
-    владелец заморозил. Замороженный чат — это чат, с которым она не разговаривает, в обе
+    Егор заморозил. Замороженный чат — это чат, с которым она не разговаривает, в обе
     стороны; осознанно написать туда можно после `freeze_chat(on=false)`.
     """
     try:
@@ -8508,10 +8758,10 @@ def _sync_send_message(to, text) -> str:
     followup_request = ""
     if OWNER_ID and peer_id != OWNER_ID and active_chat == str(OWNER_ID) and not pulse_id:
         # ⚠ 27.07. Здесь стояло `explicit_only=False` — то есть ЛЮБАЯ последняя реплика
-        # владельца («им отправить», «[Голосовое]») становилась заказом «доложи мне ответ».
+        # Егора («им отправить», «[Голосовое]») становилась заказом «доложи мне ответ».
         # Прогнал `wants_followup` по всем 11 реальным owner-записям прода: явную просьбу
         # не содержит НИ ОДНА. Рядом стояла вторая автоматическая ветка — каждая её
-        # реплика из пульса тоже заводила отчёт владельцу (21 запись из 32). Обе сняты.
+        # реплика из пульса тоже заводила отчёт Егору (21 запись из 32). Обе сняты.
         # Это не отнятая способность: сам СЛЕД нити (её анти-повтор внутри пульса)
         # заводится теперь всегда, а поднять по нему отчёт она может сама —
         # `telegram_account(action="watch_reply", followup_id=…)`.
@@ -8618,7 +8868,7 @@ def _sync_send_message(to, text) -> str:
     # тогда said_recently узнал бы в ней саму себя. `said_recently` намеренно ничего не
     # запрещает (блокирующая форма решала бы за неё, говорить ли; test_sanitize держит
     # этот контракт) — но и спрашивать её было некому: из боевого кода функция не
-    # вызывалась ни разу. 26.07 владелец получил «встала… прочитала коммиты» дважды за семь
+    # вызывалась ни разу. 26.07 Егор получил «встала… прочитала коммиты» дважды за семь
     # минут, 01.08 — «доброе утро» дважды за утро. Пусть хотя бы говорит вслух.
     echo = ""
     try:
@@ -8647,7 +8897,7 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
     ходе различимы, а обрыв между отправкой и чекпойнтом переигрывается из расписки, а не
     вторым сообщением человеку. Учёт же разведён внутри одного проектора: ответу не
     полагаются ни леджер контактов, ни социальный пульс, ни след нити с отчётом — они
-    описывают инициативу, а не реплику. Решение владельца 15.08: «ни ограничений, ни пульса».
+    описывают инициативу, а не реплику. Решение Егора 15.08: «ни ограничений, ни пульса».
 
     Гард здесь НЕ зовётся намеренно: его уже позвала рука, вместе с лентой разговора и
     ориентировкой. Кред-пол всё равно стоит — этот путь durable и однажды будет вызван не
@@ -8753,7 +9003,7 @@ def _file_send_budget_sec(entry: dict) -> float:
     меньше времени заливки куска в 150 МБ (замер того дня — приёмка приходила через 4–4,5
     минуты). Значит КАЖДАЯ крупная отправка возвращала ей «Не отправился: TimeoutError»,
     ход вставал в `paused`, а файл всё равно доезжал — позже, повтором, мимо её памяти.
-    Так владелец после своего «хватит» получил все девять частей бэкапа, а она записала себе,
+    Так Егор после своего «хватит» получил все девять частей бэкапа, а она записала себе,
     что отправку прекратила. Бюджет считаем по размеру вложения (наблюдаемые ~600 КБ/с с
     запасом), но не больше потолка руки: дольше него ждать всё равно некому.
     """
@@ -8812,7 +9062,7 @@ def _sync_send_file(path, caption="", to="", media_kind="document",
     # (явный to= / проактивная отправка вне живого хода) шёл МИМО кред-пола — .env/
     # .pem/credentials.json вложением утекали non-owner. Единственное твёрдое (закон 3):
     # креды не текут. Читаем БАЙТЫ текст-подобного документа к НЕ-owner адресату; своя
-    # личка владельца (owner private DM) не сканируется — это его канал. Fail-closed.
+    # личка Егора (owner private DM) не сканируется — это его канал. Fail-closed.
     _dest_is_owner = bool(
         OWNER_ID
         and ((hasattr(target, "id") and _entity_kind(target) == "user"
@@ -8827,7 +9077,7 @@ def _sync_send_file(path, caption="", to="", media_kind="document",
             log.exception("document_floor на прямой отправке упал — держу fail-closed")
             _floor = "unassessable (floor error)"
         # Файл из-под корней хардбота не уходит наружу вообще — там чужие клиенты,
-        # а не её данные (вопрос владельца 26.07). Проверка ДО кред-пола: она про
+        # а не её данные (вопрос Егора 26.07). Проверка ДО кред-пола: она про
         # принадлежность файла, а не про содержимое.
         import stewardship as _steward
         _export = _steward.export_denial(path)
@@ -8841,7 +9091,7 @@ def _sync_send_file(path, caption="", to="", media_kind="document",
                     f"механический кред-пол увидел похожее на секрет ({_floor}). "
                     f"Креды не уходят наружу — это единственный твёрдый предел. "
                     f"Если это ложное срабатывание на инженерном материале — очисти "
-                    f"файл от токен-подобных строк или отправь мне (владельцу) в личку.")
+                    f"файл от токен-подобных строк или отправь мне (Егору) в личку.")
     mime = (media_core.sniff_mime(path)
             or mimetypes.guess_type(str(path))[0]
             or "application/octet-stream")
@@ -9026,19 +9276,105 @@ def _email_autonomous_enabled() -> bool:
     )
 
 
+async def _fire_bound_work(t: dict) -> bool | None:
+    import run_context
+    import tasks
+    import work_store
+    from core import notices
+
+    work_id, kind = t["work_id"], t.get("kind")
+    if t.get("author") != "praxis" or t.get("recur") or kind not in {"wake", "window"}:
+        log.error("Malformed focused return %s", t.get("id"))
+        return False
+    run_id = run_context.new_run_id()
+    dependency = t.get("after_forge")
+    selected = t.get("forge_result")
+
+    async def claim() -> bool:
+        row = await asyncio.to_thread(work_store.card, work_id)
+        if not row or row.get("status") in work_store.TERMINAL:
+            # An absent/unreadable card is not proof that its author cancelled it.
+            if row and row.get("status") in work_store.TERMINAL:
+                await asyncio.to_thread(tasks.cancel, t["id"])
+            return False
+        for prior in row.get("run_ids") or ():
+            if not await asyncio.to_thread(agent.run_is_terminal, prior):
+                return False  # existing run has custody; do not create a competing activation
+        if dependency:
+            import forge
+            if not selected or await asyncio.to_thread(forge.observe_focus_child, row, *dependency) != selected:
+                return False
+        return await asyncio.to_thread(tasks.claim_open, t["id"], kind,
+                                       run_id=run_id, work_id=work_id, forge_result=selected)
+
+    def confirm(opened_id: str) -> None:
+        if opened_id != run_id:
+            raise ValueError("focused return received a different run")
+        def handoff():
+            notices.bind_alarm_run(t["id"], run_id)
+            if selected:
+                _ack_focused_forge(t)
+        if not tasks.confirm_work_run(t["id"], work_id, run_id, handoff=handoff):
+            raise ValueError("focused occurrence claim changed before handoff")
+
+    return await _task_window(t.get("goal", ""), on_open=claim, on_run=confirm,
+                              keep_transport=(kind == "wake"), work_id=work_id,
+                              assigned_run_id=run_id, work_alarm_id=t["id"],
+                              **({"focus_result": selected} if selected else {}))
+
+
+def _ack_focused_forge(alarm: dict) -> None:
+    from core import events as core_events, subagents
+    import forge
+
+    task_id, unit = alarm["after_forge"]
+    # The durable bound run now owns this evidence; this is not acceptance of the patch.
+    core_events.mark_delivered([subagents.event_key(task_id, unit)])
+    forge.mark_seen([f"{task_id}:{unit}"])
+
+
+def _focused_forge_keys() -> set[str]:
+    from core import subagents
+    import tasks
+
+    return {subagents.event_key(*pair) for pair in tasks.selected_forge_pairs()}
+
+
+def _release_focused_forge_waits() -> None:
+    import forge
+    import tasks
+    import work_store
+
+    for alarm in tasks.list_open():
+        dep = alarm.get("after_forge")
+        if not (isinstance(dep, list) and len(dep) == 2) or alarm.get("forge_result"):
+            continue
+        row = work_store.card(alarm["work_id"])
+        if not row:
+            continue
+        if row.get("status") in work_store.TERMINAL:
+            tasks.cancel(alarm["id"])
+            continue
+        receipt = forge.observe_focus_child(row, *dep)
+        if receipt:
+            tasks.admit_forge_result(alarm, receipt)
+
+
 async def _fire_task(t: dict) -> bool | None:
     """Исполнить сработавшую задачу. Модель зовётся только здесь, не на каждом тике."""
     kind, goal, target = t.get("kind"), t.get("goal", ""), t.get("target", "")
     log.info("НАМЕРЕНИЕ #%s [%s] -> %s", t.get("id"), kind, (goal or target)[:60])
+    if t.get("work_id"):
+        return await _fire_bound_work(t)
     if kind in ("window", "wake", "note", "message"):
-        # 18.4: ПОВТОРЯЮЩЕЕСЯ расписание при паузе фона не поднимается (слово владельца /
+        # 18.4: ПОВТОРЯЮЩЕЕСЯ расписание при паузе фона не поднимается (слово Егора /
         # её состояние); разовые (focus, повод с пульта) — текущее дело, идут как шли.
         # Дыра «__auto__ мимо гейтов» закрыта ровно для recur-пути.
         #
-        # 26.07: гейт распространён на kind=wake. Рычаг «останови фон» назван ей и владельцу в
+        # 26.07: гейт распространён на kind=wake. Рычаг «останови фон» назван ей и Егору в
         # манифесте рельсов как держащий «окна ПО РАСПИСАНИЮ, сон, formation» — а
         # рекуррентное пробуждение это ровно расписание фона. Оставить его снаружи значило
-        # бы молча сузить рычаг, который владельцу обещан словами: он думает, что фон
+        # бы молча сузить рычаг, который Егору обещан словами: он думает, что фон
         # остановлен, а вид, заведённый мной сегодня, продолжал бы подниматься. Разовое
         # пробуждение (promise-возврат, решение по придержке, её будильник на сегодня) —
         # текущее дело и через гейт не идёт, как и разовое окно.
@@ -9080,7 +9416,7 @@ async def _fire_task(t: dict) -> bool | None:
             goal = _tasks.message_reassessment_prompt(t)
         if kind in ("wake", "note", "message"):
             # ⚠ 13.08.2026. `note` вела СЮДА НЕ ВСЕГДА: ниже стояла ветка, которая слала
-            # «[напоминание] {goal}» прямо владельцу в личку. Живой случай в 17:19 — её
+            # «[напоминание] {goal}» прямо Егору в личку. Живой случай в 17:19 — её
             # инженерная заметка себе («вернуться к починке медиа только при новом
             # подтверждённом дефекте: спроектировать read-after-write, писать RPC
             # acceptance, не допускать дубликатов при таймаутах») ушла ему сообщением
@@ -9103,7 +9439,7 @@ async def _fire_task(t: dict) -> bool | None:
             await _claim_scheduled_text(
                 t,
                 peer_id=OWNER_ID,
-                # ⚑ Её голосом, а не машинным. В её канале говорит она — правка владельца
+                # ⚑ Её голосом, а не машинным. В её канале говорит она — правка Егора
                 # 13.08: «это её харнесс, её дом, это всё она». Квадратные машинные
                 # префиксы (`[задача]`, `[напоминание]`, `[отложенное письмо]`) читались
                 # как служебка системы в её личке.
@@ -9188,6 +9524,9 @@ async def _fire_due_tasks() -> None:
         if finished:
             await asyncio.to_thread(_tasks.clear_after_run, held["id"])
             log.info("часы: намерение #%s дождалось рана %s", held.get("id"), run_id[:12])
+    if not _ONE_MIND.locked():
+        async with _ONE_MIND:
+            await asyncio.to_thread(_release_focused_forge_waits)
     ready = await asyncio.to_thread(_tasks.due)
     for t in ready:
         durable_telegram = (
@@ -9250,7 +9589,7 @@ async def _consolidate_once() -> None:
     ещё так?» про характер — всё это ПЕРЕПИСЫВАЕТ то, из чего она в этот же миг может
     думать. В main() записан инвариант «мозг работает только под этим замком, кроме
     Forge», и здесь его не было: любой живой ход в четыре утра шёл поверх переписываемой
-    памяти — ночной вопрос владельца, намеченное на ночь окно (планировщик окном сна не
+    памяти — ночной вопрос Егора, намеченное на ночь окно (планировщик окном сна не
     ограничен), пробуждение по её будильнику, доставка forge-события, durable-resume.
     Способов было много и до будильника; будильник добавил ещё один.
 
@@ -9286,9 +9625,9 @@ async def _run_night_cycle() -> None:
 # одному автономному пробуждению (два часовых джоба гонялись и открывали два окна на
 # один час). Он был единственным читателем `heartbeat.window_goal`, `mark_window`,
 # `record_decision`, а через них — единственным потребителем `appetite.windows_off()`
-# и `considerate_hint()`. Из-за этого просьба владельца «умерь аппетиты» не влияла ни на
+# и `considerate_hint()`. Из-за этого просьба Егора «умерь аппетиты» не влияла ни на
 # что, а счётчик `opened_today` вечно показывал ей ноль окон.
-# Решение владельца 25.07: контур выбросить, ручку не восстанавливать. Осталась одна
+# Решение Егора 25.07: контур выбросить, ручку не восстанавливать. Осталась одна
 # ручка аппетита — `background_hold` (окна и пробуждения по расписанию, сон, formation),
 # и она названа в манифесте ровно этим объёмом.
 
@@ -9349,7 +9688,7 @@ async def _absence_once() -> None:
             await asyncio.to_thread(
                 lambda: perception.note_skip(
                     "one_mind_absence", "мой_ритм",
-                    detail="кому-то стоило ответить в отсутствие владельца, но я занята "
+                    detail="кому-то стоило ответить в отсутствие Егора, но я занята "
                            "живым ходом — вернусь на следующем тике"))
         except Exception:
             log.debug("skip отложенного отсутствия не записался", exc_info=True)
@@ -9422,7 +9761,7 @@ async def _selfdev_reconcile_once() -> None:
 
 async def _immune_once() -> None:
     """PASS 9.2: ревью вдогонку её живых самокоммитов (очередь наполняют call-sites selfgit).
-    Модель зовётся только когда очередь непуста; вердикты — в журнал, red — карточка владельцу."""
+    Модель зовётся только когда очередь непуста; вердикты — в журнал, red — карточка Егору."""
     import immune
     n = await asyncio.to_thread(immune.process_queue)
     if n:
@@ -9470,44 +9809,48 @@ def _arm_restart_exit() -> "threading.Timer":
 
 
 def _apply_desk_interrupt(request: dict) -> dict:
-    """Прервать живые прогоны по просьбе Пульта — кооперативно, через run_manager.
+    """One authenticated gesture, exact-run resources and one cancellation ledger.
 
-    `request_cancel` терминализует прогон, если у него нет незакрытых вызовов рук, иначе
-    записывает просьбу и ставит паузу; `_run_status_gate` в тул-цикле видит статус
-    ≠ running на ближайшей границе (перед рукой, после ответа модели) и поднимает
-    RunStopped — черновик ответа брошен, руки дальше не зовутся. Идущий вызов модели
-    дорабатывает до конца: рвать поток посреди генерации значило бы врать провайдеру
-    о расходе. scope — «all» или id одного прогона.
+    Stop signals are independent of canonical arbitration. Accepted cancellation
+    and resource-owner confirmation remain separate; unknown effects stay unknown.
     """
+    import hashlib
+    import step_control
     scope = str(request.get("scope") or "all").strip() or "all"
     by = str(request.get("by") or "desk").strip()[:40] or "desk"
     reason = str(request.get("reason") or "прервано с Пульта").strip()[:200]
+    asked = _iso_epoch(request.get('at'))
+    source = {'id': str(request.get('id') or hashlib.sha256(
+        json.dumps(request, ensure_ascii=False, sort_keys=True).encode()).hexdigest()),
+        'by': by, 'reason': reason}
     manager = agent._runs()
-    rows = manager.list_runs(statuses=tuple(agent.run_manager.NONTERMINAL_STATUSES))
-    cancelled: list[str] = []
-    waiting: list[str] = []
-    skipped: list[str] = []
-    for row in rows:
+    cancelled, waiting, skipped = [], [], []
+    canonical, processes = {}, {}
+    for row in manager.list_runs(statuses=tuple(agent.run_manager.NONTERMINAL_STATUSES)):
         rid = str(row.get("run_id") or row.get("id") or "")
         if not rid or (scope != "all" and rid != scope):
             continue
+        born = _iso_epoch(row.get('created_at'))
+        if asked == float('inf') or born == float('inf') or born + .001 > asked:
+            skipped.append(f'{rid}: request has no authority over this run birth')
+            continue
         try:
-            manifest = manager.request_cancel(rid, actor=f"desk:{by}", reason=reason)
-            # ⚠ 21.09.2026. Здесь любой вызов без исключения шёл в «отменено», и Пульт
-            # рапортовал бодрое число. Но `request_cancel` при незакрытом вызове руки
-            # НАМЕРЕННО не терминализует ход: он пишет просьбу и ставит `paused`,
-            # возвращая манифест. То есть в счёт попадали и ходы, которые просто встали
-            # на паузу с висящим намерением, — а владелец читал это как «остановлено».
-            # Считаем раздельно: остановлено сейчас и ждёт незакрытых вызовов.
-            status = str((manifest or {}).get("status") or "")
-            if status == "cancelled":
+            _, published = step_control.publish_cancel(rid, reason, base=manager.base, source=source)
+            canonical[rid] = published['id']
+            processes[rid] = step_control.signal_cancel(rid, base=manager.base)
+            manager.append_event_once(rid, 'desk_cancel_observed', source['id'],
+                cancel_request_id=published['id'], source=source)
+            manifest = manager.request_cancel(rid, actor='desk:owner',
+                reason=str(published.get('reason') or 'immediate reset from MiniApp'))
+            if str((manifest or {}).get('status') or '') == 'cancelled':
                 cancelled.append(rid)
             else:
-                waiting.append(f"{rid}: {status or 'unknown'}")
+                waiting.append(f"{rid}: {str((manifest or {}).get('status') or 'unknown')}")
         except Exception as exc:
             skipped.append(f"{rid}: {type(exc).__name__}")
-    return {"cancelled": cancelled, "waiting": waiting, "skipped": skipped,
-            "scope": scope, "by": by}
+    return {'cancelled':cancelled, 'waiting':waiting, 'skipped':skipped,
+            'scope':scope, 'by':by, 'source':source,
+            'cancel_requests':canonical, 'processes':processes}
 
 
 _INTERRUPT_MAX_AGE_SEC = 120.0
@@ -9964,7 +10307,7 @@ async def _followups_once() -> None:
         target = str(item.get("target_label") or "собеседник")[:240]
         # ⚠ 27.07: заголовок назывался меткой ЧАТА — «AbstractDL Chat ответил(а)». Чат не
         # отвечает, отвечает человек, и имя было под рукой с самого начала: строкой выше
-        # раннер печатает «получен ответ #94244 от the owner». Теперь оно доезжает.
+        # раннер печатает «получен ответ #94244 от Yegor Kosyrev». Теперь оно доезжает.
         # Если имени нет — говорим «id N» или прямо «не знаю кто», но комнату вместо
         # человека не подставляем: выдуманный автор хуже пустого места (закон 3).
         speaker = str(response.get("sender_name") or "").strip()
@@ -10042,7 +10385,6 @@ async def _followups_once() -> None:
 async def _run_social_pulse(pulse_id: str) -> None:
     ok = False
     outcome: bool | None = False
-    mailbox_hashes: list[str] = []
     try:
         followups = await asyncio.to_thread(telegram_followups.LEDGER.context)
         # One wake, one authored task window, one full bounded context.  Heartbeat still
@@ -10051,6 +10393,21 @@ async def _run_social_pulse(pulse_id: str) -> None:
         continuity = await asyncio.to_thread(
             heartbeat.window_context, include_pacing=False,
         )
+        availability = None
+        try:
+            epoch_status = await asyncio.to_thread(epoch_repair.availability_status)
+            availability = await asyncio.to_thread(
+                perception.chat_availability,
+                connected=bool(client.is_connected()),
+                expected_disconnect=_EXPECT_DISCONNECT.is_set(),
+                epoch_status=epoch_status,
+            )
+        except Exception:
+            log.exception("chat availability: observation unavailable (not silence)")
+            continuity += "\nПроверка доступности чатов: observation_error; это не тишина."
+        if availability:
+            continuity += "\n\n" + availability[1]
+            log.info("chat availability cue: %s", availability[1])
         pulse_observability = await asyncio.to_thread(
             social_pulse.observability, pulse_id,
         )
@@ -10060,12 +10417,12 @@ async def _run_social_pulse(pulse_id: str) -> None:
         goal = social_pulse.goal(context)
         import mailroom
         seen = await asyncio.to_thread(social_pulse.mailbox_seen)
-        open_mail = await asyncio.to_thread(mailroom.list_open)
-        mailbox_hashes = [str(entry.get("hash")) for entry in open_mail
-                          if entry.get("hash") and entry.get("hash") not in seen][:12]
+        # Selection is not exposure: the rendered frame may replace this index
+        # with a count-only locator or omit it. Do not acknowledge selected mail here.
         mailbox_index = await asyncio.to_thread(
             mailroom.index_block, 12, exclude_hashes=seen,
         )
+        hourly = social_pulse.HourlyWindow(pulse_id, agent.run_context.new_run_id())
         with social_pulse.active(pulse_id):
             # 26.07: пульс идёт БЕЗ разрыва связи. Он — её единственное регулярное
             # автономное пробуждение, и по содержанию он социальный насквозь: открытые
@@ -10082,7 +10439,7 @@ async def _run_social_pulse(pulse_id: str) -> None:
             # Что меняется для человека: раньше его сообщение в час пульса не приходило
             # вовсе; теперь приходит сразу и отвечается следующим ходом.
             outcome = await _task_window(goal, mailbox_index=mailbox_index,
-                                         keep_transport=True)
+                                         keep_transport=True, hourly=hourly)
             if outcome is None:
                 await asyncio.to_thread(
                     social_pulse.defer, pulse_id,
@@ -10096,12 +10453,17 @@ async def _run_social_pulse(pulse_id: str) -> None:
                          max(0.0, retry_at - time.time()))
                 return
             ok = outcome
+            await _complete_chat_health(outcome, availability)
+    except asyncio.CancelledError:
+        # Cancelling the await does not cancel a running to_thread window.
+        # Preserve its claim for restart instead of stamping an invented failure.
+        outcome = None
+        raise
     finally:
         if outcome is not None:
             await asyncio.to_thread(
                 social_pulse.finish, pulse_id, ok=ok,
                 detail="hourly social scan completed" if ok else "task window failed",
-                mailbox_hashes=mailbox_hashes,
             )
 
 
@@ -10482,7 +10844,41 @@ async def _group_context_backfill_once() -> None:
 def _release_stale_task_claims() -> list:
     """Снять захваты намерений, чей подъём не состоялся. Звать ТОЛЬКО под _ONE_MIND."""
     import tasks as _tasks
-    return _tasks.release_open_claims()
+    from core import notices
+    from run_manager import RunNotFound
+
+    alarms = {row["id"]: row for row in _tasks.open_claims()}
+
+    def observe(run_id, work_id, alarm_id):
+        try:
+            manager = agent._runs()
+            try:
+                manifest = manager.manifest(run_id)
+                context = manifest.get("context") or {}
+            except RunNotFound:
+                return "absent" if manager.creation_absent(run_id) else "unknown"
+            if (context.get("run_id") != run_id or context.get("work_id") != work_id
+                    or context.get("work_alarm_id") != alarm_id
+                    or context.get("scope") != "owner" or context.get("principal_id") != "praxis:self"
+                    or context.get("origin_chat_id") is not None
+                    or context.get("delivery_chat_id") is not None
+                    or context.get("kind") not in {"task_window", "coding_window"}):
+                return "unknown"
+            import work_store
+            card = work_store.card(work_id)
+            if (manifest.get("status") in {"pending", "running", "in_doubt"}
+                    or not card or run_id not in (card.get("run_ids") or ())):
+                return "unknown"  # preserve the claim until run custody/exposure is settled
+            notices.bind_alarm_run(alarm_id, run_id)
+            alarm = alarms.get(alarm_id) or {}
+            if alarm.get("forge_result"):
+                _ack_focused_forge(alarm)
+            return "bound"
+        except Exception:
+            log.warning("Focused return claim remains unresolved: %s", run_id, exc_info=True)
+            return "unknown"
+
+    return _tasks.release_open_claims(observe)
 
 
 async def _reap_orphans_once() -> None:
@@ -10672,7 +11068,10 @@ async def _run_forge_event_pass() -> None:
         try:
             if not await asyncio.to_thread(agent.llm.configured):
                 return  # мозг недоступен: не потреблять, вернёмся когда оживёт
-            events = await asyncio.to_thread(core_events.undelivered, {"subagent_result","forge_review_result"})
+            selected = await asyncio.to_thread(_focused_forge_keys)
+            events = await asyncio.to_thread(core_events.undelivered,
+                                             {"subagent_result", "forge_review_result"},
+                                             exclude_keys=selected)
             if not events:
                 return
             _FORGE_EVENT_LAST["ts"] = time.time()
@@ -10897,14 +11296,14 @@ async def _run_moderation_event_pass() -> None:
                 facts.append(fact)
                 actionable.append(item)
             if facts:
-                # ⚑ УМОЛЧАНИЕ — РЕШЕНИЕ владельца 27.08, И ОНО НАЗВАНО ЕГО ИМЕНЕМ.
+                # ⚑ УМОЛЧАНИЕ — РЕШЕНИЕ ЕГОРА 27.08, И ОНО НАЗВАНО ЕГО ИМЕНЕМ.
                 # В её кадре каждый блок несёт «из: … · зачем: …»; указание без автора
                 # было бы единственным местом, где кадр молчит о происхождении. Прежний
                 # текст («ничего не удалено, сама реши») снят его же словом: он читал его
                 # как хедж, мешающий ей действовать.
                 goal = ("Сработал триггер спама в AbstractDL — ты там модератор, и рука "
                         "меры у тебя есть.\n"
-                        "Умолчание задано владельцем 27.08, дословно: «в случае отсутствия "
+                        "Умолчание задано Егором 27.08, дословно: «в случае отсутствия "
                         "признаков намеренной провокации быстро удалить комментарий и "
                         "забанить участника».\n"
                         "Значит: нет признаков намеренной провокации или осмысленного "
@@ -10961,7 +11360,7 @@ async def _moderation_events_once() -> None:
             # разбор модерации падал, события копились недоставленными. Причину закрыл,
             # петлю — нет. 28.08 в 07:28 события доставились, очередь опустела до нуля,
             # а флаг остался наверху: с 07:31 она не сделала ни одного хода, и личка
-            # владельца молчала 26 минут при полностью пустой очереди.
+            # Егора молчала 26 минут при полностью пустой очереди.
             #
             # Снимать флаг здесь безопасно: этот тик и так спрашивает очередь. Пусто
             # значит уступать больше нечему — и ровно это надо сказать вслух, а не
@@ -11116,9 +11515,42 @@ async def _epoch_repair_once() -> None:
     _EPOCH_REPAIR_TASK = asyncio.create_task(work())
 
 
+async def _owner_telegram_wake_once() -> None:
+    if _SHUTDOWN.is_set() or _ONE_MIND.locked() or not agent.llm.configured():
+        return
+    result = await asyncio.to_thread(owner_telegram_rpc.request, "next_event", timeout=2)
+    event = result.get("event")
+    if not isinstance(event, dict) or event.get("account") != OWNER_ID:
+        return
+    identity = str(event.get("id") or "")
+    if not re.fullmatch(r"[a-f0-9]{64}", identity):
+        return
+    run_id = "run-owner-telegram-" + identity
+
+    def acknowledge(run: str) -> None:
+        owner_telegram_rpc.request("ack_event", {"id": identity, "run": run}, timeout=2)
+
+    from run_manager import RunNotFound
+    try:
+        await asyncio.to_thread(agent._runs().manifest, run_id)
+    except RunNotFound:
+        pass
+    else:
+        await asyncio.to_thread(acknowledge, run_id)
+        return
+    chat = str(int(event["chat"]))
+    message = int(event["message"])
+    topic = f' / тема {int(event["topic"])}' if event.get("topic") else ""
+    signals = ", ".join(event.get("signals") or [])
+    goal = (f"Telegram Егора, входящее по твоему правилу ({signals}). "
+            f"Чат {chat}{topic}, сообщение {message}, отправитель {event.get('sender')}. "
+            f"Прочитай его через yegor_read(chat={chat!r}, message={message}) и реши, как поступить.")
+    await _wake_pass(goal, on_run=acknowledge, run_id=run_id)
+
+
 def _clock_jobs() -> dict:
     """Таблица забот часов: имя -> (период в секундах, корутина). Период <= 0 — выключена."""
-    return {
+    jobs = {
         "control": (max(CLOCK_TICK, 5.0), _control_once),
         "epoch_repair": (5.0 if epoch_repair.enabled() else 0.0, _epoch_repair_once),
         "buffers": (CLOCK_TICK, _flush_buffers),
@@ -11152,6 +11584,9 @@ def _clock_jobs() -> dict:
         # решает её леджер желаний. Рычаг опущен по умолчанию (PRAXIS_WORK_ENGINE).
         "work_engine": (300.0, _work_engine_once),
     }
+    if os.getenv("PRAXIS_OWNER_TELEGRAM_SOCKET"):
+        jobs["owner_telegram"] = (5.0, _owner_telegram_wake_once)
+    return jobs
 
 
 def _clock_initial_deadlines(now: float, jobs: dict) -> dict[str, float]:
@@ -11187,7 +11622,7 @@ def _clock_initial_deadlines(now: float, jobs: dict) -> dict[str, float]:
 # ход отвечал человеку второй раз. Тик ящика дёшев (замер 13.09: `pending()` 0,9 с,
 # `accepted()` 0,9 с при 2 701 записи), модель не зовёт и держит свой межпроцессный замок —
 # ему нечего ждать в общей очереди. Таблица `_clock_jobs()` не меняется: разрез делает `_clock`.
-_CLOCK_SIDE_CARES = frozenset({"direct_outbox", "voice_jobs"})
+_CLOCK_SIDE_CARES = frozenset({"direct_outbox", "voice_jobs", "owner_telegram"})
 
 
 def _split_clock_jobs(jobs: dict) -> tuple[dict, dict]:
@@ -11268,7 +11703,9 @@ async def _wait_reconnected(timeout: float | None = None) -> bool:
 
     Work runs never enter this state; they leave Telethon connected."""
     deadline = time.time() + (RECONNECT_TIMEOUT_SEC if timeout is None else timeout)
-    while time.time() < deadline:
+    while time.time() < deadline or (_OFFLINE_WORKER is not None and not _OFFLINE_WORKER.done()):
+        if _SHUTDOWN.is_set():
+            return False
         if client.is_connected() or not _EXPECT_DISCONNECT.is_set():
             return True
         await asyncio.sleep(0.1)
@@ -11604,6 +12041,10 @@ async def main() -> None:
     global _self_id
     me = await client.get_me()
     _self_id = me.id
+    try:
+        focus_interrupt.publish_peer(_self_id)
+    except OSError:
+        log.warning("focus peer identity could not be published")
     _install_telegram_dispatcher()
     agent._TELETHON["find_telegram_id"] = _sync_get_id
     agent._TELETHON["resolve_entity"] = _sync_resolve_id  # PASS 12.0.b: единый резолвер постановки=отправки
