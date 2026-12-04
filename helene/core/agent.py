@@ -12513,21 +12513,11 @@ def _history_has_signed_thinking(messages: list[dict]) -> bool:
                if isinstance(m, dict) and isinstance(m.get("content"), list))
 
 
-def _signed_thinking_omitted(blocks: list | tuple, safe: list | tuple,
-                             *, messages: list[dict] | None = None) -> bool:
-    """Whether known-critical scrubbing made provider replay state incomplete."""
-    if len(blocks) != len(safe):
-        return True
-    secrets = _merged_secret_values(
-        _critical_secret_values_from_blocks(blocks),
-        _critical_secret_values_from_messages(messages or []),
-    )
-    if not secrets:
-        return False
-    return any(isinstance(original, dict) and isinstance(block, dict)
-               and original.get("type") in llm.SIGNED_THINKING_TYPES
-               and original != block
-               for original, block in zip(blocks, _scrub_critical_value(blocks, secrets)))
+def _history_omits_signed_thinking(messages: list[dict], durable: list[dict]) -> bool:
+    # The durable projection removes a block only when redaction invalidates its signature.
+    return any(isinstance(message, dict) and isinstance(message.get("content"), list)
+               and len(message["content"]) != len(safe["content"])
+               for message, safe in zip(messages, durable))
 
 
 def _durable_model_blocks(blocks: list | tuple, *,
@@ -12785,22 +12775,15 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
     pre_model_timing.mark(phase_timer, "canary")
     rollback_input = ({"frame_v6_live_system": _scrub_critical_value(live_system, prior_secrets)}
                       if served is not None and served["status"] == "served" else {})
-    # A scrubbed signed block in durable history makes later replay incomplete,
-    # even when this call's own output is clean.
-    input_signed_thinking_omitted = any(
-        isinstance(original, dict) and isinstance(safe, dict)
-        and isinstance(original.get("content"), list)
-        and isinstance(safe.get("content"), list)
-        and _signed_thinking_omitted(original["content"], safe["content"],
-                                     messages=provider_messages)
-        for original, safe in zip(
-            provider_messages, _durable_model_messages(provider_messages))
-    )
-    if provider_messages is not messages:
-        rollback_input["keat_economy_legacy_messages"] = _durable_model_messages(messages)
     if current is not None:
         _run_status_gate(phase="before model input")
         try:
+            safe_provider_messages = _durable_model_messages(provider_messages)
+            if provider_messages is not messages:
+                rollback_input["keat_economy_legacy_messages"] = _durable_model_messages(messages)
+            input_signed_thinking_omitted = _history_omits_signed_thinking(
+                provider_messages, safe_provider_messages,
+            )
             _runs().store_result(
                 current.run_id,
                 # 02.08: system СТРУКТУРНО, как соседи. `_scrub_critical_text` делает
@@ -12815,7 +12798,7 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 # один и тот же текст давал разные байты и убивал префиксный кэш.
                 json.dumps({**rollback_input, **({"keat": keat_receipt} if keat_receipt is not None else {}),
                             "system": _scrub_critical_value(system, prior_secrets),
-                            "messages": _durable_model_messages(provider_messages),
+                            "messages": safe_provider_messages,
                             "signed_thinking_omitted": input_signed_thinking_omitted,
                             "tools": _scrub_critical_value(tools or [], prior_secrets)},
                            ensure_ascii=False, indent=2, default=str),
@@ -12863,12 +12846,15 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             # being held across this I/O). Recovery still uses canonical tape.
             if current is not None:
                 try:
+                    safe_legacy_messages = _durable_model_messages(messages)
                     _runs().store_result(
                         current.run_id,
                         json.dumps({
                             "system": _scrub_critical_value(system, prior_secrets),
-                            "messages": _durable_model_messages(messages),
-                            "signed_thinking_omitted": input_signed_thinking_omitted,
+                            "messages": safe_legacy_messages,
+                            "signed_thinking_omitted": _history_omits_signed_thinking(
+                                messages, safe_legacy_messages,
+                            ),
                             "tools": _scrub_critical_value(tools or [], prior_secrets),
                             "reason": "keat_final_revocation",
                         }, ensure_ascii=False, indent=2, default=str),
@@ -12938,9 +12924,6 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             safe_blocks = _durable_model_blocks(
                 response_blocks, secret_values=response_secrets,
             )
-            signed_thinking_omitted = _signed_thinking_omitted(
-                response_blocks, safe_blocks, messages=messages,
-            )
             _runs().store_result(
                 current.run_id,
                 json.dumps({
@@ -12953,7 +12936,7 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                         messages=messages,
                     ),
                     "blocks": safe_blocks,
-                    "signed_thinking_omitted": signed_thinking_omitted,
+                    "signed_thinking_omitted": len(response_blocks) != len(safe_blocks),
                     "stop_reason": _scrub_critical_text(
                         getattr(response, "stop_reason", ""), response_secrets),
                     "framework": _scrub_critical_text(
@@ -17797,17 +17780,10 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
     outbound = [dict(item) for item in _tool_outbound_snapshot()]
     secrets = _critical_secret_values_from_messages(messages)
     safe_messages = _durable_model_messages(messages)
-    signed_thinking_omitted = any(
-        isinstance(message, dict) and isinstance(safe_message, dict)
-        and isinstance(message.get("content"), list)
-        and isinstance(safe_message.get("content"), list)
-        and _signed_thinking_omitted(message["content"], safe_message["content"], messages=messages)
-        for message, safe_message in zip(messages, safe_messages)
-    )
     payload = json.dumps({
         "schema": "praxis.tool-loop-checkpoint.v1",
         "iteration": int(iteration),
-        "signed_thinking_omitted": signed_thinking_omitted,
+        "signed_thinking_omitted": _history_omits_signed_thinking(messages, safe_messages),
         # 02.08: близнец той же ошибки, что в `_model_call`, и он опаснее. Отсюда
         # `run_executor` восстанавливает прерванный тул-цикл ПОСЛЕ ПЕРЕЗАПУСКА
         # контейнера (`system=copy.deepcopy(checkpoint["system"])`), поэтому пока здесь
