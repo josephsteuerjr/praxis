@@ -1,8 +1,8 @@
 # 3.1.1
 
-- Tasks panel: a worker that ended `stalled` or `timed_out` is finished, as the core counts it. Closed tasks with such workers no longer stay under active; the panel asks the channel at its busy rate only while something is truly unfinished.
+- Tasks panel: a worker that ended `stalled` or `timed_out` is finished, as the core counts it. Closed tasks with such workers no longer stay under active. The panel asks the channel at its busy rate only while a worker is really at work — running, waiting to start or seen alive a moment ago; units that only wait for an unproven Stop no longer keep the fast polling for as long as the window is open.
 - Voice messages in the window: a card asks about its transcript only while the answer can still change. A missing attachment, or a file that is not an incoming voice original, is a final answer from the channel. Before, such a card was asked about every 2.5 s for as long as the chat stayed open, and the channel wrote a warning with a traceback per request. A lost connection is asked again with a growing pause, up to five minutes.
-- Windows Forge Stop: a worker stopped through its Job now has its Stop receipt answered `settled` by the same custody proof instead of staying `pending`. Receipts of units recovered by an earlier version are kept as they were.
+- Windows Forge Stop: a worker stopped through its Job now has its Stop receipt answered `settled` by the same custody proof instead of staying `pending`. Receipts of units recovered by an earlier version are kept as they were. A worker launched without a process birth mark can be prepared for recovery when the recorded identity of its supervisor shows it gone; before, recovery refused it as unconfirmed.
 - After the update the agent is told about these three repairs. The inspection points of 3.1.0 stay in the message, for an updater coming from 3.0.0.
 
 # 3.1.0
