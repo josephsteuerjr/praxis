@@ -24,7 +24,10 @@ _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _RECORDS = {"result": "result.json", "request": "request.json"}
 _MAX_RECORD = 16 * 1024 * 1024
 _RESULT_CACHE: dict[str, tuple[tuple, dict, dict]] = {}
-_TERMINAL = frozenset({'done', 'completed', 'cancelled', 'canceled', 'stopped', 'failed', 'error', 'lost', 'abandoned', 'closed'})
+# Recorded worker outcomes the core counts as finished (forge._TERMINAL_AGENT_STATES,
+# forge_recovery.TERMINAL). A stalled or timed-out worker left its closed task in the
+# active set forever: the Tasks panel kept it under "active" and polled at the busy rate.
+_TERMINAL = frozenset({'done', 'completed', 'cancelled', 'canceled', 'stopped', 'failed', 'error', 'lost', 'stalled', 'timed_out', 'abandoned', 'closed'})
 
 
 class ReadError(ValueError):
