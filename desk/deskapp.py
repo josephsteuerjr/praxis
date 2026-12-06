@@ -1613,16 +1613,20 @@ async def _r_voice_attachment(c: Call):
     from localharness import voice_admission
     body=c.body or {}
     relative=str(body.get('path') or c.query.get('path') or '')
+    # These four are answers, not crashes. Each raised ValueError: the tunnel logged a WARNING
+    # with a traceback per request, and the window kept asking (only `ready` stopped it), so
+    # one chat with a few missing voice files sent eight requests a second. A 4xx lets the
+    # card rest; `/api/artifact` answers a missing attachment the same way.
     source,why=artifacts.resolve(readers.tree(),relative)
-    if source is None:raise ValueError(why)
+    if source is None:return Fail(404, why, "no_artifact")
     from localharness.telegram_inputs import original_kind
     kind=original_kind(readers.tree(),relative,source)
     if not kind:
-        raise ValueError('Transcription status belongs to an exact incoming audio original')
+        return Fail(404, 'Transcription status belongs to an exact incoming audio original')
     if kind=='window' and not voice_admission.is_audio(source):
-        raise ValueError('This attachment is not audio')
+        return Fail(415, 'This attachment is not audio')
     if c.body:
-        if not voice_admission.record_path(source).is_file():raise ValueError('No failed transcription to retry')
+        if not voice_admission.record_path(source).is_file():return Fail(409, 'No failed transcription to retry')
         value=voice_admission.retry(source)
     else:value=voice_admission.state(source)
     return dict(value,can_retry=value['status']=='error')

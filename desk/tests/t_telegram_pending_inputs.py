@@ -234,9 +234,12 @@ class TelegramInputs(unittest.TestCase):
             self.assertTrue(status["retry_requested"])
             other = source.with_name("historical.ogg")
             other.write_bytes(b"old")
-            with self.assertRaises(ValueError):
-                asyncio.run(deskapp._r_voice_attachment(SimpleNamespace(
-                    body={}, query={"path": "memory/telegram-media/historical.ogg"})))
+            # 3.1.1: archive-only audio is refused as an answer (the card rests), not raised as a crash.
+            refused = asyncio.run(deskapp._r_voice_attachment(SimpleNamespace(
+                body={}, query={"path": "memory/telegram-media/historical.ogg"})))
+            self.assertIsInstance(refused, deskapp.Fail)
+            self.assertEqual(refused.status, 404)
+            self.assertIn("exact incoming audio original", refused.error)
 
     def test_passive_last_voice_never_runs_asr_and_uses_bounded_tail(self):
         self.feed(1, voice=True)

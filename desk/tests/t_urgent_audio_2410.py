@@ -135,7 +135,9 @@ class Admission(unittest.TestCase):
             self.assertTrue(value['can_retry']);self.assertEqual(value['status'],'error')
             value=asyncio.run(deskapp._r_voice_attachment(SimpleNamespace(body={'path':source},query={})))
             self.assertTrue(value['retry_requested'])
-            with self.assertRaises(ValueError):asyncio.run(deskapp._r_voice_attachment(SimpleNamespace(body={},query={'path':'soul/private.md'})))
+            # 3.1.1: a path outside the allowed folders is an answer the window can rest on, not a crash.
+            refused=asyncio.run(deskapp._r_voice_attachment(SimpleNamespace(body={},query={'path':'soul/private.md'})))
+            self.assertIsInstance(refused,deskapp.Fail);self.assertEqual((refused.status,refused.code),(404,'no_artifact'))
         self.assertIn('/api/voice/attachment',deskapp._DEVICE_PATHS)
 
     def test_old_failed_telegram_voice_does_not_block_new_text_or_trust_legacy_cache(self):
