@@ -17922,7 +17922,8 @@ def _drain_owner_input(system, messages, tools, iteration, prior=None, checkpoin
 
 def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
                                   iteration: int, system, messages: list[dict],
-                                  tools: list, max_tokens: int | None = None) -> dict:
+                                  tools: list, max_tokens: int | None = None,
+                                  missing_ok: bool = False) -> dict:
     """Persist the exact next model input after a completed batch of tool receipts."""
 
     if current is None:
@@ -17957,6 +17958,10 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
             media_type="application/json; charset=utf-8",
             event_kind="run_checkpoint",
         )
+    except run_manager.RunNotFound:
+        if missing_ok:
+            return {}
+        raise
     except Exception as exc:
         _stop_for_durability(
             current.run_id, phase="tool-loop checkpoint persistence",
@@ -18359,16 +18364,11 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
         checkpoint_mark = (iteration, len(messages), next_max_tokens)
         if checkpoint_state.get("mark") != checkpoint_mark:
             current = run_context.current_run()
-            try:
-                if current is not None:
-                    _runs().manifest(current.run_id)
-            except run_manager.RunNotFound:
-                checkpoint_state.update(mark=checkpoint_mark, ref={}, max_tokens=next_max_tokens)
-            else:
-                ref = _persist_tool_loop_checkpoint(
-                    current=current, iteration=iteration,
-                    system=system, messages=messages, tools=tools, max_tokens=next_max_tokens)
-                checkpoint_state.update(mark=checkpoint_mark, ref=ref, max_tokens=next_max_tokens)
+            ref = _persist_tool_loop_checkpoint(
+                current=current, iteration=iteration,
+                system=system, messages=messages, tools=tools, max_tokens=next_max_tokens,
+                missing_ok=True)
+            checkpoint_state.update(mark=checkpoint_mark, ref=ref, max_tokens=next_max_tokens)
         iteration += 1
         # Номер поворота — в след вызова. Внутри цикла префикс растёт монотонно, значит
         # каждая следующая итерация обязана попадать в кэш сильнее предыдущей; провал на
