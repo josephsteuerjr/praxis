@@ -1,5 +1,5 @@
 {
-  "version": "3.1.1",
+  "version": "3.2.0",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -26,6 +26,33 @@
         "en": "Health after the update: memory is read, a turn answers, the available hands are in place; the update leaves your own edits, skills and settings alone",
         "fr": "Bon fonctionnement après la mise à jour : la mémoire se lit, un tour répond, les mains disponibles sont en place ; la mise à jour ne touche ni tes modifications, ni tes compétences, ni tes réglages",
         "zh": "更新后的运行状况：记忆可读、回合有响应、可用的手都在；更新不动你自己的修改、技能和设置"
+      }
+    },
+    {
+      "id": "durable_runs",
+      "title": "Ход сохраняет exact checkpoint перед первым вызовом модели. Временная потеря связи ставит `road_wait` и повторяет тот же вход с растущей паузой до 10 раз; успешный шаг сбрасывает счёт. `max_tokens` не исполняет обрезанную руку, сохраняет текст/safe fragment и продолжает с разовым большим потолком. После 10 неудач старый run честно `failed`; «продолжай» создаёт новый run с `continued_from`, а не переписывает историю. Проверь эти пути на fixtures без сети и посмотри сохранённые события",
+      "titles": {
+        "en": "The run saves an exact checkpoint before the first model call. A temporary connection loss creates `road_wait` and retries the same input with a growing pause up to 10 times; a successful step resets the count. `max_tokens` never executes a truncated tool, preserves text/safe fragments and continues with a one-call larger ceiling. After 10 failures the old run is honestly `failed`; an owner's continue creates a new run with `continued_from` instead of rewriting history. Exercise these paths with offline fixtures and inspect the preserved events",
+        "fr": "L’exécution conserve un checkpoint exact avant le premier appel au modèle. Une coupure temporaire crée `road_wait` et recommence la même entrée avec une pause croissante, jusqu’à 10 fois ; un succès remet le compteur à zéro. `max_tokens` n’exécute jamais un outil tronqué, conserve le texte/les fragments sûrs et continue avec un plafond plus grand pour un seul appel. Après 10 échecs, l’ancienne exécution reste honnêtement `failed` ; « continue » du propriétaire crée une nouvelle exécution avec `continued_from`, sans réécrire l’historique. Vérifie ces chemins sur des fixtures hors ligne et inspecte les événements conservés",
+        "zh": "运行会在首次调用模型前保存精确检查点。暂时断连会进入 `road_wait`，以逐渐加长的间隔重试相同输入，最多 10 次；成功步骤会重置计数。`max_tokens` 绝不执行被截断的工具，会保存文本/安全片段，并以仅下一次调用有效的更大上限继续。连续 10 次失败后，旧运行会如实标为 `failed`；所有者说“继续”会创建带 `continued_from` 的新运行，而不是改写历史。请用离线夹具检查这些路径，并查看保留的事件"
+      }
+    },
+    {
+      "id": "owner_inputs",
+      "title": "Прямое письмо владельца из окна или его Telegram DM входит и в heartbeat/задачу/Forge/групповой ход на безопасной checkpoint-границе; ACK только после записи, повтор после рестарта использует тот же binding. Метка `owner_direct` возвращает `reply` в личный канал владельца, а не в текущую группу. Явное «продолжай»/`/continue [run-id]` продолжает подходящий failed новым run. Проверь без реальной отправки другим людям",
+      "titles": {
+        "en": "A direct owner message from the window or their Telegram DM enters a heartbeat/task/Forge/group run at a safe checkpoint boundary; ACK follows persistence, and replay after restart uses the same binding. `owner_direct` routes `reply` back to the owner's private channel, not the current group. Explicit «продолжай»/`/continue [run-id]` continues an eligible failed run as a new run. Test without sending anything to other people",
+        "fr": "Un message direct du propriétaire, depuis la fenêtre ou son DM Telegram, entre aussi dans une exécution heartbeat/tâche/Forge/groupe à une frontière checkpoint sûre ; l’ACK suit l’écriture et la reprise après redémarrage utilise le même lien. `owner_direct` renvoie `reply` vers le canal privé du propriétaire, pas vers le groupe courant. « продолжай »/`/continue [run-id]` explicite continue une exécution failed admissible dans une nouvelle exécution. Teste sans rien envoyer à d’autres personnes",
+        "zh": "所有者从窗口或其 Telegram 私聊发来的直接消息，也会在安全的检查点边界进入 heartbeat/任务/Forge/群组运行；只有持久化后才确认，重启后的重放使用同一绑定。`owner_direct` 会让 `reply` 回到所有者的私人频道，而不是当前群组。明确的“продолжай”/`/continue [run-id]` 会把合适的 failed 运行作为新运行继续。测试时不得向其他人实际发送消息"
+      }
+    },
+    {
+      "id": "browser_playwright",
+      "title": "В рантайме издания есть Playwright 1.65.2 и рука `browser`: open/read/click/input/screenshot/status/close. Сессия принадлежит текущему run, имеет 10-минутный idle lease и cleanup на завершении; Windows использует системный Edge/Chrome без докачки. Схема говорит на языке контекста. Проверь на локальной HTML без сети: DOM, click, input, PNG и отсутствие процессов после close",
+      "titles": {
+        "en": "The edition runtime includes Playwright 1.65.2 and the `browser` hand: open/read/click/input/screenshot/status/close. The session belongs to the current run, has a ten-minute idle lease and cleanup at termination; Windows uses system Edge/Chrome without a download. The schema speaks the context language. Check a local HTML file without network: DOM, click, input, PNG and no processes after close",
+        "fr": "Le runtime de l’édition contient Playwright 1.65.2 et la main `browser` : open/read/click/input/screenshot/status/close. La session appartient à l’exécution courante, avec un bail d’inactivité de dix minutes et un nettoyage à la terminaison ; Windows utilise Edge/Chrome sans téléchargement. Le schéma parle la langue du contexte. Vérifie un HTML local sans réseau : DOM, click, input, PNG et aucun processus après close",
+        "zh": "版本运行时内置 Playwright 1.65.2 和 `browser` 工具：open/read/click/input/screenshot/status/close。会话属于当前运行，空闲租约为 10 分钟，并在终止时清理；Windows 使用系统 Edge/Chrome，无需下载。架构使用上下文语言。请在无网络的本地 HTML 上检查 DOM、点击、输入、PNG，以及 close 后没有残留进程"
       }
     },
     {
