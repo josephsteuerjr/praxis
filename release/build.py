@@ -130,29 +130,49 @@ def _requirements_by_name(raw):
     return result
 
 
+def _unsatisfied_requirements(python, requirements):
+    code = """
+import importlib.metadata as md
+import json
+import sys
+from pip._vendor.packaging.requirements import Requirement
+missing = []
+for line in json.load(sys.stdin):
+    line = line.split('#', 1)[0].strip()
+    if not line:
+        continue
+    requirement = Requirement(line)
+    try:
+        installed = md.version(requirement.name)
+    except md.PackageNotFoundError:
+        missing.append(line)
+    else:
+        if not requirement.specifier.contains(installed, prereleases=True):
+            missing.append(line)
+print(json.dumps(missing))
+"""
+    done = subprocess.run([str(python), "-I", "-c", code], input=json.dumps(requirements),
+                          text=True, capture_output=True, check=True,
+                          env={**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    return json.loads(done.stdout)
+
+
 def dependency_overlay(donor, source, work, platform):
     import deskpkg
     import portable_refresh
 
     flavor = "linux" if platform in ("debian", "fedora") else platform
     current = ("\n".join(deskpkg.requirements(flavor)) + "\n").encode()
+    current_core = (source / "helene/core/requirements.txt").read_bytes()
     with zipfile.ZipFile(donor) as archive:
         previous = archive.read("Helene/app/requirements-desk.txt")
         combined = archive.read("Helene/requirements.txt")
         old_core = combined.split(b"\n# H\xc3\xa9l\xc3\xa8ne channel/runtime\n", 1)[0]
-        if old_core.rstrip() != (source / "helene/core/requirements.txt").read_bytes().rstrip():
-            raise ValueError("Core runtime dependencies changed; qualify a new native donor")
-        if previous == current:
+        if previous == current and old_core.rstrip() == current_core.rstrip():
             return None, ""
-        old = _requirements_by_name(previous)
-        new = _requirements_by_name(current)
-        changed = sorted(name for name in old.keys() & new.keys() if old[name] != new[name])
-        if changed:
-            raise ValueError("Changed runtime dependency versions need a new native donor: " + ", ".join(changed))
-        missing = [new[name] for name in sorted(new.keys() - old.keys())]
-        if any("==" not in new[name] for name in new.keys() - old.keys()):
-            raise ValueError("New runtime dependencies must have exact == pins")
-        if not missing:
+        old = {**_requirements_by_name(old_core), **_requirements_by_name(previous)}
+        new = {**_requirements_by_name(current_core), **_requirements_by_name(current)}
+        if old == new:
             return None, ""
         donor_runtime = work / "runtime-input"
         for info in archive.infolist():
@@ -175,6 +195,23 @@ def dependency_overlay(donor, source, work, platform):
         site = found[0]
     if not site.is_dir():
         raise ValueError("The donor runtime site-packages is missing")
+    changed = {name for name in old.keys() & new.keys() if old[name] != new[name]}
+    additions = set(new) - set(old)
+    affected = sorted(changed | additions)
+    unsatisfied = _unsatisfied_requirements(python, [new[name] for name in affected])
+    unsatisfied_names = set(_requirements_by_name("\n".join(unsatisfied).encode()))
+    bad_changed = sorted(changed & unsatisfied_names)
+    if bad_changed:
+        raise ValueError("Changed runtime dependency versions need a new native donor: " + ", ".join(bad_changed))
+    stale = sorted(unsatisfied_names - additions)
+    if stale:
+        raise ValueError("The donor runtime does not satisfy its declared dependencies: " + ", ".join(stale))
+    unpinned = sorted(name for name in additions & unsatisfied_names if "==" not in new[name])
+    if unpinned:
+        raise ValueError("New runtime dependencies must have exact == pins: " + ", ".join(unpinned))
+    missing = unsatisfied
+    if not missing:
+        return None, ""
     overlay = work / "runtime-overlay"
     target = overlay / site.relative_to(donor_runtime)
     target.mkdir(parents=True)
