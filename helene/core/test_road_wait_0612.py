@@ -233,6 +233,7 @@ class RoadWaitRun(RoadWaitBase):
                          latest_checkpoint["result"]["result_id"])
         self.assertNotIn(secret, json.dumps(terminal))
         self.assertEqual(self._plan(context).kind, "not_resumable")
+        self.assertEqual(agent.latest_continuable_failed_run(), context.run_id)
 
     def test_restart_resume_executes_the_same_checkpoint_and_reaches_done(self):
         context = self._run("restart-success")

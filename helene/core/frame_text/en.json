@@ -3621,5 +3621,6 @@
   "helper.agent.max_tokens_continue_empty": "The previous response hit max_tokens with no visible text or tool fragment; the budget may have gone into reasoning. This is cut {p0} of {p1}, not a decision to remain silent. Continue the existing work and form a complete next step.",
   "helper.run_patience.max_tokens_exhausted": "The model response hit max_tokens {p0} times in a row; the last cut preserved {p1} characters. The run has stopped and its continuation checkpoint is preserved.",
   "helper.run_resume.max_tokens_continue": "Continuing from the checkpoint saved after the max_tokens cut; the truncated text is not treated as a finished answer.",
-  "helper.run_resume.max_tokens_no_checkpoint": "The truncated response has no exact checkpoint of the continuation input."
+  "helper.run_resume.max_tokens_no_checkpoint": "The truncated response has no exact checkpoint of the continuation input.",
+  "native.owner_input.direct": "This is a direct message from the owner in their private channel {p0}, received during a {p1} run occupied with other work. Answer the owner in that same private channel: reply routes there automatically; if reply is unavailable, use send_message(to={p0}). Do not answer this message in the current group or another room, and do not carry its contents there."
 }

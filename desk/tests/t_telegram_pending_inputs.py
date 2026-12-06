@@ -284,6 +284,53 @@ class TelegramInputs(unittest.TestCase):
         self.assertTrue(any("later independent text" in p["message"]["content"] for p in found))
         self.assertGreater(len(self.bot.inputs.items), incoming.LIMIT)
 
+    def test_owner_dm_enters_heartbeat_and_reply_never_goes_to_the_group(self):
+        self.current = run_context.RunContext.create(
+            kind="heartbeat", goal="background work", principal_id=agent.PRAXIS_SELF_PRINCIPAL,
+            scope="owner", origin_chat_id="-900", delivery_chat_id="-900")
+        self.feed(1, "private owner word", sender=11, room=11)
+        messages = []
+        self.drain(runner._drain_owner_inputs, messages)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["owner_direct"],
+                         {"chat_id": "11", "source": "telegram", "message_id": "1"})
+        self.assertIn("heartbeat", messages[0]["content"])
+        self.assertEqual(self.events, ["checkpoint"])
+        self.assertEqual(self.bot.inputs.items, {})
+        channel = agent.ChannelContext(
+            chat_id="-900", principal_id=agent.PRAXIS_SELF_PRINCIPAL,
+            is_dm=False, owner=False, known=True)
+        send = Mock(return_value="accepted")
+        token = agent._TURN_CHANNEL.set(channel)
+        try:
+            with patch.dict(agent._TELETHON, {"reply": send}), \
+                    patch.object(agent, "guard_outbound_reply", side_effect=lambda text, *_a, **_k: text):
+                agent.tool_reply("answer to owner")
+        finally:
+            agent._TURN_CHANNEL.reset(token)
+            agent._OWNER_REPLY_ROUTE.set(None)
+        self.assertEqual(send.call_args.args[0], "11")
+        self.assertNotEqual(send.call_args.args[0], "-900")
+
+    def test_owner_direct_unknown_ack_reuses_the_checkpoint_without_recognition(self):
+        self.current = run_context.RunContext.create(
+            kind="task_window", goal="background work", principal_id=agent.PRAXIS_SELF_PRINCIPAL,
+            scope="owner", origin_chat_id="-900", delivery_chat_id="-900")
+        self.feed(1, "direct text", sender=11, room=11)
+        additions, ack = incoming.collect(
+            runner, self.current, [], source_room="11", owner_direct=True)
+        self.assertEqual(len(additions), 1)
+        with patch.object(self.bot.inputs, "ack", side_effect=OSError("unknown ACK")):
+            with self.assertRaisesRegex(OSError, "unknown ACK"):
+                self.drain(lambda *_: (additions, ack), [])
+        durable = list(self.saved["messages"])
+        self.bot.inputs = incoming.PendingInputs(self.root)
+        replay, replay_ack = incoming.collect(
+            runner, self.current, durable, source_room="11", owner_direct=True)
+        self.assertEqual(replay, [])
+        replay_ack()
+        self.assertEqual(self.bot.inputs.items, {})
+
 
 if __name__ == "__main__":
     unittest.main()

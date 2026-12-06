@@ -607,17 +607,29 @@ def _batch_files(paths: list[str], *, run_id: str) -> list[str]:
 
 
 def _drain_owner_inputs(current, messages):
-    """Initial files and later inbox batches enter the same durable run."""
+    """Room inputs plus the owner's direct window/DM inputs enter at a safe boundary."""
     import turn_inbox
+    acknowledgements = []
     additions, ack = turn_inbox.collect(sys.modules[__name__], current, messages)
+    acknowledgements.append(ack)
+    if current is not None and str(current.delivery_chat_id or "") != STREAM:
+        direct, direct_ack = turn_inbox.collect(
+            sys.modules[__name__], current, messages,
+            source_room=STREAM, owner_direct=True)
+        additions.extend(direct)
+        acknowledgements.append(direct_ack)
     if (current is not None and _bot is not None
             and botapi.is_telegram_key(str(current.delivery_chat_id or ''))):
         telegram, telegram_ack = telegram_inputs.collect(sys.modules[__name__], current, messages)
         additions.extend(telegram)
-        local_ack = ack
-        def ack():
-            local_ack()
-            telegram_ack()
+        acknowledgements.append(telegram_ack)
+    owner_room = str(getattr(_bot, "owner_id", "") or "")
+    if current is not None and owner_room and str(current.delivery_chat_id or "") != owner_room:
+        direct, direct_ack = telegram_inputs.collect(
+            sys.modules[__name__], current, messages,
+            source_room=owner_room, owner_direct=True)
+        additions.extend(direct)
+        acknowledgements.append(direct_ack)
     initial = _INITIAL_FILES.get()
     if current is not None and initial and str(current.delivery_chat_id) == initial["room"]:
         prefix = "[Файлы сообщения владельца; " + initial["source_id"] + "]\n"
@@ -626,7 +638,12 @@ def _drain_owner_inputs(current, messages):
             lines = _batch_files(initial["paths"], run_id=current.run_id)
             if lines:
                 additions.insert(0, {"role": "user", "content": prefix + "\n".join(lines)})
-    return additions, ack
+
+    def acknowledge():
+        for call in acknowledgements:
+            call()
+
+    return additions, acknowledge
 
 
 @_frame_pinned
@@ -1639,6 +1656,15 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
         sender_name, sender_id = sender_override
     is_dm = bool(meta.get("is_dm", True))
     owner = bool(_bot.owner_id) and str(sender_id) == str(_bot.owner_id)
+    if owner and is_dm and (pending_batch or (origin_text and not wake_source)):
+        command_text = (pending_batch[0]["record"]["input_text"]
+                        if pending_batch else origin_text)
+        if _continue_failed_command(chat_id, command_text):
+            if pending_batch:
+                record = pending_batch[0]["record"]
+                _bot.inputs.ack(
+                    telegram_inputs.identity(record), record["nonce"], "")
+            return
     # 07.10 (агент): фокус-окно. Приоритетная реплика (префикс) открывает
     # кадр секцией «ПРИОРИТЕТ — требуется действие»: в любом состоянии следующим
     # ходом агент видит, что сработал приоритет и что его просят сделать.
@@ -3304,6 +3330,36 @@ def _reject_note(path: Path, why: str) -> None:
         log.debug("строка об отвергнутой записке в окно не легла", exc_info=True)
 
 
+def _continue_failed_command(room: str, message: str) -> bool:
+    match = re.fullmatch(
+        r"(?:продолжай|continue|/continue)(?:\s+(run-[A-Za-z0-9_.-]+))?",
+        str(message or "").strip(), flags=re.IGNORECASE)
+    if match is None:
+        return False
+    old_id = match.group(1) or _agent.latest_continuable_failed_run(chat_id=room)
+    if not old_id:
+        product_notices.deliver(
+            _room(STREAM), "resume_refused", reason="no continuable failed run")
+        return True
+    try:
+        report = _agent.continue_failed_run(old_id, actor=f"owner:{room}")
+    except Exception as exc:
+        product_notices.deliver(
+            _room(STREAM), "resume_refused", reason=f"{type(exc).__name__}: {exc}")
+        return True
+    new_id = str(report.get("run_id") or "")
+    values = {"run": new_id, "previous": old_id}
+    product_notices.deliver(
+        _room(STREAM), "run_continued", **values,
+        source_id=f"continue:{old_id}:{new_id}")
+    if (_bot is not None and str(getattr(_bot, "owner_id", "") or "") == str(room)
+            and botapi.is_telegram_key(str(room))):
+        _bot.deliver_text(
+            str(room), product_notices.legacy(product_notices.recipe("run_continued", **values)),
+            run_id=new_id, delivery_key=f"continue:{old_id}:{new_id}")
+    return True
+
+
 def _handle_note(path: Path, message: str, processed: Path) -> None:
     """Ход по записке окна и метка `.done` ПОСЛЕ него (ревью 25.09, A6 F1).
 
@@ -3340,6 +3396,9 @@ def _handle_note(path: Path, message: str, processed: Path) -> None:
             _mark_done(processed, path.name, "resume refused: seed stop wants native Resume")
             return
         _mark_done(processed, path.name, "autonomy resume requested explicitly")
+        return
+    if _continue_failed_command(_inbox_target(path.stem), message):
+        _mark_done(processed, path.name, "failed run continued as a new run")
         return
     target = _inbox_target(path.stem)
     message, attached = _split_attachments(message)

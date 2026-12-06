@@ -246,7 +246,7 @@ class PendingInputs:
                     break
             return result
 
-    def bind(self, prepared, current, *, late=False):
+    def bind(self, prepared, current, *, late=False, owner_direct=False):
         old = prepared["record"]
         with self.lock:
             value = self.items.get(identity(old))
@@ -254,7 +254,11 @@ class PendingInputs:
                 raise ValueError("Telegram input changed before binding")
             if value["run_id"] not in ("", current.run_id):
                 raise ValueError("Telegram input belongs to another run")
-            if (str(current.delivery_chat_id) != value["room"]
+            if owner_direct:
+                if (not value["is_dm"] or value["room"] != value["owner_id"]
+                        or value["sender_id"] != value["owner_id"]):
+                    raise ValueError("Owner-directed Telegram input is not the owner's DM")
+            elif (str(current.delivery_chat_id) != value["room"]
                     or str(current.origin_chat_id) != value["room"]
                     or (not late and str(current.principal_id) != value["sender_id"])):
                 raise ValueError("Telegram run changed room or principal")
@@ -262,6 +266,7 @@ class PendingInputs:
                 str(current.created_at).replace("Z", "+00:00")).strftime("%Y-%m")
             value = deepcopy(value)
             value.update(run_id=current.run_id, bound_principal_id=str(current.principal_id), late=bool(late),
+                         owner_direct=bool(owner_direct),
                          run_path=month + "/" + current.run_id,
                          speech_sha256=prepared.get("speech_sha256") or "")
             self._save(value)
@@ -359,11 +364,12 @@ def activation(runner, batch):
         yield
 
 
-def collect(runner, current, messages):
+def collect(runner, current, messages, *, source_room=None, owner_direct=False):
     """The existing core hook checkpoints returned additions before calling ACK."""
     if current is None or runner._bot is None:
         return [], lambda: None
-    room, principal = str(current.delivery_chat_id or ""), str(current.principal_id or "")
+    room = str(source_room if source_room is not None else current.delivery_chat_id or "")
+    principal = str(current.principal_id or "")
     store = runner._bot.inputs
     if owner_stop.paused():
         return [], lambda: None
@@ -395,13 +401,22 @@ def collect(runner, current, messages):
                 owner_stop.require_admission()
                 if not permitted(runner._bot, record):
                     continue
-                record = store.bind(item, current, late=True)
+                record = store.bind(item, current, late=True, owner_direct=owner_direct)
                 late_taken = True
+        message = item["message"]
+        if owner_direct:
+            if __package__:
+                from .owner_direct import mark
+            else:
+                from owner_direct import mark
+            message = mark(
+                message, room=room, current=current, source="telegram",
+                message_id=record["message_id"])
         ready.append(record)
-        additions.append(item["message"])
+        additions.append(message)
         observation = getattr(getattr(runner, '_agent', None), 'addressed_replies', None)
         if observation is not None and not media:
-            observation.stage([item['message']], [record['message_id']])
+            observation.stage([message], [record['message_id']])
 
     def acknowledge():
         for record in ready:
@@ -451,7 +466,12 @@ def reconcile(runner, records):
                         raise ValueError("Partial Telegram run retained for inspection")
                 else:
                     channel, _snapshot = runner._agent._load_exact_run_channel(manager, current)
-                    if (str(current.delivery_chat_id) != record["room"]
+                    if record.get("owner_direct"):
+                        if (record["room"] != str(runner._bot.owner_id)
+                                or record["sender_id"] != str(runner._bot.owner_id)
+                                or not record["is_dm"]):
+                            raise ValueError("Owner-directed Telegram binding is not the owner's DM")
+                    elif (str(current.delivery_chat_id) != record["room"]
                             or str(current.origin_chat_id) != record["room"]
                             or str(current.principal_id) != record.get('bound_principal_id', record['sender_id'])
                             or bool(channel.is_dm) != record["is_dm"]

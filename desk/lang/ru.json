@@ -4420,5 +4420,6 @@
   "route.web.title": "Веб-поиск и чтение страниц",
   "route.web.application": "По маршруту Telegram и Mini App",
   "notice.road_wait": "Связь с моделью прервалась. Ход сохранён и продолжится автоматически. {reason} (запуск {run}).",
-  "notice.turn_cut_continue": "Ответ модели обрезан по max_tokens; записано {chars} знаков. Продолжаю ({attempt}/{limit}). Записанный фрагмент: {preview} (запуск {run})."
+  "notice.turn_cut_continue": "Ответ модели обрезан по max_tokens; записано {chars} знаков. Продолжаю ({attempt}/{limit}). Записанный фрагмент: {preview} (запуск {run}).",
+  "notice.run_continued": "Продолжаю с сохранённой точки: новый запуск {run}; прежний failed остаётся в истории как {previous}."
 }

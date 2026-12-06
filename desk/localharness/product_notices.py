@@ -12,7 +12,8 @@ FIELDS={
     'silence':('agent',), 'silence_reason':('agent','reason'),
     'closed':(), 'closed_file':(), 'closed_unspoken':(), 'tree_busy':('agent','pid'),
     'birth_silent':('agent',), 'birth_failed':('tries',),
-    'resume_refused':('reason',), 'note_gave_up':('name','tries','path'),
+    'resume_refused':('reason',), 'run_continued':('run','previous'),
+    'note_gave_up':('name','tries','path'),
     'note_rejected':('name','reason'),
 }
 

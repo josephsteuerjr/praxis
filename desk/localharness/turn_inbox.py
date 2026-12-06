@@ -13,7 +13,7 @@ else:
     from voice_admission import VoicePending
 
 
-def _message(runner, name, text, messages, *, replay, current):
+def _message(runner, name, text, messages, *, replay, current, source_room=None):
     prefix = '[Сообщение владельца; inbox ' + name + ']\n'
     if replay:
         # Only the run's checkpoint is authoritative for already prepared input.
@@ -27,8 +27,9 @@ def _message(runner, name, text, messages, *, replay, current):
             if message.get('role') == 'user' and head.startswith(prefix):
                 return message, head[len(prefix):]
     body, attached = runner._split_attachments(text)
+    source_room = str(source_room if source_room is not None else current.delivery_chat_id)
     if attached:
-        runner._archive_inputs(attached,str(current.delivery_chat_id),'note:'+Path(name).stem)
+        runner._archive_inputs(attached,source_room,'note:'+Path(name).stem)
     heard, remaining = runner._hear_attachments(attached) if attached else ([], [])
     if heard:
         body = (body + '\n' + '\n'.join(heard)).strip()
@@ -42,7 +43,7 @@ def _message(runner, name, text, messages, *, replay, current):
             runner._batch_files(files, run_id=current.run_id))).strip()
     if images:
         content, archive = runner._batch_images(
-            prefix + body, images, room=str(current.delivery_chat_id),
+            prefix + body, images, room=source_room,
             source_id='note:' + Path(name).stem, run_id=current.run_id)
         if archive.startswith(prefix):
             archive = archive[len(prefix):]
@@ -53,10 +54,10 @@ def _message(runner, name, text, messages, *, replay, current):
     return {'role': 'user', 'content': prefix + content}, content if heard else text
 
 
-def collect(runner, current, messages):
+def collect(runner, current, messages, *, source_room=None, owner_direct=False):
     if current is None:
         return [], lambda: None
-    room = str(current.delivery_chat_id or '')
+    room = str(source_room if source_room is not None else current.delivery_chat_id or '')
     if not runner.transport.is_room(room):
         return [], lambda: None
     inbox = runner._tree / 'memory' / '.control' / 'desk_inbox'
@@ -83,7 +84,8 @@ def collect(runner, current, messages):
             if valid is not True:
                 continue
             text = runner._message_text(blob)
-            try:message, _archive = _message(runner, path.name, text, messages, replay=True, current=current)
+            try:message, _archive = _message(
+                runner, path.name, text, messages, replay=True, current=current, source_room=room)
             except VoicePending:continue
             if path.parent == inbox: os.replace(path, target)
         else:
@@ -92,7 +94,8 @@ def collect(runner, current, messages):
             if valid is not True:
                 continue
             text = runner._message_text(blob)
-            try:message, archive = _message(runner, path.name, text, messages, replay=False, current=current)
+            try:message, archive = _message(
+                runner, path.name, text, messages, replay=False, current=current, source_room=room)
             except VoicePending:continue
             # Exact source is durable before rename; attachment paths remain in source.
             record = {'run_id': current.run_id, 'message': message}
@@ -103,6 +106,12 @@ def collect(runner, current, messages):
             desk = runner._room(room)
             desk.archive(archive, outgoing=False, now=runner._now(), source_id='note:' + path.stem)
             desk.life(archive, direction='in', actor=runner._speaker, source_id='note:' + path.stem, now=runner._now())
+        if owner_direct:
+            if __package__:
+                from .owner_direct import mark
+            else:
+                from owner_direct import mark
+            message = mark(message, room=room, current=current, source="window")
         ready.append((target, message))
         observation = getattr(getattr(runner, '_agent', None), 'addressed_replies', None)
         if observation is not None and not runner._split_attachments(text)[1]:

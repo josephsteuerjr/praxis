@@ -346,6 +346,7 @@ _TELETHON: dict = {}
 # Медиа-выход живого хода собирается локально и уходит в Telegram только ПОСЛЕ общего
 # read-before-write guard. ContextVar не смешивает параллельные asyncio.to_thread ходы.
 _TURN_CHANNEL: ContextVar["ChannelContext | None"] = ContextVar("praxis_turn_channel", default=None)
+_OWNER_REPLY_ROUTE: ContextVar[dict | None] = ContextVar("helene_owner_reply_route", default=None)
 _KEAT_ORIGINAL_INGRESS: ContextVar[bool] = ContextVar("praxis_keat_original_ingress", default=False)
 _KEAT_PROJECTION: ContextVar[dict | None] = ContextVar("praxis_keat_projection", default=None)
 _KEAT_HISTORY_SINK: ContextVar[dict | None] = ContextVar("praxis_keat_history_sink", default=None)
@@ -4134,6 +4135,12 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
     ctx, _outbound = _TURN_CHANNEL.get(), _TURN_OUTBOUND.get()
     if ctx is None or ctx.chat_id is None:
         return _noted("refused", frame_language.text('outbound.result.reply_context'))
+    owner_route = _OWNER_REPLY_ROUTE.get()
+    if owner_route and owner_route.get("chat_id"):
+        ctx = replace(
+            ctx, chat_id=str(owner_route["chat_id"]), room_id=str(owner_route["chat_id"]),
+            is_dm=True, known=True, _scope_override="owner", reply_targets=())
+        reply_to = str(reply_to or owner_route.get("message_id") or "")
     # ⚠ МОЁ СОБСТВЕННОЕ РЕШЕНИЕ МОЛЧАТЬ ОБЯЗАНО ДЕРЖАТЬ, ИНАЧЕ ЕГО РАСПИСКА ВРЁТ.
     # `stay_silent` отвечает мне «текст этого хода не уйдёт». Пока рука ответа не читала
     # держатель, я могла позвать её следом — и ответ уходил вопреки только что принятому
@@ -16767,6 +16774,28 @@ def resume_durable_run(run_id: str) -> dict:
     return report
 
 
+def latest_continuable_failed_run(*, chat_id=None) -> str:
+    manager = _runs()
+    room = str(chat_id) if chat_id is not None else ""
+    for row in manager.list_runs(statuses={"failed"}):
+        candidate = str(row.get("run_id") or "")
+        try:
+            manifest = manager.manifest(candidate)
+            context = manifest.get("context") or {}
+            delivery = context.get("delivery_chat_id")
+            if room and delivery is not None and str(delivery) != room:
+                continue
+            terminal = next((event for event in manager.iter_events(candidate, reverse=True)
+                             if event.get("kind") == "status_changed"
+                             and event.get("to_status") == "failed"), None)
+            details = (terminal or {}).get("details") or {}
+            if details.get("failure_kind") in {"road_wait_exhausted", "max_tokens_exhausted"}:
+                return candidate
+        except Exception:
+            continue
+    return ""
+
+
 def continue_failed_run(run_id: str, *, actor: str) -> dict:
     """Create a new exact-checkpoint run after an explicitly continuable failure."""
     manager = _runs()
@@ -17819,9 +17848,16 @@ def _tool_idempotency_key(current: run_context.RunContext | None, call_id: str,
     return ""
 
 
+def _sync_owner_reply_route(messages) -> None:
+    direct = next((message.get("owner_direct") for message in reversed(messages)
+                   if isinstance(message, dict) and isinstance(message.get("owner_direct"), dict)), None)
+    _OWNER_REPLY_ROUTE.set(direct)
+
+
 def _drain_owner_input(system, messages, tools, iteration, prior=None, checkpoint_state=None):
     callback = globals().get("OWNER_INPUT_DRAIN")
     current = run_context.current_run()
+    _sync_owner_reply_route(messages)
     if not callable(callback) or current is None:
         return False
     additions, acknowledge = callback(current, messages)
@@ -17830,6 +17866,7 @@ def _drain_owner_input(system, messages, tools, iteration, prior=None, checkpoin
     if additions:
         if prior: _append_captured_messages(messages, [prior])
         _append_captured_messages(messages, additions)
+        _sync_owner_reply_route(messages)
         work_loop.owner_followup()
         ref = _persist_tool_loop_checkpoint(
             current=current, iteration=iteration, system=system, messages=messages, tools=tools,

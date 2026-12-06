@@ -64,6 +64,26 @@ class StoppedNotice(unittest.TestCase):
                          "model-truncated:run-cut:2")
         self.assertIn("saved fragment", bot.deliver_text.call_args.args[1])
 
+    def test_continue_command_creates_lineage_without_reopening_the_failed_run(self):
+        desk = SimpleNamespace(deliver=mock.Mock())
+        bot = SimpleNamespace(owner_id="11", deliver_text=mock.Mock())
+        fake = SimpleNamespace(
+            latest_continuable_failed_run=mock.Mock(return_value="run-old"),
+            continue_failed_run=mock.Mock(return_value={
+                "run_id": "run-new", "continued_from": "run-old"}))
+        with mock.patch.object(runner, "_agent", fake), \
+                mock.patch.object(runner, "_room", return_value=desk), \
+                mock.patch.object(runner, "_bot", bot):
+            self.assertTrue(runner._continue_failed_command("11", "продолжай"))
+            self.assertFalse(runner._continue_failed_command("11", "расскажи, что было"))
+            self.assertTrue(runner._continue_failed_command("11", "/continue run-explicit"))
+        fake.continue_failed_run.assert_any_call("run-old", actor="owner:11")
+        fake.continue_failed_run.assert_any_call("run-explicit", actor="owner:11")
+        notice = desk.deliver.call_args_list[0].kwargs["display_notice"]
+        self.assertEqual(notice["values"], {"run": "run-new", "previous": "run-old"})
+        self.assertEqual(bot.deliver_text.call_args_list[0].kwargs["delivery_key"],
+                         "continue:run-old:run-new")
+
     def test_old_core_envelope_keeps_the_checkpoint_words(self):
         self.assertEqual(runner.stopped_notice(SimpleNamespace(deferred=True)), "paused")
 

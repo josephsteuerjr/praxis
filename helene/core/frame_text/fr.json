@@ -3621,5 +3621,6 @@
   "helper.agent.max_tokens_continue_empty": "La réponse précédente a atteint max_tokens sans texte visible ni fragment d’outil ; le budget a pu être consacré au raisonnement. Il s’agit de la troncature {p0} sur {p1}, pas d’une décision de se taire. Continue le travail existant et forme une prochaine étape complète.",
   "helper.run_patience.max_tokens_exhausted": "La réponse du modèle a atteint max_tokens {p0} fois de suite ; la dernière troncature a conservé {p1} caractères. L’exécution est arrêtée et son point de reprise est conservé.",
   "helper.run_resume.max_tokens_continue": "Reprise depuis le point conservé après la troncature max_tokens ; le texte tronqué n’est pas considéré comme une réponse terminée.",
-  "helper.run_resume.max_tokens_no_checkpoint": "La réponse tronquée n’a pas de point exact de reprise de l’entrée suivante."
+  "helper.run_resume.max_tokens_no_checkpoint": "La réponse tronquée n’a pas de point exact de reprise de l’entrée suivante.",
+  "native.owner_input.direct": "Ceci est un message direct du propriétaire depuis son canal privé {p0}, reçu pendant une exécution {p1} occupée par un autre travail. Réponds-lui dans ce même canal privé : reply y dirigera automatiquement la réponse ; si reply est indisponible, utilise send_message(to={p0}). Ne réponds pas à ce message dans le groupe courant ou une autre pièce et n’y transporte pas son contenu."
 }

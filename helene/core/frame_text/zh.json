@@ -3621,5 +3621,6 @@
   "helper.agent.max_tokens_continue_empty": "上一次响应达到了 max_tokens 上限，没有可见文本或工具片段；预算可能用于推理。这是第 {p0}/{p1} 次截断，并非保持沉默的决定。继续现有工作并形成完整的下一步。",
   "helper.run_patience.max_tokens_exhausted": "模型响应连续 {p0} 次达到 max_tokens 上限；最后一次截断保留了 {p1} 个字符。运行已停止，续跑检查点已保留。",
   "helper.run_resume.max_tokens_continue": "从 max_tokens 截断后保存的检查点继续；截断的文本不会被视为完整回答。",
-  "helper.run_resume.max_tokens_no_checkpoint": "截断的响应没有下一次输入的精确续跑检查点。"
+  "helper.run_resume.max_tokens_no_checkpoint": "截断的响应没有下一次输入的精确续跑检查点。",
+  "native.owner_input.direct": "这是所有者从私人频道 {p0} 发来的直接消息，收到时 {p1} 运行正在处理其他工作。在同一私人频道回复所有者：reply 会自动路由到那里；如果 reply 不可用，请使用 send_message(to={p0})。不要在当前群组或其他房间回复此消息，也不要把其内容带到那里。"
 }
