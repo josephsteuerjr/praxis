@@ -1,5 +1,5 @@
 {
-  "version": "3.1.0",
+  "version": "3.1.1",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -26,6 +26,33 @@
         "en": "Health after the update: memory is read, a turn answers, the available hands are in place; the update leaves your own edits, skills and settings alone",
         "fr": "Bon fonctionnement après la mise à jour : la mémoire se lit, un tour répond, les mains disponibles sont en place ; la mise à jour ne touche ni tes modifications, ni tes compétences, ni tes réglages",
         "zh": "更新后的运行状况：记忆可读、回合有响应、可用的手都在；更新不动你自己的修改、技能和设置"
+      }
+    },
+    {
+      "id": "tasks_panel",
+      "title": "Панель «Задачи»: воркер со статусом `stalled` или `timed_out` считается завершённым, как в ядре, — закрытые задачи с такими воркерами больше не стоят в активных. Открой задачи с остановившимися воркерами: в активных остаётся только правда незаконченное — единицы без ответа или с неподтверждённой остановкой",
+      "titles": {
+        "en": "Tasks panel: a worker with status `stalled` or `timed_out` counts as finished, as in the core — closed tasks with such workers no longer stand under active. Open the tasks with stalled workers: only what is truly unfinished stays active — units without an answer or with an unproven Stop",
+        "fr": "Panneau « Tâches » : un ouvrier au statut `stalled` ou `timed_out` compte comme terminé, comme dans le cœur — les tâches closes avec de tels ouvriers ne restent plus dans les actives. Ouvre les tâches aux ouvriers arrêtés : seuls restent actifs les éléments réellement inachevés — unités sans réponse ou à l'arrêt non prouvé",
+        "zh": "“任务”面板：状态为 `stalled` 或 `timed_out` 的工作单元与内核一样视为已结束——带这类单元的已关闭任务不再挂在活跃列表里。打开有停滞单元的任务看看：只有真正未完成的才算活跃——没有答复的单元，或停止尚未证实的单元"
+      }
+    },
+    {
+      "id": "voice_cards",
+      "title": "Голосовые карточки окна спрашивают канал о расшифровке, пока она не готова. Отказ канала (файла нет, это не входящее аудио) — окончательный ответ 4xx; потеря связи — повтор с растущей паузой до пяти минут. Прежде карточка с пропавшим файлом спрашивала каждые 2,5 с, и канал писал предупреждение на каждый запрос. Проверь чат с голосовыми: расшифровки на месте, новых строк `канал: GET /api/voice/attachment упал` в журнале канала нет",
+      "titles": {
+        "en": "The window's voice cards ask the channel about a transcript until it is ready. A refusal from the channel (file missing, not an incoming audio original) is a final 4xx answer; a lost connection is asked again with a growing pause, up to five minutes. Before, a card whose file was gone asked every 2.5 s and the channel logged a warning per request. Check a chat with voice messages: transcripts are in place and the channel log has no new `канал: GET /api/voice/attachment упал` lines",
+        "fr": "Les cartes vocales de la fenêtre demandent la transcription au canal tant qu'elle n'est pas prête. Un refus du canal (fichier absent, pas un original audio entrant) est une réponse 4xx définitive ; une connexion perdue est redemandée avec une pause croissante, jusqu'à cinq minutes. Avant, une carte dont le fichier avait disparu demandait toutes les 2,5 s et le canal journalisait un avertissement par requête. Vérifie une conversation avec des messages vocaux : les transcriptions sont là et le journal du canal n'a plus de nouvelles lignes `канал: GET /api/voice/attachment упал`",
+        "zh": "窗口的语音卡片会向通道询问转写，直到转写就绪。通道的拒绝（文件不存在、不是传入的原始音频）是最终的 4xx 回答；连接丢失会按逐渐加长的间隔再次询问，最长五分钟。以前文件丢失的卡片每 2.5 秒询问一次，通道对每个请求记一条警告。检查带语音消息的对话：转写都在，通道日志里不再新增 `канал: GET /api/voice/attachment упал` 行"
+      }
+    },
+    {
+      "id": "stop_receipt",
+      "title": "Остановка воркера Windows через его Job отвечает и на квитанцию Stop: `stop.json` получает `settled` от того же доказательства опеки (`custody-recovery.json`), а не остаётся `pending` или `unresolved`. Квитанции юнитов, восстановленных раньше, не переписываются — доказательство связано с историей юнита. При следующей остановке воркера проверь: запись Stop в его папке — `settled`",
+      "titles": {
+        "en": "Stopping a Windows worker through its Job now answers the Stop receipt too: `stop.json` gets `settled` from the same custody proof (`custody-recovery.json`) instead of staying `pending` or `unresolved`. Receipts of units recovered earlier are not rewritten — a proof is bound to the unit's history. At the next worker stop, check: the Stop record in its folder reads `settled`",
+        "fr": "L'arrêt d'un ouvrier Windows via son Job répond maintenant aussi au reçu Stop : `stop.json` passe à `settled` par la même preuve de garde (`custody-recovery.json`) au lieu de rester `pending` ou `unresolved`. Les reçus des unités récupérées plus tôt ne sont pas réécrits — une preuve est liée à l'historique de l'unité. Au prochain arrêt d'un ouvrier, vérifie : l'enregistrement Stop de son dossier indique `settled`",
+        "zh": "通过 Job 停止 Windows 工作单元时，现在也会答复 Stop 回执：`stop.json` 由同一份托管证明（`custody-recovery.json`）写成 `settled`，不再停留在 `pending` 或 `unresolved`。更早恢复的单元回执不会被改写——证明与单元历史绑定。下次停止工作单元时检查：其文件夹里的 Stop 记录为 `settled`"
       }
     },
     {
