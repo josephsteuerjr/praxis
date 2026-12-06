@@ -218,12 +218,12 @@ class TransportTests(unittest.TestCase):
             reply = agent._terminal_tool_loop(system="", messages=history,
                        tools=[{"name": "probe", "input_schema": {"type": "object", "properties": {}}}])
         self.assertEqual(reply, "done")
-        self.assertEqual(captured[0][1]["provider_continuation"], response.continuation)
+        self.assertEqual(captured[-1][1]["provider_continuation"], response.continuation)
         stored = []
         runs = NS(store_result=lambda *args, **kwargs: stored.append(json.loads(args[1])))
         with patch.object(agent, "_runs", return_value=runs):
             agent._persist_tool_loop_checkpoint(current=NS(run_id="fixture"), iteration=1,
-                                                system="", messages=captured[0], tools=[])
+                                                system="", messages=captured[-1], tools=[])
         self.assertEqual(stored[0]["messages"][1]["provider_continuation"], response.continuation)
 
     def test_checkpoint_redaction_drops_instead_of_mutating_signature(self):
