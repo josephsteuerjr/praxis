@@ -48,6 +48,22 @@ class StoppedNotice(unittest.TestCase):
         self.assertIn("run-road", notice)
         self.assertIn("APIConnectionError", notice)
 
+    def test_truncation_notice_shows_saved_text_and_uses_a_stable_delivery_key(self):
+        desk = SimpleNamespace(deliver=mock.Mock())
+        bot = SimpleNamespace(owner_id="owner", deliver_text=mock.Mock())
+        current = SimpleNamespace(run_id="run-cut")
+        value = {"attempt": 2, "limit": 10, "text": "saved fragment", "text_chars": 14}
+        with mock.patch.object(runner, "_room", return_value=desk), \
+                mock.patch.object(runner, "_bot", bot):
+            runner._model_truncated_notice(current, value)
+        self.assertEqual(desk.deliver.call_args.kwargs["source_id"],
+                         "model-truncated:run-cut:2")
+        self.assertEqual(desk.deliver.call_args.kwargs["display_notice"]["values"]["preview"],
+                         "saved fragment")
+        self.assertEqual(bot.deliver_text.call_args.kwargs["delivery_key"],
+                         "model-truncated:run-cut:2")
+        self.assertIn("saved fragment", bot.deliver_text.call_args.args[1])
+
     def test_old_core_envelope_keeps_the_checkpoint_words(self):
         self.assertEqual(runner.stopped_notice(SimpleNamespace(deferred=True)), "paused")
 
@@ -72,6 +88,7 @@ class StoppedNotice(unittest.TestCase):
         for kind in ("turn_cut", "run_in_doubt", "run_stopped"):
             self.assertIn(f'{kind}:["run"]', text)
         self.assertIn('road_wait:["run","reason"]', text)
+        self.assertIn('turn_cut_continue:["run","attempt","limit","chars","preview"]', text)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ FIELDS={
     'files_pending':('count','run'), 'paused':('run',), 'turn_failed':('run',),
     'turn_cut':('run',), 'run_in_doubt':('run',), 'run_stopped':('run',),
     'road_wait':('run','reason'),
+    'turn_cut_continue':('run','attempt','limit','chars','preview'),
     'silence':('agent',), 'silence_reason':('agent','reason'),
     'closed':(), 'closed_file':(), 'closed_unspoken':(), 'tree_busy':('agent','pid'),
     'birth_silent':('agent',), 'birth_failed':('tries',),

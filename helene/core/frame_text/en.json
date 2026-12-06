@@ -3616,5 +3616,10 @@
   "helper.run_patience.exhausted": "Model transport did not recover after {p0} attempts; last error: {p1}. The continuation checkpoint is preserved.",
   "helper.run_resume.road_wait_not_due": "The retry after the transport failure is scheduled no earlier than {p0}.",
   "helper.run_resume.road_wait_no_checkpoint": "The transport wait has no exact continuation checkpoint.",
-  "helper.run_resume.road_wait_continue": "The wait after attempt {p0} of {p1} has ended; continuing from the preserved checkpoint."
+  "helper.run_resume.road_wait_continue": "The wait after attempt {p0} of {p1} has ended; continuing from the preserved checkpoint.",
+  "helper.agent.max_tokens_continue": "The previous response hit the max_tokens ceiling. Saved {p2} text characters and {p3} characters of incomplete tool arguments. This is cut {p0} of {p1}. Continue from the preserved text. No truncated tool call was executed or completed; if a tool is still needed, issue a new complete call with valid JSON.",
+  "helper.agent.max_tokens_continue_empty": "The previous response hit max_tokens with no visible text or tool fragment; the budget may have gone into reasoning. This is cut {p0} of {p1}, not a decision to remain silent. Continue the existing work and form a complete next step.",
+  "helper.run_patience.max_tokens_exhausted": "The model response hit max_tokens {p0} times in a row; the last cut preserved {p1} characters. The run has stopped and its continuation checkpoint is preserved.",
+  "helper.run_resume.max_tokens_continue": "Continuing from the checkpoint saved after the max_tokens cut; the truncated text is not treated as a finished answer.",
+  "helper.run_resume.max_tokens_no_checkpoint": "The truncated response has no exact checkpoint of the continuation input."
 }

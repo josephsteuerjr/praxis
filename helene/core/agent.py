@@ -12594,14 +12594,15 @@ def _durable_model_messages(
     return safe
 
 
-def _model_call(system: str, messages: list[dict], tools: list | None = None):
+def _model_call(system: str, messages: list[dict], tools: list | None = None,
+                max_tokens: int | None = None):
     """One isolated provider candidate, including exceptional persistence exits."""
     # Keep these source-level receipt invariants visible to the frame-trace gate;
     # _model_call_impl owns both expressions after isolation split:
     #     "system": _scrub_critical_value(...)
     #     metadata=frame_meta
     try:
-        return _model_call_impl(system, messages, tools)
+        return _model_call_impl(system, messages, tools, max_tokens=max_tokens)
     finally:
         keat_live.discard_provider()
 
@@ -12685,7 +12686,8 @@ def _clear_model_preview(current) -> None:
             pass  # a reader holds it; the window ignores a preview of a finished call
 
 
-def _model_call_impl(system: str, messages: list[dict], tools: list | None = None):
+def _model_call_impl(system: str, messages: list[dict], tools: list | None = None,
+                     max_tokens: int | None = None):
     """Call the voice model while journaling the full model phase into the bound run."""
     started = time.monotonic()
     phase_timer = pre_model_timing.start()
@@ -12872,6 +12874,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
         kwargs = {"system": system, "messages": provider_messages}
         if tools is not None:
             kwargs["tools"] = tools
+        if max_tokens is not None:
+            kwargs["max_tokens"] = int(max_tokens)
         # 17.08: после реплики рукой мы НЕ ЖДЁМ от модели следующего слова. Пустой
         # завершённый ответ на продолжении = конец хода (сказала и молчит), а не сбой
         # канала: без этого пустота уходила в ретраи и фолбэк, и свежая модель слала
@@ -15809,6 +15813,7 @@ class _AgentResumeRuntime:
                 tools=copy.deepcopy(request.tools), max_iters=None,
                 tool_trace=self.tool_trace,
                 start_iteration=request.iteration,
+                start_max_tokens=checkpoint.get("max_tokens"),
             )
         landed = self._land_addressee_free_work_control(reply)
         if landed is not None:
@@ -17827,16 +17832,18 @@ def _drain_owner_input(system, messages, tools, iteration, prior=None, checkpoin
         _append_captured_messages(messages, additions)
         work_loop.owner_followup()
         ref = _persist_tool_loop_checkpoint(
-            current=current, iteration=iteration, system=system, messages=messages, tools=tools)
+            current=current, iteration=iteration, system=system, messages=messages, tools=tools,
+            max_tokens=(checkpoint_state or {}).get("max_tokens"))
         if checkpoint_state is not None:
-            checkpoint_state.update(mark=(iteration, len(messages)), ref=ref)
+            checkpoint_state.update(
+                mark=(iteration, len(messages), checkpoint_state.get("max_tokens")), ref=ref)
     acknowledge()
     return bool(additions)
 
 
 def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
                                   iteration: int, system, messages: list[dict],
-                                  tools: list) -> dict:
+                                  tools: list, max_tokens: int | None = None) -> dict:
     """Persist the exact next model input after a completed batch of tool receipts."""
 
     if current is None:
@@ -17844,7 +17851,7 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
     outbound = [dict(item) for item in _tool_outbound_snapshot()]
     secrets = _critical_secret_values_from_messages(messages)
     safe_messages = _durable_model_messages(messages)
-    payload = json.dumps({
+    checkpoint = {
         "schema": "praxis.tool-loop-checkpoint.v1",
         "iteration": int(iteration),
         "signed_thinking_omitted": _history_omits_signed_thinking(messages, safe_messages),
@@ -17859,7 +17866,10 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         "tools": _scrub_critical_value(tools, secrets),
         "outbound": _scrub_critical_value(outbound, secrets),
         "work_loop": work_loop.snapshot(),
-    }, ensure_ascii=False, indent=2, default=str)
+    }
+    if max_tokens is not None:
+        checkpoint["max_tokens"] = int(max_tokens)
+    payload = json.dumps(checkpoint, ensure_ascii=False, indent=2, default=str)
     try:
         return _runs().store_result(
             current.run_id, payload,
@@ -17907,6 +17917,88 @@ def _stop_for_model_failure(error: BaseException, *, current, checkpoint: dict) 
         _stop_for_durability(
             current.run_id, phase="road wait persistence", uncertain_effect=False, error=exc)
     raise RunStopped(current.run_id, "paused", reason) from error
+
+
+def _continue_after_max_tokens(*, resp, current, system, messages: list[dict], tools: list,
+                               iteration: int, checkpoint: dict,
+                               checkpoint_state: dict) -> int:
+    events = list(_runs().iter_events(current.run_id, strict=True))
+    attempt = run_patience.next_truncation_attempt(events)
+    raw_blocks = list(getattr(resp, "blocks", None) or ())
+    secrets = _critical_secret_values_from_messages(messages)
+    text = _durable_model_text(getattr(resp, "text", ""), raw_blocks, messages=messages)
+    fragments = []
+    for block in raw_blocks:
+        if not isinstance(block, dict) or block.get("type") not in {"tool_use", "tool_use_fragment"}:
+            continue
+        safe = _durable_model_blocks([block], secret_values=secrets)[0]
+        if block.get("type") == "tool_use_fragment":
+            raw_arguments = str(block.get("arguments") or "")
+        elif llm.is_malformed_json_input(block.get("input")):
+            raw_arguments = str(block["input"].get(llm.MALFORMED_JSON_KEY) or "")
+        else:
+            raw_arguments = json.dumps(block.get("input") or {}, ensure_ascii=False, default=str)
+        safe["argument_chars"] = len(raw_arguments)
+        fragments.append(safe)
+    value = {
+        "schema": "helene.model-truncated.v1",
+        "attempt": attempt, "limit": run_patience.MAX_TOKENS_RETRY_LIMIT,
+        "text": text, "text_chars": len(text),
+        "blocks": _durable_model_blocks(raw_blocks, secret_values=secrets),
+        "fragments": fragments,
+        "fragment_chars": sum(int(item.get("argument_chars") or 0) for item in fragments),
+        "model": _durable_model_text(getattr(resp, "model", ""), raw_blocks, messages=messages),
+    }
+    ref = _runs().store_result(
+        current.run_id, json.dumps(value, ensure_ascii=False, indent=2, default=str),
+        call_id=f"model-truncated-{uuid.uuid4().hex}", name="model-truncated",
+        inline_chars=256, media_type="application/json; charset=utf-8",
+        event_kind="model_truncated", idempotent=True)
+    callback = globals().get("MODEL_TRUNCATED_NOTICE")
+    if callable(callback):
+        try:
+            callback(current, value)
+        except Exception:
+            log.warning("model truncation notice failed [%s]", current.run_id, exc_info=True)
+
+    snapshot = _runs().status(current.run_id)
+    if not snapshot.get("terminalizable"):
+        reason = MAX_TOKENS_STOP_REASON
+        _finish_durable_run(
+            current.run_id, "in_doubt", reason=reason,
+            details={"stop_reason": "max_tokens", "truncation": {
+                "attempt": attempt, "text_chars": len(text), "result": ref}}, strict=True)
+        raise RunStopped(current.run_id, "in_doubt", reason)
+    if attempt >= run_patience.MAX_TOKENS_RETRY_LIMIT:
+        reason = run_patience.truncation_exhausted_reason(attempt, len(text))
+        details = {
+            "stop_reason": "max_tokens", "failure_kind": "max_tokens_exhausted",
+            "continuable": True, "checkpoint": dict(checkpoint or {}),
+            "truncation": {"attempt": attempt, "text_chars": len(text), "result": ref},
+        }
+        _finish_durable_run(current.run_id, "failed", reason=reason, details=details, strict=True)
+        raise RunStopped(current.run_id, "failed", reason)
+
+    next_max_tokens = run_patience.continuation_max_tokens(
+        checkpoint_state.get("max_tokens") or llm.role_max_tokens("voice"))
+    additions = []
+    if text:
+        additions.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
+    key = ("helper.agent.max_tokens_continue_empty"
+           if not text and not fragments else "helper.agent.max_tokens_continue")
+    values = {"p0": str(attempt), "p1": str(run_patience.MAX_TOKENS_RETRY_LIMIT)}
+    if key == "helper.agent.max_tokens_continue":
+        values.update(p2=str(len(text)), p3=str(value["fragment_chars"]))
+    note = frame_language.text(key, **values)
+    additions.append({"role": "user", "content": [{"type": "text", "text": note}]})
+    _append_captured_messages(messages, additions)
+    checkpoint_state["max_tokens"] = next_max_tokens
+    ref = _persist_tool_loop_checkpoint(
+        current=current, iteration=iteration, system=system, messages=messages,
+        tools=tools, max_tokens=next_max_tokens)
+    checkpoint_state.update(
+        mark=(iteration, len(messages), next_max_tokens), ref=ref)
+    return next_max_tokens
 
 
 def catalog_tools_for(ctx: "ChannelContext") -> list:
@@ -18157,7 +18249,8 @@ def _work_loop_continue(reply: str, resp, messages: list[dict],
 def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                         max_iters: int | None = None,
                         tool_trace: list[str] | None = None,
-                        start_iteration: int = 0) -> str:
+                        start_iteration: int = 0,
+                        start_max_tokens: int | None = None) -> str:
     """Run until the model itself reaches a non-tool terminal response.
 
     ``max_iters`` is retained only for deliberately bounded auxiliary passes in tests/scouts.
@@ -18177,26 +18270,27 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
     # смешивает руки с нашими же пометками, и «позвала ли она хоть что-то» по ней не
     # восстанавливается без разбора строк.
     hands = 0
-    checkpoint_state: dict = {"mark": None, "ref": {}}
+    next_max_tokens = start_max_tokens
+    checkpoint_state: dict = {"mark": None, "ref": {}, "max_tokens": next_max_tokens}
     while max_iters is None or iteration < max(0, int(max_iters)):
         if focus_interrupt.active():
             focus_interrupt.checkpoint(run_context.current_run(), iteration)
         _run_status_gate(phase="before model step")
         _drain_owner_input(
             system, messages, tools, iteration, checkpoint_state=checkpoint_state)
-        checkpoint_mark = (iteration, len(messages))
+        checkpoint_mark = (iteration, len(messages), next_max_tokens)
         if checkpoint_state.get("mark") != checkpoint_mark:
             ref = _persist_tool_loop_checkpoint(
                 current=run_context.current_run(), iteration=iteration,
-                system=system, messages=messages, tools=tools)
-            checkpoint_state.update(mark=checkpoint_mark, ref=ref)
+                system=system, messages=messages, tools=tools, max_tokens=next_max_tokens)
+            checkpoint_state.update(mark=checkpoint_mark, ref=ref, max_tokens=next_max_tokens)
         iteration += 1
         # Номер поворота — в след вызова. Внутри цикла префикс растёт монотонно, значит
         # каждая следующая итерация обязана попадать в кэш сильнее предыдущей; провал на
         # k-й — то самое редкое событие, которое ломает префикс посреди хода.
         llm.note_iteration(iteration)
         try:
-            resp = _model_call(system, messages, tools)
+            resp = _model_call(system, messages, tools, max_tokens=next_max_tokens)
         except Exception as exc:
             if _stop_for_model_failure(
                     exc, current=run_context.current_run(),
@@ -18204,21 +18298,23 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 raise AssertionError("unreachable")
             raise
         if resp.stop_reason == "max_tokens":
-            # _model_call has already persisted the incomplete output. Never execute
-            # even a parseable tool prefix, continue the work loop, or report done.
-            reason = MAX_TOKENS_STOP_REASON
             current = run_context.current_run()
-            if current is not None:
-                try:
-                    snapshot = _runs().status(current.run_id)
-                    target = "failed" if snapshot.get("terminalizable") else "in_doubt"
-                    _finish_durable_run(current.run_id, target, reason=reason,
-                                        details={"stop_reason": "max_tokens"}, strict=True)
-                except Exception as exc:
-                    _stop_for_durability(current.run_id, phase="truncated model stop",
-                                         uncertain_effect=True, error=exc)
-                raise RunStopped(current.run_id, target, reason)
-            raise DurableExecutionError(reason)
+            if current is None:
+                raise DurableExecutionError(MAX_TOKENS_STOP_REASON)
+            try:
+                next_max_tokens = _continue_after_max_tokens(
+                    resp=resp, current=current, system=system, messages=messages, tools=tools,
+                    iteration=iteration, checkpoint=checkpoint_state.get("ref") or {},
+                    checkpoint_state=checkpoint_state)
+            except RunStopped:
+                raise
+            except Exception as exc:
+                _stop_for_durability(
+                    current.run_id, phase="truncated model continuation",
+                    uncertain_effect=True, error=exc)
+            continue
+        next_max_tokens = None
+        checkpoint_state["max_tokens"] = None
         if resp.stop_reason != "tool_use":
             if _drain_owner_input(
                 system, messages, tools, iteration,
@@ -18481,7 +18577,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             current=run_context.current_run(), iteration=iteration,
             system=system, messages=messages, tools=tools,
         )
-        checkpoint_state.update(mark=(iteration, len(messages)), ref=ref)
+        checkpoint_state.update(mark=(iteration, len(messages), None), ref=ref, max_tokens=None)
         _run_status_gate(phase="after tool-loop checkpoint")
         if _drain_owner_input(
                 system, messages, tools, iteration, checkpoint_state=checkpoint_state):

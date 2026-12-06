@@ -1,6 +1,7 @@
 # 3.2.0
 
 - Durable model transport recovery: an exact checkpoint exists before the first provider call. A temporary connection, timeout, empty-response, 408/429 or 5xx failure parks the turn with a visible error and a growing pause, then resumes the same input. A successful model step resets the counter. After ten failures the old run stays honestly failed with its checkpoint; an explicit owner continuation creates a new run linked by `continued_from`. Permanent 401/403/model/configuration failures are not retried as temporary outages.
+- A `max_tokens` cut no longer kills a clean run or executes a truncated tool prefix. The text and safe fragment projections are preserved with character counts and a visible notice; the model continues from them with a one-call increased token ceiling. Empty visible output after reasoning is not misread as silence. Ten cuts in a row stop honestly with an owner-continuable checkpoint, while an unresolved external effect remains `in_doubt`.
 
 # 3.1.1
 

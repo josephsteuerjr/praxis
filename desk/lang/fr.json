@@ -4419,5 +4419,6 @@
   "server.return.invalid_receipt": "Impossible de confirmer le retour de l’agent sélectionné.",
   "route.web.title": "Recherche et lecture de pages web",
   "route.web.application": "Utiliser la connexion de Telegram et de la Mini App",
-  "notice.road_wait": "La liaison avec le modèle a été interrompue. L’exécution est conservée et reprendra automatiquement. {reason} (exécution {run})."
+  "notice.road_wait": "La liaison avec le modèle a été interrompue. L’exécution est conservée et reprendra automatiquement. {reason} (exécution {run}).",
+  "notice.turn_cut_continue": "La réponse du modèle a été tronquée par max_tokens ; {chars} caractères ont été conservés. Poursuite ({attempt}/{limit}). Fragment conservé : {preview} (exécution {run})."
 }

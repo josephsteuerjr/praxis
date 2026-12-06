@@ -2056,6 +2056,30 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 checkpoint=checkpoint, outbound=outbound,
             )
 
+        truncations = [row for row in events if row.get("kind") == "model_truncated"]
+        latest_truncation = truncations[-1] if truncations else None
+        if (latest_output is not None and latest_truncation is not None
+                and int(latest_truncation["seq"]) >= int(latest_output["seq"])):
+            if latest_checkpoint is None:
+                return _base_plan(
+                    run_id, "not_resumable", status,
+                    frame_language.text("helper.run_resume.max_tokens_no_checkpoint"),
+                    manifest=manifest, context=context)
+            if int(latest_checkpoint["seq"]) <= int(latest_output["seq"]):
+                return _base_plan(
+                    run_id, "not_resumable", status,
+                    frame_language.text("helper.run_resume.max_tokens_no_checkpoint"),
+                    manifest=manifest, context=context)
+            if outstanding:
+                raise ResumeEvidenceError("truncated continuation coexists with outstanding tools")
+            outbound = restore_outbound_descriptors(
+                checkpoint, run_id=run_id, allowed_roots=outbound_roots, budget=budget)
+            return _base_plan(
+                run_id, "continue_checkpoint", status,
+                frame_language.text("helper.run_resume.max_tokens_continue"),
+                manifest=manifest, context=context, auto_resume=True,
+                checkpoint=checkpoint, outbound=outbound)
+
         if latest_output is None:
             if latest_checkpoint is None:
                 return _base_plan(

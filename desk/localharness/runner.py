@@ -1218,6 +1218,25 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
         _INITIAL_FILES.reset(token)
 
 
+def _model_truncated_notice(current, value) -> None:
+    run_id = str(current.run_id)
+    attempt = str(value.get("attempt") or 0)
+    limit = str(value.get("limit") or 0)
+    text = str(value.get("text") or "")
+    values = {
+        "run": run_id, "attempt": attempt, "limit": limit,
+        "chars": str(value.get("text_chars") or 0), "preview": text[:1000] or "—",
+    }
+    product_notices.deliver(
+        _room(STREAM), "turn_cut_continue", **values,
+        source_id=f"model-truncated:{run_id}:{attempt}")
+    if _bot is not None and str(getattr(_bot, "owner_id", "") or ""):
+        _bot.deliver_text(
+            str(_bot.owner_id), product_notices.legacy(product_notices.recipe(
+                "turn_cut_continue", **values)),
+            run_id=run_id, delivery_key=f"model-truncated:{run_id}:{attempt}")
+
+
 def _stopped_pause_kind(envelope) -> str:
     if str(getattr(envelope, "stop_status", "") or "") != "paused" or _agent is None:
         return ""
@@ -3768,6 +3787,7 @@ def main() -> None:
     _continuity.install()
     import turn_inbox
     agent.OWNER_INPUT_DRAIN = _drain_owner_inputs
+    agent.MODEL_TRUNCATED_NOTICE = _model_truncated_notice
     import tasks
     import forge
     try:

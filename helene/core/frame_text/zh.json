@@ -3616,5 +3616,10 @@
   "helper.run_patience.exhausted": "经过 {p0} 次尝试后仍未恢复与模型的连接；最后的错误：{p1}。续跑检查点已保留。",
   "helper.run_resume.road_wait_not_due": "连接失败后的重试计划于 {p0} 或之后进行。",
   "helper.run_resume.road_wait_no_checkpoint": "连接等待没有精确的续跑检查点。",
-  "helper.run_resume.road_wait_continue": "第 {p0}/{p1} 次尝试后的等待已结束；从保留的检查点继续。"
+  "helper.run_resume.road_wait_continue": "第 {p0}/{p1} 次尝试后的等待已结束；从保留的检查点继续。",
+  "helper.agent.max_tokens_continue": "上一次响应达到了 max_tokens 上限。已保存 {p2} 个文本字符和 {p3} 个不完整工具参数字符。这是第 {p0}/{p1} 次截断。从保留的文本继续。任何被截断的工具调用都没有执行或完成；如果仍需要工具，请使用有效 JSON 发起全新的完整调用。",
+  "helper.agent.max_tokens_continue_empty": "上一次响应达到了 max_tokens 上限，没有可见文本或工具片段；预算可能用于推理。这是第 {p0}/{p1} 次截断，并非保持沉默的决定。继续现有工作并形成完整的下一步。",
+  "helper.run_patience.max_tokens_exhausted": "模型响应连续 {p0} 次达到 max_tokens 上限；最后一次截断保留了 {p1} 个字符。运行已停止，续跑检查点已保留。",
+  "helper.run_resume.max_tokens_continue": "从 max_tokens 截断后保存的检查点继续；截断的文本不会被视为完整回答。",
+  "helper.run_resume.max_tokens_no_checkpoint": "截断的响应没有下一次输入的精确续跑检查点。"
 }

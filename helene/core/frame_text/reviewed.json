@@ -3616,5 +3616,10 @@
   "helper.run_patience.exhausted": "9218ab85c4bf887a",
   "helper.run_resume.road_wait_not_due": "add6b01746c02dc4",
   "helper.run_resume.road_wait_no_checkpoint": "edf83154528dcee0",
-  "helper.run_resume.road_wait_continue": "ff1edc5789adcfe4"
+  "helper.run_resume.road_wait_continue": "ff1edc5789adcfe4",
+  "helper.agent.max_tokens_continue": "801de5bb8285bcaf",
+  "helper.agent.max_tokens_continue_empty": "be3377113b7319b5",
+  "helper.run_patience.max_tokens_exhausted": "35f32240577e55d1",
+  "helper.run_resume.max_tokens_continue": "69ff9b153463bf72",
+  "helper.run_resume.max_tokens_no_checkpoint": "1160f7f269aceafe"
 }

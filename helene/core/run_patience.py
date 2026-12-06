@@ -10,6 +10,8 @@ import work_loop
 ROAD_RETRY_LIMIT = 10
 ROAD_WAIT_BASE_SECONDS = 15
 ROAD_WAIT_CAP_SECONDS = 1800
+MAX_TOKENS_RETRY_LIMIT = 10
+MAX_TOKENS_CONTINUATION_CAP = 131072
 
 _TRANSIENT_NAMES = frozenset({
     "APIConnectionError", "APITimeoutError", "TimeoutError", "ConnectionError",
@@ -115,3 +117,26 @@ def wait_reason(failure: ModelFailure, details: dict) -> str:
 def exhausted_reason(failure: ModelFailure) -> str:
     return frame_language.text(
         "helper.run_patience.exhausted", p0=str(ROAD_RETRY_LIMIT), p1=failure.error)
+
+
+def next_truncation_attempt(events) -> int:
+    count = 0
+    for row in reversed(list(events)):
+        kind = row.get("kind")
+        if kind == "model_truncated":
+            count += 1
+        elif kind == "model_completed" and row.get("stop_reason") != "max_tokens":
+            break
+    return count + 1
+
+
+def continuation_max_tokens(current: int) -> int:
+    value = max(1, int(current))
+    return min(MAX_TOKENS_CONTINUATION_CAP, max(value + 1, value * 2))
+
+
+@frame_language.pinned
+def truncation_exhausted_reason(attempt: int, text_chars: int) -> str:
+    return frame_language.text(
+        "helper.run_patience.max_tokens_exhausted",
+        p0=str(attempt), p1=str(text_chars))

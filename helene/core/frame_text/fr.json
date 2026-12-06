@@ -3616,5 +3616,10 @@
   "helper.run_patience.exhausted": "La liaison avec le modèle ne s’est pas rétablie après {p0} tentatives ; dernière erreur : {p1}. Le point de reprise est conservé.",
   "helper.run_resume.road_wait_not_due": "La nouvelle tentative après l’échec de liaison est prévue au plus tôt à {p0}.",
   "helper.run_resume.road_wait_no_checkpoint": "L’attente de liaison n’a pas de point de reprise exact.",
-  "helper.run_resume.road_wait_continue": "L’attente après la tentative {p0} sur {p1} est terminée ; reprise depuis le point conservé."
+  "helper.run_resume.road_wait_continue": "L’attente après la tentative {p0} sur {p1} est terminée ; reprise depuis le point conservé.",
+  "helper.agent.max_tokens_continue": "La réponse précédente a atteint le plafond max_tokens. {p2} caractères de texte et {p3} caractères d’arguments d’outil incomplets ont été conservés. Il s’agit de la troncature {p0} sur {p1}. Continue à partir du texte conservé. Aucun appel d’outil tronqué n’a été exécuté ni terminé ; si un outil reste nécessaire, émets un nouvel appel complet avec un JSON valide.",
+  "helper.agent.max_tokens_continue_empty": "La réponse précédente a atteint max_tokens sans texte visible ni fragment d’outil ; le budget a pu être consacré au raisonnement. Il s’agit de la troncature {p0} sur {p1}, pas d’une décision de se taire. Continue le travail existant et forme une prochaine étape complète.",
+  "helper.run_patience.max_tokens_exhausted": "La réponse du modèle a atteint max_tokens {p0} fois de suite ; la dernière troncature a conservé {p1} caractères. L’exécution est arrêtée et son point de reprise est conservé.",
+  "helper.run_resume.max_tokens_continue": "Reprise depuis le point conservé après la troncature max_tokens ; le texte tronqué n’est pas considéré comme une réponse terminée.",
+  "helper.run_resume.max_tokens_no_checkpoint": "La réponse tronquée n’a pas de point exact de reprise de l’entrée suivante."
 }

@@ -4419,5 +4419,6 @@
   "server.return.invalid_receipt": "无法确认所选智能体已返回。",
   "route.web.title": "网页搜索与阅读",
   "route.web.application": "使用 Telegram 和迷你应用的连接",
-  "notice.road_wait": "与模型的连接已中断。运行已保存，并将自动继续。{reason}（运行 {run}）。"
+  "notice.road_wait": "与模型的连接已中断。运行已保存，并将自动继续。{reason}（运行 {run}）。",
+  "notice.turn_cut_continue": "模型响应因 max_tokens 被截断；已保存 {chars} 个字符。正在继续（{attempt}/{limit}）。已保存片段：{preview}（运行 {run}）。"
 }
