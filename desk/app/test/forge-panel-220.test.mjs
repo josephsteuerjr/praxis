@@ -419,3 +419,20 @@ console.log('Corrupt shared journal diagnostics and typed recovery refusals rema
   again.panel.stop();again.root.remove();delete globalThis.localStorage;
 }
 console.log('Explicit Forge disclosures survive reload and corrupt observations stay visible PASS');
+
+{
+  // 3.1.1: a unit that only waits for an unproven Stop or for a recovery is unfinished, not at work.
+  // Listed under active, such units kept the panel asking at the busy rate for as long as the window was open.
+  const worker=(status,liveness,age=0)=>({...task().agents[0],status,liveness:liveness?{state:liveness,observed_at:new Date(Date.now()-age).toISOString()}:undefined});
+  const cadence=async(unit)=>{const t=stand();const row=task();row.agents=[unit];t.state.tasks=[row];t.state.recent=[];t.panel.start();await tick();
+    const delays=[...t.delays.values()];t.panel.stop();return delays;};
+  assert.deepEqual(await cadence(worker('stop_pending','exited')),[10000],'an unproven Stop alone does not keep the busy rate');
+  assert.deepEqual(await cadence(worker('unknown','exited')),[10000],'a dead worker waiting for a recovery does not either');
+  assert.deepEqual(await cadence(worker('running','alive')),[10],'a running worker keeps the busy rate');
+  assert.deepEqual(await cadence(worker('queued',undefined)),[10],'a worker waiting to start keeps it');
+  assert.deepEqual(await cadence(worker('unknown','alive')),[10],'a worker seen alive just now keeps it');
+  assert.deepEqual(await cadence(worker('unknown','alive',60000)),[10000],'a sighting a minute old does not');
+  const fresh=stand();const row=task();row.agents=[];fresh.state.tasks=[row];fresh.state.recent=[];fresh.panel.start();await tick();
+  assert.deepEqual([...fresh.delays.values()],[10],'a task without workers yet keeps the busy rate');fresh.panel.stop();
+}
+console.log('Forge panel cadence follows work in progress, not unfinished units PASS');

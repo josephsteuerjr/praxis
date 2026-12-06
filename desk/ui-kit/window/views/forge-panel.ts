@@ -75,6 +75,16 @@ interface ActionView { details: HTMLDetailsElement; title: HTMLElement; state: H
 
 interface TaskView { details: HTMLDetailsElement; title: HTMLElement; state: HTMLElement; goal: HTMLElement; controls: HTMLElement; commands: HTMLElement; units: HTMLElement; views: Map<string, UnitView>; task: ForgeTask }
 
+/** Whether a worker is at work right now: running, waiting to start, or seen alive a moment ago —
+ * the rule the channel's view cache keeps its short lease by. A unit that only waits for an unproven
+ * Stop or for a recovery is unfinished, not at work: listed under active, it kept the panel asking at
+ * the busy rate for as long as the window stayed open. A task without workers yet counts as at work. */
+export function forgeWorkInProgress(tasks: ForgeTask[], now = Date.now()): boolean {
+  const seen = (at?: string) => { const ms = Date.parse(at || ''); return Number.isFinite(ms) && now - ms >= -5000 && now - ms < 15000; };
+  return tasks.some(task => !task.agents.length || task.agents.some(unit =>
+    ['running', 'queued', 'pending'].includes(unit.status || '') || (unit.liveness?.state === 'alive' && seen(unit.liveness.observed_at))));
+}
+
 /** Exported controller is also the production-fragment test seam. */
 export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2500, options: PanelOptions = {}) {
   // The browser origin already isolates installations. Keep tokens out of
@@ -598,7 +608,7 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
       if (captured === epoch) {
         busy = false;
         if (running && root.isConnected && !document.hidden) {
-          const interval = activeRows.length || pending.size || forgeError ? pollMs : Math.max(pollMs, 10000);
+          const interval = forgeWorkInProgress(activeRows) || pending.size || forgeError ? pollMs : Math.max(pollMs, 10000);
           timer = setTimeout(() => void refresh(), interval);
         }
       }
