@@ -597,8 +597,10 @@ class TheReceiptCarriesTheTraceAndResumeSurvivesIt(ReceiptBase):
         self.assertEqual(meta["basis"], "live")
         self.assertEqual(meta["emit"], 1)
 
+        # The exact pre-call checkpoint may precede model-input in the result ledger.
+        # Read the model event's own ResultRef, not a positional file number.
         payload = json.loads(
-            (self.manager.path(run.run_id) / "results" / "0001-model-input.log")
+            (self.manager.path(run.run_id) / rows[0]["result"]["path"])
             .read_text(encoding="utf-8"))
         persona_text = payload["system"][0]["text"]
         zone = next(z for z in meta["zones"] if z["zone"] == "persona")

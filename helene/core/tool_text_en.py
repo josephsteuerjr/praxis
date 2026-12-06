@@ -64,6 +64,19 @@ ALLOWED_LITERALS = (
 # ── Переводы. `d` — описание руки, `p` — описания параметров (только те, что нужны). ──
 # Пусто в `d` означает «описание руки уже по-английски, дополняются только параметры».
 EN: dict[str, dict] = {
+    "browser": {
+        "d": "Open and inspect a page in the current run's headless browser. The session survives calls and closes explicitly or at run cleanup.",
+        "p": {
+            "action": "open | read | click | input | screenshot | status | close",
+            "url": "open: http(s) URL or an existing HTML file",
+            "selector": "click/input: CSS selector",
+            "text": "input: new field text",
+            "path": "screenshot: PNG path; empty uses the run workspace",
+            "timeout_ms": "Navigation/action wait in milliseconds; default 30000",
+            "max_chars": "read: maximum body characters; default 20000",
+            "full_page": "screenshot: capture the whole page",
+        },
+    },
     "generate_image": {"d": "", "p": {}},
     "clear_owner_marks": {
         "d": "List or atomically clear owner edit marks after reading and incorporating the edits. Other file text is preserved. With no path, inspect or clear all editor-managed groups.",
@@ -626,6 +639,7 @@ EN: dict[str, dict] = {
 # Отпечатки её русских описаний на момент перевода. Разошлись — перевод устарел, и
 # `test_tools_en_1509` называет руку по имени. Заполняется `--sync-sha` (см. ниже).
 BASE_SHA: dict[str, str] = {
+    "browser": 'f5a73781',
     "fs_ls": '9a9bb3e5',
 
     "end_turn": "8fb868c8",
@@ -777,7 +791,8 @@ def coverage(tools: list | None) -> dict:
 # Здесь та же дисциплина, что у схем: русские литералы в `agent.py` остаются источником
 # правды и внутренней документацией, модели уезжает проекция, у каждой строки записан
 # отпечаток оригинала. Правят русскую строку — `coverage()` краснеет её именем.
-POINTER_PURPOSE: dict[str, str] = {'clear_owner_marks': 'inspect or clear owner edit marks after incorporating the edits',
+POINTER_PURPOSE: dict[str, str] = {'browser': "open and inspect a page in the current run's headless browser",
+ 'clear_owner_marks': 'inspect or clear owner edit marks after incorporating the edits',
  'generate_image': 'generate or edit an image with the independent relay image model',
  'add_alias': 'bind an alias name to an existing dossier',
  'admit': "admit a person into my circle on the owner's word — only the owner may call this",
@@ -928,7 +943,8 @@ POINTER_HEAD: dict[str, str] = {
 
 # Отпечатки русских оригиналов: ключ → sha8. Ключи назначений — имя руки; ключи групп —
 # "group:<русское имя>"; ключи шапки — "head:<поле>".
-POINTER_SHA: dict[str, str] = {'clear_owner_marks': '6b626517',
+POINTER_SHA: dict[str, str] = {'browser': '967b9286',
+ 'clear_owner_marks': '6b626517',
  'generate_image': '7e0b4ac0',
  'add_alias': '3d8914ec',
  'admit': 'b3064134',

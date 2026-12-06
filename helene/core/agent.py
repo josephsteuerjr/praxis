@@ -367,6 +367,7 @@ _TURN_MEDIA_GUARD: ContextVar[dict[str, str] | None] = ContextVar(
     "praxis_turn_media_guard", default=None)
 _TOOL_EXECUTION: ContextVar[dict[str, object] | None] = ContextVar(
     "praxis_tool_execution", default=None)
+_RESUME_MAX_TOKENS: ContextVar[int | None] = ContextVar("helene_resume_max_tokens", default=None)
 # Её решение промолчать на ЭТОТ ход. Держатель — изменяемый dict, который заводит
 # voice_turn_envelope: сам ContextVar нужен только чтобы до него дотянулся `stay_silent`
 # из середины хода, а читает решение исходящая граница — по явно переданной ссылке, уже
@@ -6858,7 +6859,7 @@ def tool_coding_review(task_id: str,action: str = 'status',**kwargs) -> str:
 
 
 def tool_browser(action: str, url: str = "", selector: str = "", text: str = "",
-                 path: str = "", timeout_ms: int = 30000, max_chars: int = 20000,
+                 path: str = "", timeout_ms: int | None = None, max_chars: int = 20000,
                  full_page: bool = False) -> str:
     import browser_session
     return browser_session.command(
@@ -15079,6 +15080,15 @@ def _media_outlives_an_empty_draft(outbound, draft: str, silence: dict | None) -
     return not bool((silence or {}).get("chosen"))
 
 
+@contextlib.contextmanager
+def _resume_max_tokens(value):
+    token = _RESUME_MAX_TOKENS.set(value)
+    try:
+        yield
+    finally:
+        _RESUME_MAX_TOKENS.reset(token)
+
+
 class _AgentResumeRuntime:
     """Praxis bindings for one already-planned, revision-bound resume."""
 
@@ -15833,7 +15843,7 @@ class _AgentResumeRuntime:
             raise DurableExecutionError(
                 "signed thinking was omitted from durable checkpoint; exact provider replay refused")
         work_state = checkpoint.get("work_loop")
-        with self.bind():
+        with self.bind(), _resume_max_tokens(checkpoint.get("max_tokens")):
             # Новый budget остаётся снимком среды текущего процесса; checkpoint держит
             # только прогресс и её уже сказанное управление этим конкретным ходом.
             work_loop.restore(work_state)
@@ -15853,7 +15863,6 @@ class _AgentResumeRuntime:
                 tools=copy.deepcopy(request.tools), max_iters=None,
                 tool_trace=self.tool_trace,
                 start_iteration=request.iteration,
-                start_max_tokens=checkpoint.get("max_tokens"),
             )
         landed = self._land_addressee_free_work_control(reply)
         if landed is not None:
@@ -18319,8 +18328,7 @@ def _work_loop_continue(reply: str, resp, messages: list[dict],
 def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                         max_iters: int | None = None,
                         tool_trace: list[str] | None = None,
-                        start_iteration: int = 0,
-                        start_max_tokens: int | None = None) -> str:
+                        start_iteration: int = 0) -> str:
     """Run until the model itself reaches a non-tool terminal response.
 
     ``max_iters`` is retained only for deliberately bounded auxiliary passes in tests/scouts.
@@ -18340,7 +18348,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
     # смешивает руки с нашими же пометками, и «позвала ли она хоть что-то» по ней не
     # восстанавливается без разбора строк.
     hands = 0
-    next_max_tokens = start_max_tokens
+    next_max_tokens = _RESUME_MAX_TOKENS.get()
     checkpoint_state: dict = {"mark": None, "ref": {}, "max_tokens": next_max_tokens}
     while max_iters is None or iteration < max(0, int(max_iters)):
         if focus_interrupt.active():
@@ -18350,17 +18358,25 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             system, messages, tools, iteration, checkpoint_state=checkpoint_state)
         checkpoint_mark = (iteration, len(messages), next_max_tokens)
         if checkpoint_state.get("mark") != checkpoint_mark:
-            ref = _persist_tool_loop_checkpoint(
-                current=run_context.current_run(), iteration=iteration,
-                system=system, messages=messages, tools=tools, max_tokens=next_max_tokens)
-            checkpoint_state.update(mark=checkpoint_mark, ref=ref, max_tokens=next_max_tokens)
+            current = run_context.current_run()
+            try:
+                if current is not None:
+                    _runs().manifest(current.run_id)
+            except run_manager.RunNotFound:
+                checkpoint_state.update(mark=checkpoint_mark, ref={}, max_tokens=next_max_tokens)
+            else:
+                ref = _persist_tool_loop_checkpoint(
+                    current=current, iteration=iteration,
+                    system=system, messages=messages, tools=tools, max_tokens=next_max_tokens)
+                checkpoint_state.update(mark=checkpoint_mark, ref=ref, max_tokens=next_max_tokens)
         iteration += 1
         # Номер поворота — в след вызова. Внутри цикла префикс растёт монотонно, значит
         # каждая следующая итерация обязана попадать в кэш сильнее предыдущей; провал на
         # k-й — то самое редкое событие, которое ломает префикс посреди хода.
         llm.note_iteration(iteration)
         try:
-            resp = _model_call(system, messages, tools, max_tokens=next_max_tokens)
+            resp = (_model_call(system, messages, tools) if next_max_tokens is None else
+                    _model_call(system, messages, tools, max_tokens=next_max_tokens))
         except Exception as exc:
             if _stop_for_model_failure(
                     exc, current=run_context.current_run(),

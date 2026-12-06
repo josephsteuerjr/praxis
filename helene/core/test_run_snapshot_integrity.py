@@ -1361,7 +1361,8 @@ class FrameDidNotMove(unittest.TestCase):
         # 10.11 (владелец, «сними»): outbound-сегмент говорит «держит только кред-пол» и рельсов
         # 53 — заказанное изменение кадра, перемерено тем же кодом.
         # 14.11 edition: localized capabilities and current tool catalog; same fixed environment.
-        self.assertEqual(self._digest(line), "519abed9fbbf9e01",
+        # 3.2.0: the run-owned browser adds one sovereign hand, measured by this same fixed call.
+        self.assertEqual(self._digest(line), "aeef0c7ae928270e",
                          f"строка состояния изменилась: {line!r}")
 
     def test_the_rails_registry_did_not_grow(self):
@@ -1424,8 +1425,9 @@ class FrameDidNotMove(unittest.TestCase):
                 # Same fixed environment and frozen voice/editor normalization as before.
                 # 10.11 (владелец, «сними»): строка группы больше не обещает outbound-советника.
                 # 14.11 edition: approved translated capabilities/current catalog.
-                ("describe('group')", capabilities.describe("group"), "afe43ea00171f586"),
-                ("describe('known')", capabilities.describe("known"), "6f8ec18cb5d899e3"),
+                # 3.2.0: browser is the only added hand in these measured capabilities.
+                ("describe('group')", capabilities.describe("group"), "5a4ea08cbb03901a"),
+                ("describe('known')", capabilities.describe("known"), "fc6eb2317fffc105"),
             )
         for name, value, expected in probes:
             with self.subTest(probe=name):
