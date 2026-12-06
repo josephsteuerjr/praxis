@@ -4418,5 +4418,6 @@
   "server.return.nested_data": "В папке кода {path} находятся настройки или данные агента. Выбери отдельную папку кода.",
   "server.return.invalid_receipt": "Не удалось подтвердить возврат выбранного агента.",
   "route.web.title": "Веб-поиск и чтение страниц",
-  "route.web.application": "По маршруту Telegram и Mini App"
+  "route.web.application": "По маршруту Telegram и Mini App",
+  "notice.road_wait": "Связь с моделью прервалась. Ход сохранён и продолжится автоматически. {reason} (запуск {run})."
 }

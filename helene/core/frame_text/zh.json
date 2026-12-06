@@ -3611,5 +3611,10 @@
   "forge.workers.115": "启动被拒绝：上级执行单元绑定的是另一个工作区根目录。",
   "forge.workers.116": "启动被拒绝：受信任的适配器自行决定其源文件选择。",
   "forge.workers.117": "协调任务已结束或不存在",
-  "forge.workers.118": "协调任务已因 {v1} 而禁止新操作"
+  "forge.workers.118": "协调任务已因 {v1} 而禁止新操作",
+  "helper.run_patience.wait": "与模型的连接暂时失败：{p0}；第 {p1}/{p2} 次尝试；最早于 {p3} 重试。",
+  "helper.run_patience.exhausted": "经过 {p0} 次尝试后仍未恢复与模型的连接；最后的错误：{p1}。续跑检查点已保留。",
+  "helper.run_resume.road_wait_not_due": "连接失败后的重试计划于 {p0} 或之后进行。",
+  "helper.run_resume.road_wait_no_checkpoint": "连接等待没有精确的续跑检查点。",
+  "helper.run_resume.road_wait_continue": "第 {p0}/{p1} 次尝试后的等待已结束；从保留的检查点继续。"
 }

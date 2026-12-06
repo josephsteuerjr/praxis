@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 DESK = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DESK))
@@ -31,6 +32,22 @@ class StoppedNotice(unittest.TestCase):
             with self.subTest(status=status, reason=reason):
                 self.assertEqual(runner.stopped_notice(envelope(status, reason)), kind)
 
+    def test_road_wait_notice_uses_the_durable_machine_pause_kind(self):
+        item = SimpleNamespace(
+            deferred=True, stop_status="paused", stop_reason="APIConnectionError",
+            run_id="run-road")
+        manager = SimpleNamespace(iter_events=lambda *_args, **_kwargs: iter([{
+            "kind": "status_changed", "to_status": "paused",
+            "details": {"pause_kind": "road_wait"},
+        }]))
+        fake = SimpleNamespace(_runs=lambda: manager)
+        with mock.patch.object(runner, "_agent", fake):
+            self.assertEqual(runner.stopped_notice(item), "road_wait")
+        notice = product_notices.legacy(product_notices.recipe(
+            "road_wait", run="run-road", reason="APIConnectionError"))
+        self.assertIn("run-road", notice)
+        self.assertIn("APIConnectionError", notice)
+
     def test_old_core_envelope_keeps_the_checkpoint_words(self):
         self.assertEqual(runner.stopped_notice(SimpleNamespace(deferred=True)), "paused")
 
@@ -54,6 +71,7 @@ class StoppedNotice(unittest.TestCase):
         text = (DESK / "ui-kit" / "text.ts").read_text("utf-8")
         for kind in ("turn_cut", "run_in_doubt", "run_stopped"):
             self.assertIn(f'{kind}:["run"]', text)
+        self.assertIn('road_wait:["run","reason"]', text)
 
 
 if __name__ == "__main__":

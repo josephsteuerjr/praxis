@@ -3611,5 +3611,10 @@
   "forge.workers.115": "Spawn refused: ancestor is bound to a different workspace root.",
   "forge.workers.116": "Spawn refused: trusted adapters own their source selection.",
   "forge.workers.117": "coordinator task is terminal or missing",
-  "forge.workers.118": "coordinator task is fenced by {v1}"
+  "forge.workers.118": "coordinator task is fenced by {v1}",
+  "helper.run_patience.wait": "Temporary model transport failure: {p0}; attempt {p1} of {p2}; retry no earlier than {p3}.",
+  "helper.run_patience.exhausted": "Model transport did not recover after {p0} attempts; last error: {p1}. The continuation checkpoint is preserved.",
+  "helper.run_resume.road_wait_not_due": "The retry after the transport failure is scheduled no earlier than {p0}.",
+  "helper.run_resume.road_wait_no_checkpoint": "The transport wait has no exact continuation checkpoint.",
+  "helper.run_resume.road_wait_continue": "The wait after attempt {p0} of {p1} has ended; continuing from the preserved checkpoint."
 }

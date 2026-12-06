@@ -98,6 +98,7 @@ import memory_provenance
 import run_context
 import run_executor
 import run_manager
+import run_patience
 import run_resume
 import run_snapshot
 import notes
@@ -16761,6 +16762,66 @@ def resume_durable_run(run_id: str) -> dict:
     return report
 
 
+def continue_failed_run(run_id: str, *, actor: str) -> dict:
+    """Create a new exact-checkpoint run after an explicitly continuable failure."""
+    manager = _runs()
+    old_id = str(run_id or "").strip()
+    if str(manager.manifest(old_id).get("status") or "") != "failed":
+        raise ValueError("only a failed run can be continued into a new run")
+    events = list(manager.iter_events(old_id, strict=True))
+    terminal = next((row for row in reversed(events)
+                     if row.get("kind") == "status_changed"
+                     and row.get("to_status") == "failed"), None)
+    details = dict((terminal or {}).get("details") or {})
+    if details.get("failure_kind") not in {"road_wait_exhausted", "max_tokens_exhausted"}:
+        raise ValueError("this failure has no owner-continuable exact checkpoint")
+    expected_ref = details.get("checkpoint") or {}
+    expected_id = str(expected_ref.get("result_id") or "")
+    checkpoint_row = next((row for row in reversed(events)
+                           if row.get("kind") == "run_checkpoint"
+                           and str((row.get("result") or {}).get("result_id") or "") == expected_id),
+                          None)
+    if not expected_id or checkpoint_row is None:
+        raise ValueError("the failed run's exact continuation checkpoint is unavailable")
+    checkpoint = _run_result_json(old_id, checkpoint_row)
+    if checkpoint.get("schema") != run_resume.CHECKPOINT_SCHEMA:
+        raise ValueError("the failed run's continuation checkpoint has an unknown schema")
+    if checkpoint.get("signed_thinking_omitted") is True:
+        raise ValueError("exact continuation is unavailable after signed-thinking redaction")
+
+    old = manager.context(old_id)
+    created = run_context.RunContext.create(
+        kind=old.kind, goal=old.goal, principal_id=old.principal_id, scope=old.scope,
+        origin_chat_id=old.origin_chat_id, origin_message_ids=old.origin_message_ids,
+        delivery_chat_id=old.delivery_chat_id, model_profile=old.model_profile,
+        forge_task_id=old.forge_task_id, hourly_pulse_id=old.hourly_pulse_id,
+        work_id=old.work_id, work_alarm_id=old.work_alarm_id,
+    )
+    persisted = manager.create(created, old.context_snapshot)
+    new_id = persisted.run_id
+    manager.append_event(
+        new_id, "run_continued", continued_from=old_id,
+        checkpoint_result_id=expected_id, requested_by=str(actor or ""))
+    manager.store_result(
+        new_id, json.dumps(checkpoint, ensure_ascii=False, indent=2, default=str),
+        call_id=f"checkpoint-continued-{uuid.uuid4().hex}", name="tool-loop-checkpoint",
+        inline_chars=0, media_type="application/json; charset=utf-8",
+        event_kind="run_checkpoint", idempotent=True)
+    manager.transition(
+        new_id, "running", expected="pending",
+        reason="owner continued the preserved checkpoint as a new run")
+    manager.transition(
+        new_id, "paused", expected="running",
+        reason="new continuation run awaits its exact resume lease",
+        details={
+            work_loop.PAUSE_KIND_KEY: work_loop.PAUSE_PROCESS_RECOVERY,
+            "continued_from": old_id,
+        })
+    report = resume_durable_run(new_id)
+    report["continued_from"] = old_id
+    return report
+
+
 # ⚠ ПОТОЛОК СТУКА — БЭКСТОП ДЛЯ КЛАССОВ, КОТОРЫХ МЫ ЕЩЁ НЕ ЗНАЕМ.
 # Четыре раза подряд одна и та же беда чинилась ДОБАВЛЕНИЕМ ИМЕНИ в список постоянных
 # отказов, и четыре раза следующий неизвестный класс заводил вечную петлю заново. Список
@@ -17753,7 +17814,7 @@ def _tool_idempotency_key(current: run_context.RunContext | None, call_id: str,
     return ""
 
 
-def _drain_owner_input(system, messages, tools, iteration, prior=None):
+def _drain_owner_input(system, messages, tools, iteration, prior=None, checkpoint_state=None):
     callback = globals().get("OWNER_INPUT_DRAIN")
     current = run_context.current_run()
     if not callable(callback) or current is None:
@@ -17765,18 +17826,21 @@ def _drain_owner_input(system, messages, tools, iteration, prior=None):
         if prior: _append_captured_messages(messages, [prior])
         _append_captured_messages(messages, additions)
         work_loop.owner_followup()
-        _persist_tool_loop_checkpoint(current=current, iteration=iteration, system=system, messages=messages, tools=tools)
+        ref = _persist_tool_loop_checkpoint(
+            current=current, iteration=iteration, system=system, messages=messages, tools=tools)
+        if checkpoint_state is not None:
+            checkpoint_state.update(mark=(iteration, len(messages)), ref=ref)
     acknowledge()
     return bool(additions)
 
 
 def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
                                   iteration: int, system, messages: list[dict],
-                                  tools: list) -> None:
+                                  tools: list) -> dict:
     """Persist the exact next model input after a completed batch of tool receipts."""
 
     if current is None:
-        return
+        return {}
     outbound = [dict(item) for item in _tool_outbound_snapshot()]
     secrets = _critical_secret_values_from_messages(messages)
     safe_messages = _durable_model_messages(messages)
@@ -17797,7 +17861,7 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         "work_loop": work_loop.snapshot(),
     }, ensure_ascii=False, indent=2, default=str)
     try:
-        _runs().store_result(
+        return _runs().store_result(
             current.run_id, payload,
             call_id=f"checkpoint-{uuid.uuid4().hex}", name="tool-loop-checkpoint",
             inline_chars=0 if _history_has_signed_thinking(messages) else 256,
@@ -17811,6 +17875,38 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         )
 
 
+def _stop_for_model_failure(error: BaseException, *, current, checkpoint: dict) -> bool:
+    if current is None:
+        return False
+    failure = run_patience.classify_model_error(error)
+    if failure.disposition != "transient":
+        return False
+    events = list(_runs().iter_events(current.run_id, strict=True))
+    failure, attempt, details = run_patience.road_wait_state(error, events, checkpoint)
+    if attempt >= run_patience.ROAD_RETRY_LIMIT:
+        reason = run_patience.exhausted_reason(failure)
+        terminal_details = {
+            **details, "failure_kind": "road_wait_exhausted",
+            "continuable": True,
+        }
+        try:
+            snapshot = _runs().status(current.run_id)
+            target = "failed" if snapshot.get("terminalizable") else "in_doubt"
+            _finish_durable_run(
+                current.run_id, target, reason=reason, details=terminal_details, strict=True)
+        except Exception as exc:
+            _stop_for_durability(
+                current.run_id, phase="road retry exhaustion",
+                uncertain_effect=True, error=exc)
+        raise RunStopped(current.run_id, target, reason) from error
+    reason = run_patience.wait_reason(failure, details)
+    try:
+        _runs().transition(
+            current.run_id, "paused", expected="running", reason=reason, details=details)
+    except Exception as exc:
+        _stop_for_durability(
+            current.run_id, phase="road wait persistence", uncertain_effect=False, error=exc)
+    raise RunStopped(current.run_id, "paused", reason) from error
 
 
 def catalog_tools_for(ctx: "ChannelContext") -> list:
@@ -18081,17 +18177,32 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
     # смешивает руки с нашими же пометками, и «позвала ли она хоть что-то» по ней не
     # восстанавливается без разбора строк.
     hands = 0
+    checkpoint_state: dict = {"mark": None, "ref": {}}
     while max_iters is None or iteration < max(0, int(max_iters)):
         if focus_interrupt.active():
             focus_interrupt.checkpoint(run_context.current_run(), iteration)
         _run_status_gate(phase="before model step")
-        _drain_owner_input(system, messages, tools, iteration)
+        _drain_owner_input(
+            system, messages, tools, iteration, checkpoint_state=checkpoint_state)
+        checkpoint_mark = (iteration, len(messages))
+        if checkpoint_state.get("mark") != checkpoint_mark:
+            ref = _persist_tool_loop_checkpoint(
+                current=run_context.current_run(), iteration=iteration,
+                system=system, messages=messages, tools=tools)
+            checkpoint_state.update(mark=checkpoint_mark, ref=ref)
         iteration += 1
         # Номер поворота — в след вызова. Внутри цикла префикс растёт монотонно, значит
         # каждая следующая итерация обязана попадать в кэш сильнее предыдущей; провал на
         # k-й — то самое редкое событие, которое ломает префикс посреди хода.
         llm.note_iteration(iteration)
-        resp = _model_call(system, messages, tools)
+        try:
+            resp = _model_call(system, messages, tools)
+        except Exception as exc:
+            if _stop_for_model_failure(
+                    exc, current=run_context.current_run(),
+                    checkpoint=checkpoint_state.get("ref") or {}):
+                raise AssertionError("unreachable")
+            raise
         if resp.stop_reason == "max_tokens":
             # _model_call has already persisted the incomplete output. Never execute
             # even a parseable tool prefix, continue the work loop, or report done.
@@ -18114,7 +18225,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 llm.assistant_message(
                     resp, list(getattr(resp, "blocks", None) or [])
                     or [{"type": "text", "text": resp.text or ""}],
-                ),
+                ), checkpoint_state=checkpoint_state,
             ):
                 continue
             if focus_interrupt.active():
@@ -18366,12 +18477,14 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             {"role": "user", "content": tool_results},
         ])
         _prune_stale_screenshots(messages)
-        _persist_tool_loop_checkpoint(
+        ref = _persist_tool_loop_checkpoint(
             current=run_context.current_run(), iteration=iteration,
             system=system, messages=messages, tools=tools,
         )
+        checkpoint_state.update(mark=(iteration, len(messages)), ref=ref)
         _run_status_gate(phase="after tool-loop checkpoint")
-        if _drain_owner_input(system, messages, tools, iteration):
+        if _drain_owner_input(
+                system, messages, tools, iteration, checkpoint_state=checkpoint_state):
             continue
         if focus_interrupt.active() and (work_loop.taken() or work_loop.finished()):
             focus_interrupt.checkpoint(run_context.current_run(), iteration)

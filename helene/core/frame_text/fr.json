@@ -3611,5 +3611,10 @@
   "forge.workers.115": "Lancement refusé : l’ancêtre est lié à une autre racine d’espace de travail.",
   "forge.workers.116": "Lancement refusé : les adaptateurs de confiance décident eux-mêmes de leur sélection de sources.",
   "forge.workers.117": "la tâche coordinatrice est terminée ou absente",
-  "forge.workers.118": "la tâche coordinatrice est fermée aux nouvelles actions par {v1}"
+  "forge.workers.118": "la tâche coordinatrice est fermée aux nouvelles actions par {v1}",
+  "helper.run_patience.wait": "Échec temporaire de la liaison avec le modèle : {p0} ; tentative {p1} sur {p2} ; nouvel essai au plus tôt à {p3}.",
+  "helper.run_patience.exhausted": "La liaison avec le modèle ne s’est pas rétablie après {p0} tentatives ; dernière erreur : {p1}. Le point de reprise est conservé.",
+  "helper.run_resume.road_wait_not_due": "La nouvelle tentative après l’échec de liaison est prévue au plus tôt à {p0}.",
+  "helper.run_resume.road_wait_no_checkpoint": "L’attente de liaison n’a pas de point de reprise exact.",
+  "helper.run_resume.road_wait_continue": "L’attente après la tentative {p0} sur {p1} est terminée ; reprise depuis le point conservé."
 }

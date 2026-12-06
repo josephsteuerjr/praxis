@@ -1218,6 +1218,22 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
         _INITIAL_FILES.reset(token)
 
 
+def _stopped_pause_kind(envelope) -> str:
+    if str(getattr(envelope, "stop_status", "") or "") != "paused" or _agent is None:
+        return ""
+    run_id = str(getattr(envelope, "run_id", "") or "")
+    if not run_id:
+        return ""
+    try:
+        row = next((row for row in _agent._runs().iter_events(run_id, reverse=True)
+                    if row.get("kind") == "status_changed"
+                    and row.get("to_status") == "paused"), None)
+        details = (row or {}).get("details") or {}
+        return str(details.get("pause_kind") or "")
+    except Exception:
+        return ""
+
+
 def stopped_notice(envelope) -> str:
     """Notice kind for a deferred run, from the durable status the core observed.
 
@@ -1229,6 +1245,8 @@ def stopped_notice(envelope) -> str:
     reason = str(getattr(envelope, "stop_reason", "") or "")
     if "max_tokens" in reason:
         return "turn_cut"
+    if _stopped_pause_kind(envelope) == "road_wait":
+        return "road_wait"
     if status in ("", "paused", "blocked"):
         return "paused"
     if status == "in_doubt":
@@ -1327,7 +1345,11 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
             # Ход остановлен durable-статусом. Молчать об этом нельзя: окно выглядело бы
             # зависшим. Но «ждёт подтверждения» — только чекпойнт (paused/blocked); обрыв
             # max_tokens, неизвестный исход и отмена подтверждения не ждут (Тим, 2.7.2).
-            product_notices.deliver(desk, stopped_notice(envelope), run=run_id ,source_id=source_id)
+            notice = stopped_notice(envelope)
+            product_notices.deliver(
+                desk, notice, run=run_id,
+                **({"reason": str(getattr(envelope, "stop_reason", "") or "")}
+                   if notice == "road_wait" else {}), source_id=source_id)
         elif getattr(envelope, "failed", False):
             product_notices.deliver(desk, 'turn_failed', run=run_id ,source_id=source_id)
         elif not spoken and text:
@@ -1710,8 +1732,11 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
             log.warning("ход %s [бот %s]: %s", run_id or "—", chat_id, state)
             if is_dm and owner:
                 try:
+                    notice = stopped_notice(envelope)
                     _bot.deliver_text(chat_id, product_notices.legacy(product_notices.recipe(
-                        stopped_notice(envelope), run=run_id)) if deferred
+                        notice, run=run_id,
+                        **({"reason": str(getattr(envelope, "stop_reason", "") or "")}
+                           if notice == "road_wait" else {}))) if deferred
                         else f"⚠ ход {state} (запуск {run_id}).")
                 except Exception:
                     log.exception("не доложила владельцу о сбое хода")

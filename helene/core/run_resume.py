@@ -39,6 +39,7 @@ from run_context import RunContext
 from run_manager import TOOL_OUTCOME_KINDS
 import tool_offerings
 import work_loop
+import frame_language
 
 
 PLAN_SCHEMA = "praxis.run.resume-plan.v1"
@@ -1221,6 +1222,16 @@ def _her_word_wait(row: dict | None) -> dict | None:
     return dict(wake) if isinstance(wake, dict) else {}
 
 
+def _road_wait(row: dict | None) -> dict | None:
+    details = (row or {}).get("details")
+    if not isinstance(details, dict) or _pause_kind(row) != work_loop.PAUSE_ROAD_WAIT:
+        return None
+    if row.get("control_action") or row.get("requested_by"):
+        return None
+    wait = details.get("road_wait")
+    return dict(wait) if isinstance(wait, dict) else None
+
+
 def text_is_a_note(context: RunContext | None, tools: Any) -> bool:
     """Терминальный текст хода с ЭТИМ набором рук — заметка себе, а не сообщение?
 
@@ -1695,6 +1706,7 @@ def _base_plan(run_id: str, kind: PlanKind, status: str, reason: str, *,
     )
 
 
+@frame_language.pinned
 def plan_resume(manager: RunManagerReader, run_id: str, *,
                 outbound_roots: Sequence[str | os.PathLike[str]] = (),
                 max_result_bytes: int = 64 * 1024 * 1024,
@@ -1898,6 +1910,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 manifest=manifest, context=context,
             )
         her_wait = _her_word_wait(pause_row) if status == "paused" else None
+        road_wait = _road_wait(pause_row) if status == "paused" else None
         if her_wait is not None:
             # ⚠ ЗДЕСЬ КОНЧАЛАСЬ ЕЁ РАБОТА. Пауза, поставленная её же словом «жду», не
             # входила в множество дословных строк ниже — и ход уходил в `blocked`, то есть
@@ -1915,6 +1928,14 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                     # ждёт своего срока» от «работа застряла» и не копит ей отсрочку за
                     # ожидание, которое само же и назначило.
                     diagnostics=(WAIT_NOT_DUE,),
+                )
+        elif road_wait is not None:
+            due = str(road_wait.get("not_before") or "")
+            if due and _utc_now_iso() < due:
+                return _base_plan(
+                    run_id, "blocked", status,
+                    frame_language.text("helper.run_resume.road_wait_not_due", p0=due),
+                    manifest=manifest, context=context, diagnostics=(WAIT_NOT_DUE,),
                 )
         elif status != "paused" or not recovery_pause:
             return _base_plan(
@@ -1961,6 +1982,31 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                     hourly=hourly_closing),
                 outbound=outbound,
             )
+
+        if road_wait is not None:
+            if checkpoint is None:
+                return _base_plan(
+                    run_id, "not_resumable", status,
+                    frame_language.text("helper.run_resume.road_wait_no_checkpoint"),
+                    manifest=manifest, context=context)
+            pause_details = (pause_row or {}).get("details") or {}
+            expected_ref = pause_details.get("checkpoint") or {}
+            actual_ref = latest_checkpoint.get("result") or {}
+            if (not expected_ref.get("result_id")
+                    or expected_ref.get("result_id") != actual_ref.get("result_id")):
+                raise ResumeEvidenceError("road wait checkpoint does not match its exact resume ref")
+            if outstanding:
+                raise ResumeEvidenceError("road wait coexists with unfinished tool calls")
+            outbound = restore_outbound_descriptors(
+                checkpoint, run_id=run_id, allowed_roots=outbound_roots, budget=budget)
+            return _base_plan(
+                run_id, "continue_checkpoint", status,
+                frame_language.text(
+                    "helper.run_resume.road_wait_continue",
+                    p0=str(road_wait.get("attempt") or 0),
+                    p1=str(road_wait.get("limit") or 0)),
+                manifest=manifest, context=context, auto_resume=True,
+                checkpoint=checkpoint, outbound=outbound)
 
         consumed_wait_row = None
         if hourly_closing and latest_checkpoint is not None:

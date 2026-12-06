@@ -1,3 +1,7 @@
+# 3.2.0
+
+- Durable model transport recovery: an exact checkpoint exists before the first provider call. A temporary connection, timeout, empty-response, 408/429 or 5xx failure parks the turn with a visible error and a growing pause, then resumes the same input. A successful model step resets the counter. After ten failures the old run stays honestly failed with its checkpoint; an explicit owner continuation creates a new run linked by `continued_from`. Permanent 401/403/model/configuration failures are not retried as temporary outages.
+
 # 3.1.1
 
 - Tasks panel: a worker that ended `stalled` or `timed_out` is finished, as the core counts it. Closed tasks with such workers no longer stay under active. The panel asks the channel at its busy rate only while a worker is really at work — running, waiting to start or seen alive a moment ago; units that only wait for an unproven Stop no longer keep the fast polling for as long as the window is open.

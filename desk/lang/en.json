@@ -4418,5 +4418,6 @@
   "server.return.nested_data": "The code folder {path} contains agent data or settings. Choose a separate code folder.",
   "server.return.invalid_receipt": "Could not verify the return of the selected agent.",
   "route.web.title": "Web search and page reading",
-  "route.web.application": "Use the Telegram and Mini App route"
+  "route.web.application": "Use the Telegram and Mini App route",
+  "notice.road_wait": "The model connection was interrupted. The run is preserved and will continue automatically. {reason} (run {run})."
 }
