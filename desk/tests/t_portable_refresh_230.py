@@ -362,7 +362,9 @@ class PortableRefreshTests(unittest.TestCase):
         put(overlay,'manifest.json',encoded({'format':'helene-portable-runtime-overlay.v1','platform':'windows',
             'inputs':{'wheel':{'sha256':'known-wheel-identity'}},'files':{
                 'runtime/Lib/site-packages/psutil/__init__.py':Entry(payload).identity()}}))
-        plan,replacements,removed=f.plan(runtime_overlay=overlay,runtime_overlay_sha256=digest(overlay/'manifest.json'))
+        with patch.object(refresh,'sealed',wraps=refresh.sealed) as sealed:
+            plan,replacements,removed=f.plan(runtime_overlay=overlay,runtime_overlay_sha256=digest(overlay/'manifest.json'))
+        self.assertEqual(sealed.call_args.kwargs['max_file_bytes'],160*1024*1024)
         self.assertTrue(plan['runtime_changed'])
         target=self.root/'overlay.zip'
         refresh.build(f.donor,target,plan,replacements,removed,expected_plan=plan['sha256'])

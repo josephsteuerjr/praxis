@@ -217,7 +217,7 @@ def _overlay(root, expected, platform):
     if (value.get('format') != 'helene-portable-runtime-overlay.v1' or value.get('platform') != platform
             or not value.get('inputs') or not value.get('files')):
         raise ValueError('Runtime overlay needs explicit platform/dependency inputs')
-    entries = sealed(root)
+    entries = sealed(root, max_file_bytes=160*1024*1024)
     if set(entries) != {'manifest.json', *value['files']}:
         raise ValueError('Runtime overlay has undeclared files')
     result = {}
