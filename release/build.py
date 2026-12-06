@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -115,6 +116,90 @@ def verification(source, donor, work, version):
     return out, digest(path)
 
 
+def _requirements_by_name(raw):
+    result = {}
+    for row in raw.decode("utf8").splitlines():
+        line = row.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"([A-Za-z0-9._-]+)(?:\[[^]]+\])?\s*==\s*([^\s#]+)", line)
+        name = match.group(1) if match else re.split(r"[\s<>=!~\[;]", line, maxsplit=1)[0]
+        if not name:
+            raise ValueError("Unrecognized runtime dependency: " + line)
+        result[re.sub(r"[._-]+", "-", name).lower()] = line
+    return result
+
+
+def dependency_overlay(donor, source, work, platform):
+    import deskpkg
+    import portable_refresh
+
+    flavor = "linux" if platform in ("debian", "fedora") else platform
+    current = ("\n".join(deskpkg.requirements(flavor)) + "\n").encode()
+    with zipfile.ZipFile(donor) as archive:
+        previous = archive.read("Helene/app/requirements-desk.txt")
+        combined = archive.read("Helene/requirements.txt")
+        old_core = combined.split(b"\n# H\xc3\xa9l\xc3\xa8ne channel/runtime\n", 1)[0]
+        if old_core.rstrip() != (source / "helene/core/requirements.txt").read_bytes().rstrip():
+            raise ValueError("Core runtime dependencies changed; qualify a new native donor")
+        if previous == current:
+            return None, ""
+        old = _requirements_by_name(previous)
+        new = _requirements_by_name(current)
+        changed = sorted(name for name in old.keys() & new.keys() if old[name] != new[name])
+        if changed:
+            raise ValueError("Changed runtime dependency versions need a new native donor: " + ", ".join(changed))
+        missing = [new[name] for name in sorted(new.keys() - old.keys())]
+        if any("==" not in new[name] for name in new.keys() - old.keys()):
+            raise ValueError("New runtime dependencies must have exact == pins")
+        if not missing:
+            return None, ""
+        donor_runtime = work / "runtime-input"
+        for info in archive.infolist():
+            name = info.filename.removeprefix("Helene/")
+            if not name.startswith("runtime/") or info.is_dir():
+                continue
+            target = donor_runtime / path_name(name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(info) as src, target.open("wb") as out:
+                shutil.copyfileobj(src, out)
+            target.chmod((info.external_attr >> 16) & 0o777 or 0o644)
+    python = donor_runtime / ("runtime/python.exe" if platform == "windows" else "runtime/bin/python3")
+    if not python.is_file():
+        raise ValueError("The donor has no packaged Python for dependency installation")
+    site = donor_runtime / "runtime/Lib/site-packages"
+    if platform != "windows":
+        found = list((donor_runtime / "runtime/lib").glob("python*/site-packages"))
+        if len(found) != 1:
+            raise ValueError("Cannot identify the donor runtime site-packages")
+        site = found[0]
+    if not site.is_dir():
+        raise ValueError("The donor runtime site-packages is missing")
+    overlay = work / "runtime-overlay"
+    target = overlay / site.relative_to(donor_runtime)
+    target.mkdir(parents=True)
+    subprocess.run([str(python), "-m", "pip", "install", "--only-binary=:all:",
+                    "--no-warn-script-location", "--target", str(target), *missing], check=True,
+                   env={**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    files = {}
+    for file in sorted(target.rglob("*")):
+        if file.is_symlink():
+            raise ValueError("Runtime overlay accepts regular files only")
+        if not file.is_file():
+            continue
+        name = (Path("runtime") / file.relative_to(overlay / "runtime")).as_posix()
+        files[name] = {"sha256": digest(file), "size": file.stat().st_size,
+                       "mode": "100755" if file.stat().st_mode & 0o100 else "100644"}
+    if not files:
+        raise ValueError("Dependency installation produced an empty runtime overlay")
+    manifest = overlay / "manifest.json"
+    manifest.write_text(json.dumps({"format": "helene-portable-runtime-overlay.v1", "platform": platform,
+        "inputs": {"requested": missing, "donor_sha256": digest(donor),
+                   "requirements_sha256": hashlib.sha256(current).hexdigest()}, "files": files},
+        indent=2, sort_keys=True), encoding="utf8")
+    return overlay, portable_refresh.digest(manifest)
+
+
 def build(source, work, output, version, target, inputs, fetch):
     import portable_refresh
     from build_server_bundle import build as server_build
@@ -181,9 +266,11 @@ def build(source, work, output, version, target, inputs, fetch):
                 native = work/"windows-bootstrap"
                 native.mkdir()
                 bootstrap = launcher(native)
+        overlay, overlay_sha256 = dependency_overlay(donor, source, work, kind)
         plan, changes, removed = portable_refresh.plan(
             donor, source, version, kind, expected_sha256=item["sha256"], frontend_receipt=receipt,
-            verification_bundle=bundle, verification_sha256=bundle_hash, windows_bootstrap=bootstrap)
+            verification_bundle=bundle, verification_sha256=bundle_hash, windows_bootstrap=bootstrap,
+            runtime_overlay=overlay, runtime_overlay_sha256=overlay_sha256)
         built = work / item["asset"].replace(inputs["version"], version, 1)
         portable_refresh.build(donor, built, plan, changes, removed, expected_plan=plan["sha256"])
     with zipfile.ZipFile(built) as z:
