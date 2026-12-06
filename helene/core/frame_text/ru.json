@@ -3622,5 +3622,15 @@
   "helper.run_patience.max_tokens_exhausted": "Ответ модели {p0} раз подряд оборван потолком max_tokens; в последний раз записано {p1} знаков. Ход остановлен, точка продолжения сохранена.",
   "helper.run_resume.max_tokens_continue": "Продолжаю с точки, сохранённой после обрезки max_tokens; обрезанный текст не считается готовым ответом.",
   "helper.run_resume.max_tokens_no_checkpoint": "У обрезанного ответа нет точной точки продолжения следующего ввода.",
-  "native.owner_input.direct": "Это прямое письмо владельца из его личного канала {p0}, полученное во время хода вида {p1} с другой работой. Ответь владельцу в тот же личный канал: reply направит ответ туда автоматически; если reply недоступна, используй send_message(to={p0}). Не отвечай на это письмо в текущую группу или иную комнату и не переноси туда его содержимое."
+  "native.owner_input.direct": "Это прямое письмо владельца из его личного канала {p0}, полученное во время хода вида {p1} с другой работой. Ответь владельцу в тот же личный канал: reply направит ответ туда автоматически; если reply недоступна, используй send_message(to={p0}). Не отвечай на это письмо в текущую группу или иную комнату и не переноси туда его содержимое.",
+  "schema.browser.description": "Headless-браузер текущего хода: open (URL или существующий HTML-файл), read (URL, title и текст body), click, input, screenshot, status, close. Сессия принадлежит run и переживает отдельные вызовы; на Windows использует системный Edge/Chrome, без скачивания браузера. selector — CSS для click/input; path — куда сохранить PNG; max_chars ограничивает read. Ошибка возвращается с ok=false и классом ошибки; не выдавай действие за выполненное без ok=true.",
+  "schema.browser.action": "Действие с текущей страницей.",
+  "schema.browser.url": "open: http(s) URL или путь к существующему HTML-файлу.",
+  "schema.browser.selector": "click/input: CSS-селектор элемента.",
+  "schema.browser.text": "input: новый текст поля.",
+  "schema.browser.path": "screenshot: путь PNG; пусто — файл в workspace текущего run.",
+  "schema.browser.timeout_ms": "Ожидание навигации/действия, по умолчанию 30000.",
+  "schema.browser.max_chars": "read: максимум знаков текста, по умолчанию 20000.",
+  "schema.browser.full_page": "screenshot: вся страница, не только viewport.",
+  "schema.browser.purpose": "открыть и проверить страницу в headless-браузере текущего хода"
 }

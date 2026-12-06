@@ -3622,5 +3622,15 @@
   "helper.run_patience.max_tokens_exhausted": "模型响应连续 {p0} 次达到 max_tokens 上限；最后一次截断保留了 {p1} 个字符。运行已停止，续跑检查点已保留。",
   "helper.run_resume.max_tokens_continue": "从 max_tokens 截断后保存的检查点继续；截断的文本不会被视为完整回答。",
   "helper.run_resume.max_tokens_no_checkpoint": "截断的响应没有下一次输入的精确续跑检查点。",
-  "native.owner_input.direct": "这是所有者从私人频道 {p0} 发来的直接消息，收到时 {p1} 运行正在处理其他工作。在同一私人频道回复所有者：reply 会自动路由到那里；如果 reply 不可用，请使用 send_message(to={p0})。不要在当前群组或其他房间回复此消息，也不要把其内容带到那里。"
+  "native.owner_input.direct": "这是所有者从私人频道 {p0} 发来的直接消息，收到时 {p1} 运行正在处理其他工作。在同一私人频道回复所有者：reply 会自动路由到那里；如果 reply 不可用，请使用 send_message(to={p0})。不要在当前群组或其他房间回复此消息，也不要把其内容带到那里。",
+  "schema.browser.description": "当前运行的无头浏览器：open（URL 或现有 HTML 文件）、read（URL、标题和 body 文本）、click、input、screenshot、status、close。会话属于该运行，并跨独立调用保留；在 Windows 上使用系统 Edge/Chrome，不下载浏览器。selector 是 click/input 的 CSS；path 是 PNG 保存位置；max_chars 限制 read。错误会返回 ok=false 和错误类别；没有 ok=true 时不得声称成功。",
+  "schema.browser.action": "对当前页面执行的操作。",
+  "schema.browser.url": "open：http(s) URL 或现有 HTML 文件的路径。",
+  "schema.browser.selector": "click/input：元素的 CSS 选择器。",
+  "schema.browser.text": "input：字段的新文本。",
+  "schema.browser.path": "screenshot：PNG 路径；留空则保存到当前运行的 workspace。",
+  "schema.browser.timeout_ms": "导航或操作等待时间，默认 30000。",
+  "schema.browser.max_chars": "read：最大文本字符数，默认 20000。",
+  "schema.browser.full_page": "screenshot：整个页面，而不仅是视口。",
+  "schema.browser.purpose": "在当前运行的无头浏览器中打开并检查页面"
 }

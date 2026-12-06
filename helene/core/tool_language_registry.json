@@ -1,4 +1,19 @@
 {
+  "browser": {
+    "sha256": "79fe8674bfe1d12f06982e56c21b2c0a0105d4c2a80a1f79bccd9729d2631ece",
+    "descriptions": [
+      {"path": ["description"], "key": "schema.browser.description", "present": true, "source": "Headless-браузер текущего хода: open (URL или существующий HTML-файл), read (URL, title и текст body), click, input, screenshot, status, close. Сессия принадлежит run и переживает отдельные вызовы; на Windows использует системный Edge/Chrome, без скачивания браузера. selector — CSS для click/input; path — куда сохранить PNG; max_chars ограничивает read. Ошибка возвращается с ok=false и классом ошибки; не выдавай действие за выполненное без ok=true."},
+      {"path": ["input_schema", "properties", "action", "description"], "key": "schema.browser.action", "present": true, "source": "Действие с текущей страницей."},
+      {"path": ["input_schema", "properties", "url", "description"], "key": "schema.browser.url", "present": true, "source": "open: http(s) URL или путь к существующему HTML-файлу."},
+      {"path": ["input_schema", "properties", "selector", "description"], "key": "schema.browser.selector", "present": true, "source": "click/input: CSS-селектор элемента."},
+      {"path": ["input_schema", "properties", "text", "description"], "key": "schema.browser.text", "present": true, "source": "input: новый текст поля."},
+      {"path": ["input_schema", "properties", "path", "description"], "key": "schema.browser.path", "present": true, "source": "screenshot: путь PNG; пусто — файл в workspace текущего run."},
+      {"path": ["input_schema", "properties", "timeout_ms", "description"], "key": "schema.browser.timeout_ms", "present": true, "source": "Ожидание навигации/действия, по умолчанию 30000."},
+      {"path": ["input_schema", "properties", "max_chars", "description"], "key": "schema.browser.max_chars", "present": true, "source": "read: максимум знаков текста, по умолчанию 20000."},
+      {"path": ["input_schema", "properties", "full_page", "description"], "key": "schema.browser.full_page", "present": true, "source": "screenshot: вся страница, не только viewport."}
+    ],
+    "purpose": "schema.browser.purpose"
+  },
   "windows_mcp_ControlStatus": {
     "sha256": "3f7a8b5e8bf191416a58ba9c5d8e08924973d10c454274ee1ffd118b4e8788f2",
     "descriptions": [

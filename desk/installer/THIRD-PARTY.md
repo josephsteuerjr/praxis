@@ -126,3 +126,9 @@ https://github.com/cloudflare/cloudflared/blob/master/LICENSE.
 
 Дерево агента (`tree/`) — Apache-2.0. Полный текст лицензии — `tree/LICENSE`,
 уведомление об авторстве — `tree/NOTICE` (и `NOTICE` в корне поставки).
+
+## Headless-браузер
+
+- `playwright` 1.65.2 — Apache-2.0, https://github.com/microsoft/playwright-python.
+- `greenlet` 3.5.6 — MIT, https://github.com/python-greenlet/greenlet.
+  Их уведомления и тексты лицензий остаются в метаданных соответствующих пакетов в runtime.

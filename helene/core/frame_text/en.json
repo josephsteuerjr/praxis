@@ -3622,5 +3622,15 @@
   "helper.run_patience.max_tokens_exhausted": "The model response hit max_tokens {p0} times in a row; the last cut preserved {p1} characters. The run has stopped and its continuation checkpoint is preserved.",
   "helper.run_resume.max_tokens_continue": "Continuing from the checkpoint saved after the max_tokens cut; the truncated text is not treated as a finished answer.",
   "helper.run_resume.max_tokens_no_checkpoint": "The truncated response has no exact checkpoint of the continuation input.",
-  "native.owner_input.direct": "This is a direct message from the owner in their private channel {p0}, received during a {p1} run occupied with other work. Answer the owner in that same private channel: reply routes there automatically; if reply is unavailable, use send_message(to={p0}). Do not answer this message in the current group or another room, and do not carry its contents there."
+  "native.owner_input.direct": "This is a direct message from the owner in their private channel {p0}, received during a {p1} run occupied with other work. Answer the owner in that same private channel: reply routes there automatically; if reply is unavailable, use send_message(to={p0}). Do not answer this message in the current group or another room, and do not carry its contents there.",
+  "schema.browser.description": "Headless browser for the current run: open (a URL or an existing HTML file), read (URL, title and body text), click, input, screenshot, status, close. The session belongs to the run and survives individual calls; on Windows it uses the system Edge/Chrome without downloading a browser. selector is CSS for click/input; path is the PNG destination; max_chars bounds read. An error returns ok=false and an error class; never claim success without ok=true.",
+  "schema.browser.action": "Action on the current page.",
+  "schema.browser.url": "open: an http(s) URL or a path to an existing HTML file.",
+  "schema.browser.selector": "click/input: the element's CSS selector.",
+  "schema.browser.text": "input: the field's new text.",
+  "schema.browser.path": "screenshot: PNG path; empty means a file in the current run's workspace.",
+  "schema.browser.timeout_ms": "Navigation/action wait, default 30000.",
+  "schema.browser.max_chars": "read: maximum text characters, default 20000.",
+  "schema.browser.full_page": "screenshot: the whole page, not only the viewport.",
+  "schema.browser.purpose": "open and inspect a page in the current run's headless browser"
 }

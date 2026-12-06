@@ -3622,5 +3622,15 @@
   "helper.run_patience.max_tokens_exhausted": "35f32240577e55d1",
   "helper.run_resume.max_tokens_continue": "69ff9b153463bf72",
   "helper.run_resume.max_tokens_no_checkpoint": "1160f7f269aceafe",
-  "native.owner_input.direct": "b347944153f15625"
+  "native.owner_input.direct": "b347944153f15625",
+  "schema.browser.description": "1435dd98f885fedd",
+  "schema.browser.action": "251e1fe96ff9d58e",
+  "schema.browser.url": "e906b1cd4a6035c2",
+  "schema.browser.selector": "08643059f9cf514f",
+  "schema.browser.text": "cee1aa1e73475299",
+  "schema.browser.path": "d84944719a933888",
+  "schema.browser.timeout_ms": "5777213215b46181",
+  "schema.browser.max_chars": "3ca301aebc56ce08",
+  "schema.browser.full_page": "03a146ce0a737b85",
+  "schema.browser.purpose": "edc32ae113ea89a8"
 }

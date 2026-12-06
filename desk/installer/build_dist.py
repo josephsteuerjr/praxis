@@ -138,7 +138,7 @@ DEPS = TREE_DEPS + VOICE_DEPS + deskpkg.requirements(deskpkg.WINDOWS)
 
 # Дымовой тест рантайма: ровно то, что продукт импортирует на своём пути.
 SMOKE_IMPORTS = ("anthropic", "openai", "httpx", "dotenv", "PIL", "yaml",
-                 "aiohttp", "pypdf", "trafilatura", "telethon", "paramiko", "faster_whisper")
+                 "aiohttp", "pypdf", "trafilatura", "telethon", "paramiko", "playwright", "faster_whisper")
 
 APP_DIST = DESK / "app" / "dist"     # UI окна — сборка Vite (npm --prefix app run build)
 MOBILE_DIST = DESK / "mobile" / "dist"   # PWA телефона (npm --prefix mobile run build)

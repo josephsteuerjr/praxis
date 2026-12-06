@@ -6857,7 +6857,17 @@ def tool_coding_review(task_id: str,action: str = 'status',**kwargs) -> str:
     return forge_review.command(task_id,action,_execution=current_tool_execution(),**kwargs)
 
 
+def tool_browser(action: str, url: str = "", selector: str = "", text: str = "",
+                 path: str = "", timeout_ms: int = 30000, max_chars: int = 20000,
+                 full_page: bool = False) -> str:
+    import browser_session
+    return browser_session.command(
+        action, url=url, selector=selector, text=text, path=path,
+        timeout_ms=timeout_ms, max_chars=max_chars, full_page=full_page)
+
+
 TOOL_IMPL = {
+    'browser': tool_browser,
     'generate_image': tool_generate_image,
     'recall': tool_recall,
     'remember': tool_remember,
@@ -8824,6 +8834,23 @@ SHARED_CONTEXT_TOOLS = [SEARCH_CHATS_TOOL, SEARCH_PRIVATE_MESSAGES_TOOL,
 import forge_tools
 forge_tools.extend(FORGE_TOOLS, _obj)
 
+BROWSER_TOOL = {
+    "name": "browser",
+    "description": "Headless-браузер текущего хода: open (URL или существующий HTML-файл), read (URL, title и текст body), click, input, screenshot, status, close. Сессия принадлежит run и переживает отдельные вызовы; на Windows использует системный Edge/Chrome, без скачивания браузера. selector — CSS для click/input; path — куда сохранить PNG; max_chars ограничивает read. Ошибка возвращается с ok=false и классом ошибки; не выдавай действие за выполненное без ok=true.",
+    "input_schema": {
+        "type": "object", "properties": {
+            "action": {"type": "string", "enum": ["open", "read", "click", "input", "screenshot", "status", "close"], "description": "Действие с текущей страницей."},
+            "url": {"type": "string", "description": "open: http(s) URL или путь к существующему HTML-файлу."},
+            "selector": {"type": "string", "description": "click/input: CSS-селектор элемента."},
+            "text": {"type": "string", "description": "input: новый текст поля."},
+            "path": {"type": "string", "description": "screenshot: путь PNG; пусто — файл в workspace текущего run."},
+            "timeout_ms": {"type": "integer", "description": "Ожидание навигации/действия, по умолчанию 30000."},
+            "max_chars": {"type": "integer", "description": "read: максимум знаков текста, по умолчанию 20000."},
+            "full_page": {"type": "boolean", "description": "screenshot: вся страница, не только viewport."},
+        }, "required": ["action"],
+    },
+}
+
 OWNER_TOOLS = [PYTHON_TOOL, RUN_COMMAND_TOOL, CODE_QUERY_TOOL, PROPOSAL_TOOL, PROJECT_TOOL, MEMORY_GRAPH_TOOL, SHELL_TOOL, MANAGE_ROOM_TOOL, WRITE_SKILL_TOOL, RESTART_SELF_TOOL,
                 FREEZE_CHAT_TOOL, PANIC_TOOL, GET_ID_TOOL,
                  MANAGE_NOTES_TOOL, MEMORY_COMPACT_TOOL,
@@ -8839,7 +8866,7 @@ OWNER_TOOLS = [PYTHON_TOOL, RUN_COMMAND_TOOL, CODE_QUERY_TOOL, PROPOSAL_TOOL, PR
                SERVER_STATUS_TOOL,    # PASS 17.A/B: глаза и логи
                MANAGE_SERVICE_TOOL,                     # PASS 17.B: руки на своих сервисах
                   # PASS 17.C: заявки на правку хоста
-               COMPUTER_TOOL,
+               COMPUTER_TOOL, BROWSER_TOOL,
                ] + WORKSHOP_TOOLS + FORGE_TOOLS
 
 # Praxis is a sovereign actor with the same operational hands as the owner.  Only
@@ -9136,7 +9163,8 @@ HAND_GROUPS = (('файлы и Python',
  ('конец хода', ('end_turn',)))
 
 # Назначение одной строкой, от первого лица. Нет в словаре — первая фраза описания.
-HAND_PURPOSE = {'generate_image': 'сгенерировать или изменить изображение отдельной моделью через реле',
+HAND_PURPOSE = {'browser': 'открыть и проверить страницу в headless-браузере текущего хода',
+ 'generate_image': 'сгенерировать или изменить изображение отдельной моделью через реле',
  'reply': 'ответить собеседнику; только так реплика уходит человеку',
  'end_turn': 'закрыть ход явным исходом: done / wait / blocked',
  'stay_silent': 'осознанно промолчать, записав себе причину',
@@ -13419,6 +13447,11 @@ def _finish_durable_run(run_id: str, status: str, *, final_text: str = "",
             # release словарь `work_loop` тёк бы вечно: раньше состояние умирало вместе с
             # контекстом само, теперь оно наше и убирать его нам.
             work_loop.release(run_id)
+            try:
+                import browser_session
+                browser_session.close(run_id)
+            except Exception:
+                log.warning("browser session cleanup failed [%s]", run_id, exc_info=True)
         return True
     except Exception:
         log.warning("durable run не завершился [%s]", run_id, exc_info=True)

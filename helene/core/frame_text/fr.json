@@ -3622,5 +3622,15 @@
   "helper.run_patience.max_tokens_exhausted": "La réponse du modèle a atteint max_tokens {p0} fois de suite ; la dernière troncature a conservé {p1} caractères. L’exécution est arrêtée et son point de reprise est conservé.",
   "helper.run_resume.max_tokens_continue": "Reprise depuis le point conservé après la troncature max_tokens ; le texte tronqué n’est pas considéré comme une réponse terminée.",
   "helper.run_resume.max_tokens_no_checkpoint": "La réponse tronquée n’a pas de point exact de reprise de l’entrée suivante.",
-  "native.owner_input.direct": "Ceci est un message direct du propriétaire depuis son canal privé {p0}, reçu pendant une exécution {p1} occupée par un autre travail. Réponds-lui dans ce même canal privé : reply y dirigera automatiquement la réponse ; si reply est indisponible, utilise send_message(to={p0}). Ne réponds pas à ce message dans le groupe courant ou une autre pièce et n’y transporte pas son contenu."
+  "native.owner_input.direct": "Ceci est un message direct du propriétaire depuis son canal privé {p0}, reçu pendant une exécution {p1} occupée par un autre travail. Réponds-lui dans ce même canal privé : reply y dirigera automatiquement la réponse ; si reply est indisponible, utilise send_message(to={p0}). Ne réponds pas à ce message dans le groupe courant ou une autre pièce et n’y transporte pas son contenu.",
+  "schema.browser.description": "Navigateur headless de l’exécution courante : open (URL ou fichier HTML existant), read (URL, titre et texte du body), click, input, screenshot, status, close. La session appartient à l’exécution et survit aux appels individuels ; sous Windows elle utilise Edge/Chrome sans télécharger de navigateur. selector est le CSS de click/input ; path est la destination PNG ; max_chars limite read. Une erreur renvoie ok=false et une classe d’erreur ; ne déclare jamais une réussite sans ok=true.",
+  "schema.browser.action": "Action sur la page courante.",
+  "schema.browser.url": "open : une URL http(s) ou le chemin d’un fichier HTML existant.",
+  "schema.browser.selector": "click/input : sélecteur CSS de l’élément.",
+  "schema.browser.text": "input : nouveau texte du champ.",
+  "schema.browser.path": "screenshot : chemin du PNG ; vide signifie un fichier dans le workspace de l’exécution courante.",
+  "schema.browser.timeout_ms": "Attente de navigation/action, 30000 par défaut.",
+  "schema.browser.max_chars": "read : nombre maximal de caractères, 20000 par défaut.",
+  "schema.browser.full_page": "screenshot : toute la page, pas seulement le viewport.",
+  "schema.browser.purpose": "ouvrir et inspecter une page dans le navigateur headless de l’exécution courante"
 }
