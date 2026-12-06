@@ -96,7 +96,13 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
             self.assertEqual(result['status'], 'settled', result)
             self.assertEqual(forge.control(self.tid, 'stop', d.name, generation)['status'], 'settled')
         self.assert_tree_gone(d)
-        self.assertEqual(self.history(d), before)
+        # The Stop answers the receipt it was asked about (it said `unresolved`); all other history stays.
+        after = self.history(d)
+        receipt = json.loads(after.pop('stop.json'))
+        self.assertEqual(after, {name: raw for name, raw in before.items() if name != 'stop.json'})
+        self.assertEqual((receipt['state'], receipt['note']),
+                         ('settled', 'Windows process tree extinct; historical outcome retained'))
+        self.assertEqual(receipt['observed_at'], forge._read_json(d/custody.FILE)['observed_at'])
         self.assertEqual((self.root/'work.txt').read_text(), 'keep working copy')
         self.assertFalse((d/'result.json').exists())
         self.assertTrue(forge._writer_ended(d))
@@ -120,6 +126,23 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
             self.assertNotIn(forge._read_json(d/'request.json')['supervisor_pid'], forge._RUNNERS)
         self.assertIsNone(sibling_proc.poll())
         self.assertFalse((sibling/custody.FILE).exists())
+
+    def test_stop_answers_the_receipt_it_opened_inside_the_same_proof(self):
+        # The control answer said `settled` while the receipt the Stop had just opened stayed
+        # `pending` for the unit's whole life: the receipt is a subject of the proof, and
+        # nobody wrote it before the subjects were taken.
+        d = self.unit(); self.launch(d)
+        result = forge.control(self.tid, 'stop', d.name)
+        self.assertEqual(result['status'], 'settled', result)
+        receipt = forge._read_json(d/'stop.json')
+        self.assertEqual((receipt['state'], receipt['requested_by'], receipt['target']),
+                         ('settled', 'root', d.name))
+        self.assertIn('extinct', receipt['note'])
+        self.assertEqual(forge._unit_state(d)['custody_recovered'], True)
+        after = self.history(d)
+        again = forge.control(self.tid, 'stop', d.name)
+        self.assertEqual(again['status'], 'settled', again)
+        self.assertEqual(self.history(d), after)
 
     def test_historical_failure_survives_recovery(self):
         d = self.unit('verify-failed', 'verifications'); self.launch(d)

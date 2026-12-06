@@ -3977,8 +3977,11 @@ def _windows_job_name() -> str:
 
 
 @frame_language.pinned
-def _windows_stop(directory: Path) -> str | None:
-    """A bound Windows unit must settle its exact Job, never fall back to PID."""
+def _windows_stop(directory: Path, *, settle_stop: bool = False) -> str | None:
+    """A bound Windows unit must settle its exact Job, never fall back to PID.
+
+    `settle_stop`: the caller is the Stop itself, so a receipt it left pending or
+    unresolved is answered by the proof that shows the tree extinct."""
     import forge_recovery
     recovery = forge_recovery.read_recovery(directory)
     if recovery:
@@ -3989,7 +3992,8 @@ def _windows_stop(directory: Path) -> str | None:
         return None
     try:
         import forge_windows_custody
-        proof = forge_windows_custody.reconcile(sys.modules[__name__], directory)
+        proof = forge_windows_custody.reconcile(sys.modules[__name__], directory,
+                                                settle_stop=settle_stop)
         binding = _read_json(directory/'windows-job.json', {}) or {}
         local = _RUNNERS.get(int(binding.get('pid') or 0))
         if (local is not None and hasattr(local, 'custody_identity')
@@ -4368,7 +4372,7 @@ def _process_unlocked(task_id: str, action: str, process_id: str = "", command: 
         # whose child PID was never published): that would hide the already
         # recorded result from poll/finish indefinitely. An EARLIER unresolved
         # stop is different: it must still prove its own tree quiescent.
-        recovered = _windows_stop(d)
+        recovered = _windows_stop(d, settle_stop=True)
         if recovered is not None:
             return recovered
         prior = _read_json(d / "result.json")
@@ -4583,7 +4587,7 @@ def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = 
             logs.append(f"--- {log.name} ---\n{_tail(log, max(500, min(int(tail or 12000), 30000)))}")
         return _cap(json.dumps(result, ensure_ascii=False, indent=2) + "\n" + "\n".join(logs), 40000)
     if action == "stop":
-        recovered = _windows_stop(d)
+        recovered = _windows_stop(d, settle_stop=True)
         if recovered is not None:
             return recovered
         prior = _read_json(d / "result.json")
@@ -5341,7 +5345,7 @@ def _stop_agent_branch(task_id: str, agent_id: str, parent_id: str = "", *, expe
             _atomic_json(directory / 'stop.json', receipt)
             receipts.append(f'{unit}: {note}')
             continue
-        recovered = _windows_stop(directory)
+        recovered = _windows_stop(directory, settle_stop=True)
         if recovered is not None:
             receipts.append(recovered)
             continue

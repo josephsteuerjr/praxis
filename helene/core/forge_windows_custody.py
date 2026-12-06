@@ -141,6 +141,18 @@ def _subjects(directory: Path) -> dict:
             for name in SUBJECTS}
 
 
+def _stop_receipt(directory: Path) -> dict | None:
+    """The unit's Stop receipt. A damaged one is history to retain, never a reason to refuse recovery."""
+    path = directory/'stop.json'
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(_bytes(path))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def read_recovery(directory: Path) -> dict | None:
     """Pure read; never signal a Job or write a receipt during UI rendering."""
     directory = Path(directory)
@@ -356,7 +368,16 @@ def stop_job(name: str, timeout: float = 5.0) -> str:
         job.close()
 
 
-def reconcile(forge, directory: Path, *, actor: str = 'coding_control.stop') -> dict:
+def reconcile(forge, directory: Path, *, actor: str = 'coding_control.stop',
+              settle_stop: bool = False) -> dict:
+    """Prove the exact Job extinct and bind that proof to the unit's history.
+
+    `settle_stop`: the caller is the Stop itself. Its own receipt, left pending or
+    unresolved, is answered here. The receipt is one of the subjects the proof is bound
+    to, so it has to be written before they are taken: a later write would invalidate the
+    proof. Written after it, or not at all, the receipt said "unproven" for as long as the
+    unit existed, although the Stop's own answer already said settled.
+    """
     directory = Path(directory)
     with forge._mutation_lock(directory.parents[1].name):
         if (directory/FILE).exists():
@@ -370,11 +391,19 @@ def reconcile(forge, directory: Path, *, actor: str = 'coding_control.stop') -> 
         # coordinator is serialized by the same task admission lock.
         if binding != _binding(directory):
             raise ValueError('launch binding changed during Stop')
+        outcome = 'Windows process tree extinct; historical outcome retained'
+        observed = dt.datetime.now(dt.timezone.utc).isoformat()
+        if settle_stop:
+            stop = _stop_receipt(directory)
+            if stop and stop.get('state') in {'pending', 'unresolved'}:
+                result = directory/'result.json'
+                stop.update({'observed_at': observed, 'state': 'settled', 'note': outcome,
+                             'result_sha256': _sha(_bytes(result)) if result.exists() else ''})
+                forge._atomic_json(directory/'stop.json', stop)
         proof = {**_identity(directory), 'schema': SCHEMA, 'actor': actor,
                  'binding_sha256': _sha(_bytes(directory/BINDING)),
                  'subjects': _subjects(directory), 'evidence': evidence,
-                 'observed_at': dt.datetime.now(dt.timezone.utc).isoformat(),
-                 'outcome': 'Windows process tree extinct; historical outcome retained'}
+                 'observed_at': observed, 'outcome': outcome}
         forge._atomic_json(directory/FILE, proof)
         forge._event(directory.parents[1].name, 'custody_recovered', unit_id=directory.name,
                      unit_kind=directory.parent.name, recovery_sha256=_sha(_bytes(directory/FILE)),
