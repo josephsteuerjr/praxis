@@ -292,6 +292,13 @@ def recovery_control(forge, task_id: str, action: str, agent_id: str, expected_g
                 request = _json(d/'request.json')
                 pid = int(request.get('supervisor_pid') or 0)
                 born = str(request.get('supervisor_started_at') or '')
+                if pid and not born:
+                    # A unit launched before the birth mark was written can still carry the process
+                    # owner's recorded identity of this same supervisor, with its own birth time.
+                    marked = request.get('process_identity')
+                    if (isinstance(marked, dict) and marked.get('adapter') == 'psutil-v1'
+                            and marked.get('pid') == pid and type(marked.get('birth')) in (int, float)):
+                        born = 'native:' + repr(float(marked['birth']))
                 if pid and (not born or forge._pid_alive(pid, born)):
                     raise ValueError(f'{d.name}: supervisor exit or identity is unconfirmed; use Stop first')
                 if (d/BINDING).exists():

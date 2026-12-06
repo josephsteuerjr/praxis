@@ -369,6 +369,40 @@ class LegacyRecovery(unittest.TestCase):
             self.assertEqual(self.prepare(d)['status'],'refused')
         self.assertFalse((d/custody.WITNESS).exists())
 
+    def unmarked(self, name, identity):
+        """A legacy unit without the birth mark; `identity` is what the process owner recorded, if anything."""
+        d=self.unit(name)
+        forge._atomic_json(d/'stop.json',{'state':'unresolved','note':'tree exit unproven'})
+        request=forge._read_json(d/'request.json')
+        request.update(supervisor_pid=2147483000,supervisor_started_at='',status='running',process_identity=identity)
+        forge._atomic_json(d/'request.json',request)
+        return d
+
+    def prepare_named(self, d):
+        return forge.control(self.tid,'prepare_recovery',d.name,'',
+            host_binding='verified-local-execution-host',reason='original execution host independently confirmed for fixture')
+
+    def test_recorded_identity_stands_in_for_a_missing_birth_mark(self):
+        # 3.1.1: a unit launched without the birth mark carried the process owner's identity of its
+        # supervisor instead. Its Stop could not be proven, and recovery refused it as unconfirmed.
+        identity={'pid':2147483000,'birth':1794269359.723761,'adapter':'psutil-v1'}
+        with mock.patch.object(custody,'boot_boundary',return_value=self.boundary(1)):
+            plain=self.unmarked('agent-plain',None)
+            refused=self.prepare_named(plain)
+            self.assertEqual((refused['status'],refused['reason']),
+                ('refused','agent-plain: supervisor exit or identity is unconfirmed; use Stop first'))
+            self.assertFalse((plain/custody.WITNESS).exists())
+            marked=self.unmarked('agent-marked',identity)
+            self.assertEqual(self.prepare_named(marked)['status'],'prepared')
+            self.assertTrue((marked/custody.WITNESS).exists())
+            # The identity must name this very supervisor, and the supervisor must be gone.
+            for n,(changes,alive) in enumerate((({'pid':2147483001},False),({'adapter':'unknown'},False),
+                                               ({'birth':'1794269359.7'},False),({},True))):
+                other=self.unmarked(f'agent-other-{n}',{**identity,**changes})
+                with mock.patch.object(forge,'_pid_alive',return_value=alive):
+                    self.assertEqual(self.prepare_named(other)['status'],'refused',changes)
+                self.assertFalse((other/custody.WITNESS).exists())
+
 
 if __name__ == '__main__':
     unittest.main()
