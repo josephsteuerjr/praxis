@@ -2755,48 +2755,55 @@
     "purpose": "schema.tool.purpose.memory_graph"
   },
   "write_skill": {
-    "sha256": "28de5522874297b9939e987e8db44a06e417ac151e89396e8d16eaa707494225",
+    "sha256": "2dd2ef38b8fa545c14f3274645fa36283842cf330e1fc93603e9c96d19709ee4",
     "descriptions": [
       {
-        "path": [
-          "description"
-        ],
+        "path": ["description"],
         "key": "schema.tool.211ee0e8c5281bc3",
         "present": true,
-        "source": "Записать себе новый навык в soul/skills/<name>.md (твоя процедурная память). content — markdown тела навыка. Обновит индекс навыков и переиндексирует. from_note — id заметки, из которой вырос навык (если кристаллизуешь урок): текст навыка он не меняет, но по нему потом открывается цепочка manage_notes(chain)."
+        "source": "Создать или полностью переписать навык и его место в твоей работе. Перед перезаписью прочитай прежний текст целиком. purpose — зачем навык; trigger — конкретная ситуация, при которой открыть его ДО первого действия, и цена пропуска; domains — где держать короткую resident-опору: chat/group/work/wake или always; resident — сама короткая опора, '' чтобы снять резидентность. Для resident нужен хотя бы один домен, для '' — domains=[]. from_note — id заметки-источника или ''."
       },
       {
-        "path": [
-          "input_schema",
-          "properties",
-          "name",
-          "description"
-        ],
+        "path": ["input_schema", "properties", "name", "description"],
         "key": "schema.tool.8dcd767f1fe9205d",
-        "present": false,
-        "source": null
+        "present": true,
+        "source": "название и адрес навыка"
       },
       {
-        "path": [
-          "input_schema",
-          "properties",
-          "content",
-          "description"
-        ],
+        "path": ["input_schema", "properties", "content", "description"],
         "key": "schema.tool.f480148134a46aeb",
         "present": true,
-        "source": "markdown тела навыка"
+        "source": "полный Markdown навыка"
       },
       {
-        "path": [
-          "input_schema",
-          "properties",
-          "from_note",
-          "description"
-        ],
+        "path": ["input_schema", "properties", "purpose", "description"],
+        "key": "schema.tool.skill_purpose",
+        "present": true,
+        "source": "одна строка: какой результат даёт навык"
+      },
+      {
+        "path": ["input_schema", "properties", "trigger", "description"],
+        "key": "schema.tool.skill_trigger",
+        "present": true,
+        "source": "одна строка без |: когда открыть до действия и что теряется без чтения"
+      },
+      {
+        "path": ["input_schema", "properties", "domains", "description"],
+        "key": "schema.tool.skill_domains",
+        "present": true,
+        "source": "ситуации резидентности; [] когда resident=''"
+      },
+      {
+        "path": ["input_schema", "properties", "resident", "description"],
+        "key": "schema.tool.skill_resident",
+        "present": true,
+        "source": "короткий постоянный текст; '' снимает резидентность"
+      },
+      {
+        "path": ["input_schema", "properties", "from_note", "description"],
         "key": "schema.tool.4b9fa42f00729afe",
         "present": true,
-        "source": "id заметки-источника урока, необязательно"
+        "source": "id заметки-источника урока; '' если её нет"
       }
     ],
     "purpose": "schema.tool.purpose.write_skill"

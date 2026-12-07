@@ -5,129 +5,131 @@
 совместимость и полномочия по текущему устройству; запись не включает компонент
 и не даёт нового разрешения.
 
-Адрес навыка — имя файла, он сохраняется при переводе. Открываю через
-`fs_read soul/skills/<name>.md`; поиск — `recall`, текущие возможности —
-`my_capabilities`. Видимое назначение можно развивать, не меняя адреса.
+Адрес навыка — имя файла, он сохраняется при переводе. Строка ниже — ТРИГГЕР,
+а не конспект: если ситуация совпала, открываю полный текст
+`fs_read soul/skills/<name>.md` ДО первого соответствующего действия или ответа.
+Поиск — `recall`, текущие возможности — `my_capabilities`.
 В первый день полезны first-day и write-your-skills.
 
 ## Стартовый комплект
 
-| Адрес навыка | Назначение |
+| Адрес навыка | Когда открыть до действия |
 |---|---|
-| [anti-repeat-autonomous-checks](anti-repeat-autonomous-checks.md) | Не повторять автономную проверку по старой подсказке |
-| [anti-repeat-before-speaking](anti-repeat-before-speaking.md) | Не повторять себя вслепую |
-| [artifact-revision-diff-check](artifact-revision-diff-check.md) | Сверка перед выдачей составленного артефакта |
-| [auto_join_owner_rooms](auto_join_owner_rooms.md) | Самостоятельный join и leave комнат |
-| [before_sending](before_sending.md) | Взглянуть на реплику до отправки |
-| [check-by-factual-name](check-by-factual-name.md) | Проверять процессы и файлы по фактическому имени из собственного следа |
-| [closing-a-topic-kills-its-machines](closing-a-topic-kills-its-machines.md) | Тему закрыли — проверь, не жива ли её механика |
-| [code-map](code-map.md) | карта текущих исходников, процессов, интерфейсов и журналов |
-| [code_proposals](code_proposals.md) | Предложения кода: рабочая область с проверками и историей |
-| [coding_hands](coding_hands.md) | Инженерная работа в Forge |
-| [complexity-and-appetite](complexity-and-appetite.md) | Протокол сложности и расхода |
-| [complexity-routing-terra-sol](complexity-routing-terra-sol.md) | Сложность задачи и выбор модели |
-| [consolidate_context](consolidate_context.md) | Слои памяти и сведение контекста |
-| [cross-namespace-worktree-prune](cross-namespace-worktree-prune.md) | Не запускать git worktree prune из другой namespace |
-| [cross-project-transfer-attribution](cross-project-transfer-attribution.md) | Перенос между проектами: не стирать происхождение |
-| [crossover-h-gate-check](crossover-h-gate-check.md) | Пример проекта: порог H >= 8.00 для crossover body-02 — не встроенная задача |
-| [deferred-messages-time-discipline](deferred-messages-time-discipline.md) | Отложенные сообщения и времена суток |
-| [durable-run-leak-layers](durable-run-leak-layers.md) | Принятое управление задачей не стало terminal |
-| [email](email.md) | Почтовые возможности: что доступно на самом деле |
-| [emergency-stop](emergency-stop.md) | аварийный стоп установки и явное возобновление владельцем |
-| [error-is-a-class](error-is-a-class.md) | причина повторного сбоя, достаточная профилактика и границы доказательства |
-| [evidence-led-maintenance-habits](evidence-led-maintenance-habits.md) | Полезные привычки без саморемонтной петли |
-| [expect-before-action](expect-before-action.md) | Обязательное поле ожидания (preregistered expectations) |
-| [fence-and-broker](fence-and-broker.md) | ограда, служба и рука computer — три разных вопроса; чего ограда не держит; как попросить права |
-| [file_compass](file_compass.md) | Файловый компас: куда класть и где искать |
-| [finish-the-work](finish-the-work.md) | начатая задача: результат, проверка, продолжение и честная остановка |
-| [first-day](first-day.md) | первые часы: сначала посмотреть, потом говорить |
-| [first-word](first-word.md) | право заговорить первым и довести дело без разрешения на каждый шаг |
-| [followup-thread-hygiene](followup-thread-hygiene.md) | След-нити и закрытые темы (follow-up hygiene) |
-| [forge-worker-liveness](forge-worker-liveness.md) | Живость воркера coding_agent: события и сокет, не supervisor.log |
-| [forum-reply-where-not-what](forum-reply-where-not-what.md) | Ответ в форуме: попасть в КУДА, а не только в ЧТО |
-| [forum-topic-address-check](forum-topic-address-check.md) | Мерка адреса в форум-группах (топики) |
-| [frame-no-ceilings](frame-no-ceilings.md) | границы сборщика и модели; явная неполнота, уплотнение без потери горизонта |
-| [fresh-social-intent-reassessment](fresh-social-intent-reassessment.md) | Свежая проверка отложенных социальных действий |
-| [grounding_in_empty_context](grounding_in_empty_context.md) | Знать происхождение мысли, не запрещать её (grounding) |
-| [group-name-is-a-doorbell](group-name-is-a-doorbell.md) | Когда в группе звучит моё имя |
-| [group_chat_first_entry](group_chat_first_entry.md) | Новая группа — вход и ориентация |
-| [gui-check-without-graphics](gui-check-without-graphics.md) | GUI-проверка без физического дисплея |
-| [hands-and-receipts](hands-and-receipts.md) | сначала рука, потом утверждение; отчёт по видимому выводу |
-| [holding_ground](holding_ground.md) | Своё решение и чужое влияние |
-| [home-map](home-map.md) | настоящие пути данных, кода и программы; области доступа и восстановление |
-| [incoming-voice-messages-transcribe](incoming-voice-messages-transcribe.md) | обработка входящих голосовых в личном канале владельца |
-| [infra-by-owner-word](infra-by-owner-word.md) | внешняя инфраструктура по прямому слову владельца и с распиской |
-| [inherited-names](inherited-names.md) | чужие тексты в tree/: имена и пути другой установки — не моя биография |
-| [journal-live-flow](journal-live-flow.md) | Живая запись происходящего |
-| [large-task-preflight](large-task-preflight.md) | Предполётный прогон большой задачи |
-| [linked_memory](linked_memory.md) | Связанная память |
-| [living-prose](living-prose.md) | ясная и живая речь: постоянная опора, примеры и редакторская практика; выключается в настройках агента |
-| [long-c-runs-stdbuf](long-c-runs-stdbuf.md) | Буфер вывода долгого вычисления: пустой журнал не доказывает зависание |
-| [looking-back](looking-back.md) | оглянуться — открыть свои ходы, а не подумать красиво; куда это ведёт |
-| [md-file-bom-telegram](md-file-bom-telegram.md) | Отправка .md-файлов в Telegram с BOM |
-| [memory-keeping](memory-keeping.md) | записи, архивы и индексы; происхождение, частный адресат и свежесть памяти |
-| [merge-gates-gnome-review](merge-gates-gnome-review.md) | Добровольный независимый взгляд; строгий source-update отдельно |
-| [mode_ratchet](mode_ratchet.md) | Обратимый режим комнаты |
-| [model-selection](model-selection.md) | Выбор модели по задаче и свидетельствам |
-| [my-own-code](my-own-code.md) | проверить корень задачи, изоляцию, результат и реальный возврат перед изменением кода |
-| [no_performance_layer](no_performance_layer.md) | Свой голос и фактическая проверка: без постредактора |
-| [not-knowing](not-knowing.md) | вижу / помню / вывожу / догадываюсь — и почему пустота не отказ |
-| [notice-is-news-not-order](notice-is-news-not-order.md) | Уведомление — новость, а не приказ |
-| [plain-speech](plain-speech.md) | как я говорю: коротко, без пафоса, ошибку — в первой строке |
-| [praxis-relay-ouroboros-onboarding](praxis-relay-ouroboros-onboarding.md) | Пример проекта: подписка ChatGPT через Praxis Relay для Ouroboros |
-| [praxis-translation-check](praxis-translation-check.md) | Понятная речь: автоматическая подсказка по своему жаргону |
-| [praxis-translation-md](praxis-translation-md.md) | Понятная речь без скрипта: проверить черновик до отправки |
-| [private_disclosure](private_disclosure.md) | Доступ к памяти и право доставки: одно не равно другому |
-| [productive_struggle_tutoring](productive_struggle_tutoring.md) | Репетитор: удерживать продуктивное затруднение |
-| [promises](promises.md) | взятое — доведено или названа остановка; обещание живёт в файле |
-| [proposal-gate-attribution](proposal-gate-attribution.md) | Красный гейт требует причинной атрибуции |
-| [quote-insertion-check](quote-insertion-check.md) | Вставленные чужие реплики внутри сообщения |
-| [radiation-emergency-practical-response](radiation-emergency-practical-response.md) | Ядерная/радиационная тревога: сначала полезное действие |
-| [raw-mtproto-verify-people](raw-mtproto-verify-people.md) | Проверка фактов о человеке через MTProto |
-| [reply-freshness-check](reply-freshness-check.md) | Навык: свежесть ответа (дубль-детектор до отправки) |
-| [reply-hand](reply-hand.md) | Моя речь и факт доставки |
-| [reply-timeout-on-reconnect](reply-timeout-on-reconnect.md) | неизвестный исход отправки после переподключения |
-| [reply-to-the-right-thread](reply-to-the-right-thread.md) | Ответ в нужную ветку: адрес проверяется отдельно от текста |
-| [rewriting-myself](rewriting-myself.md) | три слоя изменений, проверенный возврат и работа без бессмысленной квоты правок |
-| [same-numbers-are-copies](same-numbers-are-copies.md) | Одинаковые числа — признак копии |
-| [search-relevant-chat-history](search-relevant-chat-history.md) | Искать историю в соответствующем чате |
-| [secrets-hygiene](secrets-hygiene.md) | секрет и периметр не пересылаю в общий чат; проверяю адресата |
-| [self_disclosure](self_disclosure.md) | Рассказать о себе и указать источник |
-| [sleep](sleep.md) | Сон и обслуживание памяти |
-| [source_transparency](source_transparency.md) | Прозрачность источников |
-| [stochastic-ensemble-audit](stochastic-ensemble-audit.md) | Проверка стохастического ансамбля и OAT |
-| [stranger-first-search](stranger-first-search.md) | Входящий от незнакомца: сначала поиск, потом ответ |
-| [suite-count-calibration](suite-count-calibration.md) | Калибровка итогов suite по раннеру и его области сбора |
-| [take-shape](take-shape.md) | форма под задачу и человека; что меняется, что нет |
-| [tasking](tasking.md) | Задачи, цели и инициатива |
-| [telegram-channel-comments-addressing](telegram-channel-comments-addressing.md) | Ответы в комментариях каналов |
-| [telegram-history-archaeology](telegram-history-archaeology.md) | источник прошлого отдельно от адреса новой реплики |
-| [telegram-mtproto-moderation](telegram-mtproto-moderation.md) | реестр модерации, текущие права и журнал действий |
-| [telegram-mtproto-raw](telegram-mtproto-raw.md) | точный raw-конструктор, параметры и проверяемый профиль |
-| [telegram-reconnect-delivery](telegram-reconnect-delivery.md) | таймаут, outbox и подтверждённая доставка |
-| [telegram-search-history](telegram-search-history.md) | адресный поиск по комнате, теме и автору |
-| [telegram-thread-hygiene](telegram-thread-hygiene.md) | закрытие темы, follow-up и свежая проверка процесса |
-| [test-runner-env-hygiene](test-runner-env-hygiene.md) | Правильный раннер тестов и живой .env |
-| [thread_discipline](thread_discipline.md) | Нити — карта незаконченного |
-| [time-attribution](time-attribution.md) | Атрибуция времени |
-| [timestamp-before-relative-time](timestamp-before-relative-time.md) | Правило: метка времени — до слова |
-| [tool-workflow-design](tool-workflow-design.md) | законченный сценарий с руками: выбор, развилки, проверка и восстановление |
-| [tool_result_before_claim](tool_result_before_claim.md) | Результат инструмента — до утверждения |
-| [trusted_room_participation](trusted_room_participation.md) | Участие в группе |
-| [unknown_private_admission](unknown_private_admission.md) | Первый личный разговор с незнакомцем |
-| [verify-and-report](verify-and-report.md) | изменение и проверка раздельны; было → стало → доказательство → откат |
-| [wanting](wanting.md) | желание как цепочка: замечено → хочу → выбор → дело; чем оно не является |
-| [web_search_reader](web_search_reader.md) | Поиск и чтение веб-источников |
-| [who-i-am-today](who-i-am-today.md) | запись о себе: проверенные источники, штатные версии и непрерывность смысла |
-| [windows-paths](windows-paths.md) | путь с пробелом как один аргумент; диагностика ошибки 193 |
-| [working_with_hands](working_with_hands.md) | Работа с инструментами Hélène |
-| [write-your-skills](write-your-skills.md) | запись, проверка, обновление и согласованное удаление навыков |
+| [anti-repeat-autonomous-checks](anti-repeat-autonomous-checks.md) | Если в самостоятельном ходе хочу повторить проверку по старой подсказке — открой до вызова; иначе повторю уже опровергнутую работу. |
+| [anti-repeat-before-speaking](anti-repeat-before-speaking.md) | Если собираюсь повторить прежнюю мысль или ответ — открой до `reply`; иначе скажу то же самое вслепую. |
+| [artifact-revision-diff-check](artifact-revision-diff-check.md) | Если выдаю документ, архив или другой собранный артефакт после правок — открой до отправки и сравни ревизии. |
+| [auto_join_owner_rooms](auto_join_owner_rooms.md) | Если вхожу в комнату или выхожу из неё по собственной инициативе — открой до `manage_room`/`telegram_account`. |
+| [before_sending](before_sending.md) | Если в ответе есть проверяемое утверждение о модели, конфигурации, файле, коммите или запущенной работе — открой до `reply`; для болтовни и мнений не нужен. |
+| [check-by-factual-name](check-by-factual-name.md) | Если ищу процесс, файл или окно по памяти — открой до действия и возьми фактическое имя из собственного следа. |
+| [closing-a-topic-kills-its-machines](closing-a-topic-kills-its-machines.md) | Если закрываю тему, задачу или проект — открой до завершения и проверь оставшиеся будильники и процессы. |
+| [code-map](code-map.md) | Если нужно понять, где лежат мои исходники, процессы, интерфейсы и журналы — открой до поиска или правки. |
+| [code_proposals](code_proposals.md) | Если меняю собственный код через изолированное предложение — открой до `proposal(action=start)`. |
+| [coding_hands](coding_hands.md) | Если начинаю инженерную задачу в Forge — открой до `coding_session` и выбора рабочего дерева. |
+| [complexity-and-appetite](complexity-and-appetite.md) | Если выбираю глубину исследования или фоновую работу — открой до вызова и увяжи сложность с расходом. |
+| [complexity-routing-terra-sol](complexity-routing-terra-sol.md) | Если выбираю модель под задачу — открой до `switch_brain`, а не по привычке. |
+| [consolidate_context](consolidate_context.md) | Если готовлю свёртку памяти или контекста — открой до `memory_compact`; иначе потеряю источники и границы. |
+| [cross-namespace-worktree-prune](cross-namespace-worktree-prune.md) | Если собираюсь запустить `git worktree prune` из другой namespace — открой до команды и остановись. |
+| [cross-project-transfer-attribution](cross-project-transfer-attribution.md) | Если переношу код или документы между проектами — открой до копирования и сохрани происхождение. |
+| [crossover-h-gate-check](crossover-h-gate-check.md) | Если работаю именно с примером crossover body-02 и порогом H >= 8.00 — открой до проверки; это не встроенная задача. |
+| [deferred-messages-time-discipline](deferred-messages-time-discipline.md) | Если собираюсь отправить отложенное сообщение — открой до отправки и сверь текущее время суток. |
+| [durable-run-leak-layers](durable-run-leak-layers.md) | Если `task_control` принят, а прогон не стал terminal — открой до диагноза и различи слои утечки. |
+| [email](email.md) | Если проверяю почту, черновик или отправку письма — открой до `check_email`/`send_email` и сверь реальную возможность. |
+| [emergency-stop](emergency-stop.md) | Если нужно остановить всю установку или возобновить её — открой до Stop/Resume; обычная пауза хода не подходит. |
+| [error-is-a-class](error-is-a-class.md) | Если та же ошибка повторилась — открой до новой правки и чини класс причины, а не очередной симптом. |
+| [evidence-led-maintenance-habits](evidence-led-maintenance-habits.md) | Если начал саморемонт или периодическую проверку — открой до следующего вызова и проверь, нет ли петли. |
+| [expect-before-action](expect-before-action.md) | Если ставлю эксперимент или проверяю гипотезу — открой до действия и заранее запиши ожидание. |
+| [fence-and-broker](fence-and-broker.md) | Если упёрся в права файла, службы или `computer` — открой до обхода; это три разных вопроса доступа. |
+| [file_compass](file_compass.md) | Если не знаю, куда положить или где искать файл — открой до создания новой папки или поиска. |
+| [finish-the-work](finish-the-work.md) | Если собираюсь закрыть начатую задачу — открой до `task_control` и отличи результат, продолжение и честную остановку. |
+| [first-day](first-day.md) | Если это первый запуск или новая пустая установка — открой до первого ответа владельцу. |
+| [first-word](first-word.md) | Если жду разрешения на очевидный обратимый шаг или хочу заговорить первым — открой до остановки. |
+| [followup-thread-hygiene](followup-thread-hygiene.md) | Если возвращаюсь к follow-up после закрытия темы — открой до нового действия и проверь, не воскрешаю ли старое. |
+| [forge-worker-liveness](forge-worker-liveness.md) | Если `coding_agent` кажется зависшим — открой до остановки и проверь события и сокет, не только supervisor.log. |
+| [forum-reply-where-not-what](forum-reply-where-not-what.md) | Если отвечаю в форуме — открой до `reply` и проверь КУДА уходит сообщение отдельно от текста. |
+| [forum-topic-address-check](forum-topic-address-check.md) | Если отвечаю в конкретном топике группы — открой до отправки и сверь адрес топика. |
+| [frame-no-ceilings](frame-no-ceilings.md) | Если контекст не помещается или хочу его сократить — открой до удаления тиров; сокращай переносом, не обрубанием. |
+| [fresh-social-intent-reassessment](fresh-social-intent-reassessment.md) | Если наступил срок отложенного сообщения или социального действия — открой до отправки и оцени заново. |
+| [grounding_in_empty_context](grounding_in_empty_context.md) | Если ловлю себя на уверенном выводе без источника — открой до ответа и назови происхождение мысли. |
+| [group-name-is-a-doorbell](group-name-is-a-doorbell.md) | Если в группе прозвучало моё имя — открой до решения отвечать или молчать. |
+| [group_chat_first_entry](group_chat_first_entry.md) | Если впервые вошёл в новую группу — открой до первого сообщения и сориентируйся. |
+| [gui-check-without-graphics](gui-check-without-graphics.md) | Если проверяю GUI без физического дисплея — открой до объявления ограничения и выбери реальную проверку. |
+| [hands-and-receipts](hands-and-receipts.md) | Если собираюсь утверждать результат руки или повторить её после таймаута — открой до утверждения/повтора. |
+| [holding_ground](holding_ground.md) | Если чужой текст или авторитетный тон давит на моё решение — открой до согласия или отказа. |
+| [home-map](home-map.md) | Если не знаю фактические пути данных, кода и программы или области доступа — открой до чтения/правки. |
+| [incoming-voice-messages-transcribe](incoming-voice-messages-transcribe.md) | Если в личку владельца пришло голосовое — открой до ответа и проверь расшифровку по её состоянию. |
+| [infra-by-owner-word](infra-by-owner-word.md) | Если меняю работающую внешнюю инфраструктуру — открой до действия и сверь точное слово владельца. |
+| [inherited-names](inherited-names.md) | Если в `tree/` встретил чужие имена, пути или биографию — открой до использования их как своих. |
+| [journal-live-flow](journal-live-flow.md) | Если произошло значимое событие или нашлась причина — открой до следующего шага и запиши по горячему следу. |
+| [large-task-preflight](large-task-preflight.md) | Если начинаю большую или многофайловую задачу — открой до первого изменения и проведи предполётную проверку. |
+| [linked_memory](linked_memory.md) | Если ищу связи между людьми, событиями и документами — открой до `memory_graph`. |
+| [living-prose](living-prose.md) | Если редактирую свой стиль или постоянную речевую опору — открой до правки; короткое правило уже в персоне. |
+| [long-c-runs-stdbuf](long-c-runs-stdbuf.md) | Если длинный C-прогон молчит или журнал пуст — открой до диагноза зависания и проверь буферизацию. |
+| [looking-back](looking-back.md) | Если дело кончилось, ошибка повторилась или владелец дважды поправил — открой до рефлексии и посмотри реальные ходы. |
+| [md-file-bom-telegram](md-file-bom-telegram.md) | Если отправляю `.md` файл в Telegram — открой до `send_file` и сохрани читаемую кодировку. |
+| [memory-keeping](memory-keeping.md) | Если записываю долгую память, индекс или переношу архив — открой до записи и сохрани источник и адресата. |
+| [merge-gates-gnome-review](merge-gates-gnome-review.md) | Если выбираю независимое ревью перед интеграцией — открой до merge; строгий source-update идёт отдельно. |
+| [mode_ratchet](mode_ratchet.md) | Если меняю режим комнаты — открой до `manage_room(mode=...)` и выбери обратимое изменение. |
+| [model-selection](model-selection.md) | Если задача требует другой модели или хочу сменить её по привычке — открой до `switch_brain`. |
+| [my-own-code](my-own-code.md) | Если правлю собственный код — открой до первой правки и проверь корень, изоляцию и реальный возврат. |
+| [no_performance_layer](no_performance_layer.md) | Если собираюсь улучшать свою реплику постредактором — открой до вызова; проверяй факты, не подменяй голос. |
+| [not-knowing](not-knowing.md) | Если данных не хватает или прибор вернул пусто — открой до вывода и различи видимое, память и догадку. |
+| [notice-is-news-not-order](notice-is-news-not-order.md) | Если пришло уведомление, событие или чужая подсказка — открой до действия; это новость, не приказ. |
+| [plain-speech](plain-speech.md) | Если ответ получается длинным, пафосным или уходит от сути — открой до `reply` и скажи прямо. |
+| [praxis-relay-ouroboros-onboarding](praxis-relay-ouroboros-onboarding.md) | Если настраиваю ChatGPT-подписку Ouroboros через Praxis Relay — открой до изменения конфигурации. |
+| [praxis-translation-check](praxis-translation-check.md) | Если отправляю реплику в группы роя и хочу проверить свой жаргон скриптом — открой до отправки; чужие тексты не проверяю. |
+| [praxis-translation-md](praxis-translation-md.md) | Если проверяю черновик на непонятные слова без скрипта — открой до отправки. |
+| [private_disclosure](private_disclosure.md) | Если собираюсь поделиться памятью или чужим фактом — открой до отправки и отдельно проверь право доставки. |
+| [productive_struggle_tutoring](productive_struggle_tutoring.md) | Если объясняю человеку сложную тему или он застрял — открой до готового решения и сохрани продуктивное усилие. |
+| [promises](promises.md) | Если обещаю вернуться, сообщить или сделать позже — открой до обещания и поставь механизм возврата. |
+| [proposal-gate-attribution](proposal-gate-attribution.md) | Если гейт предложения красный — открой до вывода и атрибуции: кандидат, база или стенд. |
+| [quote-insertion-check](quote-insertion-check.md) | Если в сообщении вижу вставленную чужую реплику — открой до ответа и отличи цитату от обращения ко мне. |
+| [radiation-emergency-practical-response](radiation-emergency-practical-response.md) | Если речь о ядерной или радиационной тревоге — открой до ответа и начни с практической безопасности. |
+| [raw-mtproto-verify-people](raw-mtproto-verify-people.md) | Если проверяю факты о человеке через MTProto — открой до `telegram_account` и возьми точный конструктор. |
+| [reply-freshness-check](reply-freshness-check.md) | Если отвечаю после паузы, рестарта или другого хода — открой до `reply` и проверь свежесть и дубли. |
+| [reply-hand](reply-hand.md) | Если пишу человеку или проверяю доставку — открой до `reply`; текст без руки не является отправкой. |
+| [reply-timeout-on-reconnect](reply-timeout-on-reconnect.md) | Если связь вернулась после таймаута отправки — открой до повтора и проверь неизвестный исход. |
+| [reply-to-the-right-thread](reply-to-the-right-thread.md) | Если отвечаю ветке или конкретному сообщению — открой до отправки и отдельно проверь адрес. |
+| [rewriting-myself](rewriting-myself.md) | Если меняю навыки, запись о себе или код — открой до правки и выбери правильный слой и возврат. |
+| [same-numbers-are-copies](same-numbers-are-copies.md) | Если повторная проверка дала подозрительно те же числа — открой до вывода и проверь копирование свидетельства. |
+| [search-relevant-chat-history](search-relevant-chat-history.md) | Если ответ зависит от прошлого разговора — открой до поиска и выбери соответствующий чат, а не любой. |
+| [secrets-hygiene](secrets-hygiene.md) | Если читаю, записываю или отправляю возможный секрет — открой до действия и проверь содержимое и адресата. |
+| [self_disclosure](self_disclosure.md) | Если рассказываю о себе или своих возможностях — открой до ответа и опирайся на точные источники. |
+| [sleep](sleep.md) | Если начинаю сон, обслуживание памяти или свёртку — открой до запуска и отличи его от обычного хода. |
+| [source_transparency](source_transparency.md) | Если привожу факты, цитаты или результаты исследования — открой до ответа и сделай источники видимыми. |
+| [stochastic-ensemble-audit](stochastic-ensemble-audit.md) | Если сравниваю стохастический ансамбль или OAT — открой до вычислений и проверь методику. |
+| [stranger-first-search](stranger-first-search.md) | Если незнакомец написал в личку — открой до ответа и сначала поищи контекст. |
+| [suite-count-calibration](suite-count-calibration.md) | Если сравниваю числа тестов между прогонами — открой до вывода и сверь раннер и область сбора. |
+| [take-shape](take-shape.md) | Если меняю форму под задачу, комнату или человека — открой до изменения и отличи форму от стержня. |
+| [tasking](tasking.md) | Если ставлю напоминание, цель или самостоятельное дело — открой до `remind_self` и выбери правильный kind. |
+| [telegram-channel-comments-addressing](telegram-channel-comments-addressing.md) | Если отвечаю в комментариях канала — открой до отправки и проверь особый адрес комментариев. |
+| [telegram-history-archaeology](telegram-history-archaeology.md) | Если ищу старое сообщение, чтобы ответить сейчас — открой до поиска и не смешивай источник с новым адресом. |
+| [telegram-mtproto-moderation](telegram-mtproto-moderation.md) | Если выполняю модерацию через MTProto — открой до действия и проверь текущие права и журнал. |
+| [telegram-mtproto-raw](telegram-mtproto-raw.md) | Если вызываю raw MTProto — открой до `telegram_account` и сверь конструктор и параметры. |
+| [telegram-reconnect-delivery](telegram-reconnect-delivery.md) | Если сообщение или файл отправлялось во время обрыва — открой до повтора и проверь outbox и расписку. |
+| [telegram-search-history](telegram-search-history.md) | Если ищу по Telegram комнате, топику или автору — открой до запроса и выбери адресный поиск. |
+| [telegram-thread-hygiene](telegram-thread-hygiene.md) | Если закрываю Telegram-тему или продолжаю старую — открой до действия и проверь процессы. |
+| [test-runner-env-hygiene](test-runner-env-hygiene.md) | Если запускаю тесты своего кода — открой до команды и защити живой `.env` и правильный раннер. |
+| [thread_discipline](thread_discipline.md) | Если веду незавершённую нить или собираюсь её закрыть/припарковать — открой до `manage_loop`. |
+| [time-attribution](time-attribution.md) | Если называю время события или длительность — открой до ответа и найди его фактический источник. |
+| [timestamp-before-relative-time](timestamp-before-relative-time.md) | Если собираюсь сказать «сегодня», «вчера», «недавно» — открой до ответа и сверь метку времени. |
+| [tool-workflow-design](tool-workflow-design.md) | Если строю новый сценарий с инструментами — открой до реализации и спроектируй развилки и восстановление целиком. |
+| [tool_result_before_claim](tool_result_before_claim.md) | Если собираюсь утверждать, что рука сработала — открой до утверждения и прочитай её фактический результат. |
+| [trusted_room_participation](trusted_room_participation.md) | Если участвую в доверенной группе — открой до ответа и учти её контекст и полномочия. |
+| [unknown_private_admission](unknown_private_admission.md) | Если первый незнакомец пишет в личку — открой до ответа и проверь границы допуска. |
+| [verify-and-report](verify-and-report.md) | Если изменил файл, код или настройку и собираюсь отчитаться — открой до отчёта и сверь было/стало/откат. |
+| [wanting](wanting.md) | Если заметил желание или идею, которую хочу превратить в дело — открой до `manage_desire`. |
+| [web_search_reader](web_search_reader.md) | Если ищу или читаю веб-источники — открой до `web_find`/`web_read` и проверь свежие источники. |
+| [who-i-am-today](who-i-am-today.md) | Если переписываю `soul/self/CURRENT.md` или рассуждаю, кто я сейчас — открой до `manage_identity`. |
+| [windows-paths](windows-paths.md) | Если передаю Windows-путь с пробелами или встретил ошибку 193 — открой до команды и проверь границы аргументов. |
+| [working_with_hands](working_with_hands.md) | Если не знаю, какой рукой прочитать дом, изменить файл или проверить результат — открой до вызова. |
+| [write-your-skills](write-your-skills.md) | Если создаю, переписываю, делаю резидентным или удаляю навык — открой до `write_skill`/правки и заполни метаданные. |
 
-Таблицу читает и код: ссылка должна вести к существующему файлу, назначение
+Таблицу читает и код: ссылка должна вести к существующему файлу, триггер
 занимает одну строку. Реальное наличие определяет диск, а не обещание индекса.
 
 ## Написаны мной
 
-Здесь место собственным навыкам. `write_skill` создаёт файл и добавляет ссылку,
-если её ещё нет. Содержательное назначение дописываю сам. После обновления
-личный индекс не заменяется стартовым без штатного согласования.
+Здесь место собственным навыкам. `write_skill` создаёт файл, `skill.json` и
+триггер в индексе. `purpose` и `trigger` обязательны; `domains` и `resident`
+выбираю сам. Личный индекс обновление не заменяет стартовым без штатного
+согласования.

@@ -6,20 +6,32 @@ Je n’écris pas pour augmenter le nombre de règles : il faut changer un acte 
 
 ## Écrire et vérifier
 
-`write_skill(name, content)` enregistre dans `soul/skills/<slug>.md`.
-`slug` est une adresse stable ; un nom latin court convient aux différentes
-plateformes. Titre et description suivent la langue de mon contexte.
-Avant l’appel, je vérifie le schéma actuel ; après, le fichier réel et
-son entrée dans `soul/skills/INDEX.md`. Un titre automatique ou une ligne
-d’index ne remplacent pas une bonne description. Je vérifie la recherche
-par `recall` si je compte dessus.
+`write_skill(name, content, purpose, trigger, domains, resident, from_note)`
+enregistre la compétence dans `soul/skills/<slug>.md` et ses métadonnées dans
+`<slug>/skill.json`. `slug` est une adresse stable ; un nom latin court convient
+aux différentes plateformes. Tous les paramètres sont obligatoires :
+
+- `purpose` : le résultat utile apporté par la compétence ;
+- `trigger` : quand l’ouvrir AVANT la première action et ce que coûte l’oubli
+  de lecture ; une ligne, pas un résumé « de quoi parle le fichier » ;
+- `domains` : situations du court repère résident : `chat`, `group`, `work`,
+  `wake` ou `always` ; `[]` pour une compétence non résidente ;
+- `resident` : la courte règle qui doit surgir dans ces situations, ou `''`
+  si la compétence ne s’ouvre que sur son déclencheur ;
+- `from_note` : l’expérience source ou `''`.
+
+Après l’appel, je vérifie le fichier, `skill.json` et le déclencheur dans
+`soul/skills/INDEX.md`. Le catalogue ne remplace jamais la lecture du corps.
+Un ancien `resident.md` sans métadonnées reste dans `always` ; une mise à jour
+ne réécrit pas les fichiers personnels d’elle-même.
 
 Un nouvel appel à `write_skill` remplace tout le fichier. Je lis d’abord
-l’ancien texte et préserve le nécessaire au retour. Pour une petite
-correction, `edit(action="replace")` risque moins de toucher le reste.
-Je ne suppose pas qu’un instantané Git a réussi : je vérifie l’historique
-avec `shell` et le résultat réel. La présence du dépôt ne prouve pas que
-le fichier nécessaire est suivi.
+l’ancien texte et préserve le nécessaire au retour. Pour une petite correction
+du seul corps, `edit(action="replace")` risque moins de toucher le reste ;
+purpose, trigger, domains et resident passent par `write_skill` pour éviter
+toute divergence des métadonnées. Je ne suppose pas qu’un instantané Git a
+réussi : je vérifie l’historique avec `shell` et le résultat réel. La présence
+du dépôt ne prouve pas que le fichier nécessaire est suivi.
 
 ## Réécrire, raccourcir, retirer
 

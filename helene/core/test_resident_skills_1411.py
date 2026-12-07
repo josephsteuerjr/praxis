@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -23,10 +24,12 @@ from unittest import mock
 
 import agent
 import capabilities
+import frame_language
 import frame_shadow
 import frame_trace
 import llm
 import resident_skills
+import run_context
 import self_map
 import self_model
 import self_wake_library
@@ -226,6 +229,67 @@ class Rendering(Home):
         self.assertEqual(resident_skills.fingerprint(self.skills), f0)
 
 
+class SituationSkills(Home):
+    def write_meta(self, slug, domains, *, trigger="when this situation matches — read first"):
+        (self.skills / slug / "skill.json").write_text(json.dumps({
+            "schema": "praxis.skill.v1", "purpose": "useful outcome",
+            "trigger": trigger, "domains": domains,
+        }, ensure_ascii=False), encoding="utf-8")
+
+    def test_legacy_resident_is_always_and_domains_select_exact_situations(self):
+        self.skill("legacy", "LEGACY")
+        self.skill("social", "GROUP RULE")
+        self.write_meta("social", ["group"])
+        self.skill("focus", "WORK RULE")
+        self.write_meta("focus", ["work", "wake"])
+        for domain, expected in (("chat", {"legacy"}), ("group", {"legacy", "social"}),
+                                 ("work", {"legacy", "focus"}), ("wake", {"legacy", "focus"})):
+            text, rows = resident_skills.render(self.skills, domain=domain)
+            included = {row["slug"] for row in rows if row["in_frame"]}
+            self.assertEqual(included, expected, domain)
+            for marker in ("LEGACY", "GROUP RULE", "WORK RULE"):
+                self.assertEqual(marker in text, marker == "LEGACY" or
+                                 (marker == "GROUP RULE" and domain == "group") or
+                                 (marker == "WORK RULE" and domain in {"work", "wake"}))
+
+    def test_actual_persona_and_shadow_use_channel_and_run_kind(self):
+        self.skill("social", "GROUP ONLY")
+        self.write_meta("social", ["group"])
+        self.skill("focus", "WORK ONLY")
+        self.write_meta("focus", ["work"])
+        group = agent.ChannelContext(is_dm=False)
+        persona = agent._persona_text(ctx=group)
+        self.assertIn("GROUP ONLY", persona)
+        self.assertNotIn("WORK ONLY", persona)
+        self.assertIn("GROUP ONLY", frame_shadow._zone_k(ctx=group))
+        run = run_context.RunContext.create(kind="task_window", goal="investigate",
+                                            principal_id="praxis:self", scope="owner")
+        with run_context.bind_run(run):
+            persona = agent._persona_text()
+            self.assertIn("WORK ONLY", persona)
+            self.assertNotIn("GROUP ONLY", persona)
+
+    def test_bad_metadata_disables_only_that_resident_and_never_the_turn(self):
+        self.skill("broken", "MUST NOT LEAK")
+        (self.skills / "broken" / "skill.json").write_text("{bad", encoding="utf-8")
+        self.skill("legacy", "STILL HERE")
+        text, rows = resident_skills.render(self.skills, domain="work")
+        self.assertNotIn("MUST NOT LEAK", text)
+        self.assertIn("STILL HERE", text)
+        broken = next(row for row in rows if row["slug"] == "broken")
+        self.assertTrue(broken["refused"].startswith("metadata:"))
+        self.assertTrue(agent._persona_text())
+
+    def test_new_metadata_becomes_the_catalog_trigger_not_an_about_summary(self):
+        self.skill("focused", "WORK")
+        self.write_meta("focused", ["work"], trigger="before editing — open this or lose the guard")
+        rows = {row["name"]: row for row in capabilities._skills_list(self.skills / "INDEX.md")}
+        row = rows["focused"]
+        self.assertEqual(row["line"], "before editing — open this or lose the guard")
+        self.assertEqual(row["purpose"], "useful outcome")
+        self.assertEqual(row["domains"], ["work"])
+
+
 class Capabilities(Home):
     def setUp(self):
         super().setUp()
@@ -270,8 +334,9 @@ class Capabilities(Home):
 
     def test_owner_describe_names_mechanism_skill_and_materials(self):
         empty = capabilities.describe("owner")
-        self.assertIn("постоянные навыки: нет (постоянная часть навыка — "
-                      "soul/skills/<slug>/resident.md", empty)
+        cap = resident_skills.max_chars() or frame_language.text('skills.unlimited')
+        how = frame_language.text('skills.resident_how', cap=cap)
+        self.assertIn(frame_language.text('skills.resident_none', how=how), empty)
         self.skill("living-prose", "ОПОРА", materials=("workshop.md",))
         text = capabilities.describe("owner")
         self.assertIn("постоянные навыки: living-prose (в кадре, 5 зн.) — живая русская речь; "

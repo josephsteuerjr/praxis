@@ -1,11 +1,13 @@
 """Run the real filesystem writer without importing a live agent or providers."""
 import ast
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 
 import frame_language
+import resident_skills
 
 
 def writers(directory):
@@ -14,6 +16,7 @@ def writers(directory):
                and node.name in ('tool_write_skill','_ensure_skill_index_line')]
     calls=[]
     namespace={'SKILLS_DIR':directory,'frame_language':frame_language,
+        'resident_skills':resident_skills,'json':__import__('json'),
         '_read':lambda path:path.read_text(encoding='utf-8') if path.exists() else '',
         '_slug':lambda value:'sample',
         '_reindex':lambda path:calls.append(('index',path)),
@@ -34,14 +37,24 @@ class SkillIndexLanguage(unittest.TestCase):
                 name='AUTHORED Русский 日本語 <&>';body='# AUTHORED\nFrançais 中文 $&'
                 note='note-日本語'
                 with frame_language.use(language):
-                    result=namespace['tool_write_skill'](name,body,note)
+                    result=namespace['tool_write_skill'](
+                        name,body,'useful result','when testing — open first',
+                        ['work','wake'],'SHORT RULE',note)
                     origin=frame_language.text('skills.write_origin',note_id=note)
-                    expected=frame_language.text('skills.write_result',name=name,slug='sample',origin=origin)
+                    residency=frame_language.text('skills.write_resident',domains='work, wake')
+                    expected=frame_language.text('skills.write_result',name=name,slug='sample',
+                                                 origin=origin,residency=residency)
                     heading=frame_language.text('skills.written_heading')
                 self.assertEqual(result,expected)
                 self.assertEqual((directory/'sample.md').read_text(encoding='utf-8'),body+'\n')
                 index=(directory/'INDEX.md').read_text(encoding='utf-8')
-                self.assertIn(heading,index);self.assertIn(f'- [{name}](sample.md)',index)
+                self.assertIn(heading,index)
+                self.assertIn(f'- [{name}](sample.md) — when testing — open first',index)
+                meta=resident_skills.metadata(directory/'sample')
+                self.assertEqual(meta['purpose'],'useful result')
+                self.assertEqual(meta['domains'],['work','wake'])
+                self.assertEqual((directory/'sample/resident.md').read_text(encoding='utf-8'),
+                                 'SHORT RULE\n')
                 self.assertIn(('origin',note,'sample'),calls)
                 before=(directory/'INDEX.md').read_bytes()
                 namespace['_ensure_skill_index_line']('sample',name)
@@ -59,6 +72,47 @@ class SkillIndexLanguage(unittest.TestCase):
                     namespace['_ensure_skill_index_line']('sample','AUTHORED')
                 result=(directory/'INDEX.md').read_text(encoding='utf-8')
                 self.assertEqual(result,original+'- [AUTHORED](sample.md)\n')
+
+    def test_invalid_residency_or_missing_fields_change_nothing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary);namespace,_=writers(directory)
+            before={p.name:p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+            result=namespace['tool_write_skill'](
+                'sample','# Body','purpose','trigger',[],'RESIDENT WITHOUT DOMAIN','')
+            self.assertIn('resident_domains',result)
+            after={p.name:p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+            self.assertEqual(before,after)
+            result=namespace['tool_write_skill'](
+                'sample','# Body','purpose','bad | trigger',['work'],'','')
+            self.assertIn('trigger',result)
+            self.assertEqual(before,{p.name:p.read_bytes() for p in directory.rglob('*') if p.is_file()})
+
+    @unittest.skipIf(os.name == 'nt', 'symlink fixture is POSIX')
+    def test_writer_refuses_a_linked_skill_folder_or_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary);outside=directory/'outside';outside.mkdir()
+            linked=directory/'sample';linked.symlink_to(outside,target_is_directory=True)
+            namespace,_=writers(directory)
+            result=namespace['tool_write_skill'](
+                'sample','# Body','purpose','trigger',['work'],'RULE','')
+            self.assertIn('symlink',result)
+            self.assertEqual(list(outside.iterdir()),[])
+
+    def test_rewrite_revises_trigger_and_deliberately_removes_residency(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary);namespace,_=writers(directory)
+            arguments=['sample','# New body','new purpose','old trigger',['always'],'OLD RULE','']
+            namespace['tool_write_skill'](*arguments)
+            namespace['tool_write_skill'](
+                'sample','# New body','new purpose','new trigger',[],'','')
+            self.assertFalse((directory/'sample/resident.md').exists())
+            meta=resident_skills.metadata(directory/'sample')
+            self.assertEqual(meta['domains'],[])
+            self.assertEqual(meta['trigger'],'new trigger')
+            index=(directory/'INDEX.md').read_text(encoding='utf-8')
+            self.assertIn('new trigger',index)
+            self.assertNotIn('old trigger',index)
+            self.assertEqual(index.count('](sample.md)'),1)
 
 
 if __name__=='__main__':unittest.main()

@@ -397,7 +397,7 @@ def _fingerprint() -> str:
 NO_PURPOSE = "назначение не написано"
 
 def _skills_list(index_path: Path | None = None) -> list[dict]:
-    """Список навыков = ДИСК. INDEX.md даёт только описания, и только там, где совпал адрес.
+    """Список навыков = ДИСК. skill.json/INDEX.md дают триггеры чтения по адресу.
 
     ЕЁ РЕШЕНИЕ 13.08.2026, дословно: «Ни один навык не должен исчезать из capability
     snapshot из-за regex. Нужны равенство списка с диском, slug как адрес, и явное
@@ -453,6 +453,17 @@ def _skills_list(index_path: Path | None = None) -> list[dict]:
         on_disk = []
     out = [{"name": slug, "title": titles.get(slug, slug),
             "line": described.get(slug) or frame_language.text('skills.no_purpose')} for slug in on_disk]
+    for row in out:
+        meta = resident_skills.metadata(index.parent / row["name"])
+        if meta.get("error"):
+            row["metadata_error"] = meta["error"]
+            continue
+        if not meta.get("legacy"):
+            row["purpose"] = meta["purpose"]
+            row["trigger"] = meta["trigger"]
+            row["domains"] = list(meta["domains"])
+            # The catalog is a reading trigger, not a summary to substitute for reading.
+            row["line"] = meta["trigger"]
     for slug in sorted(named - set(on_disk)):
         out.append({"name": slug, "title": titles.get(slug, slug),
                     "line": frame_language.text('skills.orphan'),
@@ -475,6 +486,8 @@ def _skills_list(index_path: Path | None = None) -> list[dict]:
             by_name[res["slug"]] = row
         row["resident"] = {"path": res["path"], "chars": res.get("chars", 0),
                            "in_frame": bool(res.get("in_frame")),
+                           "domains": list(res.get("domains") or []),
+                           "situation": res.get("situation", ""),
                            **({"disabled": True} if res.get("disabled") else {}),
                            **({"source": res["source"]} if res.get("source") else {}),
                            **({"refused": res["refused"]} if res.get("refused") else {})}
@@ -511,7 +524,7 @@ def navigation_rows(index_path: Path, *, unread: str = "") -> list[str]:
 
 @frame_language.pinned
 def skill_navigation(index_path: Path) -> str:
-    """Locator over the actual files; INDEX supplies titles, never existence.
+    """Locator over actual files; metadata/INDEX supply reading triggers, never existence.
 
     This is an internal map, not the body of a skill or an outbound disclosure.
     The caller owns the audience check (since 3 December 2026 the edition's own

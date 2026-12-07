@@ -1,31 +1,33 @@
-"""Постоянные навыки — часть навыка, которая стоит в кадре каждого хода.
+"""Agent-owned skill metadata and situation-specific resident guidance.
 
-Основной файл навыка и карта кода входят в каждый ход через self_wake_library.
-При наличии soul/skills/<slug>/resident.md его текст стоит сразу после VOICE.
-Остальные материалы папки навыка открываются по потребности.
+The Markdown skill body stays on demand. ``soul/skills/<slug>/resident.md`` is the
+short guidance loaded after VOICE, and ``skill.json`` beside it records its purpose,
+action trigger and situations. A legacy resident without metadata remains resident
+in every turn.
 
-Правила (каждое проверено тестом `test_resident_skills_1411`):
+Situations are facts, not a model classifier: ``chat`` (direct conversation),
+``group`` (public room), ``work`` (task/coding window) and ``wake`` (heartbeat or
+self-scheduled wake). ``always`` includes a short rule everywhere. The agent chooses
+the domains when writing a skill; code only selects the current one.
 
-- порядок — по slug (casefold, затем байты имени): персона детерминирована байт-в-байт;
-- нет файла или он пуст — постоянной части нет, секция объявляется отсутствующей;
-- ссылки (symlink) не читаются: в персону попадает только то, что лежит в её `soul/`;
-- общий потолок `PRAXIS_RESIDENT_SKILLS_MAX` (по умолчанию `0` — без потолка).
-  Текст, который не помещается, НЕ режется посередине: на его месте одна строка с
-  адресом и размером. Молчаливой обрезки нет — тот же закон, что у тела INDEX;
-- постоянная часть видна КАЖДОЙ аудитории, как VOICE: приватному там не место;
-- файлы — её. Правка `resident.md` меняет персону со следующего хода; это граница кэша
-  того же рода, что правка VOICE, и обещания сохранить кэш через неё нет.
-
-Модуль ничего не пишет и никогда не бросает: отказ чтения превращается в пустую часть и
-в строку отчёта, а не в несобранный кадр.
+The resident text is visible to every audience in that situation, so private material
+does not belong there. Symlinks are not followed, malformed metadata disables only
+that resident, and no read failure may break a turn. ``PRAXIS_RESIDENT_SKILLS_MAX``
+keeps its old meaning: 0 is unlimited and overflow names the whole omitted entry
+instead of cutting it in the middle.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import frame_language
 
 RESIDENT_NAME = "resident.md"
+METADATA_NAME = "skill.json"
+METADATA_SCHEMA = "praxis.skill.v1"
+DOMAINS = ("chat", "group", "work", "wake")
+DOMAIN_ALIASES = (*DOMAINS, "always")
 DEFAULT_MAX_CHARS = 0
 ENV_MAX = "PRAXIS_RESIDENT_SKILLS_MAX"
 
@@ -40,6 +42,62 @@ def max_chars() -> int:
     except ValueError:
         return DEFAULT_MAX_CHARS
     return value if value >= 0 else DEFAULT_MAX_CHARS
+
+
+def situation(ctx=None, *, kind: str = "") -> str:
+    """The actual run/channel situation; direct calls default to an ordinary chat."""
+    run_kind = str(kind or "").strip()
+    if not run_kind:
+        try:
+            import run_context
+            current = run_context.current_run()
+            run_kind = str(getattr(current, "kind", "") or "")
+        except Exception:
+            run_kind = ""
+    if run_kind in {"heartbeat", "wake"}:
+        return "wake"
+    if run_kind in {"task_window", "coding_window", "forge_event", "lookaround"}:
+        return "work"
+    if ctx is not None and not bool(getattr(ctx, "is_dm", True)):
+        return "group"
+    return "chat"
+
+
+def validate_metadata(data: dict) -> dict:
+    """Validate authored metadata before any file is changed."""
+    if not isinstance(data, dict) or data.get("schema") != METADATA_SCHEMA:
+        raise ValueError("schema")
+    result = {}
+    for key in ("purpose", "trigger"):
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
+            raise ValueError(key)
+        result[key] = value.strip()
+    domains = data.get("domains")
+    if (not isinstance(domains, list)
+            or any(not isinstance(value, str) or value not in DOMAIN_ALIASES for value in domains)
+            or len(set(domains)) != len(domains)
+            or ("always" in domains and len(domains) != 1)):
+        raise ValueError("domains")
+    result["domains"] = list(domains)
+    result["schema"] = METADATA_SCHEMA
+    return result
+
+
+def metadata(folder: Path) -> dict:
+    """Read one skill's metadata; absent legacy metadata means ``always``."""
+    folder = Path(folder)
+    path = folder / METADATA_NAME
+    try:
+        if not path.exists() and not path.is_symlink():
+            return {"purpose": "", "trigger": "", "domains": ["always"], "legacy": True}
+        if folder.is_symlink() or path.is_symlink() or not path.is_file():
+            raise ValueError("symlink")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return validate_metadata(data)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc) else type(exc).__name__
+        return {"error": f"metadata:{reason}", "domains": []}
 
 
 def _skill_dirs(skills_dir: Path) -> list[Path]:
@@ -60,14 +118,20 @@ def entries(skills_dir: Path, *, include_kit: bool = True) -> list[dict]:
     rows: list[dict] = []
     for folder in _skill_dirs(skills_dir):
         path = folder / RESIDENT_NAME
+        meta = metadata(folder)
         row = {"slug": folder.name,
                "path": f"soul/skills/{folder.name}/{RESIDENT_NAME}",
                "skill_file": (skills_dir / f"{folder.name}.md").is_file(),
-               "text": "", "refused": ""}
+               "text": "", "refused": "", "domains": meta.get("domains", []),
+               "purpose": meta.get("purpose", ""), "trigger": meta.get("trigger", "")}
+        if meta.get("legacy"):
+            row["legacy"] = True
         try:
             if not path.exists() and not path.is_symlink():
                 continue
-            if folder.is_symlink() or path.is_symlink():
+            if meta.get("error"):
+                row["refused"] = meta["error"]
+            elif folder.is_symlink() or path.is_symlink():
                 row["refused"] = "symlink"
             elif not path.is_file():
                 row["refused"] = "not_a_file"
@@ -75,7 +139,7 @@ def entries(skills_dir: Path, *, include_kit: bool = True) -> list[dict]:
                 row["text"] = path.read_text(encoding="utf-8", errors="ignore").rstrip()
             row["materials"] = sorted(
                 p.name for p in folder.iterdir()
-                if p.name != RESIDENT_NAME and not p.name.startswith(".")
+                if p.name not in {RESIDENT_NAME, METADATA_NAME} and not p.name.startswith(".")
                 and p.is_file() and not p.is_symlink())
         except OSError as exc:
             row["refused"] = type(exc).__name__
@@ -137,21 +201,24 @@ def _source_line(row: dict) -> str:
     return frame_language.text('resident.no_skill', path=row['path'], slug=slug)
 
 
-def render(skills_dir: Path, *, limit: int | None = None) -> tuple[str, list[dict]]:
-    """Текст постоянных навыков для персоны и отчёт о каждом.
-
-    Возвращает ("", rows), когда показать нечего. В отчёте у каждой строки поле
-    `in_frame`: стоит ли её текст в кадре, и `chars` — его длина."""
+def render(skills_dir: Path, *, limit: int | None = None,
+           domain: str | None = None, ctx=None) -> tuple[str, list[dict]]:
+    """Resident text for one factual situation plus an inclusion report for every resident."""
     try:
         rows = entries(skills_dir)
     except Exception:
         return "", []
+    selected_domain = situation(ctx) if domain is None else str(domain)
     cap = max_chars() if limit is None else max(0, int(limit))
     blocks: list[str] = []
     used = 0
     for row in rows:
         row["chars"] = len(row["text"])
         row["in_frame"] = False
+        row["situation"] = selected_domain
+        domains = row.get("domains") or []
+        if "always" not in domains and selected_domain not in domains:
+            continue
         if row['slug'] == 'living-prose' and not frame_language.living_prose_enabled():
             row['disabled'] = True
             continue
@@ -180,6 +247,11 @@ def fingerprint(skills_dir: Path) -> str:
         except OSError:
             continue
         parts.append(f"{folder.name}:{st.st_mtime_ns}:{st.st_size}")
+        try:
+            meta = (folder / METADATA_NAME).stat()
+            parts.append(f"{folder.name}:meta:{meta.st_mtime_ns}:{meta.st_size}")
+        except OSError:
+            parts.append(f"{folder.name}:meta:0")
         try:
             parts.append(str(folder.stat().st_mtime_ns))
         except OSError:

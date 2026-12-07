@@ -5,16 +5,26 @@
 
 ## 写入并验证
 
-`write_skill(name, content)` 将技能保存到 `soul/skills/<slug>.md`。
-`slug` 是稳定地址，简短拉丁字母名称便于跨平台使用。
-标题和描述使用上下文语言。调用前检查当前模式，调用后检查实际文件
-及 `soul/skills/INDEX.md` 条目。自动标题或目录行不能代替清楚的描述。
-如果依赖 `recall` 查找，就验证它能否找到。
+`write_skill(name, content, purpose, trigger, domains, resident, from_note)`
+将技能保存到 `soul/skills/<slug>.md`，将元数据保存到 `<slug>/skill.json`。
+`slug` 是稳定地址，简短拉丁字母名称便于跨平台使用。所有参数均为必填：
+
+- `purpose`：技能提供的有用结果；
+- `trigger`：何时在第一次操作前打开，以及不读会漏掉什么；占一行，
+  不是“文件讲什么”的摘要；
+- `domains`：简短常驻指引出现的情境：`chat`、`group`、`work`、`wake`
+  或 `always`；非常驻技能填 `[]`；
+- `resident`：应在这些情境中自动浮现的简短规则；只在触发时阅读则填 `''`；
+- `from_note`：经验来源或 `''`。
+
+调用后检查文件、`skill.json` 和 `soul/skills/INDEX.md` 中的触发条目。
+目录不能代替正文阅读。没有元数据的旧 `resident.md` 仍属于 `always`；
+更新不会自行改写个人文件。
 
 再次调用 `write_skill` 会替换整个文件。先阅读旧文本，保留恢复所需内容。
-小改动可以用 `edit(action="replace")`，降低影响其他内容的风险。
-不假设 Git 快照成功，通过 `shell` 检查历史和实际结果。
-仓库存在不代表所需文件已受版本管理。
+只改正文的小改动可用 `edit(action="replace")`；用途、触发条件、域和常驻设置
+通过 `write_skill` 修改，避免元数据不一致。不假设 Git 快照成功，通过 `shell`
+检查历史和实际结果。仓库存在不代表所需文件已受版本管理。
 
 ## 重写、缩短、移除
 

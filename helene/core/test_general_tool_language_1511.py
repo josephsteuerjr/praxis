@@ -73,7 +73,8 @@ class GeneralToolLanguages(unittest.TestCase):
                         ('run_command',{'argv':['program',RAW,'; $() * ~ \\\\ literal\\nline']}),
                         ('git',{'repo':'self','action':'diff','paths':[RAW,'path with spaces.py']}),
                         ('call',{'name':'fs_read','args_json':'{\"path\":\"literal {key} $&\"}'}),
-                        ('write_skill',{'name':'authored','content':RAW,'from_note':''})):
+                        ('write_skill',{'name':'authored','content':RAW,'purpose':RAW,'trigger':RAW,
+                                        'domains':['work'],'resident':RAW,'from_note':''})):
                         original=copy.deepcopy(arguments)
                         windows_mcp_tools.validate(arguments,by_name[name]['input_schema'])
                         self.assertEqual(arguments,original)

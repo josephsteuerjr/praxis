@@ -6,19 +6,31 @@ to increase their count: a rule must change a concrete action.
 
 ## Write and check
 
-`write_skill(name, content)` saves a skill to `soul/skills/<slug>.md`.
+`write_skill(name, content, purpose, trigger, domains, resident, from_note)`
+saves the skill to `soul/skills/<slug>.md` and its metadata to `<slug>/skill.json`.
 `slug` is a stable address; a short Latin name works across platforms.
-I write the heading and description in my context language. Before calling,
-I check the current schema; afterward, the actual file and its entry in
-`soul/skills/INDEX.md`. An automatic heading or index line does not replace
-a useful description. I check retrieval through `recall` when I rely on it.
+Every parameter is required:
+
+- `purpose`: the useful result this skill provides;
+- `trigger`: when to open it BEFORE the first action and what skipping the read
+  costs; one line, not an “about this file” summary;
+- `domains`: situations for short resident guidance: `chat`, `group`, `work`,
+  `wake` or `always`; use `[]` for a non-resident skill;
+- `resident`: the short rule that must surface automatically in those situations,
+  or `''` when the skill opens only on its trigger;
+- `from_note`: the source experience or `''`.
+
+After calling, I inspect the file, `skill.json` and the trigger entry in
+`soul/skills/INDEX.md`. The catalog never replaces reading the body. A legacy
+`resident.md` without metadata stays in `always`; an update does not rewrite
+personal files by itself.
 
 Calling `write_skill` again replaces the whole file. I read the previous
-text first and preserve what recovery needs. For a small change,
-`edit(action="replace")` reduces the risk of touching unrelated text.
-I do not assume a Git snapshot succeeded: I check history through `shell`
-and inspect the result. A repository's existence does not prove the needed
-file is tracked.
+text first and preserve what recovery needs. For a small body-only change,
+`edit(action="replace")` reduces risk; purpose, trigger, domains and residency
+change through `write_skill` so metadata cannot drift. I do not assume a Git
+snapshot succeeded: I check history through `shell` and inspect the result.
+A repository's existence does not prove the needed file is tracked.
 
 ## Rewrite, shorten, remove
 

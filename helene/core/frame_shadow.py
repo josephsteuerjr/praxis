@@ -557,15 +557,15 @@ def identity_line(ident: dict) -> str:
 # ------------------------------------------------------------------------ зона K
 
 
-def _zone_k(*, soul: str | None = None, voice: str | None = None) -> str:
+def _zone_k(*, soul: str | None = None, voice: str | None = None, ctx=None) -> str:
     soul = _read(BASE / "soul" / "SOUL.md") if soul is None else soul
     voice = _read(BASE / "soul" / "VOICE.md") if voice is None else voice
     parts = [soul]
     if voice:
         parts.append("\n\n---\n" + voice)
-    # 14.11: постоянные части навыков живут в персоне сразу после VOICE — значит, и в
-    # конституции тени. Нет ни одной — байты K прежние.
-    resident, _rows = resident_skills.render(BASE / "soul" / "skills")
+    # Резидентные правила выбираются по фактической ситуации этого же ctx, как в
+    # живой персоне: direct/group/work/wake, а `always` — везде.
+    resident, _rows = resident_skills.render(BASE / "soul" / "skills", ctx=ctx)
     if resident:
         parts.append("\n\n---\n" + resident)
     # 03.12.2026 (слово владельца): своя библиотека — карта тела и каталог навыков — стоит в
@@ -1941,7 +1941,7 @@ def build(*, ctx, history, speaker, user_msg, tools, now: datetime,
     бывает одна и её копия, разошедшаяся молча."""
     stream = _stream_key(ctx)
     epoch_n, e_text = plan.epoch_n, plan.e_text
-    k = _zone_k()
+    k = _zone_k(ctx=ctx)
     # Сводка остаётся в A (стабильна между границами); маркер границы свёртки
     # уехал в T вместе с прочим подвижным.
     fold_head = ""

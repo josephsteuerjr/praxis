@@ -134,7 +134,7 @@ def assemble(*, ctx, live_sections, messages, tools, coverage=None) -> dict:
     recap = (frame_shadow.separator('A')
              + frame_language.text('frame.live_recap')
              + payload['recap']) if payload['recap'] else ''
-    system = (frame_shadow._zone_k() + frame_shadow.separator('E') + e
+    system = (frame_shadow._zone_k(ctx=ctx) + frame_shadow.separator('E') + e
               + recap + frame_shadow.separator('T') + machine)
     return {'system': system, 'messages': messages, 'tools': tools}
 

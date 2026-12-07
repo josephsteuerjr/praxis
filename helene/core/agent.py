@@ -2790,22 +2790,48 @@ def _home_command(command: str, cwd: str = "", timeout: int = 0, *,
 
 
 @frame_language.pinned
-def tool_write_skill(name: str, content: str, from_note: str = "") -> str:
-    """Записать новый навык в soul/skills/<slug>.md, отметить в индексе, переиндексировать.
+def tool_write_skill(name: str, content: str, purpose: str, trigger: str,
+                     domains: list[str], resident: str, from_note: str = "") -> str:
+    """Create or deliberately rewrite a skill, its reading trigger and residency.
 
-    `from_note` — id заметки, из которой вырос навык. Он не меняет ни байта навыка: это
-    единственная связь, по которой потом можно открыть цепочку «вот прежняя ошибка → вот
-    навык, который я из неё сформулировала». Формулировка её, кристаллизация её; система
-    только помнит, откуда это выросло.
+    Validation finishes before the first write. A non-empty resident requires at least
+    one domain; an empty resident deliberately removes residency and requires [].
     """
     slug = _slug(name)
     path = SKILLS_DIR / f"{slug}.md"
-    SKILLS_DIR.mkdir(parents=True, exist_ok=True)
     body = content.strip()
+    resident_body = resident.strip()
+    try:
+        meta = resident_skills.validate_metadata({
+            "schema": resident_skills.METADATA_SCHEMA,
+            "purpose": purpose, "trigger": trigger, "domains": domains,
+        })
+        if bool(resident_body) != bool(meta["domains"]):
+            raise ValueError("resident_domains")
+        if not body:
+            raise ValueError("content")
+        if "\n" in trigger or "\r" in trigger or "|" in trigger:
+            raise ValueError("trigger")
+    except ValueError as exc:
+        return frame_language.text('skills.write_invalid', field=str(exc),
+                                   domains=", ".join(resident_skills.DOMAIN_ALIASES))
+    SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+    folder = SKILLS_DIR / slug
+    folder.mkdir(parents=True, exist_ok=True)
+    meta_path = folder / resident_skills.METADATA_NAME
+    resident_path = folder / resident_skills.RESIDENT_NAME
+    if any(candidate.is_symlink() for candidate in (folder, path, meta_path, resident_path)):
+        return frame_language.text('skills.write_invalid', field='symlink',
+                                   domains=", ".join(resident_skills.DOMAIN_ALIASES))
     if not body.startswith("#"):
         body = f"# {name}\n\n{body}"
     path.write_text(body + "\n", encoding="utf-8")
-    _ensure_skill_index_line(slug, name)
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if resident_body:
+        resident_path.write_text(resident_body + "\n", encoding="utf-8")
+    elif resident_path.exists() and not resident_path.is_symlink():
+        resident_path.unlink()
+    _ensure_skill_index_line(slug, name, meta["trigger"])
     _reindex(path)
     sha = selfgit.snapshot(f"write_skill: {slug}")
     try:
@@ -2819,17 +2845,40 @@ def tool_write_skill(name: str, content: str, from_note: str = "") -> str:
             origin = frame_language.text('skills.write_origin', note_id=str(from_note).strip())
         except Exception:
             log.debug("связь навык↔заметка не записалась", exc_info=True)
+    residency = frame_language.text('skills.write_resident',
+                                    domains=", ".join(meta["domains"])) if resident_body else \
+                frame_language.text('skills.write_not_resident')
     log.info("write_skill %s", slug)
-    return frame_language.text('skills.write_result', name=name, slug=slug, origin=origin)
+    return frame_language.text('skills.write_result', name=name, slug=slug,
+                               origin=origin, residency=residency)
 
 
-def _ensure_skill_index_line(slug: str, name: str) -> None:
-    """Добавить ссылку на навык в soul/skills/INDEX.md, не ломая рукописную таблицу."""
+def _ensure_skill_index_line(slug: str, name: str, trigger: str = "") -> None:
+    """Add or revise one trigger without disturbing the rest of an authored INDEX."""
+    import re
     idx = SKILLS_DIR / "INDEX.md"
     text = _read(idx)
-    line = f"- [{name}]({slug}.md)"
-    if line in text or f"]({slug}.md)" in text:
+    link = re.escape(f"]({slug}.md)")
+    table = re.compile(r"^(\|\s*\[[^\]\n]+\]\([^)\n]+/"
+                       + re.escape(f"{slug}.md") + r"\)\s*\|\s*)[^|\n]+(\|)$", re.M)
+    plain_table = re.compile(r"^(\|\s*\[[^\]\n]+\]\(" + re.escape(f"{slug}.md")
+                             + r"\)\s*\|\s*)[^|\n]+(\|)$", re.M)
+    bullet = re.compile(r"^(-\s*\[[^\]\n]+\]\((?:[^)\n]+/)?"
+                        + re.escape(f"{slug}.md") + r"\))(?:\s*[—–-]\s*.*)?$", re.M)
+    changed = False
+    if trigger:
+        replacement = lambda match: match.group(1) + trigger + match.group(2)
+        text, count = table.subn(replacement, text)
+        changed = changed or bool(count)
+        text, count = plain_table.subn(replacement, text)
+        changed = changed or bool(count)
+        text, count = bullet.subn(lambda match: match.group(1) + " — " + trigger, text)
+        changed = changed or bool(count)
+    if changed or re.search(link, text):
+        if changed:
+            idx.write_text(text, encoding="utf-8")
         return
+    line = f"- [{name}]({slug}.md)" + (f" — {trigger}" if trigger else "")
     selected = frame_language.text('skills.written_heading')
     # Keep a known heading already authored in this home, even after a later
     # frame-language change. Only new product-owned headings use the new locale.
@@ -7449,20 +7498,28 @@ MANAGE_ROOM_TOOL = {
 WRITE_SKILL_TOOL = {
     "name": "write_skill",
     "description": (
-        "Записать себе новый навык в soul/skills/<name>.md (твоя процедурная память). "
-        "content — markdown тела навыка. Обновит индекс навыков и переиндексирует. "
-        "from_note — id заметки, из которой вырос навык (если кристаллизуешь урок): текст "
-        "навыка он не меняет, но по нему потом открывается цепочка manage_notes(chain)."
+        "Создать или полностью переписать навык и его место в твоей работе. Перед перезаписью "
+        "прочитай прежний текст целиком. purpose — зачем навык; trigger — конкретная ситуация, "
+        "при которой открыть его ДО первого действия, и цена пропуска; domains — где держать "
+        "короткую resident-опору: chat/group/work/wake или always; resident — сама короткая "
+        "опора, '' чтобы снять резидентность. Для resident нужен хотя бы один домен, для '' — "
+        "domains=[]. from_note — id заметки-источника или ''."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
-            "name": {"type": "string"},
-            "content": {"type": "string", "description": "markdown тела навыка"},
+            "name": {"type": "string", "description": "название и адрес навыка"},
+            "content": {"type": "string", "description": "полный Markdown навыка"},
+            "purpose": {"type": "string", "description": "одна строка: какой результат даёт навык"},
+            "trigger": {"type": "string", "description": "одна строка без |: когда открыть до действия и что теряется без чтения"},
+            "domains": {"type": "array", "items": {"type": "string",
+                        "enum": list(resident_skills.DOMAIN_ALIASES)}, "uniqueItems": True,
+                        "description": "ситуации резидентности; [] когда resident=''"},
+            "resident": {"type": "string", "description": "короткий постоянный текст; '' снимает резидентность"},
             "from_note": {"anyOf": [{"type": "string"}, {"type": "null"}],
-                          "description": "id заметки-источника урока, необязательно"},
+                          "description": "id заметки-источника урока; '' если её нет"},
         },
-        "required": ["name", "content", "from_note"],
+        "required": ["name", "content", "purpose", "trigger", "domains", "resident", "from_note"],
         "additionalProperties": False,
     },
 }
@@ -9185,7 +9242,7 @@ HAND_PURPOSE = {'browser': 'открыть и проверить страниц�
  'memory_compact': 'мои свёртки памяти: list / read / rewrite / refold — моё слово о прожитом',
  'manage_loop': 'мои нити внимания: close / park / reopen / list',
  'home_note': 'строка в общий домашний слой (владелец и родные)',
- 'write_skill': 'записать себе новый навык в soul/skills',
+ 'write_skill': 'записать навык, его триггер и резидентность в soul/skills',
  'manage_desire': 'мои намерения: notice → want → choose → act, с доказательствами',
  'remind_self': 'наметить себе возврат к сроку: пробуждение или окно',
  'my_agenda': 'что я себе наметила к сроку',
@@ -10440,17 +10497,17 @@ def _memory_navigation_hint() -> str:
     return body
 
 
-def _persona_text() -> str:
+def _persona_text(ctx: "ChannelContext | None" = None) -> str:
     """Персона целиком — статичный кэшируемый префикс системного промпта.
 
     SOUL — ядро, VOICE — few-shot регистра, а self_model выбирает только компактный
     CURRENT с provenance (legacy self.md остаётся историческим evidence и в prompt не голосует).
     emotions/being_with дистиллированы в SOUL и ушли в archive (change != delete).
 
-    14.11 (владелец): между VOICE и CURRENT стоят постоянные части навыков —
-    `soul/skills/<slug>/resident.md` (`resident_skills`). Порядок по закону зон: то, что
-    меняется реже, выше; CURRENT остаётся последним. Нет ни одной постоянной части —
-    байты персоны прежние, секция объявлена отсутствующей."""
+    Между VOICE и CURRENT стоят короткие резидентные правила для фактической ситуации
+    хода: direct/group/work/wake; `always` — во всех. Порядок по закону зон: то, что
+    меняется реже, выше; CURRENT остаётся последним.
+    """
     # Метки прибора (frame_trace) стоят на РЕЗУЛЬТАТЕ append, а не на содержимом файла:
     # разделитель "\n\n---\n" физически принадлежит секции, которую он открывает. Поэтому
     # байтовая сверка секции с самим VOICE.md даст ровно 5 символов расхождения — это
@@ -10470,7 +10527,7 @@ def _persona_text() -> str:
         parts.append(frame_trace.mark("persona.voice", "persona", "md", "\n\n---\n" + voice))
     else:
         frame_trace.absent("persona.voice", "persona", "md", "empty")
-    resident, _resident_rows = resident_skills.render(SKILLS_DIR)
+    resident, _resident_rows = resident_skills.render(SKILLS_DIR, ctx=ctx)
     if resident:
         parts.append(frame_trace.mark("persona.resident_skills", "persona", "md",
                                       "\n\n---\n" + resident))
@@ -10737,7 +10794,7 @@ def _build_prompt_parts(
     # 12.09: подстадии сборки (pre_model_timing.span) — стадия `old_context` держала
     # медиану 18–22 с без единой метки внутри; теперь каждый тир называет свою цену.
     with pre_model_timing.span("old_context.persona"):
-        persona = _persona_text()
+        persona = _persona_text(ctx)
 
     # One authored contract in every room.  No channel-specific morality or style
     # controller is smuggled into the system tail.
@@ -10760,6 +10817,8 @@ def _build_prompt_parts(
         # одного объекта, которые не могут быть истинны одновременно.
         frame_trace.mark("contract.living_documents", "dynamic", "text",
         frame_language.text('owned.agent.14b237d46b0c')),
+        frame_trace.mark("contract.skill_curiosity", "dynamic", "text",
+        frame_language.text('contract.skill_curiosity')),
         # ⚑ 13.08. Три ответа подряд в живых комнатах были собраны по памяти на вопросы о
         # ПРОВЕРЯЕМОМ: своя модель, свой коммит, свои же запущенные задачи. Руки были
         # на месте и потолка у тул-цикла нет — не было приглашения: кадр не говорил, что
@@ -20433,12 +20492,14 @@ _TASK_WINDOW_BODY = (
 )
 
 
+@frame_language.pinned
 def _task_window_frame(status: str, kind: str = "task_window") -> str:
     # Предел называет себя ДО того, как в него упрёшься: бюджет продолжений едет в кадр
     # строкой, а не живёт молча в коде. При выключенном рычаге строки нет вовсе.
     return ("\n\n---\n"
             + _WINDOW_TRANSPORT.get(status, _WINDOW_TRANSPORT["unknown"])
             + _TASK_WINDOW_BODY
+            + frame_language.text('contract.wake_curiosity')
             + work_loop.announce(kind))
 
 

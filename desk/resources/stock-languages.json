@@ -27,10 +27,10 @@
       "zh": "3f249bd807a3cee55f05070bdf9ef9a070954ea336b298ac489ff06c61d749ab"
     },
     "soul/skills/INDEX.md": {
-      "ru": "89274d88460a7b96e31abaa7c8a00993a6e78935e7dd787d084953e1d961eae1",
-      "en": "a684fd222229eaf32e2e4ef4e9fdeba1db9323621ab1a8824a67b026d3231d61",
-      "fr": "40e3318645593e120a413dad4455a6cb4cbd4f8ec80abe9d834052db25e35fb3",
-      "zh": "87bd0dd6858e0ab58cfda6b789489f81b657d3cabec26a891bbf481ffb19401d",
+      "ru": "f93d102e4c60d86c158ca1d16537947c60de4fc38cb077ffe8bcc8ec4db4db69",
+      "en": "606f2836571a589c34ff9f42575fe81f91b971c58994ac1249a4692fb7b5bd0b",
+      "fr": "8f193402e306f25786b90f06ebedb07c1f62d1cae87a1183ac9c62db7c2f165b",
+      "zh": "07d0ca684ddba2d9a5a45808d17bf06f461d66074c39d334abd90ee534d9badb",
       "identifiers": true
     },
     "soul/skills/anti-repeat-autonomous-checks.md": {
@@ -806,10 +806,10 @@
       "identifiers": true
     },
     "soul/skills/write-your-skills.md": {
-      "ru": "ecf4f799130fe96443214b91b809916ec3e7ef804b5e531f66dbe6dcd736c894",
-      "en": "c664e5476cc78c7884b0aa9d2268ead2b63a378d2a1596845b8c9465a63bfe7e",
-      "fr": "0f0dbc42f3c781c907e5ea83684453143976ea6dd1555f4e7fbc9d94fa237c1f",
-      "zh": "96cbc399cb281d25358eb21ee3fd028306767f5617a62ef4c7f5ab9a4e93695b",
+      "ru": "bb1c68e2d916f6dfd72f427c23f8b7c8f2bb08af41e34084a63748d7563668bc",
+      "en": "6a2d3ba188e0ac2eef7f58fe6fe9f8a8ee639d4ca2a6cac3b209eb781c5cf6fd",
+      "fr": "f34405916f66053bd8cd3fab60415caa9e740f7d416ad163c7647af6b578e6d5",
+      "zh": "a1fa1c5605a71f6f3420d84598610e11a8467afe3f53263ace44b80d314b7db0",
       "identifiers": true
     }
   }
