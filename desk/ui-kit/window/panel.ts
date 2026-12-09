@@ -22,7 +22,7 @@ import { workActivity, observeActivity } from './work-activity';
 import './styles/work-activity.css';
 import { bindFail, esc, failHTML, fmtDur, fmtTime, q } from "./lib";
 import { fmtK, runOriginText } from "../text";
-import { renderSteps, ACTIONS, clip, frameStripHTML, lastUsage, toolSummary, toolTraceHTML, terminalLabel, textBox, modelProgressLabel, type RunDetail } from "../steps";
+import { renderSteps, ACTIONS, clip, frameStripHTML, lastUsage, toolSummary, toolTraceHTML, terminalLabel, textBox, modelProgressLabel, modelPreviewHTML, type RunDetail } from "../steps";
 export { stepsHTML, type RunDetail } from "../steps";
 import * as scroll from "./scroll";
 import { forgePanel } from './views/forge-panel';
@@ -174,11 +174,12 @@ function stepRows(d: RunDetail, withFrame = true): StepRow[] {
     const thinking = !complete && it.status !== "failed" && !it.tools?.length && live;
     const cut = complete && it.stop === "max_tokens";
     const meta = [it.ms != null ? uiText("ui.ui.kit.window.panel.baf1ec7874", {p0: (it.ms / 1000).toLocaleString(locale(), {minimumFractionDigits: 1, maximumFractionDigits: 1})}) : "", u.in != null ? `${fmtK(total)} → ${fmtK(u.out || 0)}` : ""].filter(Boolean).join(" · ");
-    const state = it.status === "failed" ? uiText("ui.ui.kit.window.panel.286475bfb9") : cut ? uiText("ui.ui.kit.window.panel.515f508429") : thinking ? uiText("ui.ui.kit.window.panel.c3f9707361") : "";
+    const state = it.status === "failed" ? uiText("ui.ui.kit.window.panel.286475bfb9") : cut ? uiText("ui.ui.kit.window.panel.515f508429") : thinking && !it.preview?.thinking ? uiText("ui.ui.kit.window.panel.c3f9707361") : "";
     if(thinking || it.status === "failed" || cut) rows.push({ key: "it:" + key, cls: `st st-think${thinking ? " is-live" : ""}${it.status === "failed" || cut ? " is-failed" : ""}`, html:
       uiText("ui.ui.kit.window.panel.0991a54c95", {p0: String(icon(it.status === "failed" ? "fail" : "think")), p1: String(i + 1)}) +
       `<span class="st-meta">${esc(meta)}</span>${state ? `<span class="st-state">${esc(state)}</span>` : ""}</div>` +
       (thinking && modelProgressLabel(it) ? `<div class="muted" data-model-progress>${esc(modelProgressLabel(it))}</div>` : "") +
+      (thinking ? modelPreviewHTML(it, key, live) : "") +
       (it.error ? `<div class="st-err">${esc(clip(it.error, 400))}</div>` : "") });
     (it.tools || []).forEach((t, j) => {
       const tkey = "tool:" + (t.call_id || `${key}:${j}`);
@@ -257,21 +258,26 @@ function mountCol(): Col {
   if (col) scroll.unmountColumn(col.scroller);
   // This subtree belongs to the selected agent, not the selected conversation.
   // Keep its keyed expansions/payload cursor when only the room changes.
-  if (!forgeRoot) {
-    forgeRoot = document.createElement('section'); forgeRoot.className = 'turns-forge';
-    forgeView = forgePanel(forgeRoot, undefined, 2500, {compact: true,
-      onPlans: () => dispatchEvent(new CustomEvent('frame-go', {detail: {view: 'now', openAgents: true}}))});
-  }
-  if (!workRoot) {
-    workRoot=document.createElement('section');
-    const renderWork=workActivity(workRoot,{reviewers:false});
-    observeActivity(()=>cfg.base+'\n'+cfg.key+'\n'+cfg.agent,value=>{renderWork(value);forgeView?.setReviewers(value)});
+  const claude = q<HTMLElement>("#app").classList.contains("claude-layout");
+  if (!claude) {
+    if (!forgeRoot) {
+      forgeRoot = document.createElement('section'); forgeRoot.className = 'turns-forge';
+      forgeView = forgePanel(forgeRoot, undefined, 2500, {compact: true,
+        onPlans: () => dispatchEvent(new CustomEvent('frame-go', {detail: {view: 'now', openAgents: true}}))});
+    }
+    if (!workRoot) {
+      workRoot=document.createElement('section');
+      const renderWork=workActivity(workRoot,{reviewers:false});
+      observeActivity(()=>cfg.base+'\n'+cfg.key+'\n'+cfg.agent,value=>{renderWork(value);forgeView?.setReviewers(value)});
+    }
   }
   box.innerHTML = uiText("ui.ui.kit.window.panel.77c204938f");
   const inner = box.querySelector<HTMLElement>(".turns-inner")!;
-  inner.append(forgeRoot);
-  inner.prepend(workRoot);
-  forgeView!.start();
+  if (!claude && forgeRoot && workRoot) {
+    inner.append(forgeRoot);
+    inner.prepend(workRoot);
+    forgeView!.start();
+  }
   const c: Col = {
     box,
     room: S.room,
@@ -293,6 +299,18 @@ function mountCol(): Col {
     stripHTML: "",
     painted: false,
   };
+  if (claude) {
+    c.head.querySelector(".turns-title")!.textContent = uiText("ui.ui.kit.steps.b517109e50");
+    const source = q<HTMLButtonElement>("#toggle-panel");
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "turns-close edge-button";
+    close.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5.5 5.5 9 9M14.5 5.5l-9 9" /></svg>';
+    close.title = source.title;
+    close.setAttribute("aria-label", source.getAttribute("aria-label") || source.title);
+    close.addEventListener("click", () => source.click());
+    c.head.append(close);
+  }
   if (!box.dataset.turnsBound) {
     box.dataset.turnsBound = "1";
     box.addEventListener("click", onClick);
@@ -350,14 +368,18 @@ function setMeta(el: HTMLElement, d: RunDetail) {
 }
 
 async function runDetail(runId: string, fresh = false): Promise<RunDetail | undefined> {
+  const publish = (detail: RunDetail) => {
+    if (detail.manifest?.status === "running") dispatchEvent(new CustomEvent("frame-run-detail", { detail }));
+    return detail;
+  };
   if (!fresh) {
     const cached = S.evCache.get(runId) as RunDetail | undefined;
-    if (cached) return cached;
+    if (cached) return publish(cached);
   }
   try {
     const d = await api<RunDetail>("/api/run/" + encodeURIComponent(runId));
     S.evCache.set(runId, d);
-    return d;
+    return publish(d);
   } catch {
     return undefined;
   }

@@ -1124,6 +1124,7 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
 
   let visible = cards;
   if (grouped) {
+    wrap.classList.add("settings-grouped");
     const host = el("div", "settings-groups");
     cards[0].before(host);
     const tabs = el("div", "settings-tabs");
@@ -1139,6 +1140,20 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     // Group navigation precedes its local index in both DOM/focus and visual order.
     // The outer grid owns the full-width tab row; no responsive DOM moves needed.
     side.append(tabs);
+    const detailHead = el("div", "settings-mobile-detail-head");
+    const detailTitle = el("div", "settings-mobile-detail-title");
+    detailHead.append(detailTitle);
+    body.prepend(detailHead);
+    const narrow = () => !container.closest("#app")?.classList.contains("claude-layout") && matchMedia("(max-width:760px)").matches;
+    const openRoot = (focus = false) => {
+      if (!narrow()) return;
+      wrap.classList.remove("settings-detail");
+      container.closest(".scroll")?.scrollTo({ top: 0 });
+      if (focus) tabs.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+    };
+    wrap.addEventListener("settings-mobile-root", event => {
+      openRoot((event as CustomEvent<{ focus?: boolean }>).detail?.focus === true);
+    });
     let saved = "";
     try {
       saved = localStorage.getItem("settings.group") || "";
@@ -1147,7 +1162,14 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     }
     const start = cfg.needs_subscription_login && live.some(g => g.id === GROUP.brain)
       ? GROUP.brain : live.some((g) => g.id === saved) ? saved : live[0].id;
-    const pick = (id: string) => {
+    const pick = (id: string, reveal = false) => {
+      const group = live.find((g) => g.id === id);
+      if (!group) return;
+      detailTitle.textContent = group.label;
+      if (reveal && narrow()) {
+        wrap.classList.add("settings-detail");
+        container.closest(".scroll")?.scrollTo({ top: 0 });
+      }
       for (const g of live) {
         const box = boxes.get(g.id)!;
         const on = g.id === id;
@@ -1179,11 +1201,14 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
       t.type = "button";
       t.dataset.group = g.id;
       t.setAttribute("role", "tab");
-      t.addEventListener("click", () => pick(g.id));
+      t.addEventListener("click", () => {
+        pick(g.id, true);
+        if (narrow()) document.querySelector<HTMLButtonElement>("#head .mobile-back")?.focus({ preventScroll: true });
+      });
       tabs.append(t);
     }
     // Первый показ — после сборки навигации ниже: `pick` её и построит.
-    queueMicrotask(() => pick(start));
+    queueMicrotask(() => { pick(start); openRoot(); });
   }
 
   const links: HTMLAnchorElement[] = [];

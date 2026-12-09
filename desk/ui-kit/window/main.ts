@@ -145,19 +145,28 @@ export function start(opts: WindowOptions): void {
   const composerBox = q<HTMLElement>(".composer-box");
 
   const activityRow = document.createElement("div");
-  activityRow.className = "composer-status";
+  activityRow.className = opts.claudeLayout ? "composer-tools" : "composer-status";
   const activityLabel = document.createElement("span");
   activityLabel.className = "composer-activity";
   activityLabel.setAttribute("aria-live", "polite");
   const turnControls = document.createElement("div");
   turnControls.className = "composer-turn-controls";
-  activityRow.append(activityLabel, turnControls);
   const composerMeta = document.createElement("div");
-  composerMeta.className = "composer-meta";
-  composerMeta.append(q<HTMLElement>("#composer-target"), activityRow);
-  composer.prepend(composerMeta);
+  composerMeta.className = opts.claudeLayout ? "composer-foot" : "composer-meta";
+  if (opts.claudeLayout) {
+    const right = document.createElement("div");
+    right.className = "composer-meta";
+    const hint = q<HTMLElement>(".composer-hint");
+    activityRow.append(attachBtn, turnControls, q<HTMLElement>("#mic"));
+    right.append(composerTarget, activityLabel, hint, send);
+    composerMeta.append(activityRow, right);
+    composerBox.replaceChildren(say, attachInput, composerMeta);
+  } else {
+    activityRow.append(activityLabel, turnControls);
+    composerMeta.append(composerTarget, activityRow);
+    composer.prepend(composerMeta);
+  }
   talk.mountTurnControls(turnControls);
-  // Target, activity and controls occupy their own row above the input.
 
   const engineControls = document.createElement("div");
   engineControls.className = "engine-controls";
@@ -174,23 +183,6 @@ export function start(opts: WindowOptions): void {
     identity: () => cfg.base + "\n" + cfg.key,
   });
   if (opts.claudeLayout) {
-    const quick = document.createElement("div");
-    quick.className = "quick-actions";
-    const actions: Array<[View, string, string]> = [
-      ["files", uiText("ui.ui.kit.window.main.9088ca9c0d"), '<path d="M5 3.5h7l3 3V16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M11.8 3.8v3h3M6.7 10h6.6M6.7 13h4.5"/>'],
-      ["frame", uiText("ui.ui.kit.window.main.ec399d9949"), '<path d="M3.5 6.5V4.8c0-.7.6-1.3 1.3-1.3h1.7M13.5 3.5h1.7c.7 0 1.3.6 1.3 1.3v1.7M16.5 13.5v1.7c0 .7-.6 1.3-1.3 1.3h-1.7M6.5 16.5H4.8c-.7 0-1.3-.6-1.3-1.3v-1.7"/><circle cx="10" cy="10" r="2.6"/>'],
-    ];
-    for (const [view, label, icon] of actions) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "quick-action";
-      button.title = label;
-      button.setAttribute("aria-label", label);
-      button.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true">${icon}</svg>`;
-      button.addEventListener("click", () => void show(view));
-      quick.append(button);
-    }
-    document.querySelector(".head-side")?.prepend(quick);
     pulseBox.hidden = true;
     workBadge.hidden = true;
   }
@@ -306,10 +298,11 @@ export function start(opts: WindowOptions): void {
 
   function paintActivity() {
     const blocked = !!ownerState?.stopped || !!engineOperation || !channelAvailable;
-    activityLabel.textContent = blocked ? "" : activityWords(S.agentState?.activity);
-    activityLabel.title = !blocked && S.agentState?.activity?.tool ? S.agentState.activity.tool : "";
-    talk.onStateChange(blocked);
-    readQueued.hidden = blocked || !talk.currentTurn() || !(say.value.trim() || attachments.length
+    const target = talk.currentTurn();
+    activityLabel.textContent = blocked || opts.claudeLayout ? "" : activityWords(S.agentState?.activity);
+    activityLabel.title = !blocked && !opts.claudeLayout && S.agentState?.activity?.tool ? S.agentState.activity.tool : "";
+    talk.onStateChange(blocked, opts.claudeLayout === true && !!say.value.trim());
+    readQueued.hidden = blocked || !target || !(say.value.trim() || attachments.length
       || S.pending.some(p => p.room === S.room && p.state === "queued"));
     syncComposerNote();
   }
@@ -548,7 +541,10 @@ export function start(opts: WindowOptions): void {
   // «Настройками». Без подзаголовка строка кикера схлопывается
   // (`.head-kicker:empty { display: none }`), и заголовок подпрыгивает на каждый Ctrl+`,`.
   const FOOT: Array<{ id: View; label: string; kicker: string; key: string }> = [
-    ...(opts.claudeLayout ? [] : [{ id: "learn" as View, label: uiText("ui.ui.kit.window.main.d76df572cb"), kicker: uiText("ui.ui.kit.window.main.1959124974"), key: "9" }]),
+    ...(opts.claudeLayout ? [
+      { id: "files" as View, label: uiText("ui.ui.kit.window.main.9088ca9c0d"), kicker: uiText("ui.ui.kit.window.main.d656da2a59"), key: "2" },
+      { id: "frame" as View, label: uiText("ui.ui.kit.window.main.ec399d9949"), kicker: uiText("ui.ui.kit.window.main.41fc4fab01"), key: "3" },
+    ] : [{ id: "learn" as View, label: uiText("ui.ui.kit.window.main.d76df572cb"), kicker: uiText("ui.ui.kit.window.main.1959124974"), key: "9" }]),
     { id: "settings", label: uiText("ui.ui.kit.window.main.985b5e0f2c"), kicker: uiText("ui.ui.kit.window.main.a4a859dc61"), key: "," },
   ];
 
@@ -581,6 +577,15 @@ export function start(opts: WindowOptions): void {
   // Панели сворачиваются как в IDE и помнят состояние.
   const railBtn = q<HTMLButtonElement>("#toggle-rail");
   const panelBtn = q<HTMLButtonElement>("#toggle-panel");
+  if (opts.claudeLayout) {
+    railBtn.classList.add("edge-button");
+    panelBtn.classList.add("edge-button");
+    const tools = document.createElement("div");
+    tools.className = "top-tools";
+    q<HTMLElement>("#head").prepend(railBtn);
+    tools.append(panelBtn);
+    q<HTMLElement>("#head").append(tools);
+  }
   // Подсказки кнопок из index.html написаны с Ctrl+ — на Mac переписываем на ⌘.
   for (const b of [railBtn, panelBtn, roomAdd]) b.title = kbdLabel(b.title, clientMac);
   function readFlag(key: string): boolean {
@@ -615,7 +620,7 @@ export function start(opts: WindowOptions): void {
     (which === "rail" ? railBtn : panelBtn).setAttribute("aria-pressed", String(!on));
   }
   setCollapsed("rail", readFlag("frame.rail"));
-  setCollapsed("panel", readFlag("frame.panel"));
+  setCollapsed("panel", readFlag("frame.panel") || (opts.claudeLayout === true && matchMedia("(max-width:1180px)").matches));
   const disposeWidths = mountPanelWidths(app);
   const appearanceChanged = () => scroll.preserve(() => {
     look.apply(look.load());
@@ -634,12 +639,12 @@ export function start(opts: WindowOptions): void {
     if (!event.persisted) { disposeWidths(); disposeMedia(); disposeTextMenu(); disposeSelects(); window.removeEventListener("helene:appearance",appearanceChanged); colorScheme.removeEventListener("change",appearanceChanged); }
   });
   function togglePanel(which: "rail" | "panel") {
-    if(which==='rail' && matchMedia('(max-width:760px)').matches){
+    if(!opts.claudeLayout && which==='rail' && matchMedia('(max-width:760px)').matches){
       const open=app.classList.toggle('narrow-navigation');
       if(open){app.classList.remove('narrow-activity');panelBtn.setAttribute('aria-pressed','false');}
       railBtn.setAttribute('aria-pressed',String(open));return;
     }
-    if(which==='panel' && matchMedia('(max-width:760px)').matches){
+    if(!opts.claudeLayout && which==='panel' && matchMedia('(max-width:760px)').matches){
       const open=app.classList.toggle('narrow-activity');
       app.classList.remove('narrow-navigation');
       railBtn.setAttribute('aria-pressed','false');
@@ -654,13 +659,22 @@ export function start(opts: WindowOptions): void {
   railBtn.addEventListener("click", () => togglePanel("rail"));
   document.getElementById('rail')?.addEventListener('click',e=>{if((e.target as Element).closest('button'))app.classList.remove('narrow-navigation');});
   document.addEventListener('keydown',event=>{
-    if(event.key==='Escape' && app.classList.contains('narrow-activity')){
+    if(event.key!=='Escape')return;
+    if(opts.claudeLayout && S.view==='talk' && matchMedia('(max-width:1180px)').matches && !app.classList.contains('panel-collapsed')){
+      setCollapsed('panel',true,true);panelBtn.focus({preventScroll:true});event.preventDefault();
+    }else if(app.classList.contains('narrow-activity')){
       app.classList.remove('narrow-activity');panelBtn.setAttribute('aria-pressed','false');panelBtn.focus();event.preventDefault();
+    }else if(app.classList.contains('narrow-navigation')){
+      app.classList.remove('narrow-navigation');railBtn.setAttribute('aria-pressed','false');railBtn.focus();event.preventDefault();
     }
   });
   document.addEventListener('click',event=>{
-    if(app.classList.contains('narrow-activity') && !(event.target as Element).closest('#panel,#toggle-panel')){
+    const target=event.target as Element;
+    if(app.classList.contains('narrow-activity') && !target.closest('#panel,#toggle-panel')){
       app.classList.remove('narrow-activity');panelBtn.setAttribute('aria-pressed','false');
+    }
+    if(app.classList.contains('narrow-navigation') && !target.closest('#rail,#toggle-rail')){
+      app.classList.remove('narrow-navigation');railBtn.setAttribute('aria-pressed','false');
     }
   });
   panelBtn.addEventListener("click", () => togglePanel("panel"));
@@ -671,7 +685,7 @@ export function start(opts: WindowOptions): void {
   addEventListener("frame-live-runs", async () => {
     if(S.view!=='talk')await show('talk');
     setCollapsed("panel", false, true);
-    if(matchMedia('(max-width:760px)').matches){app.classList.add('narrow-activity');panelBtn.setAttribute('aria-pressed','true');}
+    if(!opts.claudeLayout && matchMedia('(max-width:760px)').matches){app.classList.add('narrow-activity');panelBtn.setAttribute('aria-pressed','true');}
     void panel.revealLiveRun();
   });
 
@@ -863,6 +877,11 @@ export function start(opts: WindowOptions): void {
       scrolls.set(from, { top: view.scrollTop, pinned: scroll.view()?.pinned ?? false });
     }
     S.view = id;
+    app.classList.remove("narrow-navigation", "narrow-activity");
+    if (!app.classList.contains("claude-layout") && matchMedia("(max-width:760px)").matches) {
+      railBtn.setAttribute("aria-pressed", "false");
+      panelBtn.setAttribute("aria-pressed", "false");
+    }
     syncRail();
     const section = SECTIONS.find((s) => s.id === id) ?? FOOT.find((s) => s.id === id);
     headKicker.textContent = section ? section.kicker : "";
@@ -877,6 +896,11 @@ export function start(opts: WindowOptions): void {
     panelBtn.hidden = !talking;
     const page = pageFor(id);
     const blank = !page.firstChild;
+    const resetMobileSettings = () => {
+      if (id === "settings" && from !== id && !isDirty(page)) {
+        page.querySelector<HTMLElement>(".settings")?.dispatchEvent(new CustomEvent("settings-mobile-root"));
+      }
+    };
     // Читающий конец ленты не должен уезжать от новой реплики. Меряем ДО подмены
     // содержимого: после неё высота уже другая, и «был ли внизу» не спросить.
     // 03.12: порог 80 px на разделе, который выше окна на 20–79 px, считал «в конце»
@@ -911,6 +935,7 @@ export function start(opts: WindowOptions): void {
     // у «Настроек» — заполненная форма. Раньше их стирало молча, через полсекунды после
     // того, как владелец увидел свой текст на месте.
     dispatchEvent(new CustomEvent("frame-section", { detail: id }));
+    resetMobileSettings();
     if (!blank && isDirty(page)) {
       announce(section?.label ?? "");
       return;
@@ -921,7 +946,10 @@ export function start(opts: WindowOptions): void {
       if (id === 'now') await now.render(page, {openAgents: opts.openAgents});
       else await views[id].render(page);
       if (gen !== showSeq) return;
-      if (id === "settings") dispatchEvent(new CustomEvent("frame-section", { detail: id }));
+      if (id === "settings") {
+        dispatchEvent(new CustomEvent("frame-section", { detail: id }));
+        resetMobileSettings();
+      }
       if (!talking && mounting && !opts.quiet) scroll.view()?.scrollTo(homeScroll(id), false);
       // Chat physics owns the bottom/anchor while rendering. The owner may also
       // have scrolled during await: a measurement from before it is obsolete.

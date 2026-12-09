@@ -153,6 +153,7 @@ function brainNotice(): string {
 let stopReceipt: { key: string; text: string; pending: boolean } | null = null;
 let turnControls: HTMLElement | null = null;
 let controlsBlocked = false;
+let controlsStopSuppressed = false;
 
 export function currentTurn(): { run_id: string; key: string } | null {
   const s = S.agentState;
@@ -182,13 +183,14 @@ export function mountTurnControls(container: HTMLElement) {
   container.querySelector("button")!.addEventListener("click", () => void stopCurrentTurn());
 }
 
-export function onStateChange(blocked = false) {
+export function onStateChange(blocked = false, stopSuppressed = false) {
   controlsBlocked = blocked;
+  controlsStopSuppressed = stopSuppressed;
   const target = currentTurn();
   if (stopReceipt && stopReceipt.key !== target?.key) stopReceipt = null;
   if (turnControls) {
     const button = turnControls.querySelector<HTMLButtonElement>("button")!;
-    button.hidden = blocked || !target;
+    button.hidden = blocked || !target || stopSuppressed;
     button.disabled = !!stopReceipt?.pending;
     button.textContent = stopReceipt?.pending ? uiText("ui.ui.kit.window.views.talk.8c37f21b90") : uiText("ui.ui.kit.window.views.talk.196eca5b0e");
     button.title = uiText("ui.ui.kit.window.views.talk.b9e06f602c");
@@ -206,19 +208,19 @@ async function stopCurrentTurn() {
   if (!target || controlsBlocked || stopReceipt?.pending) return;
   const record = { key: target.key, text: uiText("ui.ui.kit.window.views.talk.f67d3fdc29"), pending: true };
   stopReceipt = record;
-  onStateChange(controlsBlocked);
+  onStateChange(controlsBlocked, controlsStopSuppressed);
   try {
     const answer = await post<{ ok: boolean; confirmed?: boolean; note?: string }>(`/api/run/${encodeURIComponent(target.run_id)}/cancel`, {});
     if (!answer.ok) throw new Error(answer.note || uiText("ui.ui.kit.window.views.talk.c0740b033b"));
     if (stopReceipt !== record) return;
     record.text = answer.note || (answer.confirmed ? uiText("ui.ui.kit.window.views.talk.42a576267d") : uiText("ui.ui.kit.window.views.talk.1a43bf64c4"));
     record.pending = false;
-    onStateChange(controlsBlocked);
+    onStateChange(controlsBlocked, controlsStopSuppressed);
   } catch (error) {
     if (stopReceipt !== record) return;
     record.text = humanError(error).text;
     record.pending = false;
-    onStateChange(controlsBlocked);
+    onStateChange(controlsBlocked, controlsStopSuppressed);
   }
 }
 
