@@ -141,14 +141,19 @@ EN: dict[str, dict] = {
               "limit": "how many entries to list"},
     },
     "write_skill": {
-        "d": ("Write yourself a new skill into soul/skills/<name>.md (your procedural "
-              "memory). content is the markdown body. The skill index is updated and "
-              "reindexed. from_note is the id of the note the skill grew from (when you "
-              "crystallise a lesson): it changes no text in the skill, but the chain opens "
-              "through it later via manage_notes(chain)."),
-        "p": {"name": "skill slug, becomes soul/skills/<name>.md",
-              "content": "markdown body of the skill",
-              "from_note": "id of the source note, optional"},
+        "d": ("Create or deliberately rewrite a skill and its place in your work. Read the "
+              "previous body in full before rewriting it. purpose says what the skill is for; "
+              "trigger says when to open it BEFORE acting and what skipping it costs; domains "
+              "select where short resident guidance appears: chat/group/work/wake or always; "
+              "resident is that short guidance, or '' to remove residency. A resident needs at "
+              "least one domain; an empty one needs []. from_note is the source note id or ''."),
+        "p": {"name": "skill name and address",
+              "content": "complete Markdown body of the skill",
+              "purpose": "one line: the useful result this skill provides",
+              "trigger": "one line without |: when to open before acting and what skipping costs",
+              "domains": "residency situations; [] when resident=''",
+              "resident": "short resident guidance; '' removes residency",
+              "from_note": "id of the source note, or '' when there is none"},
     },
 
 
@@ -692,7 +697,7 @@ BASE_SHA: dict[str, str] = {
 
     "web_find": "d02d3acb",
     "web_read": "fbc59a06",
-    "write_skill": "7e369c77",
+    "write_skill": "1687c868",
     "call": "1ca2c2e8",
     "describe": "5b73992b",
     "clear_owner_marks": "a0d26309",

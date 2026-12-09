@@ -20499,7 +20499,7 @@ def _task_window_frame(status: str, kind: str = "task_window") -> str:
     return ("\n\n---\n"
             + _WINDOW_TRANSPORT.get(status, _WINDOW_TRANSPORT["unknown"])
             + _TASK_WINDOW_BODY
-            + frame_language.text('contract.wake_curiosity')
+            + frame_language.catalog("en")["contract.wake_curiosity"]
             + work_loop.announce(kind))
 
 

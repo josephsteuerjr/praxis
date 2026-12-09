@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import capabilities
+import frame_language
 
 
 class TheSkillListEqualsTheDisk(unittest.TestCase):
@@ -36,7 +37,7 @@ class TheSkillListEqualsTheDisk(unittest.TestCase):
         rows = {r["name"]: r["line"] for r in capabilities._skills_list()}
         self.assertEqual(set(rows), {"holding_ground", "забытый_в_индексе"})
         self.assertEqual(rows["holding_ground"], "стоять на своём")
-        self.assertEqual(rows["забытый_в_индексе"], capabilities.NO_PURPOSE)
+        self.assertEqual(rows["забытый_в_индексе"], frame_language.text('skills.no_purpose'))
 
     def test_the_address_is_the_file_not_the_caption(self):
         """Подпись в индексе можно переписать; адрес — нет. Ключ — цель ссылки."""
@@ -55,7 +56,7 @@ class TheSkillListEqualsTheDisk(unittest.TestCase):
                               encoding="utf-8")
         rows = capabilities._skills_list()
         self.assertEqual([r["name"] for r in rows], ["sleep"])
-        self.assertEqual(rows[0]["line"], capabilities.NO_PURPOSE)
+        self.assertEqual(rows[0]["line"], frame_language.text('skills.no_purpose'))
 
     def test_the_index_naming_a_missing_file_does_not_stay_silent(self):
         self._skill("email")
@@ -79,7 +80,7 @@ class TheSkillListEqualsTheDisk(unittest.TestCase):
         self._skill("no_performance_layer")
         self.index.write_text("", encoding="utf-8")
         line = capabilities._skills_list()[0]["line"]
-        self.assertEqual(line, capabilities.NO_PURPOSE)
+        self.assertEqual(line, frame_language.text('skills.no_purpose'))
         self.assertNotIn("no_performance_layer", line,
                          "код придумал описание из имени файла")
 

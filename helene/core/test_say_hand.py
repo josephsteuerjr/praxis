@@ -110,7 +110,8 @@ class TheNormIsAuthoredNotARequiredPrivateProfile(unittest.TestCase):
         self.enterContext(mock.patch.object(agent.immune, 'enqueue'))
 
     def write(self, text):
-        agent.tool_write_skill('before_sending', text)
+        agent.tool_write_skill('before_sending', text, purpose='Честная отправка',
+                               trigger='Перед отправкой ответа', domains=[], resident='')
         return (self.skills / 'before_sending.md').read_text(encoding='utf-8')
 
     def test_the_skill_exists_and_is_listed_after_actual_authoring(self):
