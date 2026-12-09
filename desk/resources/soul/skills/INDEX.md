@@ -117,7 +117,7 @@
 | [trusted_room_participation](trusted_room_participation.md) | Если участвую в доверенной группе — открой до ответа и учти её контекст и полномочия. |
 | [unknown_private_admission](unknown_private_admission.md) | Если первый незнакомец пишет в личку — открой до ответа и проверь границы допуска. |
 | [verify-and-report](verify-and-report.md) | Если изменил файл, код или настройку и собираюсь отчитаться — открой до отчёта и сверь было/стало/откат. |
-| [wanting](wanting.md) | Если заметил желание или идею, которую хочу превратить в дело — открой до `manage_desire`. |
+| [wanting](wanting.md) | Если замечаю желание или идею, которую хочу превратить в дело — открой до `manage_desire`. |
 | [web_search_reader](web_search_reader.md) | Если ищу или читаю веб-источники — открой до `web_find`/`web_read` и проверь свежие источники. |
 | [who-i-am-today](who-i-am-today.md) | Если переписываю `soul/self/CURRENT.md` или рассуждаю, кто я сейчас — открой до `manage_identity`. |
 | [windows-paths](windows-paths.md) | Если передаю Windows-путь с пробелами или встретил ошибку 193 — открой до команды и проверь границы аргументов. |
