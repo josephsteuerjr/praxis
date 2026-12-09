@@ -29,6 +29,7 @@ try {
   assert.equal(await page.locator('#rail-bottom .rail-item').count(), 1);
   assert.equal(await page.locator('.quick-action').count(), 2);
   checks.push('desktop_chat_first');
+  await page.screenshot({ path: resolve(output, 'desktop-chat.png') });
 
   await page.locator('.quick-action').nth(1).click();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'frame');
@@ -57,6 +58,7 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(url);
   await page.locator('#room-add.new-chat').waitFor();
+  await page.screenshot({ path: resolve(output, 'mobile-chat.png') });
   await page.locator('#toggle-rail').click();
   assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('narrow-navigation')), true);
   await page.locator('#rail-bottom [data-view="settings"]').click();
