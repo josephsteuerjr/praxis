@@ -1,5 +1,5 @@
 {
-  "version": "3.2.0",
+  "version": "3.3.0",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -53,6 +53,24 @@
         "en": "The edition runtime includes Playwright 1.65.2 and the `browser` hand: open/read/click/input/screenshot/status/close. The session belongs to the current run, has a ten-minute idle lease and cleanup at termination; Windows uses system Edge/Chrome without a download. The schema speaks the context language. Check a local HTML file without network: DOM, click, input, PNG and no processes after close",
         "fr": "Le runtime de l’édition contient Playwright 1.65.2 et la main `browser` : open/read/click/input/screenshot/status/close. La session appartient à l’exécution courante, avec un bail d’inactivité de dix minutes et un nettoyage à la terminaison ; Windows utilise Edge/Chrome sans téléchargement. Le schéma parle la langue du contexte. Vérifie un HTML local sans réseau : DOM, click, input, PNG et aucun processus après close",
         "zh": "版本运行时内置 Playwright 1.65.2 和 `browser` 工具：open/read/click/input/screenshot/status/close。会话属于当前运行，空闲租约为 10 分钟，并在终止时清理；Windows 使用系统 Edge/Chrome，无需下载。架构使用上下文语言。请在无网络的本地 HTML 上检查 DOM、点击、输入、PNG，以及 close 后没有残留进程"
+      }
+    },
+    {
+      "id": "resident_skills",
+      "title": "`write_skill` сохраняет не только текст навыка, но и `skill.json`: purpose, trigger и области resident-опоры (`chat`, `group`, `work`, `wake` или `always`). Короткая опора появляется только в выбранной ситуации; старые `resident.md` без метаданных остаются в `always`. Проверь новый навык и что в resident-тексте нет личного",
+      "titles": {
+        "en": "`write_skill` now saves not only the skill body but also `skill.json`: purpose, trigger and the domains of resident guidance (`chat`, `group`, `work`, `wake` or `always`). The short rule appears only in the selected situation; legacy `resident.md` files without metadata stay in `always`. Check a new skill and make sure its resident text contains nothing private",
+        "fr": "`write_skill` enregistre désormais, outre le corps de la compétence, `skill.json` : purpose, trigger et les domaines du repère résident (`chat`, `group`, `work`, `wake` ou `always`). La courte règle n’apparaît que dans la situation choisie ; les anciens `resident.md` sans métadonnées restent dans `always`. Vérifie une nouvelle compétence et l’absence de toute donnée privée dans son texte résident",
+        "zh": "`write_skill` 现在不仅保存技能正文，还保存 `skill.json`：purpose、trigger 以及常驻指引的适用范围（`chat`、`group`、`work`、`wake` 或 `always`）。简短指引只出现在选定情境中；没有元数据的旧 `resident.md` 仍属于 `always`。请检查一个新技能，并确认常驻文本不含私人内容"
+      }
+    },
+    {
+      "id": "claude_window",
+      "title": "Окно получило новый Claude-подобный каркас: компактная полка комнат, панель «Выполнение», дерево файлов, настройки с системными ссылками, светлую/тёмную темы и мобильную раскладку. После независимых ревью сохраняются Ctrl+2/Ctrl+3, заголовки, раскрытое мышление, retry дерева, черновики настроек и overlay при reconnect; кнопки имеют accessible names, фокус и контраст проверены. Проверь desktop и phone на своём профиле",
+      "titles": {
+        "en": "The window has a new Claude-style shell: a compact room rail, the Execution panel, a file tree, settings with system links, light/dark themes and a mobile layout. Independent reviews preserved Ctrl+2/Ctrl+3, headings, expanded thinking, tree retry, settings drafts and overlays after reconnect; buttons have accessible names, and focus and contrast are checked. Exercise desktop and phone on your own profile",
+        "fr": "La fenêtre reçoit une nouvelle ossature de style Claude : rail de salons compact, panneau Exécution, arborescence des fichiers, réglages avec liens système, thèmes clair/sombre et disposition mobile. Des revues indépendantes ont préservé Ctrl+2/Ctrl+3, les titres, la réflexion dépliée, le nouvel essai de l’arborescence, les brouillons de réglages et les panneaux après reconnexion ; les boutons ont des noms accessibles, et le focus ainsi que le contraste sont vérifiés. Teste le bureau et le téléphone sur ton propre profil",
+        "zh": "窗口采用新的 Claude 风格框架：紧凑的房间侧栏、“执行”面板、文件树、带系统链接的设置、明暗主题和移动布局。独立评审确保了 Ctrl+2/Ctrl+3、标题、展开的思考、文件树重试、设置草稿以及重连后的浮层不丢失；按钮具有无障碍名称，焦点和对比度也已检查。请在自己的配置中检查桌面和手机"
       }
     },
     {
