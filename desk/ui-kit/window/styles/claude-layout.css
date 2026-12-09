@@ -405,7 +405,8 @@
 #app.claude-layout .turn-full { margin: 8px 5px; color: var(--ink-3); font-size: 11px; }
 
 /* Files and Context keep Hélène's functions in the same quiet geometry. */
-#app.claude-layout #view .split { grid-template-columns: 224px minmax(0,1fr); gap: 16px; }
+#app.claude-layout #view .center { max-width: 1200px; margin-inline: 0; }
+#app.claude-layout #view .split { grid-template-columns: minmax(220px,280px) minmax(0,1fr); gap: 16px; width: 100%; max-width: none; margin-inline: 0; }
 #app.claude-layout #view .item { padding: 7px 9px; gap: 8px; font-size: 12px; }
 #app.claude-layout .file-tree-root > summary,
 #app.claude-layout .file-folder > summary { display: flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 6px; border-radius: 6px; color: var(--ink-2); cursor: pointer; list-style: none; font-size: 12px; }
@@ -426,16 +427,16 @@
 #app.claude-layout .file-leaf .n { flex: none; }
 #app.claude-layout .file-leaf[aria-current="true"] { background: var(--accent-soft); color: var(--accent); }
 
-/* Settings: 148 px index on the left, content on the right, max 920 px overall. */
+/* Settings: a proportionate index and content using the available width. */
 #app.claude-layout #view .settings,
 #app.claude-layout #view .settings[data-group="look"] {
   display: grid;
-  grid-template-columns: 148px minmax(0,1fr);
+  grid-template-columns: minmax(148px,190px) minmax(0,1fr);
   gap: 25px;
   align-items: start;
   width: 100%;
-  max-width: 920px;
-  margin-inline: auto;
+  max-width: none;
+  margin-inline: 0;
 }
 #app.claude-layout .settings-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 #app.claude-layout .settings-tabs,

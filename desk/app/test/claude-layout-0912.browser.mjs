@@ -86,6 +86,12 @@ const assertNoOverflow = async page => {
   const size = await page.evaluate(() => ({ viewport: innerWidth, page: document.documentElement.scrollWidth, body: document.body.scrollWidth }));
   assert.ok(size.page <= size.viewport && size.body <= size.viewport, `horizontal overflow: ${JSON.stringify(size)}`);
 };
+const assertAtBottom = async page => {
+  await page.waitForFunction(() => {
+    const view = document.querySelector('#view');
+    return Math.abs(view.scrollHeight - view.scrollTop - view.clientHeight) < 3;
+  });
+};
 const tokenContrast = async (page, foreground, background) => page.evaluate(([fg, bg]) => {
   const style = getComputedStyle(document.querySelector('#app'));
   const rgb = value => (value.trim().match(/^#([0-9a-f]{6})$/i)?.[1] || '').match(/.{2}/g).map(part => parseInt(part, 16) / 255);
@@ -105,6 +111,7 @@ try {
   await page.goto(url);
   await page.locator('#room-add.new-chat').waitFor();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'talk');
+  await assertAtBottom(page);
   assert.equal(await page.locator('#rail-bottom .rail-item').count(), 3);
   assert.equal(await page.locator('.claude-quick-dock,.mobile-nav,.mobile-back,.composer-action-feed').count(), 0);
   assert.equal(await page.locator('#head #toggle-rail').count(), 1);
@@ -200,8 +207,18 @@ try {
   await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').click();
   assert.equal(await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').getAttribute('aria-current'), 'true');
   await page.waitForFunction(() => document.querySelector('#md-main')?.textContent?.includes('soul/skills/nested/deep/note.md'));
+  const filesGeometry = await page.locator('#view .split').evaluate(node => ({
+    width: node.getBoundingClientRect().width,
+    list: node.querySelector('.list').getBoundingClientRect().width,
+    main: node.querySelector('#md-main').getBoundingClientRect().width,
+    margin: getComputedStyle(node).marginInline,
+  }));
+  assert.ok(filesGeometry.width > 600, JSON.stringify(filesGeometry));
+  assert.ok(filesGeometry.list >= 220 && filesGeometry.main > 300, JSON.stringify(filesGeometry));
+  assert.equal(filesGeometry.margin, '0px');
   await page.screenshot({ path: resolve(output, 'desktop-files.png') });
   await page.locator('.room-select').first().click();
+  await assertAtBottom(page);
   await page.locator('#rail-bottom [data-view="files"]').click();
   await page.locator('.file-tree-root').waitFor();
   assert.equal(await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').isVisible(), true);
@@ -241,7 +258,7 @@ try {
       bodyDisplay: getComputedStyle(body).display,
     };
   });
-  assert.ok(settingsGeometry.columns.startsWith('148px'), settingsGeometry.columns);
+  assert.ok(settingsGeometry.columns.startsWith('190px'), settingsGeometry.columns);
   assert.equal(settingsGeometry.tabsX, settingsGeometry.navX);
   assert.ok(settingsGeometry.tabsBottom <= settingsGeometry.navTop);
   assert.ok(settingsGeometry.control <= 33, `desktop control is not compact: ${settingsGeometry.control}`);
