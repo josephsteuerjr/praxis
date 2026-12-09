@@ -14,8 +14,8 @@ assert.ok(treeFetch, "дерево читается под try/catch");
 
 // 2. У отказа есть кнопка повтора, ведущая на повторный render.
 assert.ok(src.includes('"Повторить"'), "кнопка «Повторить» есть");
-assert.ok(/retry\.addEventListener\("click", \(\) => void render\(container\)\)/.test(src),
-  "повтор перезапускает render");
+assert.ok(/retry\.addEventListener\("click", \(\) => void render\(container, options\)\)/.test(src),
+  "повтор перезапускает render с исходным tree-режимом");
 
 // 3. Чтение файла (/api/md) тоже под ловцом: правая половина не застревает в
 //    «читаю…» и не роняет весь раздел.

@@ -1132,6 +1132,9 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     const boxes = new Map<string, HTMLElement>();
     for (const g of live) {
       const box = el("div", "settings-group");
+      box.id = `settings-panel-${g.id}`;
+      box.setAttribute("role", "tabpanel");
+      box.setAttribute("aria-labelledby", `settings-tab-${g.id}`);
       box.hidden = true;
       for (const c of buckets.get(g.id)!) box.append(c);
       host.append(box);
@@ -1183,7 +1186,9 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
         }
       }
       for (const t of tabs.querySelectorAll<HTMLElement>("[role=tab]")) {
-        t.setAttribute("aria-selected", String(t.dataset.group === id));
+        const selected = t.dataset.group === id;
+        t.setAttribute("aria-selected", String(selected));
+        t.tabIndex = selected ? 0 : -1;
       }
       visible = buckets.get(id) || [];
       // Appearance includes a saved interface-language setting as well as
@@ -1199,11 +1204,27 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     for (const g of live) {
       const t = el("button", "settings-tab", g.label) as HTMLButtonElement;
       t.type = "button";
+      t.id = `settings-tab-${g.id}`;
       t.dataset.group = g.id;
       t.setAttribute("role", "tab");
+      t.setAttribute("aria-controls", `settings-panel-${g.id}`);
+      t.tabIndex = -1;
       t.addEventListener("click", () => {
         pick(g.id, true);
         if (narrow()) document.querySelector<HTMLButtonElement>("#head .mobile-back")?.focus({ preventScroll: true });
+      });
+      t.addEventListener("keydown", event => {
+        const current = live.findIndex(item => item.id === g.id);
+        let next = current;
+        if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = live.length - 1;
+        else if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (current + 1) % live.length;
+        else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (current - 1 + live.length) % live.length;
+        else return;
+        event.preventDefault();
+        const target = live[next];
+        pick(target.id);
+        tabs.querySelector<HTMLButtonElement>(`#settings-tab-${target.id}`)?.focus({ preventScroll: true });
       });
       tabs.append(t);
     }
@@ -1214,6 +1235,7 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
   const links: HTMLAnchorElement[] = [];
   function buildNav() {
     links.length = 0;
+    const systemLinks = nav.querySelector(".settings-system-links");
     nav.replaceChildren();
     visible.forEach((c, i) => {
       const title = c.querySelector(":scope > h3")!.textContent || "";
@@ -1232,6 +1254,7 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
       links.push(a);
       nav.append(a);
     });
+    if (systemLinks) nav.append(systemLinks);
   }
   buildNav();
 

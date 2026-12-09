@@ -115,6 +115,7 @@ export function start(opts: WindowOptions): void {
   const disposeMedia = mountWindowMedia(app, opts.localAgent !== false);
   const disposeTextMenu = mountTextMenu(app);
   const disposeSelects = mountPaperSelects(app);
+  const railBox = q<HTMLElement>("#rail");
   const railNav = q<HTMLElement>("#rail-nav");
   const railBottom = q<HTMLElement>("#rail-bottom");
   const railSign = q<HTMLElement>("#rail-sign");
@@ -533,20 +534,20 @@ export function start(opts: WindowOptions): void {
     { id: "journal", label: uiText("ui.ui.kit.window.main.97c459a6bb"), kicker: uiText("ui.ui.kit.window.main.f653a5b597"), key: "7" },
     { id: "anatomy", label: uiText("ui.ui.kit.window.main.6da215b1bd"), kicker: uiText("ui.ui.kit.window.main.119b1e1d7d"), key: "8" },
   ];
-  const SECTIONS = opts.claudeLayout ? [] : ALL_SECTIONS;
-  // ⚠ Подвал полки — ОТДЕЛЬНЫЙ массив, а не хвост SECTIONS: по SECTIONS строятся кнопки
-  // полки и раскладка Ctrl+1…8, и «Настройки» появились бы в полке дважды. Но и одинокой
-  // константой кикера он быть перестал: разделов внизу теперь два, и каждый, кто не нашёл
-  // себя в SECTIONS, получал ЧУЖОЕ имя в шапке и диктору — «Что поручить» звалось бы
-  // «Настройками». Без подзаголовка строка кикера схлопывается
-  // (`.head-kicker:empty { display: none }`), и заголовок подпрыгивает на каждый Ctrl+`,`.
+  const LEARN_SECTION = { id: "learn" as View, label: uiText("ui.ui.kit.window.main.d76df572cb"), kicker: uiText("ui.ui.kit.window.main.1959124974"), key: "9" };
+  const CLAUDE_SHORTCUTS: Array<{ id: View; label: string; kicker: string; key: string }> = [
+    { id: "talk", label: uiText("ui.ui.kit.window.main.917bb52293"), kicker: "", key: "1" },
+    { id: "files", label: uiText("ui.ui.kit.window.main.9088ca9c0d"), kicker: uiText("ui.ui.kit.window.main.d656da2a59"), key: "2" },
+    { id: "frame", label: uiText("ui.ui.kit.window.main.ec399d9949"), kicker: uiText("ui.ui.kit.window.main.41fc4fab01"), key: "3" },
+  ];
+  const SECTIONS = opts.claudeLayout ? CLAUDE_SHORTCUTS : ALL_SECTIONS;
+  // Подвал отдельно от рабочих сочетаний, чтобы не дублировать основную навигацию.
+  // VIEW_SECTIONS сохраняет имена системных разделов и при компактной полке.
   const FOOT: Array<{ id: View; label: string; kicker: string; key: string }> = [
-    ...(opts.claudeLayout ? [
-      { id: "files" as View, label: uiText("ui.ui.kit.window.main.9088ca9c0d"), kicker: uiText("ui.ui.kit.window.main.d656da2a59"), key: "2" },
-      { id: "frame" as View, label: uiText("ui.ui.kit.window.main.ec399d9949"), kicker: uiText("ui.ui.kit.window.main.41fc4fab01"), key: "3" },
-    ] : [{ id: "learn" as View, label: uiText("ui.ui.kit.window.main.d76df572cb"), kicker: uiText("ui.ui.kit.window.main.1959124974"), key: "9" }]),
+    ...(opts.claudeLayout ? CLAUDE_SHORTCUTS.slice(1) : [LEARN_SECTION]),
     { id: "settings", label: uiText("ui.ui.kit.window.main.985b5e0f2c"), kicker: uiText("ui.ui.kit.window.main.a4a859dc61"), key: "," },
   ];
+  const VIEW_SECTIONS = [...ALL_SECTIONS, LEARN_SECTION, ...FOOT];
 
   // Подписи клавиш — по КЛАВИАТУРЕ, на которой открыто окно (⌘ на Mac): это
   // знает браузер, и ответа оболочки ждать не надо. Обработчик ниже слушает и
@@ -558,6 +559,8 @@ export function start(opts: WindowOptions): void {
     b.type = "button";
     b.className = "rail-item";
     b.dataset.view = id;
+    b.setAttribute("aria-label", label);
+    b.title = label;
     b.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true">${ICONS[id]}</svg><span>${esc(label)}</span><kbd>${esc(kbdLabel("Ctrl+" + key, clientMac))}</kbd>`;
     b.addEventListener("click", () => void show(id));
     return b;
@@ -568,7 +571,7 @@ export function start(opts: WindowOptions): void {
     roomAdd.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11" /></svg><span>${esc(roomAdd.getAttribute("aria-label") || "")}</span>`;
     railNav.append(roomAdd);
   }
-  for (const s of SECTIONS) railNav.append(railButton(s.id, s.label, s.key));
+  if (!opts.claudeLayout) for (const s of SECTIONS) railNav.append(railButton(s.id, s.label, s.key));
   for (const f of FOOT) railBottom.append(railButton(f.id, f.label, f.key));
   // Кого показывает окно — первой строкой полки, и только когда агентов в
   // установке больше одного (см. agents.ts).
@@ -598,6 +601,14 @@ export function start(opts: WindowOptions): void {
   // Движение — ТОЛЬКО когда рычаг дёрнул человек. Восстановление из памяти при запуске
   // и смена вкладки обязаны быть мгновенными: владелец просил панели плавные, а вкладки
   // быстрые, и это разные требования.
+  function syncInert() {
+    const overlay = opts.claudeLayout === true && S.view === "talk"
+      && !app.classList.contains("panel-collapsed") && matchMedia("(max-width:1180px)").matches;
+    railBox.inert = overlay || app.classList.contains("rail-collapsed");
+    panelBox.inert = app.classList.contains("panel-collapsed");
+    view.inert = overlay;
+    composer.inert = overlay;
+  }
   function setCollapsed(which: "rail" | "panel", on: boolean, animate = false) {
     app.classList.toggle("no-anim", !animate);
     if (animate) {
@@ -618,6 +629,7 @@ export function start(opts: WindowOptions): void {
       // без хранилища панели просто не запомнятся
     }
     (which === "rail" ? railBtn : panelBtn).setAttribute("aria-pressed", String(!on));
+    syncInert();
   }
   setCollapsed("rail", readFlag("frame.rail"));
   setCollapsed("panel", readFlag("frame.panel") || (opts.claudeLayout === true && matchMedia("(max-width:1180px)").matches));
@@ -630,13 +642,15 @@ export function start(opts: WindowOptions): void {
       app.classList.toggle(side+"-collapsed",collapsed);
       (side === "rail" ? railBtn : panelBtn).setAttribute("aria-pressed",String(!collapsed));
     }
+    syncInert();
     window.dispatchEvent(new Event("resize"));
   });
   const colorScheme=matchMedia("(prefers-color-scheme: dark)");
   window.addEventListener("helene:appearance",appearanceChanged);
+  window.addEventListener("resize",syncInert);
   colorScheme.addEventListener("change",appearanceChanged);
   window.addEventListener("pagehide", (event: PageTransitionEvent) => {
-    if (!event.persisted) { disposeWidths(); disposeMedia(); disposeTextMenu(); disposeSelects(); window.removeEventListener("helene:appearance",appearanceChanged); colorScheme.removeEventListener("change",appearanceChanged); }
+    if (!event.persisted) { disposeWidths(); disposeMedia(); disposeTextMenu(); disposeSelects(); window.removeEventListener("helene:appearance",appearanceChanged); window.removeEventListener("resize",syncInert); colorScheme.removeEventListener("change",appearanceChanged); }
   });
   function togglePanel(which: "rail" | "panel") {
     if(!opts.claudeLayout && which==='rail' && matchMedia('(max-width:760px)').matches){
@@ -652,9 +666,13 @@ export function start(opts: WindowOptions): void {
       if(open){panelBox.tabIndex=-1;panelBox.focus({preventScroll:true});}
       return;
     }
-    setCollapsed(which, !app.classList.contains(which + "-collapsed"), true);
+    const opening = app.classList.contains(which + "-collapsed");
+    setCollapsed(which, !opening, true);
     // Focus without scrolling the history or changing the draft/selection.
-    if (S.view === "talk") say.focus({ preventScroll: true });
+    if (opts.claudeLayout && which === "panel" && opening && matchMedia("(max-width:1180px)").matches) {
+      panelBox.tabIndex = -1;
+      panelBox.focus({ preventScroll: true });
+    } else if (S.view === "talk") say.focus({ preventScroll: true });
   }
   railBtn.addEventListener("click", () => togglePanel("rail"));
   document.getElementById('rail')?.addEventListener('click',e=>{if((e.target as Element).closest('button'))app.classList.remove('narrow-navigation');});
@@ -877,13 +895,15 @@ export function start(opts: WindowOptions): void {
       scrolls.set(from, { top: view.scrollTop, pinned: scroll.view()?.pinned ?? false });
     }
     S.view = id;
-    app.classList.remove("narrow-navigation", "narrow-activity");
-    if (!app.classList.contains("claude-layout") && matchMedia("(max-width:760px)").matches) {
-      railBtn.setAttribute("aria-pressed", "false");
-      panelBtn.setAttribute("aria-pressed", "false");
+    if (from !== id || !opts.quiet) {
+      app.classList.remove("narrow-navigation", "narrow-activity");
+      if (!app.classList.contains("claude-layout") && matchMedia("(max-width:760px)").matches) {
+        railBtn.setAttribute("aria-pressed", "false");
+        panelBtn.setAttribute("aria-pressed", "false");
+      }
     }
     syncRail();
-    const section = SECTIONS.find((s) => s.id === id) ?? FOOT.find((s) => s.id === id);
+    const section = VIEW_SECTIONS.find((s) => s.id === id);
     headKicker.textContent = section ? section.kicker : "";
     if (id !== "talk") {
       headTitle.textContent = section?.label ?? "";
@@ -894,6 +914,7 @@ export function start(opts: WindowOptions): void {
     panelBox.hidden = !talking;
     app.classList.toggle("with-panel", talking);
     panelBtn.hidden = !talking;
+    syncInert();
     const page = pageFor(id);
     const blank = !page.firstChild;
     const resetMobileSettings = () => {
@@ -999,8 +1020,12 @@ export function start(opts: WindowOptions): void {
     const select = document.createElement("button");
     select.type = "button";
     select.className = "room-select";
+    select.setAttribute("aria-label", room.name);
+    select.title = room.name;
+    const initial = Array.from(room.name.trim()).slice(0, 2).join("").toUpperCase() || "?";
     select.innerHTML =
       `<span class="dot ${room.live ? "live" : ""}"></span>` +
+      `<span class="room-initial" aria-hidden="true">${esc(initial)}</span>` +
       `<span class="room-name${hand ? " hand" : ""}" title="${esc(room.name)}">${esc(room.name)}</span>` +
       (room.count && !hand ? `<span class="room-count">${room.count}</span>` : "");
     b.append(select);
@@ -1623,7 +1648,7 @@ export function start(opts: WindowOptions): void {
     if (ok) {
       void refreshState();
       void loadRooms().then(() => {
-        if (S.view === "talk") void show("talk");
+        if (S.view === "talk") void show("talk", { quiet: true });
       });
       void refreshPulse();
     } else {
@@ -1805,10 +1830,10 @@ export function start(opts: WindowOptions): void {
     .catch(() => { renderState(null, false); });
   void refreshPulse();
   void refreshOwner();
-  void refreshReviewActivity();
+  if (!opts.claudeLayout) void refreshReviewActivity();
   setInterval(() => void refreshOwner(), 2000);
   setInterval(() => {
-    if (!document.hidden) void refreshReviewActivity();
+    if (!opts.claudeLayout && !document.hidden) void refreshReviewActivity();
     const active = !!engineOperation || (channelAvailable && !!S.agentState?.runner?.busy);
     if (Date.now() - lastStateAttempt >= (active ? 1500 : 8000)) void refreshState();
     // Lost/silent WS must not freeze passive messages while the agent is paused.

@@ -39,7 +39,7 @@ assert.ok(timerStart>=0,'the production passive polling timer must be present');
 const timer=main.slice(main.indexOf('() => {',timerStart),main.indexOf('\n  }, 1500);',timerStart)+4);
 let polled=0,statePolled=0;
 const timerFactory=new Function('loadRooms','refreshState',`
- const document={hidden:false},engineOperation=null,channelAvailable=false,S={agentState:{runner:{busy:false}}};
+ const document={hidden:false},engineOperation=null,channelAvailable=false,S={agentState:{runner:{busy:false}}},opts={claudeLayout:false};
  const refreshReviewActivity=()=>Promise.resolve();
  const lastStateAttempt=0,lastRoomsAttempt=0;
  return ${stripTypeScriptTypes(timer)};

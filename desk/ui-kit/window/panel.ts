@@ -417,8 +417,10 @@ async function openTurn(el: HTMLElement, id: string, animate: boolean) {
       create: stepEl,
       same: (a, b) => a.html === b.html && a.cls === b.cls,
       update: (node, s) => {
+        const previews = openPreviews(node);
         node.className = s.cls;
         node.innerHTML = s.html;
+        restorePreviews(node, previews);
         restoreHand(node, id, s.key);
       },
     });
@@ -472,11 +474,24 @@ function stepEl(s: StepRow): HTMLElement {
   return node;
 }
 
+function openPreviews(node: HTMLElement): Set<string> {
+  return new Set([...node.querySelectorAll<HTMLDetailsElement>(".model-preview-thinking[open]")]
+    .map(detail => detail.dataset.detail || ""));
+}
+
+function restorePreviews(node: HTMLElement, open: Set<string>): void {
+  for (const detail of node.querySelectorAll<HTMLDetailsElement>(".model-preview-thinking")) {
+    if (open.has(detail.dataset.detail || "")) detail.open = true;
+  }
+}
+
 /** The PWA uses exactly the desktop's compact action rows and trace markup. */
 export function mountActionSteps(host: HTMLElement) {
   const expanded=new Set<string>();
   function paint(node: HTMLElement,row: StepRow) {
+    const previews=openPreviews(node);
     node.className=row.cls;node.dataset.actionStep=row.key;node.innerHTML=row.html;
+    restorePreviews(node,previews);
     const toggle=node.querySelector<HTMLElement>('.st-toggle'),body=node.querySelector<HTMLElement>('.st-detail');
     if(toggle&&body){const open=expanded.has(row.key);toggle.setAttribute('aria-expanded',String(open));body.hidden=!open;}
   }

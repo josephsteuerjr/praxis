@@ -165,7 +165,7 @@ function folderCount(node: FolderNode): number {
 }
 
 function folderHTML(name: string, node: FolderNode, path: string, depth: number, selected: string): string {
-  const open = selected.startsWith(path + "/");
+  const open = selected.startsWith(path);
   const children = [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([childName, child]) => {
     const childPath = path + childName + "/";
     return folderHTML(childName, child, childPath, depth + 1, selected);
@@ -222,7 +222,7 @@ export async function render(container: HTMLElement, options: { tree?: boolean }
     retry.className = "btn btn-quiet";
     retry.style.marginTop = "10px";
     retry.textContent = uiText("ui.ui.kit.window.views.files.5189135a61");
-    retry.addEventListener("click", () => void render(container));
+    retry.addEventListener("click", () => void render(container, options));
     fail.append(document.createElement("br"), retry);
     container.append(fail);
     return;
