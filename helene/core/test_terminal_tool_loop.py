@@ -80,6 +80,39 @@ class TerminalToolLoopTests(unittest.TestCase):
         self.assertIn("repeated 600 times", flattened)
         self.assertIn("does not stop the run", flattened)
 
+    def test_five_tools_in_one_model_response_execute_in_order(self):
+        calls = []
+        responses = [
+            types.SimpleNamespace(stop_reason="tool_use", text="", blocks=[
+                {"type": "tool_use", "id": f"t{i}", "name": "probe", "input": {"value": i}}
+                for i in range(1, 6)
+            ]),
+            types.SimpleNamespace(stop_reason="end_turn", text="done", blocks=[]),
+        ]
+
+        def probe(value):
+            calls.append(value)
+            return f"result-{value}"
+
+        with mock.patch.object(agent.llm, "chat", side_effect=responses) as chat, \
+                mock.patch.dict(agent.TOOL_IMPL, {"probe": probe}):
+            out = agent._terminal_tool_loop(
+                system="test", messages=[{"role": "user", "content": "go"}],
+                tools=[{"name": "probe"}], max_iters=None,
+            )
+
+        self.assertEqual(out, "done")
+        self.assertEqual(calls, [1, 2, 3, 4, 5])
+        self.assertEqual(chat.call_count, 2)
+        final_input = chat.call_args_list[-1].kwargs["messages"]
+        results = [block for row in final_input if isinstance(row, dict)
+                   for block in (row.get("content") or [])
+                   if isinstance(block, dict) and block.get("type") == "tool_result"]
+        self.assertEqual([block["tool_use_id"] for block in results],
+                         ["t1", "t2", "t3", "t4", "t5"])
+        self.assertEqual([block["content"] for block in results],
+                         ["result-1", "result-2", "result-3", "result-4", "result-5"])
+
     def test_explicit_auxiliary_limit_still_gets_one_final_answer(self):
         responses = [
             types.SimpleNamespace(stop_reason="tool_use", text="", blocks=[{
