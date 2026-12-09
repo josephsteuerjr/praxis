@@ -1100,6 +1100,7 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
   const body = el("div", "settings-body");
   center.className = "";
   body.append(center);
+  const side = el("div", "settings-side");
   const cards = [...center.querySelectorAll<HTMLElement>("section.card")].filter((c) => c.querySelector(":scope > h3"));
 
   // ---- раскладка по группам
@@ -1137,7 +1138,7 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     }
     // Group navigation precedes its local index in both DOM/focus and visual order.
     // The outer grid owns the full-width tab row; no responsive DOM moves needed.
-    wrap.append(tabs);
+    side.append(tabs);
     let saved = "";
     try {
       saved = localStorage.getItem("settings.group") || "";
@@ -1209,7 +1210,8 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
   }
   buildNav();
 
-  wrap.append(nav, body);
+  side.append(nav);
+  wrap.append(side, body);
   container.replaceChildren(wrap);
   if ("IntersectionObserver" in window && cards.length) {
     const seen = new Map<Element, boolean>();

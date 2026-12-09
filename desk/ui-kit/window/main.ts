@@ -49,6 +49,7 @@ import { releaseNotice, type ReleaseSummary } from './release-notice';
 import { cleanupNotice, type CleanupStatus } from './cleanup-notice';
 import './styles/release-notice.css';
 import './styles/interface-refresh.css';
+import './styles/claude-layout.css';
 import { initializeLocale, locale } from '../../lang/lang';
 import { localizeMarkup } from '../../lang/markup';
 
@@ -81,6 +82,8 @@ export interface WindowOptions {
    * издание не потеряло свои карточки молча.
    */
   localAgent?: boolean;
+  /** Compact IDE navigation in the shape of the ClaudeXor workstation. */
+  claudeLayout?: boolean;
 }
 
 export function start(opts: WindowOptions): void {
@@ -90,7 +93,7 @@ export function start(opts: WindowOptions): void {
   setLocalAgent(opts.localAgent !== false && cfg.local_agent !== false);
   // Ordinary launches open Now. A newly created subscription agent continues
   // the owner's explicit setup choice at its sign-in controls.
-  const initialView: View = cfg.needs_subscription_login ? 'settings' : 'now';
+  const initialView: View = cfg.needs_subscription_login ? 'settings' : opts.claudeLayout ? 'talk' : 'now';
   S.view = initialView;
 
 
@@ -107,6 +110,7 @@ export function start(opts: WindowOptions): void {
   view.replaceChildren(viewInner);
   scroll.mountView(view, viewInner);
   const app = q<HTMLElement>("#app");
+  app.classList.toggle("claude-layout", opts.claudeLayout === true);
   const mainBox = document.querySelector<HTMLElement>("#main");
   const disposeMedia = mountWindowMedia(app, opts.localAgent !== false);
   const disposeTextMenu = mountTextMenu(app);
@@ -169,6 +173,27 @@ export function start(opts: WindowOptions): void {
     write: action => post("/api/autonomy", { action }),
     identity: () => cfg.base + "\n" + cfg.key,
   });
+  if (opts.claudeLayout) {
+    const quick = document.createElement("div");
+    quick.className = "quick-actions";
+    const actions: Array<[View, string, string]> = [
+      ["files", uiText("ui.ui.kit.window.main.9088ca9c0d"), '<path d="M5 3.5h7l3 3V16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M11.8 3.8v3h3M6.7 10h6.6M6.7 13h4.5"/>'],
+      ["frame", uiText("ui.ui.kit.window.main.ec399d9949"), '<path d="M3.5 6.5V4.8c0-.7.6-1.3 1.3-1.3h1.7M13.5 3.5h1.7c.7 0 1.3.6 1.3 1.3v1.7M16.5 13.5v1.7c0 .7-.6 1.3-1.3 1.3h-1.7M6.5 16.5H4.8c-.7 0-1.3-.6-1.3-1.3v-1.7"/><circle cx="10" cy="10" r="2.6"/>'],
+    ];
+    for (const [view, label, icon] of actions) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "quick-action";
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true">${icon}</svg>`;
+      button.addEventListener("click", () => void show(view));
+      quick.append(button);
+    }
+    document.querySelector(".head-side")?.prepend(quick);
+    pulseBox.hidden = true;
+    workBadge.hidden = true;
+  }
   const powerButton = engineControls.querySelector<HTMLButtonElement>("[data-engine-power]")!;
   const restartButton = engineControls.querySelector<HTMLButtonElement>("[data-engine-restart]")!;
   let ownerState: OwnerState | null = null;
@@ -505,7 +530,7 @@ export function start(opts: WindowOptions): void {
     settings: '<circle cx="10" cy="10" r="2.6"/><path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M4.9 15.1l1.4-1.4M13.7 6.3l1.4-1.4"/>',
   };
 
-  const SECTIONS: Array<{ id: View; label: string; kicker: string; key: string }> = [
+  const ALL_SECTIONS: Array<{ id: View; label: string; kicker: string; key: string }> = [
     { id: "now", label: uiText("ui.ui.kit.window.main.460b59b99f"), kicker: uiText("ui.ui.kit.window.main.abdba51964"), key: "1" },
     { id: "talk", label: uiText("ui.ui.kit.window.main.917bb52293"), kicker: "", key: "2" },
     { id: "plans", label: uiText("ui.ui.kit.window.main.03cc1c2d5a"), kicker: uiText("ui.ui.kit.window.main.f7f4f61413"), key: "3" },
@@ -515,6 +540,7 @@ export function start(opts: WindowOptions): void {
     { id: "journal", label: uiText("ui.ui.kit.window.main.97c459a6bb"), kicker: uiText("ui.ui.kit.window.main.f653a5b597"), key: "7" },
     { id: "anatomy", label: uiText("ui.ui.kit.window.main.6da215b1bd"), kicker: uiText("ui.ui.kit.window.main.119b1e1d7d"), key: "8" },
   ];
+  const SECTIONS = opts.claudeLayout ? [] : ALL_SECTIONS;
   // ⚠ Подвал полки — ОТДЕЛЬНЫЙ массив, а не хвост SECTIONS: по SECTIONS строятся кнопки
   // полки и раскладка Ctrl+1…8, и «Настройки» появились бы в полке дважды. Но и одинокой
   // константой кикера он быть перестал: разделов внизу теперь два, и каждый, кто не нашёл
@@ -522,7 +548,7 @@ export function start(opts: WindowOptions): void {
   // «Настройками». Без подзаголовка строка кикера схлопывается
   // (`.head-kicker:empty { display: none }`), и заголовок подпрыгивает на каждый Ctrl+`,`.
   const FOOT: Array<{ id: View; label: string; kicker: string; key: string }> = [
-    { id: "learn", label: uiText("ui.ui.kit.window.main.d76df572cb"), kicker: uiText("ui.ui.kit.window.main.1959124974"), key: "9" },
+    ...(opts.claudeLayout ? [] : [{ id: "learn" as View, label: uiText("ui.ui.kit.window.main.d76df572cb"), kicker: uiText("ui.ui.kit.window.main.1959124974"), key: "9" }]),
     { id: "settings", label: uiText("ui.ui.kit.window.main.985b5e0f2c"), kicker: uiText("ui.ui.kit.window.main.a4a859dc61"), key: "," },
   ];
 
@@ -541,6 +567,11 @@ export function start(opts: WindowOptions): void {
     return b;
   }
 
+  if (opts.claudeLayout) {
+    roomAdd.classList.add("new-chat");
+    roomAdd.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11" /></svg><span>${esc(roomAdd.getAttribute("aria-label") || "")}</span>`;
+    railNav.append(roomAdd);
+  }
   for (const s of SECTIONS) railNav.append(railButton(s.id, s.label, s.key));
   for (const f of FOOT) railBottom.append(railButton(f.id, f.label, f.key));
   // Кого показывает окно — первой строкой полки, и только когда агентов в
@@ -678,7 +709,7 @@ export function start(opts: WindowOptions): void {
   });
 
   function syncRail() {
-    for (const b of document.querySelectorAll<HTMLButtonElement>(".rail-item")) {
+    for (const b of document.querySelectorAll<HTMLButtonElement>(".rail-item,.settings-system-link")) {
       b.setAttribute("aria-current", b.dataset.view === S.view ? "page" : "false");
     }
   }
@@ -696,7 +727,36 @@ export function start(opts: WindowOptions): void {
     // Экран настроек — общий каркас плюс ИЗДАНИЕ. Карточки местного агента
     // приносит `agentEdition`: они читают и пишут helene.json рядом с окном и
     // спрашивают харнесс на этой же машине. У Praxis здесь стоит своё издание.
-    settings: { render: (root: HTMLElement) => settings.render(root, opts.settingsEdition) },
+    settings: { render: async (root: HTMLElement) => {
+      await settings.render(root, opts.settingsEdition);
+      if (!opts.claudeLayout) return;
+      const nav = root.querySelector<HTMLElement>(".settings-nav");
+      if (!nav || nav.querySelector(".settings-system-links")) return;
+      const box = document.createElement("div");
+      box.className = "settings-system-links";
+      const title = document.createElement("div");
+      title.className = "settings-nav-heading";
+      title.textContent = uiText("ui.ui.kit.window.main.6da215b1bd");
+      box.append(title);
+      const links: Array<[View, string]> = [
+        ["anatomy", uiText("ui.ui.kit.window.main.6da215b1bd")],
+        ["plans", uiText("ui.ui.kit.window.main.03cc1c2d5a")],
+        ["wakes", uiText("ui.ui.kit.window.main.9643f15ecb")],
+        ["journal", uiText("ui.ui.kit.window.main.97c459a6bb")],
+        ["learn", uiText("ui.ui.kit.window.main.d76df572cb")],
+        ["now", uiText("ui.ui.kit.window.main.460b59b99f")],
+      ];
+      for (const [view, label] of links) {
+        const link = document.createElement("button");
+        link.type = "button";
+        link.className = "settings-system-link";
+        link.dataset.view = view;
+        link.textContent = label;
+        link.addEventListener("click", () => void show(view));
+        box.append(link);
+      }
+      nav.append(box);
+    } },
   };
 
   // Диктору говорим отдельной строкой: aria-live на #view зачитывал бы весь чат

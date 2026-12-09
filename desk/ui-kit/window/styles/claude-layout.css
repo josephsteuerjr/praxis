@@ -1,0 +1,228 @@
+/* ClaudeXor-shaped IDE navigation, scoped to Hélène only. */
+#app.claude-layout {
+  --rail-w: 236px;
+  --panel-w: 340px;
+  font-size: 13px;
+}
+
+#app.claude-layout #rail {
+  padding: 12px 10px 10px;
+}
+
+#app.claude-layout .new-chat {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  width: 100%;
+  height: 36px;
+  margin: 0 1px 18px;
+  padding: 6px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 400 13px/1.4 var(--sans);
+  text-align: left;
+}
+
+#app.claude-layout .new-chat:hover {
+  background: var(--surface-2);
+}
+
+#app.claude-layout .new-chat svg {
+  width: 15px;
+  height: 15px;
+}
+
+#app.claude-layout .rail-rooms {
+  margin-top: 0;
+}
+
+#app.claude-layout .rail-item {
+  height: 34px;
+  border-radius: 8px;
+  font: 400 13px/1.4 var(--sans);
+}
+
+#app.claude-layout .rail-item kbd {
+  display: none;
+}
+
+#app.claude-layout .head-title {
+  font: 550 13px/1.4 var(--sans);
+}
+
+#app.claude-layout .quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+#app.claude-layout .quick-action {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-3);
+}
+
+#app.claude-layout .quick-action:hover,
+#app.claude-layout .quick-action[aria-current="page"] {
+  background: var(--ctrl-hover);
+  color: var(--ink);
+}
+
+#app.claude-layout .quick-action svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+#app.claude-layout #review-activity {
+  display: none !important;
+}
+
+#app.claude-layout .settings {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+#app.claude-layout .settings-side {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+#app.claude-layout .settings-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+#app.claude-layout .settings-tabs .settings-tab {
+  flex: none;
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-3);
+  font: 400 12px/1.45 var(--sans);
+  text-align: left;
+}
+
+#app.claude-layout .settings-tabs .settings-tab:hover {
+  background: var(--ctrl-hover);
+  color: var(--ink);
+}
+
+#app.claude-layout .settings-tabs .settings-tab[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+#app.claude-layout .settings-nav {
+  position: static;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+#app.claude-layout .settings-nav a,
+#app.claude-layout .settings-system-link {
+  display: block;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-3);
+  font: 400 12px/1.45 var(--sans);
+  text-align: left;
+  text-decoration: none;
+}
+
+#app.claude-layout .settings-nav a:hover,
+#app.claude-layout .settings-system-link:hover {
+  background: var(--ctrl-hover);
+  color: var(--ink);
+}
+
+#app.claude-layout .settings-nav a[aria-current="true"],
+#app.claude-layout .settings-system-link[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#app.claude-layout .settings-nav-heading {
+  margin: 12px 10px 3px;
+  color: var(--muted);
+  font: 500 10px/1.4 var(--sans);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+#app.claude-layout .settings-body {
+  min-width: 0;
+  padding-bottom: 24px;
+}
+
+@media (max-width: 760px) {
+  #app.claude-layout .settings {
+    grid-template-columns: 132px minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  #app.claude-layout .settings-body .card {
+    padding: 12px;
+  }
+
+  #app.claude-layout .settings-nav a,
+  #app.claude-layout .settings-system-link,
+  #app.claude-layout .settings-tabs .settings-tab {
+    font-size: 11px;
+  }
+
+  #app.claude-layout .head-side {
+    gap: 3px;
+  }
+}
+
+@media (max-width: 480px) {
+  #app.claude-layout .settings {
+    grid-template-columns: 116px minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  #app.claude-layout .settings-side {
+    gap: 8px;
+  }
+
+  #app.claude-layout .settings-body .card {
+    padding: 10px;
+  }
+
+  #app.claude-layout .quick-action {
+    width: 28px;
+    height: 28px;
+  }
+}

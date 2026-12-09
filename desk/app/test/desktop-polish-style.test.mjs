@@ -43,8 +43,9 @@ test('reviewed wide-data and disclosure failures have explicit layout owners',()
 });
 test('Settings group tabs precede the subordinate index in DOM and visual order',()=>{
  const settings=read('views/settings-frame.ts');
- assert.match(settings,/wrap\.append\(tabs\)/);
- assert.ok(settings.indexOf('wrap.append(tabs)')<settings.indexOf('wrap.append(nav, body)'));
+ assert.match(settings,/side\.append\(tabs\)/);
+ assert.ok(settings.indexOf('side.append(tabs)')<settings.indexOf('side.append(nav)'));
+ assert.ok(settings.indexOf('side.append(nav)')<settings.indexOf('wrap.append(side, body)'));
  assert.doesNotMatch(settings,/host\.before\(tabs\)/);
  assert.match(settings,/const tabs = wrap\.querySelector<HTMLElement>\("\.settings-tabs"\)/);
  assert.match(refresh,/\.settings > \.settings-tabs[^}]+grid-column: 1 \/ -1/);
