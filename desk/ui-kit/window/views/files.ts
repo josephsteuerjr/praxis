@@ -155,7 +155,56 @@ function diffHTML(before: string, after: string): string {
   return uiText("ui.ui.kit.window.views.files.73b8b74167", {p0: String(head + 1), p1: String(block(gone, "diff-gone", "− ")), p2: String(block(came, "diff-came", "+ "))});
 }
 
-export async function render(container: HTMLElement): Promise<void> {
+interface FolderNode {
+  folders: Map<string, FolderNode>;
+  files: Group["files"];
+}
+
+function folderCount(node: FolderNode): number {
+  return node.files.length + [...node.folders.values()].reduce((sum, child) => sum + folderCount(child), 0);
+}
+
+function folderHTML(name: string, node: FolderNode, path: string, depth: number, selected: string): string {
+  const open = selected.startsWith(path + "/");
+  const children = [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([childName, child]) => {
+    const childPath = path + childName + "/";
+    return folderHTML(childName, child, childPath, depth + 1, selected);
+  }).join("");
+  const files = node.files.map(f => {
+    const leaf = f.name.split("/").pop() || f.name;
+    return `<div class="item file-leaf" role="button" tabindex="0" aria-current="${f.path === selected}" data-path="${esc(f.path)}" title="${esc(f.path)}" style="--depth:${depth}"><span>${esc(leaf)}${f.readonly ? uiText("ui.ui.kit.window.views.files.ae43390f9f") : ""}</span><span class="n">${fmtAge(f.mtime)}</span></div>`;
+  }).join("");
+  return `<details class="file-folder" ${open ? "open" : ""} style="--depth:${depth}"><summary><span class="file-folder-name">${esc(name)}</span><span class="n">${folderCount(node)}</span></summary><div class="file-children">${children}${files}</div></details>`;
+}
+
+function fileTreeHTML(groups: Group[]): string {
+  return groups.map((g, i) => {
+    const shown = g.files.length;
+    const total = typeof g.total === "number" ? g.total : shown;
+    const count = total > shown ? uiText("ui.ui.kit.window.views.files.872e50273d", {p0: String(shown), p1: String(total)}) : String(shown);
+    const root: FolderNode = { folders: new Map(), files: [] };
+    for (const file of g.files) {
+      const parts = file.name.split("/").filter(Boolean);
+      const leaf = parts.pop();
+      if (!leaf) { root.files.push(file); continue; }
+      let current = root;
+      for (const part of parts) {
+        if (!current.folders.has(part)) current.folders.set(part, { folders: new Map(), files: [] });
+        current = current.folders.get(part)!;
+      }
+      current.files.push(file);
+    }
+    const folders = [...root.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, node]) =>
+      folderHTML(name, node, g.root + name + "/", 1, S.mdSel)).join("");
+    const rootFiles = root.files.map(f => {
+      const leaf = f.name.split("/").pop() || f.name;
+      return `<div class="item file-leaf" role="button" tabindex="0" aria-current="${f.path === S.mdSel}" data-path="${esc(f.path)}" title="${esc(f.path)}" style="--depth:1"><span>${esc(leaf)}${f.readonly ? uiText("ui.ui.kit.window.views.files.ae43390f9f") : ""}</span><span class="n">${fmtAge(f.mtime)}</span></div>`;
+    }).join("");
+    return `<details class="fold file-tree-root" ${i === 0 || S.mdSel.startsWith(g.root) ? "open" : ""}><summary><b>${esc(g.group)}</b><span class="muted">${esc(count)}</span></summary><div class="fold-body">${total > shown ? uiText("ui.ui.kit.window.views.files.a6b3be9114", {p0: String(shown), p1: String(total)}) : ""}${folders}${rootFiles}</div></details>`;
+  }).join("");
+}
+
+export async function render(container: HTMLElement, options: { tree?: boolean } = {}): Promise<void> {
   watchParking();
   // Отказ дерева — словами и с повтором, а не тихой пустотой: молчаливое
   // «Файлов пока нет» при мёртвом канале выглядело потерей памяти агента
@@ -183,7 +232,7 @@ export async function render(container: HTMLElement): Promise<void> {
     container.innerHTML = uiText("ui.ui.kit.window.views.files.e09774d280");
     return;
   }
-  const cols = groups
+  const cols = options.tree ? fileTreeHTML(groups) : groups
     .map((g, i) => {
       const shown = g.files.length;
       const total = typeof g.total === "number" ? g.total : shown;

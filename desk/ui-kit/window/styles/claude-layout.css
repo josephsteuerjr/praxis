@@ -1,8 +1,59 @@
 /* ClaudeXor-shaped IDE navigation, scoped to Hélène only. */
 #app.claude-layout {
-  --rail-w: 236px;
-  --panel-w: 340px;
-  font-size: 13px;
+  --rail-w: clamp(196px, 15.3vw, 294px);
+  --panel-w: clamp(280px, 22vw, 421px);
+  --paper: #f8f7f4;
+  --ground: var(--paper);
+  --surface: #fdfcf9;
+  --surface-2: #f0ede7;
+  --ink: #28251f;
+  --ink-2: #514b42;
+  --ink-3: #797064;
+  --muted: #8e8579;
+  --line: rgba(40, 37, 31, 0.11);
+  --line-strong: rgba(40, 37, 31, 0.21);
+  --accent: #a7512e;
+  --accent-ink: #ffffff;
+  --terra: #d97757;
+  --accent-soft: #f5e9e3;
+  --ctrl-hover: rgba(100, 77, 55, 0.065);
+  --hand: var(--sans);
+  --grain: 0;
+  font-size: 14px;
+}
+
+:root[data-theme="dark"] #app.claude-layout {
+  --paper: #201e1b;
+  --surface: #292622;
+  --surface-2: #332f29;
+  --ink: #eee9e1;
+  --ink-2: #d0c7ba;
+  --ink-3: #aa9e8f;
+  --muted: #938779;
+  --line: rgba(238, 233, 225, 0.11);
+  --line-strong: rgba(238, 233, 225, 0.21);
+  --accent: #e59b79;
+  --accent-ink: #28251f;
+  --accent-soft: rgba(217, 119, 87, 0.14);
+  --ctrl-hover: rgba(238, 233, 225, 0.055);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) #app.claude-layout {
+    --paper: #201e1b;
+    --surface: #292622;
+    --surface-2: #332f29;
+    --ink: #eee9e1;
+    --ink-2: #d0c7ba;
+    --ink-3: #aa9e8f;
+    --muted: #938779;
+    --line: rgba(238, 233, 225, 0.11);
+    --line-strong: rgba(238, 233, 225, 0.21);
+    --accent: #e59b79;
+    --accent-ink: #28251f;
+    --accent-soft: rgba(217, 119, 87, 0.14);
+    --ctrl-hover: rgba(238, 233, 225, 0.055);
+  }
 }
 
 #app.claude-layout #rail {
@@ -40,17 +91,25 @@
 }
 
 #app.claude-layout .rail-item {
-  height: 34px;
+  height: 42px;
   border-radius: 8px;
-  font: 400 13px/1.4 var(--sans);
+  font: 400 14px/1.4 var(--sans);
 }
 
 #app.claude-layout .rail-item kbd {
   display: none;
 }
 
-#app.claude-layout .head-title {
-  font: 550 13px/1.4 var(--sans);
+#app.claude-layout #head {
+  min-height: 68px;
+  padding: 6px 12px;
+}
+
+#app.claude-layout .head-title,
+#app.claude-layout .head-title.hand {
+  font: 550 16px/1.4 var(--sans);
+  letter-spacing: 0;
+  -webkit-text-stroke: 0;
 }
 
 #app.claude-layout .quick-actions {
@@ -93,9 +152,10 @@
 
 #app.claude-layout .settings {
   display: grid;
-  grid-template-columns: 168px minmax(0, 1fr);
+  grid-template-columns: 185px minmax(0, 934px);
   gap: 24px;
   align-items: start;
+  max-width: 1150px;
 }
 
 #app.claude-layout .settings-side {
@@ -117,13 +177,13 @@
 
 #app.claude-layout .settings-tabs .settings-tab {
   flex: none;
-  min-height: 34px;
-  padding: 7px 10px;
+  min-height: 38px;
+  padding: 8px 10px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--ink-3);
-  font: 400 12px/1.45 var(--sans);
+  font: 400 13px/1.45 var(--sans);
   text-align: left;
 }
 
@@ -150,13 +210,13 @@
 #app.claude-layout .settings-system-link {
   display: block;
   width: 100%;
-  min-height: 32px;
-  padding: 6px 10px;
+  min-height: 36px;
+  padding: 7px 10px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--ink-3);
-  font: 400 12px/1.45 var(--sans);
+  font: 400 13px/1.45 var(--sans);
   text-align: left;
   text-decoration: none;
 }
@@ -183,23 +243,110 @@
 
 #app.claude-layout .settings-body {
   min-width: 0;
+  max-width: 934px;
   padding-bottom: 24px;
 }
 
+#app.claude-layout .settings-body .card {
+  margin-bottom: 20px;
+  padding: 24px;
+  border-radius: 16px;
+}
+
 @media (max-width: 760px) {
-  #app.claude-layout .settings {
-    grid-template-columns: 132px minmax(0, 1fr);
-    gap: 12px;
+  #app.claude-layout {
+    --paper: #f9f9f7;
+    --surface: #ffffff;
+    --ink: #131313;
+    --ink-2: #52514e;
+    --ink-3: #7b7974;
+    --muted: #7b7974;
+    --line: #e7e6e1;
+    --line-strong: #e7e6e1;
+    --terra: #d97757;
   }
 
-  #app.claude-layout .settings-body .card {
-    padding: 12px;
+  #app.claude-layout.narrow-navigation #rail {
+    width: min(78vw, 642px);
+    background: #f3f3f0;
   }
 
-  #app.claude-layout .settings-nav a,
-  #app.claude-layout .settings-system-link,
-  #app.claude-layout .settings-tabs .settings-tab {
-    font-size: 11px;
+  #app.claude-layout #main[data-view="settings"] {
+    position: fixed;
+    z-index: 15;
+    inset: 12px 0 0;
+    display: flex;
+    flex-direction: column;
+    border-radius: 22px 22px 0 0;
+    background: var(--paper);
+    box-shadow: 0 -8px 32px rgba(19, 19, 19, 0.12);
+  }
+
+  #app.claude-layout #main[data-view="settings"] #head {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    flex: none;
+    border-bottom: 1px solid var(--line);
+    border-radius: 22px 22px 0 0;
+    background: var(--paper);
+  }
+
+  #app.claude-layout #main[data-view="settings"] #view {
+    flex: 1;
+    min-height: 0;
+  }
+
+  #app.claude-layout #main[data-view="settings"] .settings {
+    display: block;
+    max-width: none;
+  }
+
+  #app.claude-layout #main[data-view="settings"] .settings-side {
+    display: block;
+    padding: 4px 0 10px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  #app.claude-layout #main[data-view="settings"] .settings-tabs,
+  #app.claude-layout #main[data-view="settings"] .settings-nav {
+    display: flex;
+    flex-direction: row;
+    gap: 4px;
+    overflow-x: auto;
+    padding: 4px 12px;
+    scrollbar-width: thin;
+  }
+
+  #app.claude-layout #main[data-view="settings"] .settings-system-links {
+    display: flex;
+    flex-direction: row;
+    gap: 4px;
+  }
+
+  #app.claude-layout #main[data-view="settings"] .settings-nav-heading {
+    display: none;
+  }
+
+  #app.claude-layout #main[data-view="settings"] .settings-tabs .settings-tab,
+  #app.claude-layout #main[data-view="settings"] .settings-nav a,
+  #app.claude-layout #main[data-view="settings"] .settings-system-link {
+    flex: none;
+    min-height: 36px;
+    padding: 7px 10px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  #app.claude-layout #main[data-view="settings"] .settings-body {
+    max-width: none;
+    padding: 14px 12px 28px;
+  }
+
+  #app.claude-layout #main[data-view="settings"] .settings-body .card {
+    margin-bottom: 14px;
+    padding: 16px;
+    border-radius: 16px;
   }
 
   #app.claude-layout .head-side {
@@ -208,21 +355,151 @@
 }
 
 @media (max-width: 480px) {
-  #app.claude-layout .settings {
-    grid-template-columns: 116px minmax(0, 1fr);
-    gap: 8px;
-  }
-
-  #app.claude-layout .settings-side {
-    gap: 8px;
-  }
-
-  #app.claude-layout .settings-body .card {
-    padding: 10px;
-  }
-
   #app.claude-layout .quick-action {
     width: 28px;
     height: 28px;
+  }
+}
+
+
+/* Compact run rows: outcome, action, target, state, duration and disclosure in one line. */
+#app.claude-layout .turn-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#app.claude-layout .tool-row .st-line {
+  display: grid;
+  grid-template-columns: 16px minmax(0, max-content) minmax(0, 1fr) auto auto auto;
+  gap: 4px 7px;
+  align-items: center;
+  padding: 7px 5px;
+}
+
+#app.claude-layout .tool-row .st-line > .st-label {
+  font: 500 12px/1.45 var(--sans);
+}
+
+#app.claude-layout .tool-row .st-line > .st-what,
+#app.claude-layout .st-hand.open .st-what {
+  display: block;
+  grid-column: auto;
+  padding: 0;
+}
+
+#app.claude-layout .tool-row .st-state,
+#app.claude-layout .tool-row .st-duration {
+  grid-column: auto;
+  grid-row: auto;
+  white-space: nowrap;
+}
+
+#app.claude-layout .tool-row .st-toggle::after {
+  display: block;
+}
+
+#app.claude-layout .tool-row .st-detail {
+  margin: 4px 4px 8px;
+}
+
+/* Nested file navigation. */
+#app.claude-layout .file-tree-root > summary,
+#app.claude-layout .file-folder > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  color: var(--ink-2);
+  cursor: pointer;
+  list-style: none;
+}
+
+#app.claude-layout .file-tree-root > summary::-webkit-details-marker,
+#app.claude-layout .file-folder > summary::-webkit-details-marker {
+  display: none;
+}
+
+#app.claude-layout .file-tree-root > summary::before,
+#app.claude-layout .file-folder > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.3px solid var(--ink-3);
+  border-bottom: 1.3px solid var(--ink-3);
+  transform: rotate(-45deg);
+  transition: transform 120ms ease;
+}
+
+#app.claude-layout .file-tree-root[open] > summary::before,
+#app.claude-layout .file-folder[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+#app.claude-layout .file-folder > summary {
+  margin-left: calc(var(--depth) * 12px);
+}
+
+#app.claude-layout .file-folder-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#app.claude-layout .file-folder > summary .n,
+#app.claude-layout .file-tree-root > summary .n {
+  color: var(--muted);
+  font: 10px/1.4 var(--mono);
+}
+
+#app.claude-layout .file-children {
+  min-width: 0;
+}
+
+#app.claude-layout .file-leaf {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 5px 7px 5px calc(var(--depth) * 12px + 20px);
+  border-radius: 8px;
+}
+
+#app.claude-layout .file-leaf > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#app.claude-layout .file-leaf .n {
+  flex: none;
+  color: var(--muted);
+  font: 10px/1.4 var(--mono);
+}
+
+#app.claude-layout .file-leaf[aria-current="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+@media (max-width: 480px) {
+  #app.claude-layout .tool-row .st-line {
+    gap: 3px 5px;
+  }
+
+  #app.claude-layout .tool-row .st-line > .st-label {
+    font-size: 11px;
+  }
+
+  #app.claude-layout .tool-row .st-state,
+  #app.claude-layout .tool-row .st-duration {
+    font-size: 10px;
   }
 }

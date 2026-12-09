@@ -189,7 +189,7 @@ function stepRows(d: RunDetail, withFrame = true): StepRow[] {
       rows.push({key:tkey,cls:`st st-hand tool-row${summary.active?' is-live':''}${summary.failed?' is-failed':''}${summary.attention?' is-attention':''}`,html:
         `<button type="button" class="st-line st-toggle" aria-expanded="false">`+
         `<span class="tool-outcome" title="${esc(summary.label)}" aria-label="${esc(summary.label)}">${summary.icon}</span>`+
-        `<code class="st-label">${esc(t.tool || uiText("ui.ui.kit.window.panel.ea299cc892"))}</code><span class="st-what" title="${esc(summary.target)}">${esc(clip(summary.target.replace(/\s+/g,' '),180))}</span>`+
+        `<code class="st-label">${esc(globalThis.document?.querySelector("#app")?.classList.contains("claude-layout") ? (ACTIONS[t.tool || ""] || t.tool || uiText("ui.ui.kit.window.panel.ea299cc892")) : (t.tool || uiText("ui.ui.kit.window.panel.ea299cc892")))}</code><span class="st-what" title="${esc(summary.target)}">${esc(clip(summary.target.replace(/\s+/g,' '),180))}</span>`+
         `<span class="st-state">${esc(summary.state)}</span><span class="st-duration">${esc(summary.duration)}</span></button>`+
         uiText("ui.ui.kit.window.panel.1d741521b5", {p0: String(toolTraceHTML(t,tkey,runId)), p1: String(i+1), p2: String(meta?' · '+esc(meta):'')})});
     });

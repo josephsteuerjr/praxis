@@ -720,7 +720,7 @@ export function start(opts: WindowOptions): void {
     plans,
     wakes,
     frame,
-    files,
+    files: { render: (root: HTMLElement) => files.render(root, { tree: opts.claudeLayout === true }) },
     journal,
     anatomy,
     learn,
