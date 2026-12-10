@@ -226,7 +226,7 @@ assert.match(main,/if \(from === "plans" && id !== "plans"\) plans\.dispose\(\);
   unit.current_disposition='integrated';await t.panel.refresh();await tick();assert.match(t.root.textContent,/принят/);
   t.panel.stop();
 }
-assert.match(main,/if \(from === 'talk' && id !== 'talk'\) panel\.dispose\(\);/);
+assert.match(main,/if \(from === 'talk' && id !== 'talk'\) \{\s*if \(app\.classList\.contains\("claude-layout"\)\) turnActivity\.pause\(\);\s*else panel\.dispose\(\);\s*\}/);
 {
   const t=stand({compact:true,readOnly:true});t.state.tasks=[];t.panel.start();await tick();
   const active={id:'review-one/critic-one',name:'Ревью интеграции',execution:'running',live:true,started_at:Date.now()/1000-5};
