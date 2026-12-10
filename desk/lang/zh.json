@@ -4421,5 +4421,6 @@
   "route.web.application": "使用 Telegram 和迷你应用的连接",
   "notice.road_wait": "与模型的连接已中断。运行已保存，并将自动继续。{reason}（运行 {run}）。",
   "notice.turn_cut_continue": "模型响应因 max_tokens 被截断；已保存 {chars} 个字符。正在继续（{attempt}/{limit}）。已保存片段：{preview}（运行 {run}）。",
-  "notice.run_continued": "从保留的检查点继续：新运行 {run}；此前的 failed 运行仍以 {previous} 保留在历史中。"
+  "notice.run_continued": "从保留的检查点继续：新运行 {run}；此前的 failed 运行仍以 {previous} 保留在历史中。",
+  "ui.ui.kit.window.panel.no_active_run": "<div class=\"empty\"><b>没有正在进行的运行</b><p>工具调用将显示在这里。</p></div>"
 }

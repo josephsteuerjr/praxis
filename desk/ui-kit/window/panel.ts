@@ -225,6 +225,7 @@ function openLink(d: RunDetail): string {
 
 interface Col {
   box: HTMLElement;
+  claude: boolean;
   room: string;
   inner: HTMLElement;
   head: HTMLElement;
@@ -280,6 +281,7 @@ function mountCol(): Col {
   }
   const c: Col = {
     box,
+    claude,
     room: S.room,
     inner,
     head: box.querySelector<HTMLElement>(".turns-head")!,
@@ -607,7 +609,8 @@ export async function render(): Promise<void> {
   if (col !== c) return;
   const byRun = new Map(S.runs.map((r) => [r.id, r]));
   const liveId = liveRunId();
-  const rows = turns.slice().reverse().map((t) => rowOf(t, byRun.get(t.run_id), liveId));
+  const mapped = turns.slice().reverse().map((t) => rowOf(t, byRun.get(t.run_id), liveId));
+  const rows = c.claude ? mapped.filter((row, index) => liveId ? row.id === liveId : index === 0) : mapped;
   // Идущий ход, которого ещё нет в chat-turns (слово не сказано), — сверху.
   if (liveId && !rows.some((r) => r.id === liveId)) {
     const run = byRun.get(liveId);
@@ -623,7 +626,10 @@ export async function render(): Promise<void> {
   for (const key of openedHands) if (!visible.has(key.slice(0, key.indexOf('/')))) openedHands.delete(key);
   c.head.querySelector(".turns-n")!.textContent = rows.length ? String(rows.length) : "";
   c.empty.hidden = rows.length > 0;
-  if (!rows.length) c.empty.innerHTML = uiText("ui.ui.kit.window.panel.a94414bd84");
+  if (!rows.length) {
+    if (c.claude) c.empty.innerHTML = uiText("ui.ui.kit.window.panel.no_active_run");
+    else c.empty.innerHTML = uiText("ui.ui.kit.window.panel.a94414bd84");
+  }
   c.scroller.preserve(() => c.list.set(rows, { animate: c.painted }));
   c.painted = true;
   void paintStrip(rows);

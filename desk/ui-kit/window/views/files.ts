@@ -307,7 +307,7 @@ async function open(container: HTMLElement, path: string) {
   const seenMtime = exactStamp(doc.mtime_ns);
   // «Править» на файле, который труба править не даст, — обещание, за которое
   // владелец платит потерянным текстом: отказ приходил только по «Сохранить».
-  const readonly = !!doc.readonly || !!doc.tail;
+  const readonly = !!doc.readonly || !!doc.tail || container.closest("#app")?.classList.contains("claude-layout") === true;
   const prev = prevVersion(path);
   main.innerHTML = uiText("ui.ui.kit.window.views.files.d3be1a6428", {p0: String(esc(path)), p1: String(readonly ? "" : uiText("ui.ui.kit.window.views.files.fabf8d13bb")), p2: String(doc.readonly ? uiText("ui.ui.kit.window.views.files.b4288abd7b") : ""), p3: String(doc.tail_note ? `<p class="field-hint">${esc(doc.tail_note)}</p>` : ""), p4: String(prev
         ? uiText("ui.ui.kit.window.views.files.d1ffe24f93", {p0: String(esc(fmtAge(prev.mtime)))})

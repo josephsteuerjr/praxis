@@ -14,6 +14,7 @@ const detailRun = 'run-detail';
 let previewText = 'Сопоставляю структуру проекта и следующий безопасный шаг.';
 let failTree = true;
 let manyRooms = false;
+let emptyRuns = false;
 let cancelId = '';
 extendFixture(undefined, async path => {
   const p = new URL(path, 'http://fixture').pathname;
@@ -26,6 +27,7 @@ extendFixture(undefined, async path => {
   }
   if (p === '/__fixture/preview') { previewText = body.text; return { ok: true }; }
   if (p === '/__fixture/rooms') { manyRooms = true; return { ok: true }; }
+  if (p === '/__fixture/empty') { emptyRuns = true; return { ok: true }; }
   if (p === '/api/chats' && manyRooms) return [
     { peer_id: 'window', title: 'Hélène', kind: 'window', messages: 1, mtime_ns: 1 },
     { peer_id: 'alpha', title: 'Alpha', kind: 'telegram', messages: 1, mtime_ns: 2 },
@@ -52,7 +54,11 @@ extendFixture(undefined, async path => {
   if (p.startsWith('/api/run/') && p.endsWith('/cancel')) cancelId = decodeURIComponent(p.split('/')[3]);
   if (p === '/api/forge/tasks') return { active: [], recent: [], next_cursor: null };
   if (p === '/api/phone/activity') return { reviewers: [], recent_reviewers: [] };
-  if (p === '/api/chat-turns/window') return [{ id: detailRun, kind: 'chat_turn', status: 'running', chat_id: 'window', created_at: new Date().toISOString(), goal_head: 'Read files' }];
+  if (p === '/api/chat-turns/window' && emptyRuns) return [];
+  if (p === '/api/chat-turns/window') return [
+    { id: detailRun, kind: 'chat_turn', status: 'running', chat_id: 'window', created_at: new Date().toISOString(), goal_head: 'Read files' },
+    { id: 'run-old', kind: 'chat_turn', status: 'done', chat_id: 'window', created_at: new Date(Date.now() - 3600000).toISOString(), goal_head: 'Old turn that must not crowd the active run' },
+  ];
   if (p.startsWith('/api/run/') && !p.endsWith('/cancel')) return {
     id: detailRun,
     manifest: { status: 'running', chat_id: 'window', created_at: new Date().toISOString() },
@@ -73,7 +79,7 @@ extendFixture(undefined, async path => {
     { path: 'soul/archive/SOUL_v1.md', name: 'archive/SOUL_v1.md', mtime: 3 },
     { path: 'soul/skills/nested/deep/note.md', name: 'skills/nested/deep/note.md', mtime: 4 },
   ] }];
-  if (p === '/api/md') return { text: '# Note', mtime_ns: '1', readonly: true };
+  if (p === '/api/md') return { text: '# Note', mtime_ns: '1', readonly: false };
 });
 await fetch(`${url}/__fixture/set`, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ run: detailRun }),
@@ -112,7 +118,8 @@ try {
   await page.locator('#room-add.new-chat').waitFor();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'talk');
   await assertAtBottom(page);
-  assert.equal(await page.locator('#rail-bottom .rail-item').count(), 3);
+  assert.equal(await page.locator('#rail-bottom .rail-item').count(), 1);
+  assert.equal(await page.locator('.top-tools .rail-item').count(), 3);
   assert.equal(await page.locator('.claude-quick-dock,.mobile-nav,.mobile-back,.composer-action-feed').count(), 0);
   assert.equal(await page.locator('#head #toggle-rail').count(), 1);
   assert.equal(await page.locator('#head #toggle-panel').count(), 1);
@@ -132,6 +139,9 @@ try {
   assert.equal(geometry.panelTitle, 'Выполнение');
   assert.equal(geometry.resizers, 1);
   await page.locator('#panel .model-preview-thinking').waitFor();
+  assert.equal(await page.locator('#panel .turn[data-run="run-detail"]').count(), 1);
+  assert.equal(await page.locator('#panel .turn[data-run="run-old"]').count(), 0);
+  assert.equal(await page.locator('#panel .turns-n').textContent(), '1');
   assert.equal(await page.locator('#panel .tool-row').count(), 1);
   assert.equal(await page.locator('.composer-activity').isVisible(), false);
   assert.equal(await page.locator('.composer-foot').count(), 1);
@@ -141,12 +151,21 @@ try {
   const stop = page.locator('[data-stop-turn]');
   assert.equal(await stop.isVisible(), true);
   assert.equal(await stop.textContent(), 'Стоп');
-  assert.equal(await stop.evaluate(node => getComputedStyle(node).fontSize), '0px');
-  assert.ok(Math.abs((await stop.boundingBox()).width - 27) < 1);
+  assert.equal(await stop.evaluate(node => getComputedStyle(node).fontSize), '11px');
+  const stopGeometry = await stop.boundingBox();
+  assert.ok(stopGeometry.width >= 46);
+  assert.equal(await page.locator('#send').isVisible(), false);
   await page.locator('#say').fill('Черновик вместо остановки');
   assert.equal(await stop.isVisible(), false);
+  assert.equal(await page.locator('#send').isVisible(), true);
+  const sendGeometry = await page.locator('#send').boundingBox();
+  assert.ok(Math.abs(stopGeometry.x + stopGeometry.width - sendGeometry.x - sendGeometry.width) < 1,
+    `Stop must replace Send at the same right edge: ${JSON.stringify({ stopGeometry, sendGeometry })}`);
+  assert.ok(Math.abs(stopGeometry.y + stopGeometry.height / 2 - sendGeometry.y - sendGeometry.height / 2) < 1,
+    `Stop must replace Send at the same vertical center: ${JSON.stringify({ stopGeometry, sendGeometry })}`);
   await page.locator('#say').fill('');
   assert.equal(await stop.isVisible(), true);
+  assert.equal(await page.locator('#send').isVisible(), false);
   const thinking = page.locator('#panel .model-preview-thinking');
   await thinking.locator('summary').click();
   assert.equal(await thinking.locator('pre').isVisible(), true);
@@ -158,7 +177,7 @@ try {
   assert.equal(await thinking.evaluate(node => node.open), true);
   assert.equal(await thinking.locator('pre').isVisible(), true);
   await thinking.locator('summary').click();
-  assert.equal(await page.locator('#rail-bottom [data-view="files"]').getAttribute('aria-label'), 'Файлы');
+  assert.equal(await page.locator('.top-tools [data-view="files"]').getAttribute('aria-label'), 'Файлы');
   await page.waitForTimeout(100);
   assert.equal(await page.locator('#review-activity').isVisible(), false);
   await assertNoOverflow(page);
@@ -193,11 +212,11 @@ try {
   });
   checks.push('stop_posts_exact_run_and_shows_receipt');
 
-  await page.locator('#rail-bottom [data-view="frame"]').click();
+  await page.locator('.top-tools [data-view="frame"]').click();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'frame');
-  await page.locator('#rail-bottom [data-view="files"]').click();
+  await page.locator('.top-tools [data-view="files"]').click();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'files');
-  assert.equal(await page.locator('#rail-bottom [data-view="files"]').getAttribute('aria-current'), 'page');
+  assert.equal(await page.locator('.top-tools [data-view="files"]').getAttribute('aria-current'), 'page');
   await page.locator('#view .empty button').click();
   await page.locator('.file-tree-root').waitFor();
   checks.push('files_retry_preserves_tree');
@@ -207,6 +226,7 @@ try {
   await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').click();
   assert.equal(await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').getAttribute('aria-current'), 'true');
   await page.waitForFunction(() => document.querySelector('#md-main')?.textContent?.includes('soul/skills/nested/deep/note.md'));
+  assert.equal(await page.locator('#md-edit').count(), 0);
   const filesGeometry = await page.locator('#view .split').evaluate(node => ({
     width: node.getBoundingClientRect().width,
     list: node.querySelector('.list').getBoundingClientRect().width,
@@ -219,7 +239,7 @@ try {
   await page.screenshot({ path: resolve(output, 'desktop-files.png') });
   await page.locator('.room-select').first().click();
   await assertAtBottom(page);
-  await page.locator('#rail-bottom [data-view="files"]').click();
+  await page.locator('.top-tools [data-view="files"]').click();
   await page.locator('.file-tree-root').waitFor();
   assert.equal(await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').isVisible(), true);
   assert.equal(await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').evaluate(node => {
@@ -275,7 +295,8 @@ try {
   checks.push('settings_reference_columns_density_and_dark');
   const systemTitles = { anatomy: 'Система', plans: 'Задачи', wakes: 'Пробуждения', journal: 'Журнал', learn: 'Онбординг', now: 'Сейчас' };
   for (const [view, title] of Object.entries(systemTitles)) {
-    await page.locator(`.settings-system-link[data-view="${view}"]`).click();
+    const selector = view === 'anatomy' ? `.top-tools [data-view="${view}"]` : `.settings-system-link[data-view="${view}"]`;
+    await page.locator(selector).click();
     assert.equal(await page.locator('#main').getAttribute('data-view'), view);
     assert.equal(await page.locator('#head-title').textContent(), title);
     if (view === 'anatomy') {
@@ -295,6 +316,8 @@ try {
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'files');
   await page.keyboard.press('Control+3');
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'frame');
+  await page.keyboard.press('Control+4');
+  assert.equal(await page.locator('#main').getAttribute('data-view'), 'anatomy');
   checks.push('system_view_titles_and_advertised_shortcuts');
 
   await fetch(`${url}/__fixture/set`, {
@@ -310,8 +333,9 @@ try {
   assert.equal(await page.locator('#rail-bottom .rail-item > span').first().isVisible(), false);
   assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), true);
   assert.equal(await page.locator('#panel').evaluate(node => node.inert), true);
-  assert.equal(await page.locator('#rail-bottom [data-view="files"]').getAttribute('aria-label'), 'Файлы');
-  assert.equal(await page.locator('#rail-bottom [data-view="frame"]').getAttribute('aria-label'), 'Контекст');
+  assert.equal(await page.locator('.top-tools [data-view="anatomy"]').getAttribute('aria-label'), 'Система');
+  assert.equal(await page.locator('.top-tools [data-view="files"]').getAttribute('aria-label'), 'Файлы');
+  assert.equal(await page.locator('.top-tools [data-view="frame"]').getAttribute('aria-label'), 'Контекст');
   assert.equal(await page.locator('#rail-bottom [data-view="settings"]').getAttribute('aria-label'), 'Настройки');
   const roomNames = await page.locator('.room-select').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')));
   assert.ok(roomNames.includes('Alpha') && roomNames.includes('Beta'), JSON.stringify(roomNames));
@@ -352,14 +376,14 @@ try {
   assert.equal(await draftInput.count(), 1);
   const originalValue = await draftInput.inputValue();
   await draftInput.fill('Черновик не должен потеряться');
-  await page.locator('#rail-bottom [data-view="files"]').click();
+  await page.locator('.top-tools [data-view="files"]').click();
   await page.locator('#rail-bottom [data-view="settings"]').click();
   assert.equal(await draftInput.inputValue(), 'Черновик не должен потеряться');
   await draftInput.fill(originalValue);
   assert.equal(await page.locator('.settings-system-links').count(), 1);
   checks.push('mobile_settings_horizontal_index_and_dirty_draft');
 
-  await page.locator('#rail-bottom [data-view="files"]').click();
+  await page.locator('.top-tools [data-view="files"]').click();
   await page.locator('.file-tree-root').waitFor();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'files');
   // Return to chat through the visible room icon, exactly as in the reference rail.
@@ -399,7 +423,7 @@ try {
     if (width <= 1180) assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), true);
     if (width === 375) await page.screenshot({ path: resolve(output, 'mobile-375.png') });
     if (width === 1440) await page.screenshot({ path: resolve(output, 'desktop-1440.png') });
-    await page.locator('#rail-bottom [data-view="files"]').click();
+    await page.locator('.top-tools [data-view="files"]').click();
     await page.locator('.file-tree-root').waitFor();
     await assertNoOverflow(page);
     await page.locator('#rail-bottom [data-view="settings"]').click();
@@ -407,13 +431,14 @@ try {
     await assertNoOverflow(page);
   }
   checks.push('widths_375_768_1024_1440_no_overflow');
-  const localized = { en: ['Files', 'Context', 'Settings'], fr: ['Fichiers', 'Contexte', 'Réglages'], zh: ['文件', '上下文', '设置'] };
+  const localized = { en: [['System', 'Files', 'Context'], ['Settings']], fr: [['Système', 'Fichiers', 'Contexte'], ['Réglages']], zh: [['系统', '文件', '上下文'], ['设置']] };
   for (const [lang, labels] of Object.entries(localized)) {
     await page.evaluate(value => localStorage.setItem('helene.ui-language', value), lang);
     await page.reload();
     await page.locator('#room-add.new-chat').waitFor();
-    assert.deepEqual(await page.locator('#rail-bottom .rail-item').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))), labels);
-    await page.locator('#rail-bottom [data-view="files"]').click();
+    assert.deepEqual(await page.locator('.top-tools .rail-item').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))), labels[0]);
+    assert.deepEqual(await page.locator('#rail-bottom .rail-item').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))), labels[1]);
+    await page.locator('.top-tools [data-view="files"]').click();
     await page.locator('.file-tree-root').waitFor();
     await assertNoOverflow(page);
     await page.locator('#rail-bottom [data-view="settings"]').click();
@@ -422,6 +447,15 @@ try {
   }
   await page.evaluate(() => localStorage.setItem('helene.ui-language', 'ru'));
   checks.push('en_fr_zh_accessible_labels_and_layout');
+  await fetch(`${url}/__fixture/set`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ busy: false }),
+  });
+  await fetch(`${url}/__fixture/empty`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  await page.reload();
+  await page.locator('.turns-empty').waitFor();
+  assert.match(await page.locator('.turns-empty').textContent(), /Нет активного хода/);
+  assert.match(await page.locator('.turns-empty').textContent(), /Вызовы инструментов появятся здесь/);
+  checks.push('empty_execution_names_the_next_tool_call');
   assert.deepEqual(errors, []);
   await context.close();
   await writeFile(resolve(output, 'PASS.json'), JSON.stringify({ ok: true, checks, errors }, null, 2));

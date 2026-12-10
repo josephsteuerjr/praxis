@@ -158,8 +158,8 @@ export function start(opts: WindowOptions): void {
     const right = document.createElement("div");
     right.className = "composer-meta";
     const hint = q<HTMLElement>(".composer-hint");
-    activityRow.append(attachBtn, turnControls, q<HTMLElement>("#mic"));
-    right.append(composerTarget, activityLabel, hint, send);
+    activityRow.append(attachBtn, q<HTMLElement>("#mic"));
+    right.append(composerTarget, activityLabel, hint, turnControls, send);
     composerMeta.append(activityRow, right);
     composerBox.replaceChildren(say, attachInput, composerMeta);
   } else {
@@ -300,6 +300,7 @@ export function start(opts: WindowOptions): void {
   function paintActivity() {
     const blocked = !!ownerState?.stopped || !!engineOperation || !channelAvailable;
     const target = talk.currentTurn();
+    send.hidden = opts.claudeLayout === true && !!target && !say.value.trim();
     activityLabel.textContent = blocked || opts.claudeLayout ? "" : activityWords(S.agentState?.activity);
     activityLabel.title = !blocked && !opts.claudeLayout && S.agentState?.activity?.tool ? S.agentState.activity.tool : "";
     talk.onStateChange(blocked, opts.claudeLayout === true && !!say.value.trim());
@@ -535,16 +536,19 @@ export function start(opts: WindowOptions): void {
     { id: "anatomy", label: uiText("ui.ui.kit.window.main.6da215b1bd"), kicker: uiText("ui.ui.kit.window.main.119b1e1d7d"), key: "8" },
   ];
   const LEARN_SECTION = { id: "learn" as View, label: uiText("ui.ui.kit.window.main.d76df572cb"), kicker: uiText("ui.ui.kit.window.main.1959124974"), key: "9" };
+  const SYSTEM_SHORTCUT = { id: "anatomy" as View, label: uiText("ui.ui.kit.window.main.6da215b1bd"), kicker: uiText("ui.ui.kit.window.main.119b1e1d7d"), key: "4" };
   const CLAUDE_SHORTCUTS: Array<{ id: View; label: string; kicker: string; key: string }> = [
     { id: "talk", label: uiText("ui.ui.kit.window.main.917bb52293"), kicker: "", key: "1" },
     { id: "files", label: uiText("ui.ui.kit.window.main.9088ca9c0d"), kicker: uiText("ui.ui.kit.window.main.d656da2a59"), key: "2" },
     { id: "frame", label: uiText("ui.ui.kit.window.main.ec399d9949"), kicker: uiText("ui.ui.kit.window.main.41fc4fab01"), key: "3" },
+    SYSTEM_SHORTCUT,
   ];
   const SECTIONS = opts.claudeLayout ? CLAUDE_SHORTCUTS : ALL_SECTIONS;
   // Подвал отдельно от рабочих сочетаний, чтобы не дублировать основную навигацию.
   // VIEW_SECTIONS сохраняет имена системных разделов и при компактной полке.
+  const TOP_LINKS = opts.claudeLayout ? [SYSTEM_SHORTCUT, ...CLAUDE_SHORTCUTS.slice(1, 3)] : [];
   const FOOT: Array<{ id: View; label: string; kicker: string; key: string }> = [
-    ...(opts.claudeLayout ? CLAUDE_SHORTCUTS.slice(1) : [LEARN_SECTION]),
+    ...(opts.claudeLayout ? [] : [LEARN_SECTION]),
     { id: "settings", label: uiText("ui.ui.kit.window.main.985b5e0f2c"), kicker: uiText("ui.ui.kit.window.main.a4a859dc61"), key: "," },
   ];
   const VIEW_SECTIONS = [...ALL_SECTIONS, LEARN_SECTION, ...FOOT];
@@ -586,6 +590,7 @@ export function start(opts: WindowOptions): void {
     const tools = document.createElement("div");
     tools.className = "top-tools";
     q<HTMLElement>("#head").prepend(railBtn);
+    for (const link of TOP_LINKS) tools.append(railButton(link.id, link.label, link.key));
     tools.append(panelBtn);
     q<HTMLElement>("#head").append(tools);
   }
