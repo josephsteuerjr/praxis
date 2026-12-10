@@ -15,6 +15,8 @@ let previewText = 'Сопоставляю структуру проекта и �
 let failTree = true;
 let manyRooms = false;
 let emptyRuns = false;
+let idleHistory = false;
+let sentText = '';
 let cancelId = '';
 extendFixture(undefined, async path => {
   const p = new URL(path, 'http://fixture').pathname;
@@ -28,6 +30,8 @@ extendFixture(undefined, async path => {
   if (p === '/__fixture/preview') { previewText = body.text; return { ok: true }; }
   if (p === '/__fixture/rooms') { manyRooms = true; return { ok: true }; }
   if (p === '/__fixture/empty') { emptyRuns = true; return { ok: true }; }
+  if (p === '/__fixture/idle') { idleHistory = true; return { ok: true }; }
+  if (p === '/api/say') sentText = String(body.text || '');
   if (p === '/api/chats' && manyRooms) return [
     { peer_id: 'window', title: 'Hélène', kind: 'window', messages: 1, mtime_ns: 1 },
     { peer_id: 'alpha', title: 'Alpha', kind: 'telegram', messages: 1, mtime_ns: 2 },
@@ -55,10 +59,14 @@ extendFixture(undefined, async path => {
   if (p === '/api/forge/tasks') return { active: [], recent: [], next_cursor: null };
   if (p === '/api/phone/activity') return { reviewers: [], recent_reviewers: [] };
   if (p === '/api/chat-turns/window' && emptyRuns) return [];
-  if (p === '/api/chat-turns/window') return [
-    { id: detailRun, kind: 'chat_turn', status: 'running', chat_id: 'window', created_at: new Date().toISOString(), goal_head: 'Read files' },
-    { id: 'run-old', kind: 'chat_turn', status: 'done', chat_id: 'window', created_at: new Date(Date.now() - 3600000).toISOString(), goal_head: 'Old turn that must not crowd the active run' },
-  ];
+  if (p === '/api/chat-turns/window') {
+    const rows = [
+      { run_id: 'run-older', kind: 'chat_turn', ts: Date.now() / 1000 - 7200, in: 'Older request', out: 'Older answer' },
+      { run_id: 'run-old', kind: 'chat_turn', ts: Date.now() / 1000 - 3600, in: 'Previous request', out: 'Previous answer' },
+    ];
+    if (!idleHistory) rows.push({ run_id: detailRun, kind: 'chat_turn', ts: Date.now() / 1000, in: 'Read files', out: '' });
+    return rows;
+  }
   if (p.startsWith('/api/run/') && !p.endsWith('/cancel')) return {
     id: detailRun,
     manifest: { status: 'running', chat_id: 'window', created_at: new Date().toISOString() },
@@ -93,6 +101,7 @@ const assertNoOverflow = async page => {
   assert.ok(size.page <= size.viewport && size.body <= size.viewport, `horizontal overflow: ${JSON.stringify(size)}`);
 };
 const assertAtBottom = async page => {
+  await page.locator('#view .msg').first().waitFor();
   await page.waitForFunction(() => {
     const view = document.querySelector('#view');
     return Math.abs(view.scrollHeight - view.scrollTop - view.clientHeight) < 3;
@@ -141,6 +150,7 @@ try {
   await page.locator('#panel .model-preview-thinking').waitFor();
   assert.equal(await page.locator('#panel .turn[data-run="run-detail"]').count(), 1);
   assert.equal(await page.locator('#panel .turn[data-run="run-old"]').count(), 0);
+  assert.equal(await page.locator('#panel .turn[data-run="run-older"]').count(), 0);
   assert.equal(await page.locator('#panel .turns-n').textContent(), '1');
   assert.equal(await page.locator('#panel .tool-row').count(), 1);
   assert.equal(await page.locator('.composer-activity').isVisible(), false);
@@ -163,9 +173,13 @@ try {
     `Stop must replace Send at the same right edge: ${JSON.stringify({ stopGeometry, sendGeometry })}`);
   assert.ok(Math.abs(stopGeometry.y + stopGeometry.height / 2 - sendGeometry.y - sendGeometry.height / 2) < 1,
     `Stop must replace Send at the same vertical center: ${JSON.stringify({ stopGeometry, sendGeometry })}`);
-  await page.locator('#say').fill('');
+  await page.locator('#send').click();
+  await page.waitForFunction(() => document.activeElement?.id === 'say');
+  assert.equal(sentText, 'Черновик вместо остановки');
+  assert.equal(await page.locator('#say').inputValue(), '');
   assert.equal(await stop.isVisible(), true);
   assert.equal(await page.locator('#send').isVisible(), false);
+  checks.push('send_returns_focus_when_stop_replaces_it');
   const thinking = page.locator('#panel .model-preview-thinking');
   await thinking.locator('summary').click();
   assert.equal(await thinking.locator('pre').isVisible(), true);
@@ -450,11 +464,27 @@ try {
   await fetch(`${url}/__fixture/set`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ busy: false }),
   });
+  await fetch(`${url}/__fixture/idle`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  await page.reload();
+  await assertAtBottom(page);
+  if (await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed'))) await page.locator('#toggle-panel').click();
+  assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), false);
+  await page.waitForTimeout(400);
+  await page.locator('#panel .turn[data-run="run-old"]').waitFor();
+  assert.equal(await page.locator('#panel .turn').count(), 1);
+  assert.equal(await page.locator('#panel .turn[data-run="run-detail"]').count(), 0);
+  assert.equal(await page.locator('#panel .turn[data-run="run-older"]').count(), 0);
+  assert.equal(await page.locator('#panel .turns-n').textContent(), '1');
+  await page.screenshot({ path: resolve(output, 'desktop-idle-execution.png') });
+  checks.push('idle_execution_keeps_only_the_latest_turn');
   await fetch(`${url}/__fixture/empty`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   await page.reload();
+  await assertAtBottom(page);
+  assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), false);
   await page.locator('.turns-empty').waitFor();
   assert.match(await page.locator('.turns-empty').textContent(), /Нет активного хода/);
   assert.match(await page.locator('.turns-empty').textContent(), /Вызовы инструментов появятся здесь/);
+  await page.screenshot({ path: resolve(output, 'desktop-empty-execution.png') });
   checks.push('empty_execution_names_the_next_tool_call');
   assert.deepEqual(errors, []);
   await context.close();

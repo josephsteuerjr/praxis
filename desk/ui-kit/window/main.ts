@@ -1570,6 +1570,7 @@ export function start(opts: WindowOptions): void {
       ? (voices ? uiText("ui.ui.kit.window.main.0b30bca027") : uiText("ui.ui.kit.window.main.0b830a7eec"))
       : voices === files.length ? uiText("ui.ui.kit.window.main.507c8bf0d9", {p0: String(files.length)}) : voices ? uiText("ui.ui.kit.window.main.a746ed6e63", {p0: String(files.length)}) : uiText("ui.ui.kit.window.main.ed5f5b353c", {p0: String(files.length)}));
     const room = S.room;
+    const returnFocus = document.activeElement === send;
     const current = S.rooms.find((r) => r.key === room);
     if (current?.stub) {
       toast(uiText("ui.ui.kit.window.main.897744de8d"));
@@ -1616,6 +1617,10 @@ export function start(opts: WindowOptions): void {
       pending.note = sendNote(chat, !!data?.midturn, !!data?.sleeping);
       syncComposerNote();
       talk.paintPending();
+      if (opts.claudeLayout && returnFocus && S.room === room && !say.disabled
+          && (document.activeElement === send || document.activeElement === document.body)) {
+        say.focus({ preventScroll: true });
+      }
       talk.afterSend();
     } catch (e) {
       // Текст не теряем: пузырь убираем, набранное возвращаем в поле.
