@@ -159,8 +159,9 @@ function stepRows(d: RunDetail, withFrame = true): StepRow[] {
   if(d.manifest?.status==='in_doubt')rows.push({key:'uncertainty',cls:'st st-uncertainty is-attention',
     html:esc(uiText('run.outcome.evidence_needed'))});
   const live = d.manifest?.status === "running";
+  const claude = globalThis.document?.querySelector("#app")?.classList.contains("claude-layout") === true;
   const origin = clean(runOriginText(d.origin));
-  if (origin) {
+  if (origin && !claude) {
     rows.push({ key: "origin", cls: "st st-origin", html:
       uiText("ui.ui.kit.window.panel.f756532d1f", {p0: String(icon("origin")), p1: String(esc(clip(origin, 300)))}) +
       openLink(d) });
@@ -450,7 +451,7 @@ async function openTurn(el: HTMLElement, id: string, animate: boolean) {
     // The parent owns this reveal; simultaneous row growth would change its target.
     steps!.set(stepRows(d, !first), { animate: false });
     let full = body.querySelector<HTMLDetailsElement>(".turn-full");
-    if (!full) {
+    if (!col?.claude && !full) {
       full = document.createElement("details"); full.className = "turn-full";
       full.innerHTML = uiText("ui.ui.kit.window.panel.bde953eb09");
       body.append(full);
@@ -610,7 +611,7 @@ export async function render(): Promise<void> {
   const byRun = new Map(S.runs.map((r) => [r.id, r]));
   const liveId = liveRunId();
   const mapped = turns.slice().reverse().map((t) => rowOf(t, byRun.get(t.run_id), liveId));
-  const rows = c.claude ? mapped.filter((row, index) => liveId ? row.id === liveId : index === 0) : mapped;
+  const rows = c.claude ? mapped.filter((row) => row.id === liveId) : mapped;
   // Идущий ход, которого ещё нет в chat-turns (слово не сказано), — сверху.
   if (liveId && !rows.some((r) => r.id === liveId)) {
     const run = byRun.get(liveId);
@@ -642,7 +643,7 @@ async function paintStrip(rows: TurnRow[]) {
   const c = col;
   if (!c) return;
   const first = rows[0];
-  if (!first) {
+  if (c.claude || !first) {
     c.strip.parentElement!.hidden = true;
     return;
   }

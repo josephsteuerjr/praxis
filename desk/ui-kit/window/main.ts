@@ -159,9 +159,9 @@ export function start(opts: WindowOptions): void {
     right.className = "composer-meta";
     const hint = q<HTMLElement>(".composer-hint");
     activityRow.append(attachBtn, q<HTMLElement>("#mic"));
-    right.append(composerTarget, activityLabel, hint, turnControls, send);
+    right.append(composerTarget, hint, turnControls, send);
     composerMeta.append(activityRow, right);
-    composerBox.replaceChildren(say, attachInput, composerMeta);
+    composerBox.replaceChildren(say, attachInput, activityLabel, composerMeta);
   } else {
     activityRow.append(activityLabel, turnControls);
     composerMeta.append(composerTarget, activityRow);
@@ -301,8 +301,8 @@ export function start(opts: WindowOptions): void {
     const blocked = !!ownerState?.stopped || !!engineOperation || !channelAvailable;
     const target = talk.currentTurn();
     send.hidden = opts.claudeLayout === true && !!target && !say.value.trim();
-    activityLabel.textContent = blocked || opts.claudeLayout ? "" : activityWords(S.agentState?.activity);
-    activityLabel.title = !blocked && !opts.claudeLayout && S.agentState?.activity?.tool ? S.agentState.activity.tool : "";
+    activityLabel.textContent = blocked ? "" : activityWords(S.agentState?.activity);
+    activityLabel.title = !blocked && S.agentState?.activity?.tool ? S.agentState.activity.tool : "";
     talk.onStateChange(blocked, opts.claudeLayout === true && !!say.value.trim());
     readQueued.hidden = blocked || !target || !(say.value.trim() || attachments.length
       || S.pending.some(p => p.room === S.room && p.state === "queued"));
@@ -863,10 +863,19 @@ export function start(opts: WindowOptions): void {
     scrolls.delete(id);
   }
 
-  /** Chat opens at the latest reply; other sections restore their own position. */
+  /**
+   * Где раздел открывается, если владелец в нём ещё не листал.
+   *
+   * ⚠ ЖИВОЙ СЛУЧАЙ 17.09. Переписка открывалась НАЧАЛОМ архива — сообщением
+   * девятидневной давности, — и до сегодняшней реплики надо было крутить колесо
+   * полминуты. `talk` в конце своего рендера честно просил конец, но просил у
+   * своего узла, а прокручивается общий `#view`, и каркас следом ставил 0.
+   * Лента живёт последней репликой: у неё дом — низ, у остальных — верх.
+   */
   function homeScroll(id: View): number {
-    if (id === "talk") return view.scrollHeight;
-    return scrolls.get(id)?.top ?? 0;
+    const saved = scrolls.get(id);
+    if (saved !== undefined) return id === "talk" && saved.pinned ? view.scrollHeight : saved.top;
+    return id === "talk" ? view.scrollHeight : 0;
   }
 
   async function show(id: View, opts: { quiet?: boolean; openAgents?: boolean } = {}) {
@@ -967,10 +976,9 @@ export function start(opts: WindowOptions): void {
         dispatchEvent(new CustomEvent("frame-section", { detail: id }));
         resetMobileSettings();
       }
-      if (talking && mounting) scroll.view()?.scrollTo(view.scrollHeight, false);
       // Chat physics owns the bottom/anchor while rendering. The owner may also
       // have scrolled during await: a measurement from before it is obsolete.
-      else if (!talking && mounting && !opts.quiet) scroll.view()?.scrollTo(homeScroll(id), false);
+      if (!talking && mounting && !opts.quiet) scroll.view()?.scrollTo(homeScroll(id), false);
       else if (!talking && opts.quiet && !blank && !mounting && wasAtEnd) scroll.view()?.scrollTo(view.scrollHeight, false);
       announce(section?.label ?? "");
     } catch (e) {
@@ -1650,7 +1658,7 @@ export function start(opts: WindowOptions): void {
     if (ok) {
       void refreshState();
       void loadRooms().then(() => {
-        if (S.view === "talk") void show("talk", { quiet: true });
+        if (S.view === "talk") void show("talk");
       });
       void refreshPulse();
     } else {

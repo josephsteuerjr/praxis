@@ -127,6 +127,7 @@ try {
   await page.locator('#room-add.new-chat').waitFor();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'talk');
   await assertAtBottom(page);
+  assert.equal(await page.locator('#view').evaluate(node => getComputedStyle(node).scrollBehavior), 'auto');
   assert.equal(await page.locator('#rail-bottom .rail-item').count(), 1);
   assert.equal(await page.locator('.top-tools .rail-item').count(), 3);
   assert.equal(await page.locator('.claude-quick-dock,.mobile-nav,.mobile-back,.composer-action-feed').count(), 0);
@@ -152,8 +153,13 @@ try {
   assert.equal(await page.locator('#panel .turn[data-run="run-old"]').count(), 0);
   assert.equal(await page.locator('#panel .turn[data-run="run-older"]').count(), 0);
   assert.equal(await page.locator('#panel .turns-n').textContent(), '1');
+  assert.equal(await page.locator('#panel .turn-head').isVisible(), false);
+  assert.equal(await page.locator('#panel .st-origin').count(), 0);
+  assert.equal(await page.locator('#panel .turns-context').isVisible(), false);
+  assert.equal(await page.locator('#panel .turn-full').count(), 0);
   assert.equal(await page.locator('#panel .tool-row').count(), 1);
-  assert.equal(await page.locator('.composer-activity').isVisible(), false);
+  assert.equal(await page.locator('.composer-activity').isVisible(), true);
+  assert.equal(await page.locator('.composer-activity').textContent(), 'Думает...');
   assert.equal(await page.locator('.composer-foot').count(), 1);
   assert.equal(await page.locator('.composer-tools #attach').count(), 1);
   assert.equal(await page.locator('.composer-box #attach-input').count(), 1);
@@ -161,9 +167,12 @@ try {
   const stop = page.locator('[data-stop-turn]');
   assert.equal(await stop.isVisible(), true);
   assert.equal(await stop.textContent(), 'Стоп');
-  assert.equal(await stop.evaluate(node => getComputedStyle(node).fontSize), '11px');
+  assert.equal(await stop.evaluate(node => getComputedStyle(node).fontSize), '0px');
+  assert.equal(await stop.evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(217, 119, 87)');
+  assert.equal(await stop.evaluate(node => getComputedStyle(node, '::before').width), '9px');
   const stopGeometry = await stop.boundingBox();
-  assert.ok(stopGeometry.width >= 46);
+  assert.equal(stopGeometry.width, 30);
+  assert.equal(stopGeometry.height, 30);
   assert.equal(await page.locator('#send').isVisible(), false);
   await page.locator('#say').fill('Черновик вместо остановки');
   assert.equal(await stop.isVisible(), false);
@@ -226,6 +235,24 @@ try {
   });
   checks.push('stop_posts_exact_run_and_shows_receipt');
 
+  await page.evaluate(() => {
+    const view = document.querySelector('#view');
+    view.scrollTop = 0;
+    view.dispatchEvent(new Event('scroll', { passive: true }));
+  });
+  await page.waitForTimeout(150);
+  await page.locator('.top-tools [data-view="frame"]').click();
+  assert.equal(await page.locator('#main').getAttribute('data-view'), 'frame');
+  await page.locator('.room-select').first().click();
+  await page.waitForFunction(() => document.querySelector('#main')?.dataset.view === 'talk');
+  assert.ok((await page.locator('#view').evaluate(node => node.scrollTop)) < 3, 'chat must restore the owner\'s reading position');
+  checks.push('chat_restores_owner_scroll_position');
+  await page.evaluate(() => {
+    const view = document.querySelector('#view');
+    view.scrollTop = view.scrollHeight;
+    view.dispatchEvent(new Event('scroll', { passive: true }));
+  });
+  await assertAtBottom(page);
   await page.locator('.top-tools [data-view="frame"]').click();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'frame');
   await page.locator('.top-tools [data-view="files"]').click();
@@ -470,13 +497,15 @@ try {
   if (await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed'))) await page.locator('#toggle-panel').click();
   assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), false);
   await page.waitForTimeout(400);
-  await page.locator('#panel .turn[data-run="run-old"]').waitFor();
-  assert.equal(await page.locator('#panel .turn').count(), 1);
+  await page.locator('.turns-empty').waitFor();
+  assert.equal(await page.locator('#panel .turn').count(), 0);
   assert.equal(await page.locator('#panel .turn[data-run="run-detail"]').count(), 0);
+  assert.equal(await page.locator('#panel .turn[data-run="run-old"]').count(), 0);
   assert.equal(await page.locator('#panel .turn[data-run="run-older"]').count(), 0);
-  assert.equal(await page.locator('#panel .turns-n').textContent(), '1');
+  assert.equal(await page.locator('#panel .turns-n').textContent(), '');
+  assert.match(await page.locator('.turns-empty').textContent(), /Нет активного хода/);
   await page.screenshot({ path: resolve(output, 'desktop-idle-execution.png') });
-  checks.push('idle_execution_keeps_only_the_latest_turn');
+  checks.push('idle_execution_does_not_resurrect_history');
   await fetch(`${url}/__fixture/empty`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   await page.reload();
   await assertAtBottom(page);

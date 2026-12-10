@@ -242,7 +242,7 @@
 #app.claude-layout #view .system-overview strong { font-family: var(--sans); }
 
 /* Conversation and messages use the reference's typography and bubble geometry. */
-#app.claude-layout #main[data-view="talk"] #view { padding: 26px 32px; scroll-behavior: smooth; }
+#app.claude-layout #main[data-view="talk"] #view { padding: 26px 32px; }
 #app.claude-layout #view .center.talk { width: 100%; max-width: 760px; margin: 0 auto; }
 #app.claude-layout .feed { padding-bottom: 0; }
 #app.claude-layout .day { margin: 18px 0 12px; font: 400 10px/1.5 var(--sans); letter-spacing: 0; text-transform: none; }
@@ -293,6 +293,8 @@
 #app.claude-layout .composer-meta { justify-content: flex-end; }
 #app.claude-layout .composer-target { position: static; overflow: hidden; color: var(--accent); font: 400 11px/1.5 var(--sans); letter-spacing: 0; text-transform: none; text-overflow: ellipsis; white-space: nowrap; }
 #app.claude-layout .composer-activity { overflow: hidden; color: var(--accent); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+#app.claude-layout .composer-box > .composer-activity:not(:empty) { display: block; min-height: 16px; margin: 3px 3px 0; }
+#app.claude-layout .composer-box > .composer-activity:empty { display: none; }
 #app.claude-layout .composer-hint { margin: 0; color: var(--muted); font-size: 10px; white-space: nowrap; }
 #app.claude-layout :is(.attach,.composer-tools .voice-button,.composer-tools #mic) { width: 27px; height: 27px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--ink-3); }
 #app.claude-layout :is(.attach,.composer-tools .voice-button,.composer-tools #mic):hover { background: var(--ctrl-hover); color: var(--ink); }
@@ -303,23 +305,24 @@
 #app.claude-layout .send svg { width: 15px; height: 15px; }
 #app.claude-layout .composer-turn-controls { display: flex; align-items: center; min-height: 0; }
 #app.claude-layout .composer-turn-controls [data-stop-turn]:not([hidden]) {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: auto;
-  min-width: 46px;
-  height: 27px;
-  min-height: 27px;
-  margin-left: 5px;
-  padding: 0 9px;
-  border: 1px solid var(--line-strong);
-  border-radius: 7px;
-  background: transparent;
-  color: var(--ink-2);
-  font: 500 11px/1 var(--sans);
+  display: grid;
+  place-items: center;
+  width: 30px;
+  min-width: 30px;
+  height: 30px;
+  min-height: 30px;
+  margin-left: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: var(--terra);
+  color: #fff;
+  font-size: 0;
   pointer-events: auto;
 }
-#app.claude-layout .composer-turn-controls [data-stop-turn]:hover { background: var(--ctrl-hover); color: var(--err); }
+#app.claude-layout .composer-turn-controls [data-stop-turn]::before { content: ""; width: 9px; height: 9px; border-radius: 1px; background: currentColor; }
+#app.claude-layout .composer-turn-controls [data-stop-turn]:not(:disabled):hover { background: var(--accent); color: #fff; }
+#app.claude-layout .composer-turn-controls [data-stop-turn]:disabled { opacity: 0.65; }
 #app.claude-layout .composer-turn-controls .turn-receipt { max-width: 180px; padding: 3px 0; background: transparent; font-size: 10px; }
 #app.claude-layout #composer .composer-files { max-width: 760px; }
 #app.claude-layout #composer .voice-hint { display: none; }
@@ -367,6 +370,7 @@
 #app.claude-layout .turn-title { display: block; overflow: hidden; color: var(--ink-2); font: 400 12px/1.5 var(--sans); text-overflow: ellipsis; white-space: nowrap; }
 #app.claude-layout .turn-time { grid-column: 3; grid-row: 1; padding: 0; color: var(--muted); font: 10px/1.4 var(--mono); }
 #app.claude-layout :is(.turn-cause,.turn-meta) { display: none !important; }
+#app.claude-layout .turn-head { display: none; }
 #app.claude-layout .turn-body { margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
 #app.claude-layout .turns-context { margin: 8px 17px 4px; }
 #app.claude-layout .turns-context > summary { padding-block: 6px 9px; font-size: 11px; }
@@ -407,7 +411,10 @@
 #app.claude-layout .model-preview-thinking > summary { min-height: 26px; color: var(--ink-3); cursor: pointer; }
 #app.claude-layout :is(.model-preview-thinking pre,.model-preview-text) { max-height: 160px; margin: 3px 0 0; padding: 8px 9px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--sans); }
 #app.claude-layout #panel .run-reset { display: none; }
-#app.claude-layout .turn-full { margin: 8px 5px; color: var(--ink-3); font-size: 11px; }
+#app.claude-layout .turn-full { display: none; }
+#app.claude-layout .turns-empty .empty { padding: 24px 17px; color: var(--ink-3); font: 400 13px/1.5 var(--sans); }
+#app.claude-layout .turns-empty .empty > b { display: block; margin-bottom: 6px; color: var(--ink-2); font: 550 13px/1.5 var(--sans); }
+#app.claude-layout .turns-empty .empty > p { margin: 0; }
 
 /* Files and Context keep Hélène's functions in the same quiet geometry. */
 #app.claude-layout #view .center { max-width: 1200px; margin-inline: 0; }
@@ -570,8 +577,4 @@
   #app.claude-layout #main:not([data-view="talk"]) #head { padding-inline: 8px; }
   #app.claude-layout #view { padding-inline: 14px; }
   #app.claude-layout #main[data-view="talk"] #view { padding-inline: 18px; }
-  #app.claude-layout .composer-activity { display: none; }
-}
-@media (prefers-reduced-motion: reduce) {
-  #app.claude-layout #main[data-view="talk"] #view { scroll-behavior: auto; }
 }
