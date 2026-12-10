@@ -21,6 +21,7 @@ import { STARTERS } from "./learn";
 import { bindFail, esc, failHTML, fmtDay, fmtTime, humanError, md, q } from "../lib";
 import { isToday, systemNoticeText } from "../../text";
 import * as panel from "../panel";
+import * as turnActivity from "../turn-activity";
 import { confirmedByFeed } from "../pending";
 import { sameRoom } from "../session";
 import * as scroll from "../scroll";
@@ -29,6 +30,7 @@ import { LEGACY_WINDOW_KEY, PRODUCT_NAME, S, WINDOW_ROOM, foreignHarness, isWind
 interface Msg {
   source_id?: string;
   source_message_id?: string;
+  delivery_key?: string;
   timestamp?: string;
   outgoing?: boolean;
   text?: string;
@@ -62,7 +64,7 @@ interface Msg {
 /** Строка ленты: день или сообщение. `html` — и содержимое, и подпись «изменилось ли». */
 type Row =
   | { kind: "day"; key: string; label: string }
-  | { kind: "msg"; key: string; cls: string; at: string; html: string; own: string; messageId: string };
+  | { kind: "msg"; key: string; cls: string; at: string; html: string; own: string; messageId: string; run: string };
 
 /** Узлы страницы чата — создаются один раз на страницу (комната сменилась — страница новая). */
 interface Dom {
@@ -301,6 +303,8 @@ function buildRows(rows: Msg[], peer: string): Row[] {
       cls,
       at: m.timestamp || "",
       messageId: String(m.source_message_id || ""),
+      run: windowish && m.outgoing && !system
+        ? /^telegram-outbox:(run-\d{8}T\d{6,}Z?-[0-9a-f]{8}):tool:/.exec(m.delivery_key || "")?.[1] || "" : "",
       html: `<div class="msg-head">${head}</div>${reply}<div class="msg-body">${body}${media}</div>`,
       own: own ? (m.text || "").trim() : "",
     });
@@ -317,6 +321,7 @@ function makeRow(r: Row): HTMLElement {
     el.className = `msg ${r.cls}`;
     el.dataset.at = r.at;
     el.dataset.messageId = r.messageId;
+    el.dataset.replyRun = r.run;
     el.innerHTML = r.html;
   }
   return el;
@@ -326,6 +331,7 @@ function pendingEl(p: Pending): HTMLElement {
   const el = document.createElement("div");
   el.className = "msg own pending";
   el.dataset.pending = String(p.id);
+  el.dataset.at = p.at;
   el.innerHTML = `<div class="msg-head"><span>${fmtTime(p.at)}</span></div>
       <div class="msg-body">${md(p.text)}</div>
       <div class="msg-note">${esc(p.note)}</div>`;
@@ -353,12 +359,13 @@ function skeleton(page: HTMLElement, peer: string): Dom {
     feed: new KeyedList<Row>(page.querySelector<HTMLElement>(".feed")!, {
       key: (r) => r.key,
       create: makeRow,
-      same: (a, b) => (a.kind === "day" ? b.kind === "day" && a.label === b.label : b.kind === "msg" && a.html === b.html && a.cls === b.cls && a.messageId === b.messageId),
+      same: (a, b) => (a.kind === "day" ? b.kind === "day" && a.label === b.label : b.kind === "msg" && a.html === b.html && a.cls === b.cls && a.messageId === b.messageId && a.run === b.run),
       update(el, r) {
         if (r.kind === "day") { el.textContent = r.label; return; }
         el.className = `msg ${r.cls}`;
         el.innerHTML = r.html;
         el.dataset.messageId = r.messageId;
+        el.dataset.replyRun = r.run;
         el.dataset.at = r.at;
       },
     }),
@@ -391,6 +398,7 @@ export function paintPending() {
   if (!dom) return;
   scroll.preserve(() => dom.pending.set(S.pending.filter((p) => p.room === S.room), { animate: true }));
   paintEmpty(dom, dom.feed.size > 0);
+  if (root.closest(".claude-layout")) turnActivity.sync(root);
 }
 
 function paintEmpty(dom: Dom, hasRows: boolean) {
@@ -462,6 +470,8 @@ export async function render(container: HTMLElement): Promise<void> {
   const peer = S.room;
   let dom = doms.get(container);
   if (!dom || dom.peer !== peer) dom = skeleton(container, peer);
+  const inlineActivity = !!container.closest(".claude-layout");
+  if (inlineActivity) turnActivity.sync(container);
   if (S.view === "talk") scroll.sectionShown(true, dom.zoom);
   // Сорванное чтение и пустая комната давали ОДИН результат [] — и обрыв связи
   // стирал всю переписку. Теперь пусто — только после успешного ответа, а при обрыве
@@ -518,7 +528,8 @@ export async function render(container: HTMLElement): Promise<void> {
   if (firstPaint && S.view === "talk" && container.isConnected) scroll.view()?.toBottom(false);
   void paintFold(container, peer);
   // Прокрутку ведёт каркас (`homeScroll`) и физика окна: прилипшая лента сама едет к новому.
-  await panel.render();
+  if (inlineActivity) turnActivity.sync(container);
+  else await panel.render();
 }
 
 // Memory is authored by the acting agent. The chat has no hot counter or force
@@ -549,7 +560,8 @@ export function onArchiveEvent() {
 }
 
 export function onRunEvent(runId: string) {
-  panel.onRunEvent(runId);
+  if (root?.closest(".claude-layout")) turnActivity.schedule();
+  else panel.onRunEvent(runId);
   if (S.view !== "talk" || !root) return;
   clearTimeout(refreshTimer);
   refreshTimer = window.setTimeout(() => {

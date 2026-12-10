@@ -66,11 +66,11 @@
     },
     {
       "id": "claude_window",
-      "title": "Окно получило новый Claude-подобный каркас: компактная полка комнат, панель «Выполнение», дерево файлов, настройки с системными ссылками, светлую/тёмную темы и мобильную раскладку. После независимых ревью сохраняются Ctrl+2/Ctrl+3, заголовки, раскрытое мышление, retry дерева, черновики настроек и overlay при reconnect; кнопки имеют accessible names, фокус и контраст проверены. Проверь desktop и phone на своём профиле",
+      "title": "В чате текущий статус раскрывает шаги под сообщением. Справа те же шаги открывают JSON, а значок файлов открывает дерево и предпросмотр. Кадр и Навыки открываются своими кнопками. На узком экране чат занимает всю ширину. Проверь переходы, сохранение позиции чтения и остановку хода",
       "titles": {
-        "en": "The window has a new Claude-style shell: a compact room rail, the Execution panel, a file tree, settings with system links, light/dark themes and a mobile layout. Independent reviews preserved Ctrl+2/Ctrl+3, headings, expanded thinking, tree retry, settings drafts and overlays after reconnect; buttons have accessible names, and focus and contrast are checked. Exercise desktop and phone on your own profile",
-        "fr": "La fenêtre reçoit une nouvelle ossature de style Claude : rail de salons compact, panneau Exécution, arborescence des fichiers, réglages avec liens système, thèmes clair/sombre et disposition mobile. Des revues indépendantes ont préservé Ctrl+2/Ctrl+3, les titres, la réflexion dépliée, le nouvel essai de l’arborescence, les brouillons de réglages et les panneaux après reconnexion ; les boutons ont des noms accessibles, et le focus ainsi que le contraste sont vérifiés. Teste le bureau et le téléphone sur ton propre profil",
-        "zh": "窗口采用新的 Claude 风格框架：紧凑的房间侧栏、“执行”面板、文件树、带系统链接的设置、明暗主题和移动布局。独立评审确保了 Ctrl+2/Ctrl+3、标题、展开的思考、文件树重试、设置草稿以及重连后的浮层不丢失；按钮具有无障碍名称，焦点和对比度也已检查。请在自己的配置中检查桌面和手机"
+        "en": "In chat, the live status opens the steps under the message. In the right panel the same steps open JSON, and the Files button opens the tree and preview. Frame and Skills open from their own buttons. On a narrow screen, chat uses the full width. Check navigation, reading position and stopping a turn",
+        "fr": "Dans la conversation, le statut en cours déroule les étapes sous le message. À droite, les mêmes étapes ouvrent le JSON et le bouton Fichiers ouvre l’arborescence et l’aperçu. Cadre et Compétences ont chacun leur bouton. Sur un écran étroit, la conversation occupe toute la largeur. Vérifie la navigation, la position de lecture et l’arrêt d’un tour",
+        "zh": "聊天中的实时状态在消息下方展开步骤。右侧面板的相同步骤可展开 JSON，文件按钮可打开文件树和预览。上下文帧和技能有各自的按钮。窄屏上聊天区域占满宽度。请检查页面切换、阅读位置和停止轮次"
       }
     },
     {

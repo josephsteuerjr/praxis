@@ -218,6 +218,7 @@ export interface SettingsGroup {
 export const GROUP = {
   agent: "agent",
   brain: "brain",
+  connections: "connections",
   rights: "rights",
   app: "app",
   look: "look",
@@ -409,12 +410,13 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
   const phoneSettings=phoneCard(draft, !!c.phone?.enabled, String(c.phone?.mode || ""), built.phoneBase, built.qrSvg,{onBridge:chooseBridge});
   if (built.networkSources && electron?.shell === 'python' && draft.mode !== 'remote')
     built.networkSources.append(serverBridgePanel({usage:id=>built.bridgeUsage?.(id)??[]}));
-  center.append(inGroup(phoneSettings, GROUP.brain));
+  const connectionGroup = built.groups?.some(group => group.id === GROUP.connections) ? GROUP.connections : GROUP.brain;
+  center.append(inGroup(phoneSettings, connectionGroup));
 
   // --- перенос: экспорт агента одним архивом и окно к харнессу на сервере
   center.append(inGroup(transferCard(draft, posix), GROUP.app));
   if (c.mode === "remote" && c.base) {
-    center.append(inGroup(relayAuthCard(String(c.base)), GROUP.brain));
+    center.append(inGroup(relayAuthCard(String(c.base)), connectionGroup));
   }
 
   if (electron?.shell === "python") {

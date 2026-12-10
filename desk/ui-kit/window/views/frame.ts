@@ -2,11 +2,12 @@ import { t as uiText, locale } from "../../../lang/lang";
 // Shadow reconstruction and the actual offered tool schemas saved with it.
 import { api } from "../api";
 import { esc, fmtN, md, q, safeRender } from "../lib";
-import { S, isWindowRoom } from "../state";
+import { LEGACY_WINDOW_KEY, S, WINDOW_ROOM, isWindowRoom } from "../state";
 
 interface Stream { stream: string; captures: number; latest?: string }
 interface Capture { text?: string; tools?: Record<string, unknown>[] | null; tools_status?: string; run_id?: string }
 const versions = new WeakMap<HTMLElement, number>();
+const roomScopes = new WeakMap<HTMLElement, string>();
 
 export function captureTime(name: string): string {
   const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})/.exec(name);
@@ -23,7 +24,7 @@ function streamTitle(stream: string): string {
   return stream.startsWith("no-chat") ? uiText("ui.ui.kit.window.views.frame.2558660870", {p0: String(stream.slice(8))}) : stream;
 }
 
-export async function render(container: HTMLElement): Promise<void> {
+export async function render(container: HTMLElement, room?: string): Promise<void> {
   const version = (versions.get(container) || 0) + 1;
   versions.set(container, version);
   let streams: Stream[];
@@ -35,11 +36,18 @@ export async function render(container: HTMLElement): Promise<void> {
     return;
   }
   streams.sort((a, b) => (b.latest || "").localeCompare(a.latest || ""));
-  if (!streams.some(s => s.stream === S.stream)) S.stream = streams[0].stream;
-  container.innerHTML = uiText("ui.ui.kit.window.views.frame.4d4eb21f58", {p0: String(container.clientWidth >= 760 ? "open" : ""), p1: String(esc(streamTitle(S.stream))), p2: String(streams.map(s => `<div class="item" role="button" tabindex="0" aria-current="${s.stream === S.stream}" data-stream="${esc(s.stream)}">
+  const preferred = room ? streams.find(({ stream }) => stream.replace(/^(chat|dm)-/, "") === room)
+    ?? streams.find(({ stream }) => room === WINDOW_ROOM && stream.replace(/^(chat|dm)-/, "") === LEGACY_WINDOW_KEY) : undefined;
+  const selected = streams.find(s => s.stream === S.stream);
+  const initial = room ? (roomScopes.get(container) === room ? selected : undefined) ?? preferred : selected ?? streams[0];
+  let stream = initial?.stream || "";
+  if (room) roomScopes.set(container, room);
+  S.stream = stream;
+  container.innerHTML = uiText("ui.ui.kit.window.views.frame.4d4eb21f58", {p0: String(container.clientWidth >= 760 ? "open" : ""), p1: String(esc(stream ? streamTitle(stream) : S.roomName)), p2: String(streams.map(s => `<div class="item" role="button" tabindex="0" aria-current="${s.stream === stream}" data-stream="${esc(s.stream)}">
         <span title="${esc(s.stream)}">${esc(streamTitle(s.stream))}<small class="muted" style="display:block">${esc(captureTime(s.latest || ""))}</small></span><span class="n">${s.captures}</span></div>`).join(""))});
-  const open = (stream: string) => {
-    S.stream = stream;
+  const open = (chosen: string) => {
+    stream = chosen;
+    S.stream = chosen;
     q("#frame-stream-title", container).textContent = uiText("ui.ui.kit.window.views.frame.358f67b54f", {p0: String(streamTitle(stream))});
     if (container.clientWidth < 760) q<HTMLDetailsElement>("#frame-streams", container).open = false;
     for (const el of container.querySelectorAll<HTMLElement>("[data-stream]")) el.setAttribute("aria-current", String(el.dataset.stream === stream));
@@ -54,7 +62,9 @@ export async function render(container: HTMLElement): Promise<void> {
     el.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.click(); } });
     el.addEventListener("click", () => open(el.dataset.stream!));
   }
-  await renderStream(q<HTMLElement>("#frame-main", container), S.stream);
+  const main = q<HTMLElement>("#frame-main", container);
+  if (stream) await renderStream(main, stream);
+  else main.innerHTML = uiText("ui.ui.kit.window.views.frame.908ecfd040");
 }
 
 async function renderStream(main: HTMLElement, stream: string): Promise<void> {

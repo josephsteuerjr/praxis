@@ -62,6 +62,20 @@ class MarkdownTail(unittest.TestCase):
         self.assertNotIn('error', readers.safe_write_md('memory/notes/log.md', 'small', doc['mtime_ns']))
         self.assertNotIn('error', readers.safe_write_md('memory/notes/new.md', 'new'))
 
+    def test_scoped_skills_tree_keeps_older_skills_outside_soul_preview(self):
+        skill = self.root / 'soul/skills/practice/resident.md'
+        skill.parent.mkdir(parents=True)
+        skill.write_text('# Practice', encoding='utf-8')
+        os.utime(skill, (1, 1))
+        for i in range(200):
+            (self.root / 'soul' / f'snapshot-{i}.md').write_text('# Snapshot', encoding='utf-8')
+        soul = next(group for group in readers.md_tree() if group['root'] == 'soul')
+        self.assertEqual(soul['total'], 201)
+        self.assertNotIn('soul/skills/practice/resident.md', [file['path'] for file in soul['files']])
+        groups = readers.md_tree(skills=True)
+        self.assertEqual([group['root'] for group in groups], ['soul/skills'])
+        self.assertEqual([file['name'] for file in groups[0]['files']], ['practice/resident.md'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,7 +9,7 @@ const src = resolvedUiLiterals(readFileSync(new URL("../../ui-kit/window/views/f
 
 // 1. Дерево (/api/md-tree) читается под ловцом: отказ → слова + «Повторить»,
 //    не пустота и не необработанный throw.
-const treeFetch = /let groups[^;]*;\s*\n\s*try \{\s*\n\s*groups = await api<Group\[\]>\("\/api\/md-tree"\);/.test(src);
+const treeFetch = /let groups[^;]*;\s*\n\s*try \{\s*\n\s*groups = await api<Group\[\]>\((?:options\.skills \? "\/api\/md-tree\?scope=skills" : )?"\/api\/md-tree"\);/.test(src);
 assert.ok(treeFetch, "дерево читается под try/catch");
 
 // 2. У отказа есть кнопка повтора, ведущая на повторный render.
@@ -21,7 +21,7 @@ assert.ok(/retry\.addEventListener\("click", \(\) => void render\(container, opt
 //    «читаю…» и не роняет весь раздел.
 assert.ok(src.includes("let doc: Doc;"), "чтение файла объявляется под ловцом");
 assert.ok(/doc = await api<Doc>\("\/api\/md\?path="/.test(src), "чтение идёт тем же api()");
-assert.ok(/catch \(e\) \{\s*\n\s*main\.innerHTML = failHTML\(humanError\(e\)\.text/.test(src),
+assert.ok(/catch \(e\) \{\s*(?:if \(documentReads\.get\(main\) !== request\) return;\s*)?main\.innerHTML = failHTML\(humanError\(e\)\.text/.test(src),
   "отказ чтения — словами через humanError/failHTML");
 
 // 4. Пустое дерево остаётся честным «Файлов пока нет» — только теперь оно

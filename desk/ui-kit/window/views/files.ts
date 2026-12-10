@@ -72,6 +72,9 @@ function parkAfterRender(path: string): void {
 
 /** Последнее дерево файлов: по нему ищем прошлые версии души. */
 let lastGroups: Group[] = [];
+const documentReads = new WeakMap<HTMLElement, object>();
+const skillSelections = new WeakMap<HTMLElement, string>();
+const SKILLS_ROOT = "soul/skills/";
 
 /**
  * Где лежат ПРОШЛЫЕ версии живого файла души.
@@ -177,7 +180,7 @@ function folderHTML(name: string, node: FolderNode, path: string, depth: number,
   return `<details class="file-folder" ${open ? "open" : ""} style="--depth:${depth}"><summary><span class="file-folder-name">${esc(name)}</span><span class="n">${folderCount(node)}</span></summary><div class="file-children">${children}${files}</div></details>`;
 }
 
-function fileTreeHTML(groups: Group[]): string {
+function fileTreeHTML(groups: Group[], selected = S.mdSel): string {
   return groups.map((g, i) => {
     const shown = g.files.length;
     const total = typeof g.total === "number" ? g.total : shown;
@@ -195,23 +198,65 @@ function fileTreeHTML(groups: Group[]): string {
       current.files.push(file);
     }
     const folders = [...root.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, node]) =>
-      folderHTML(name, node, g.root + name + "/", 1, S.mdSel)).join("");
+      folderHTML(name, node, g.root.replace(/\/?$/, "/") + name + "/", 1, selected)).join("");
     const rootFiles = root.files.map(f => {
       const leaf = f.name.split("/").pop() || f.name;
-      return `<div class="item file-leaf" role="button" tabindex="0" aria-current="${f.path === S.mdSel}" data-path="${esc(f.path)}" title="${esc(f.path)}" style="--depth:1"><span>${esc(leaf)}${f.readonly ? uiText("ui.ui.kit.window.views.files.ae43390f9f") : ""}</span><span class="n">${fmtAge(f.mtime)}</span></div>`;
+      return `<div class="item file-leaf" role="button" tabindex="0" aria-current="${f.path === selected}" data-path="${esc(f.path)}" title="${esc(f.path)}" style="--depth:1"><span>${esc(leaf)}${f.readonly ? uiText("ui.ui.kit.window.views.files.ae43390f9f") : ""}</span><span class="n">${fmtAge(f.mtime)}</span></div>`;
     }).join("");
-    return `<details class="fold file-tree-root" ${i === 0 || S.mdSel.startsWith(g.root) ? "open" : ""}><summary><b>${esc(g.group)}</b><span class="muted">${esc(count)}</span></summary><div class="fold-body">${total > shown ? uiText("ui.ui.kit.window.views.files.a6b3be9114", {p0: String(shown), p1: String(total)}) : ""}${folders}${rootFiles}</div></details>`;
+    return `<details class="fold file-tree-root" ${i === 0 || selected.startsWith(g.root) ? "open" : ""}><summary><b>${esc(g.group)}</b><span class="muted">${esc(count)}</span></summary><div class="fold-body">${total > shown ? uiText("ui.ui.kit.window.views.files.a6b3be9114", {p0: String(shown), p1: String(total)}) : ""}${folders}${rootFiles}</div></details>`;
   }).join("");
 }
 
-export async function render(container: HTMLElement, options: { tree?: boolean } = {}): Promise<void> {
-  watchParking();
+export async function renderSide(container: HTMLElement): Promise<void> {
+  const tree = document.createElement("div");
+  tree.className = "side-file-tree";
+  const reading = document.createElement("div");
+  const back = document.createElement("button");
+  back.type = "button";
+  back.className = "side-file-back";
+  back.textContent = uiText("turn_activity.back_to_files");
+  const main = document.createElement("div");
+  main.id = "md-main";
+  reading.hidden = true;
+  reading.append(back, main);
+  container.replaceChildren(tree, reading);
+  const groups = await api<Group[]>("/api/md-tree");
+  if (!tree.isConnected) return;
+  lastGroups = groups;
+  tree.innerHTML = groups.length ? fileTreeHTML(groups) : uiText("ui.ui.kit.window.views.files.e09774d280");
+  let selected: HTMLElement | undefined;
+  const panel = container.closest("#panel");
+  let position = 0;
+  back.addEventListener("click", () => {
+    reading.hidden = true;
+    tree.hidden = false;
+    if (panel) panel.scrollTop = position;
+    selected?.focus({ preventScroll: true });
+  });
+  for (const leaf of tree.querySelectorAll<HTMLElement>("[data-path]")) {
+    leaf.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); leaf.click(); }
+    });
+    leaf.addEventListener("click", () => {
+      selected = leaf;
+      position = panel?.scrollTop || 0;
+      tree.hidden = true;
+      reading.hidden = false;
+      if (panel) panel.scrollTop = 0;
+      back.focus({ preventScroll: true });
+      safeRender(main, () => open(container, leaf.dataset.path!, true));
+    });
+  }
+}
+
+export async function render(container: HTMLElement, options: { tree?: boolean; skills?: boolean } = {}): Promise<void> {
+  if (!options.skills) watchParking();
   // Отказ дерева — словами и с повтором, а не тихой пустотой: молчаливое
   // «Файлов пока нет» при мёртвом канале выглядело потерей памяти агента
   // (живой случай 06.10: «опять не открываются маркдауны»).
   let groups: Group[];
   try {
-    groups = await api<Group[]>("/api/md-tree");
+    groups = await api<Group[]>(options.skills ? "/api/md-tree?scope=skills" : "/api/md-tree");
   } catch (e) {
     container.innerHTML = "";
     const fail = document.createElement("div");
@@ -227,12 +272,21 @@ export async function render(container: HTMLElement, options: { tree?: boolean }
     container.append(fail);
     return;
   }
-  lastGroups = groups;
+  let initial = S.mdSel;
+  if (options.skills) {
+    const scoped = groups.find(g => g.root.replace(/\/$/, "") === "soul/skills");
+    const items = (scoped?.files || groups.flatMap(g => g.files))
+      .filter(f => f.path.startsWith(SKILLS_ROOT))
+      .map(f => ({ ...f, name: f.path.slice(SKILLS_ROOT.length) }))
+      .sort((a, b) => (a.name === "INDEX.md" ? -1 : b.name === "INDEX.md" ? 1 : a.name.localeCompare(b.name)));
+    initial = items.find(f => f.path === skillSelections.get(container))?.path || items[0]?.path || "";
+    groups = items.length ? [{ group: uiText("ui.ui.kit.window.views.anatomy.29db437a92"), root: SKILLS_ROOT, files: items, total: scoped?.total }] : [];
+  } else lastGroups = groups;
   if (!groups.length) {
-    container.innerHTML = uiText("ui.ui.kit.window.views.files.e09774d280");
+    container.innerHTML = options.skills ? `<p class="empty">${esc(uiText("window.skills_empty"))}</p>` : uiText("ui.ui.kit.window.views.files.e09774d280");
     return;
   }
-  const cols = options.tree ? fileTreeHTML(groups) : groups
+  const cols = options.tree ? fileTreeHTML(groups, initial) : groups
     .map((g, i) => {
       const shown = g.files.length;
       const total = typeof g.total === "number" ? g.total : shown;
@@ -261,18 +315,21 @@ export async function render(container: HTMLElement, options: { tree?: boolean }
     // ловца не было, и правая половина навсегда оставалась в «читаю…».
     el.addEventListener("click", () => {
       const main = q<HTMLElement>("#md-main", container);
-      safeRender(main, () => open(container, el.dataset.path!));
+      safeRender(main, () => open(container, el.dataset.path!, false, options.skills));
     });
   }
-  if (S.mdSel) safeRender(q<HTMLElement>("#md-main", container), () => open(container, S.mdSel));
+  if (initial) safeRender(q<HTMLElement>("#md-main", container), () => open(container, initial, false, options.skills));
 }
 
-async function open(container: HTMLElement, path: string) {
-  S.mdSel = path;
+async function open(container: HTMLElement, path: string, side = false, skills = false) {
+  if (skills) skillSelections.set(container, path);
+  else S.mdSel = path;
   for (const el of container.querySelectorAll<HTMLElement>(".item[data-path]")) {
     el.setAttribute("aria-current", String(el.dataset.path === path));
   }
   const main = q<HTMLElement>("#md-main", container);
+  const request = {};
+  documentReads.set(main, request);
   main.innerHTML = uiText("ui.ui.kit.window.views.files.fe732bbd85");
   // Чтение файла может отказать тоже — и правая половина не должна застревать
   // в вечном «читаю…» (тот же живой случай: отказ маскировался молчанием).
@@ -280,10 +337,12 @@ async function open(container: HTMLElement, path: string) {
   try {
     doc = await api<Doc>("/api/md?path=" + encodeURIComponent(path));
   } catch (e) {
+    if (documentReads.get(main) !== request) return;
     main.innerHTML = failHTML(humanError(e).text, { retry: false });
     bindFail(main);
     return;
   }
+  if (documentReads.get(main) !== request) return;
   if (doc.error) {
     // Труба отдаёт сырое `FileNotFoundError: [WinError 2] … 'C:\…'`; владельцу
     // нужно слово, а не имя класса исключения. Сырое — в складку.
@@ -313,7 +372,7 @@ async function open(container: HTMLElement, path: string) {
         ? uiText("ui.ui.kit.window.views.files.d1ffe24f93", {p0: String(esc(fmtAge(prev.mtime)))})
         : ""), p5: String(md(text))});
   if (prev) bindDiff(main, prev.path, text);
-  parkAfterRender(path);  // после рендера документа — см. парковку выше
+  if (!side && !skills) parkAfterRender(path);  // после рендера документа — см. парковку выше
   if (readonly) return;
   const editor = q<HTMLTextAreaElement>(".md-editor", main);
   const viewBox = q<HTMLElement>("#md-view", main);

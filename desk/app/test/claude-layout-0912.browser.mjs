@@ -10,12 +10,13 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE
 const output = resolve(process.argv[2] || 'claude-layout-evidence');
 await mkdir(output, { recursive: true });
 const url = await ready;
-const detailRun = 'run-detail';
-let previewText = 'Сопоставляю структуру проекта и следующий безопасный шаг.';
+const detailRun = 'run-20261210T120000Z-0a1b2c3d';
+const historicalRun = 'run-20261210T110000Z-0a1b2c3e';
+const fullResult = JSON.stringify({ text: 'z'.repeat(5000), tail: '<script>exact</script>' });
+let editing = '';
+let replyLinked = false;
 let failTree = true;
 let manyRooms = false;
-let emptyRuns = false;
-let idleHistory = false;
 let sentText = '';
 let cancelId = '';
 extendFixture(undefined, async path => {
@@ -23,14 +24,19 @@ extendFixture(undefined, async path => {
   if (p === '/config.js') return { type: 'text/javascript', bytes: '' };
 }, async (path, method, body) => {
   const p = new URL(path, 'http://fixture').pathname;
+  if (p === '/api/md-tree' && new URL(path, 'http://fixture').searchParams.get('scope') === 'skills') return [{
+    group: 'Skills', root: 'soul/skills', total: 2, files: [
+      { path: 'soul/skills/INDEX.md', name: 'INDEX.md', mtime: 1 },
+      { path: 'soul/skills/nested/guide.md', name: 'nested/guide.md', mtime: 2 },
+    ],
+  }];
   if (p === '/api/md-tree' && failTree) {
     failTree = false;
     throw Object.assign(Error('Synthetic first-read failure'), { status: 503 });
   }
-  if (p === '/__fixture/preview') { previewText = body.text; return { ok: true }; }
   if (p === '/__fixture/rooms') { manyRooms = true; return { ok: true }; }
-  if (p === '/__fixture/empty') { emptyRuns = true; return { ok: true }; }
-  if (p === '/__fixture/idle') { idleHistory = true; return { ok: true }; }
+  if (p === '/__fixture/edit') { editing = body.phase; return { ok: true }; }
+  if (p === '/__fixture/link') { replyLinked = true; return { ok: true }; }
   if (p === '/api/say') sentText = String(body.text || '');
   if (p === '/api/chats' && manyRooms) return [
     { peer_id: 'window', title: 'Hélène', kind: 'window', messages: 1, mtime_ns: 1 },
@@ -58,27 +64,31 @@ extendFixture(undefined, async path => {
   if (p.startsWith('/api/run/') && p.endsWith('/cancel')) cancelId = decodeURIComponent(p.split('/')[3]);
   if (p === '/api/forge/tasks') return { active: [], recent: [], next_cursor: null };
   if (p === '/api/phone/activity') return { reviewers: [], recent_reviewers: [] };
-  if (p === '/api/chat-turns/window' && emptyRuns) return [];
-  if (p === '/api/chat-turns/window') {
-    const rows = [
-      { run_id: 'run-older', kind: 'chat_turn', ts: Date.now() / 1000 - 7200, in: 'Older request', out: 'Older answer' },
-      { run_id: 'run-old', kind: 'chat_turn', ts: Date.now() / 1000 - 3600, in: 'Previous request', out: 'Previous answer' },
-    ];
-    if (!idleHistory) rows.push({ run_id: detailRun, kind: 'chat_turn', ts: Date.now() / 1000, in: 'Read files', out: '' });
-    return rows;
-  }
-  if (p.startsWith('/api/run/') && !p.endsWith('/cancel')) return {
+  if (p === '/api/shadow') return ['window', 'alpha', 'beta'].map(peer => ({ stream: 'dm-' + peer, captures: 1 }));
+  if (/^\/api\/shadow\/dm-[a-z]+\/captures$/.test(p)) return ['20261210T120000Z-a.md'];
+  if (/^\/api\/shadow\/dm-[a-z]+\/capture$/.test(p)) return { text: '# Capture ' + p.split('/')[3] };
+  if (p === '/api/chat/alpha' || p === '/api/chat/beta') return [{ outgoing: false, text: p.split('/').at(-1), timestamp: new Date().toISOString() }];
+  if (p === '/api/chat/window' && replyLinked) return [{
+    outgoing: true, text: 'Сохранённый ответ', timestamp: new Date().toISOString(),
+    delivery_key: `telegram-outbox:${historicalRun}:tool:reply`,
+  }];
+  if (p.endsWith('/result/result-fixture')) return { text: fullResult, complete: true };
+  if (p === `/api/run/${historicalRun}`) return { id: historicalRun, manifest: { status: 'done' }, iterations: [
+    { call_id: 'past-empty', status: 'completed', model: 'No visible output' },
+    { call_id: 'past', model: 'Historical model', text: 'Saved reply' },
+    { call_id: 'past-interrupted', status: 'running', preview: { thinking: 'Stale preview' } },
+  ] };
+  if (p === `/api/run/${detailRun}`) return {
     id: detailRun,
     manifest: { status: 'running', chat_id: 'window', created_at: new Date().toISOString() },
-    origin: { text: 'Read files' },
     iterations: [{ call_id: 'it1', status: 'completed', ms: 1200, tools: [{
-      call_id: 'tool1', tool: 'read_file', args: { path: 'soul/SOUL.md' }, result: { head: '{}' },
-      at: '2026-12-09T12:00:00Z', finished_at: '2026-12-09T12:00:01Z',
+      call_id: 'tool1', tool: 'edit', args: { path: 'soul/абвгд.md', edits: ['<img onerror=alert(1)>'] },
+      result: editing === 'tool' ? null : { head: 'short preview', truncated: true, result_id: 'result-fixture' },
+      outcome: editing === 'model' ? 'confirmed' : undefined,
+      model_observation: 'Exact observation.',
+      status: editing === 'tool' ? 'running' : 'received',
     }] }, {
-      call_id: 'it2', status: 'running', preview: {
-        thinking: previewText,
-        thinking_chars: 65,
-      },
+      call_id: 'it2', status: 'running', preview: { thinking: 'Сопоставляю структуру проекта' },
     }],
   };
   if (p === '/api/md-tree') return [{ group: 'soul', root: 'soul/', total: 4, files: [
@@ -87,10 +97,17 @@ extendFixture(undefined, async path => {
     { path: 'soul/archive/SOUL_v1.md', name: 'archive/SOUL_v1.md', mtime: 3 },
     { path: 'soul/skills/nested/deep/note.md', name: 'skills/nested/deep/note.md', mtime: 4 },
   ] }];
-  if (p === '/api/md') return { text: '# Note', mtime_ns: '1', readonly: false };
+  if (p === '/api/md') {
+    const pathName = new URL(path, 'http://fixture').searchParams.get('path');
+    const title = pathName?.endsWith('/INDEX.md') ? 'Skill index' : pathName?.endsWith('/guide.md') ? 'Skill guide' : 'Note';
+    return { text: '# ' + title, mtime_ns: '1', readonly: false };
+  }
 });
 await fetch(`${url}/__fixture/set`, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ run: detailRun }),
+});
+const fixture = async (path, body) => fetch(`${url}/__fixture/${path}`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 });
 const browser = await chromium.launch({ headless: true,
   ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}) });
@@ -129,7 +146,7 @@ try {
   await assertAtBottom(page);
   assert.equal(await page.locator('#view').evaluate(node => getComputedStyle(node).scrollBehavior), 'auto');
   assert.equal(await page.locator('#rail-bottom .rail-item').count(), 1);
-  assert.equal(await page.locator('.top-tools .rail-item').count(), 3);
+  assert.equal(await page.locator('.top-tools .rail-item').count(), 4);
   assert.equal(await page.locator('.claude-quick-dock,.mobile-nav,.mobile-back,.composer-action-feed').count(), 0);
   assert.equal(await page.locator('#head #toggle-rail').count(), 1);
   assert.equal(await page.locator('#head #toggle-panel').count(), 1);
@@ -138,8 +155,8 @@ try {
     rail: document.querySelector('#rail').getBoundingClientRect().width,
     panel: document.querySelector('#panel').getBoundingClientRect().width,
     head: document.querySelector('#head').getBoundingClientRect().height,
-    panelHead: document.querySelector('.turns-head').getBoundingClientRect().height,
-    panelTitle: document.querySelector('.turns-title').textContent,
+    panelHead: document.querySelector('.inspector-head').getBoundingClientRect().height,
+    panelTitle: document.querySelector('.inspector-head h2').textContent,
     resizers: document.querySelectorAll('.panel-resize').length,
   }));
   assert.equal(geometry.rail, 236);
@@ -148,31 +165,41 @@ try {
   assert.equal(geometry.panelHead, 52);
   assert.equal(geometry.panelTitle, 'Выполнение');
   assert.equal(geometry.resizers, 1);
-  await page.locator('#panel .model-preview-thinking').waitFor();
-  assert.equal(await page.locator('#panel .turn[data-run="run-detail"]').count(), 1);
-  assert.equal(await page.locator('#panel .turn[data-run="run-old"]').count(), 0);
-  assert.equal(await page.locator('#panel .turn[data-run="run-older"]').count(), 0);
-  assert.equal(await page.locator('#panel .turns-n').textContent(), '1');
-  assert.equal(await page.locator('#panel .turn-head').isVisible(), false);
-  assert.equal(await page.locator('#panel .st-origin').count(), 0);
-  assert.equal(await page.locator('#panel .turns-context').isVisible(), false);
-  assert.equal(await page.locator('#panel .turn-full').count(), 0);
-  assert.equal(await page.locator('#panel .tool-row').count(), 1);
-  assert.equal(await page.locator('.composer-activity').isVisible(), true);
-  assert.equal(await page.locator('.composer-activity').textContent(), 'Думает...');
-  assert.equal(await page.locator('.composer-foot').count(), 1);
-  assert.equal(await page.locator('.composer-tools #attach').count(), 1);
-  assert.equal(await page.locator('.composer-box #attach-input').count(), 1);
-  assert.equal(await page.getByText('Сбросить задачу', { exact: true }).count(), 0);
+  const activity = page.locator('.turn-activity > summary');
+  const steps = page.locator('#panel .activity-steps-raw > details');
+  await steps.first().waitFor();
+  assert.equal(await steps.count(), 1);
+  assert.equal(await page.locator('#panel .turn,.turns-n,.st-duration,.tool-trace').count(), 0);
+  assert.equal(await page.locator('#composer .composer-activity,.composer-foot').count(), 0);
+  assert.deepEqual(await page.locator('.composer-box > :is(#attach,#say,#mic,#send)').evaluateAll(nodes => nodes.map(n => n.id)), ['attach', 'say', 'mic', 'send']);
+  assert.equal(await page.locator('.composer-box').evaluate(node => getComputedStyle(node).borderRadius), '22px');
+  assert.equal(await activity.textContent(), 'Думает');
+  assert.equal(await activity.evaluate(node => node.parentElement.previousElementSibling.matches('.msg')), true);
+  assert.ok(await activity.evaluate(node => {
+    const bounds = node.getBoundingClientRect();
+    const feed = node.closest('.feed').getBoundingClientRect();
+    return Math.abs(bounds.left - feed.left) < 1;
+  }));
+  await activity.click();
+  const inlineLabels = await page.locator('.turn-activity[open] .activity-steps > div').allTextContents();
+  assert.deepEqual(inlineLabels, await steps.locator('summary').allTextContents());
+  await fixture('edit', { phase: 'tool' });
+  await fixture('set', { phase: 'tool', activityTool: 'edit' });
+  await page.waitForFunction(() => document.querySelector('.turn-activity > summary')?.textContent === 'Редактирование soul/абвгд.md');
+  await fixture('edit', { phase: 'model' });
+  await fixture('set', { phase: 'model' });
+  await page.waitForFunction(() => document.querySelector('.turn-activity > summary')?.textContent === 'Отредактирован soul/абвгд.md, думает');
+  await page.screenshot({ path: resolve(output, 'desktop-chat.png') });
   const stop = page.locator('[data-stop-turn]');
   assert.equal(await stop.isVisible(), true);
   assert.equal(await stop.textContent(), 'Стоп');
   assert.equal(await stop.evaluate(node => getComputedStyle(node).fontSize), '0px');
   assert.equal(await stop.evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(217, 119, 87)');
-  assert.equal(await stop.evaluate(node => getComputedStyle(node, '::before').width), '9px');
+  assert.equal(await stop.evaluate(node => getComputedStyle(node, '::before').width), '10px');
+  await stop.screenshot({ path: resolve(output, 'desktop-stop.png') });
   const stopGeometry = await stop.boundingBox();
-  assert.equal(stopGeometry.width, 30);
-  assert.equal(stopGeometry.height, 30);
+  assert.equal(stopGeometry.width, 32);
+  assert.equal(stopGeometry.height, 32);
   assert.equal(await page.locator('#send').isVisible(), false);
   await page.locator('#say').fill('Черновик вместо остановки');
   assert.equal(await stop.isVisible(), false);
@@ -189,47 +216,32 @@ try {
   assert.equal(await stop.isVisible(), true);
   assert.equal(await page.locator('#send').isVisible(), false);
   checks.push('send_returns_focus_when_stop_replaces_it');
-  const thinking = page.locator('#panel .model-preview-thinking');
-  await thinking.locator('summary').click();
-  assert.equal(await thinking.locator('pre').isVisible(), true);
-  assert.match(await thinking.locator('pre').textContent(), /структуру проекта/);
-  await fetch(`${url}/__fixture/preview`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'Новая порция живого мышления сохраняет раскрытие.' }),
-  });
-  await page.waitForFunction(() => document.querySelector('#panel .model-preview-thinking pre')?.textContent?.includes('Новая порция'));
-  assert.equal(await thinking.evaluate(node => node.open), true);
-  assert.equal(await thinking.locator('pre').isVisible(), true);
-  await thinking.locator('summary').click();
-  assert.equal(await page.locator('.top-tools [data-view="files"]').getAttribute('aria-label'), 'Файлы');
-  await page.waitForTimeout(100);
-  assert.equal(await page.locator('#review-activity').isVisible(), false);
+  const tool = steps.first();
+  const summary = tool.locator('summary');
+  assert.deepEqual(await summary.evaluate(node => {
+    const style = getComputedStyle(node);
+    return [style.display, style.listStyleType];
+  }), ['block', 'none']);
+  await summary.press('Enter');
+  await page.waitForFunction(() => document.querySelector('.activity-steps-raw details[open] pre')?.textContent?.includes('<script>exact</script>'));
+  const payload = JSON.parse(await tool.locator('pre').textContent());
+  assert.equal(payload.result.full, fullResult);
+  assert.equal(payload.model_observation, 'Exact observation.');
+  assert.deepEqual(payload.args.edits, ['<img onerror=alert(1)>']);
+  assert.equal(await tool.locator('pre').evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(0, 0, 0, 0)');
+  assert.equal(await tool.locator('img,script').count(), 0);
   await assertNoOverflow(page);
-  checks.push('desktop_exact_shell_composer_and_execution');
-  await page.screenshot({ path: resolve(output, 'desktop-chat.png') });
-
-  await page.locator('#panel .tool-row .st-toggle').first().waitFor();
-  assert.equal(await page.locator('#panel .tool-row .st-label').first().textContent(), 'Чтение файла');
-  const rowY = await page.locator('#panel .tool-row').first().evaluate(node => ({
-    target: node.querySelector('.st-what')?.getBoundingClientRect().y,
-    duration: node.querySelector('.st-duration')?.getBoundingClientRect().y,
-  }));
-  assert.ok(Math.abs((rowY.target || 0) - (rowY.duration || 0)) < 2);
-  await page.locator('#panel .tool-row .st-toggle').first().click();
-  await page.locator('#panel .tool-row .st-detail').first().waitFor();
-  const traceTabs = page.locator('#panel .tool-row .st-detail [role="tab"]');
-  assert.equal(await traceTabs.count(), 5);
-  for (let i = 0; i < 5; i++) {
-    await traceTabs.nth(i).click();
-    assert.equal(await traceTabs.nth(i).getAttribute('aria-selected'), 'true');
-    assert.ok((await page.locator('#panel .tool-row .st-detail [role="tabpanel"]:visible').textContent()).length > 0);
-  }
-  await page.waitForTimeout(450);
   await page.screenshot({ path: resolve(output, 'desktop-run.png') });
-  checks.push('reference_tool_row_and_full_trace');
+  await tool.locator('summary').click();
+  checks.push('inline_status_and_shared_steps_with_unstyled_full_json');
 
   await stop.click();
   await page.waitForFunction(() => document.querySelector('.turn-receipt')?.textContent?.includes('Ход остановлен'));
   assert.equal(cancelId, detailRun);
+  await fixture('set', { busy: false });
+  await page.waitForFunction(() => document.querySelector('.turn-activity > summary')?.textContent === 'Выполнение');
+  assert.doesNotMatch(await page.locator('.turn-activity').textContent(), /думает/i);
+  assert.doesNotMatch(await page.locator('#panel .activity-steps-raw').textContent(), /думает/i);
   await fetch(`${url}/__fixture/set`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ busy: true }),
   });
@@ -241,54 +253,54 @@ try {
     view.dispatchEvent(new Event('scroll', { passive: true }));
   });
   await page.waitForTimeout(150);
-  await page.locator('.top-tools [data-view="frame"]').click();
-  assert.equal(await page.locator('#main').getAttribute('data-view'), 'frame');
-  await page.locator('.room-select').first().click();
-  await page.waitForFunction(() => document.querySelector('#main')?.dataset.view === 'talk');
-  assert.ok((await page.locator('#view').evaluate(node => node.scrollTop)) < 3, 'chat must restore the owner\'s reading position');
-  checks.push('chat_restores_owner_scroll_position');
-  await page.evaluate(() => {
-    const view = document.querySelector('#view');
-    view.scrollTop = view.scrollHeight;
-    view.dispatchEvent(new Event('scroll', { passive: true }));
-  });
-  await assertAtBottom(page);
-  await page.locator('.top-tools [data-view="frame"]').click();
-  assert.equal(await page.locator('#main').getAttribute('data-view'), 'frame');
-  await page.locator('.top-tools [data-view="files"]').click();
-  assert.equal(await page.locator('#main').getAttribute('data-view'), 'files');
-  assert.equal(await page.locator('.top-tools [data-view="files"]').getAttribute('aria-current'), 'page');
-  await page.locator('#view .empty button').click();
-  await page.locator('.file-tree-root').waitFor();
-  checks.push('files_retry_preserves_tree');
-  await page.locator('.file-folder > summary').filter({ hasText: 'skills' }).click();
-  await page.locator('.file-folder > summary').filter({ hasText: 'nested' }).click();
-  await page.locator('.file-folder > summary').filter({ hasText: 'deep' }).click();
-  await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').click();
-  assert.equal(await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').getAttribute('aria-current'), 'true');
-  await page.waitForFunction(() => document.querySelector('#md-main')?.textContent?.includes('soul/skills/nested/deep/note.md'));
-  assert.equal(await page.locator('#md-edit').count(), 0);
-  const filesGeometry = await page.locator('#view .split').evaluate(node => ({
-    width: node.getBoundingClientRect().width,
-    list: node.querySelector('.list').getBoundingClientRect().width,
-    main: node.querySelector('#md-main').getBoundingClientRect().width,
-    margin: getComputedStyle(node).marginInline,
-  }));
-  assert.ok(filesGeometry.width > 600, JSON.stringify(filesGeometry));
-  assert.ok(filesGeometry.list >= 220 && filesGeometry.main > 300, JSON.stringify(filesGeometry));
-  assert.equal(filesGeometry.margin, '0px');
+  const frameButton = page.locator('.top-tools [data-view="frame"]');
+  const skillsButton = page.locator('.top-tools [data-view="skills"]');
+  const back = page.locator('.tool-back');
+  const chatMenu = page.locator('#toggle-rail');
+  const filesButton = page.locator('.top-tools [data-view="files"]');
+  await frameButton.click();
+  await page.locator('#view #frame-out').getByText('Capture dm-window').waitFor();
+  assert.equal(await page.locator('#head-title').textContent(), 'Кадр');
+  assert.equal(await page.locator('#panel').isVisible(), false);
+  await back.click();
+  assert.equal(await page.locator('#main').getAttribute('data-view'), 'talk');
+  assert.ok((await page.locator('#view').evaluate(node => node.scrollTop)) < 3);
+  await filesButton.click();
+  assert.equal(await filesButton.getAttribute('aria-pressed'), 'true');
+  await page.locator('#panel .fail [data-fail-retry]').click();
+  const tree = page.locator('#panel .file-tree-root');
+  await tree.waitFor();
+  for (const name of ['skills', 'nested', 'deep']) await tree.locator('.file-folder > summary').filter({ hasText: name }).click();
+  const leaf = tree.locator('[data-path="soul/skills/nested/deep/note.md"]');
+  await leaf.click();
+  await page.locator('#panel #md-main').getByRole('heading', { name: 'Note' }).waitFor();
+  assert.equal(await page.locator('#panel .md-editor:visible').count(), 0);
+  await page.screenshot({ path: resolve(output, 'desktop-file-preview.png') });
+  await page.locator('#panel .side-file-back').click();
+  assert.equal(await leaf.isVisible(), true);
   await page.screenshot({ path: resolve(output, 'desktop-files.png') });
-  await page.locator('.room-select').first().click();
-  await assertAtBottom(page);
-  await page.locator('.top-tools [data-view="files"]').click();
-  await page.locator('.file-tree-root').waitFor();
-  assert.equal(await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').isVisible(), true);
-  assert.equal(await page.locator('.file-leaf[data-path="soul/skills/nested/deep/note.md"]').evaluate(node => {
-    const folders = [];
-    for (let parent = node.parentElement; parent; parent = parent.parentElement) if (parent.matches('.file-folder')) folders.push(parent.open);
-    return folders.length === 3 && folders.every(Boolean);
-  }), true);
-  checks.push('rail_files_context_and_nested_tree');
+  await page.locator('#panel .turns-close').click();
+  await fixture('rooms', {});
+  await fixture('set', { room: 'window' });
+  await page.locator('.room-select[aria-label="Alpha"]').click();
+  await frameButton.click();
+  await page.locator('#view #frame-out').getByText('Capture dm-alpha').waitFor();
+  await page.locator('#view [data-stream="dm-beta"]').click();
+  await page.locator('#view #frame-out').getByText('Capture dm-beta').waitFor();
+  await page.screenshot({ path: resolve(output, 'desktop-frame.png') });
+  await skillsButton.click();
+  await page.locator('#view #md-main').getByRole('heading', { name: 'Skill index' }).waitFor();
+  assert.equal(await page.locator('#head-title').textContent(), 'Навыки');
+  assert.equal(await page.locator('#view [data-path="soul/SOUL.md"]').count(), 0);
+  await page.locator('#view .file-folder > summary').filter({ hasText: 'nested' }).click();
+  await page.locator('#view [data-path="soul/skills/nested/guide.md"]').click();
+  await page.locator('#view #md-main').getByRole('heading', { name: 'Skill guide' }).waitFor();
+  await page.screenshot({ path: resolve(output, 'desktop-skills.png') });
+  await back.click();
+  assert.equal(await page.locator('#head-title').textContent(), 'Alpha');
+  assert.equal(await page.locator('.turn-activity').count(), 0);
+  await page.locator('.room-select[aria-label="Hélène"]').click();
+  checks.push('separate_frame_and_skills_views_keep_the_chat_and_right_file_preview');
 
   await page.locator('#rail-bottom [data-view="settings"]').click();
   await page.locator('.settings-system-links').waitFor();
@@ -319,7 +331,12 @@ try {
       bodyDisplay: getComputedStyle(body).display,
     };
   });
-  assert.ok(settingsGeometry.columns.startsWith('190px'), settingsGeometry.columns);
+  assert.ok(settingsGeometry.columns.startsWith('185px'), settingsGeometry.columns);
+  assert.deepEqual(await page.locator('.settings-tab').allTextContents(), ['Агент', 'Модели', 'Подключения', 'Права и доступ', 'Интерфейс', 'Приложение']);
+  await page.locator('.settings-tab[data-group=connections]').click();
+  assert.match(await page.locator('.settings-group:not([hidden])').textContent(), /Сеть и прокси/);
+  assert.equal(await page.locator('.settings-group:not([hidden])').getByRole('heading', { name: 'Модель', exact: true }).count(), 0);
+  await page.locator('.settings-tab[data-group=brain]').click();
   assert.equal(settingsGeometry.tabsX, settingsGeometry.navX);
   assert.ok(settingsGeometry.tabsBottom <= settingsGeometry.navTop);
   assert.ok(settingsGeometry.control <= 33, `desktop control is not compact: ${settingsGeometry.control}`);
@@ -336,6 +353,7 @@ try {
   checks.push('settings_reference_columns_density_and_dark');
   const systemTitles = { anatomy: 'Система', plans: 'Задачи', wakes: 'Пробуждения', journal: 'Журнал', learn: 'Онбординг', now: 'Сейчас' };
   for (const [view, title] of Object.entries(systemTitles)) {
+    if (view !== 'anatomy' && !await page.locator('.settings-system-links').evaluate(node => node.open)) await page.locator('.settings-nav-heading').click();
     const selector = view === 'anatomy' ? `.top-tools [data-view="${view}"]` : `.settings-system-link[data-view="${view}"]`;
     await page.locator(selector).click();
     assert.equal(await page.locator('#main').getAttribute('data-view'), view);
@@ -367,57 +385,76 @@ try {
   await fetch(`${url}/__fixture/rooms`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(url);
-  await page.locator('#room-add.new-chat').waitFor();
+  await page.locator('#room-add.new-chat').waitFor({ state: 'attached' });
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'talk');
   assert.equal(await page.locator('.mobile-nav,.claude-quick-dock,.composer-action-feed').count(), 0);
-  assert.equal(await page.locator('#rail').evaluate(node => node.getBoundingClientRect().width), 62);
-  assert.equal(await page.locator('#rail-bottom .rail-item > span').first().isVisible(), false);
+  assert.equal(await page.locator('#rail').isVisible(), false);
+  assert.equal(await page.locator('#rail').evaluate(node => node.inert), true);
+  assert.equal(await page.locator('#main').evaluate(node => node.getBoundingClientRect().x), 0);
+  assert.equal(await page.locator('#main').evaluate(node => node.getBoundingClientRect().width), 390);
   assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), true);
   assert.equal(await page.locator('#panel').evaluate(node => node.inert), true);
-  assert.equal(await page.locator('.top-tools [data-view="anatomy"]').getAttribute('aria-label'), 'Система');
-  assert.equal(await page.locator('.top-tools [data-view="files"]').getAttribute('aria-label'), 'Файлы');
-  assert.equal(await page.locator('.top-tools [data-view="frame"]').getAttribute('aria-label'), 'Контекст');
-  assert.equal(await page.locator('#rail-bottom [data-view="settings"]').getAttribute('aria-label'), 'Настройки');
-  const roomNames = await page.locator('.room-select').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')));
-  assert.ok(roomNames.includes('Alpha') && roomNames.includes('Beta'), JSON.stringify(roomNames));
-  const roomInitials = await page.locator('.room-select .room-initial:visible').allTextContents();
-  assert.ok(roomInitials.includes('AL') && roomInitials.includes('BE'), JSON.stringify(roomInitials));
-  await page.locator('#panel .model-preview-thinking').waitFor({ state: 'attached', timeout: 5000 })
-    .catch(async error => { throw new Error(`${await page.locator('#panel').textContent()}\n${error}`); });
+  assert.equal(await frameButton.getAttribute('aria-label'), 'Кадр');
+  assert.equal(await skillsButton.getAttribute('aria-label'), 'Навыки');
+  assert.equal(await chatMenu.getAttribute('aria-expanded'), 'false');
+  await page.locator('#panel .activity-steps-raw > details').first().waitFor({ state: 'attached' });
   assert.equal(await page.locator('[data-stop-turn]').isVisible(), true);
   assert.equal(await page.locator('#head').evaluate(node => node.getBoundingClientRect().height), 52);
   await assertNoOverflow(page);
   await page.screenshot({ path: resolve(output, 'mobile-chat.png') });
-  checks.push('mobile_icon_rail_and_reference_composer');
+  await page.locator('[data-stop-turn]').screenshot({ path: resolve(output, 'mobile-stop.png') });
+  await chatMenu.click();
+  assert.equal(await chatMenu.getAttribute('aria-expanded'), 'true');
+  assert.equal(await page.locator('#rail').evaluate(node => node.getBoundingClientRect().width), 390);
+  assert.equal(await page.locator('#view').evaluate(node => node.inert), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await chatMenu.getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.locator('#rail').isVisible(), false);
+  await chatMenu.click();
+  await page.locator('.room-select[aria-label="Alpha"]').click();
+  assert.equal(await page.locator('#head-title').textContent(), 'Alpha');
+  assert.equal(await page.locator('#rail').isVisible(), false);
+  assert.equal(await page.locator('#view').evaluate(node => node.inert), false);
+  await frameButton.click();
+  await page.locator('#view #frame-out').getByText('Capture dm-alpha').waitFor();
+  assert.equal(await page.locator('#head-title').textContent(), 'Кадр');
+  await assertNoOverflow(page);
+  await page.screenshot({ path: resolve(output, 'mobile-frame.png') });
+  await skillsButton.click();
+  await page.locator('#view #md-main').getByRole('heading', { name: 'Skill index' }).waitFor();
+  assert.equal(await page.locator('#head-title').textContent(), 'Навыки');
+  await assertNoOverflow(page);
+  await page.screenshot({ path: resolve(output, 'mobile-skills.png') });
+  await back.click();
+  assert.equal(await page.locator('#head-title').textContent(), 'Alpha');
+  assert.equal(await page.locator('#rail').isVisible(), false);
+  checks.push('mobile_full_width_chat_and_separate_frame_and_skills');
 
-  await page.locator('#toggle-rail').click();
-  assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('narrow-navigation')), false);
-  assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('rail-collapsed')), true);
-  assert.equal(await page.locator('#rail').evaluate(node => node.inert), true);
-  assert.equal(await page.locator('#rail').evaluate(node => node.getBoundingClientRect().width), 62);
-  await page.locator('#toggle-rail').click();
-  assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('rail-collapsed')), false);
-  assert.equal(await page.locator('#rail').evaluate(node => node.inert), false);
+  await chatMenu.click();
   await page.locator('#rail-bottom [data-view="settings"]').click();
   await page.locator('.settings-system-links').waitFor();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'settings');
   assert.equal(await page.locator('.settings').evaluate(node => node.classList.contains('settings-detail')), false);
   assert.equal(await page.locator('.settings-tabs').evaluate(node => getComputedStyle(node).flexDirection), 'row');
   assert.equal(await page.locator('.settings-nav').evaluate(node => getComputedStyle(node).flexDirection), 'row');
-  assert.equal(await page.locator('.settings-side').isVisible(), true);
+  assert.equal(await page.locator('.settings-tabs').isVisible(), true);
   assert.equal(await page.locator('.settings-body').isVisible(), true);
   await assertNoOverflow(page);
   await page.screenshot({ path: resolve(output, 'mobile-settings.png') });
-  await page.locator('.settings-tab').nth(1).click();
+  await page.locator('.settings-tab[data-group=brain]').click();
   assert.equal(await page.locator('.settings').evaluate(node => node.classList.contains('settings-detail')), false);
-  assert.equal(await page.locator('.settings-side').isVisible(), true);
+  assert.equal(await page.locator('.settings-tabs').isVisible(), true);
   assert.equal(await page.locator('.settings-body').isVisible(), true);
   await page.screenshot({ path: resolve(output, 'mobile-settings-detail.png') });
   const draftInput = page.locator('.settings-body input:visible').first();
   assert.equal(await draftInput.count(), 1);
   const originalValue = await draftInput.inputValue();
   await draftInput.fill('Черновик не должен потеряться');
-  await page.locator('.top-tools [data-view="files"]').click();
+  await skillsButton.click();
+  await back.click();
+  assert.equal(await draftInput.inputValue(), 'Черновик не должен потеряться');
+  await filesButton.click();
+  await chatMenu.click();
   await page.locator('#rail-bottom [data-view="settings"]').click();
   assert.equal(await draftInput.inputValue(), 'Черновик не должен потеряться');
   await draftInput.fill(originalValue);
@@ -427,8 +464,8 @@ try {
   await page.locator('.top-tools [data-view="files"]').click();
   await page.locator('.file-tree-root').waitFor();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'files');
-  // Return to chat through the visible room icon, exactly as in the reference rail.
-  await page.locator('.room-select').first().click();
+  await chatMenu.click();
+  await page.locator('.room-select[aria-label="Hélène"]').click();
   assert.equal(await page.locator('#main').getAttribute('data-view'), 'talk');
   await page.locator('#toggle-panel').focus();
   await page.keyboard.press('Enter');
@@ -457,22 +494,28 @@ try {
   for (const width of [375, 768, 1024, 1440]) {
     await page.setViewportSize({ width, height: width < 761 ? 812 : 900 });
     await page.goto(url);
-    await page.locator('#room-add.new-chat').waitFor();
+    await page.locator('#room-add.new-chat').waitFor({ state: 'attached' });
     await assertNoOverflow(page);
     assert.equal(await page.locator('.mobile-nav').count(), 0);
     assert.ok(await page.locator('#head').evaluate(node => node.getBoundingClientRect().height === 52));
     if (width <= 1180) assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), true);
-    if (width === 375) await page.screenshot({ path: resolve(output, 'mobile-375.png') });
+    if (width === 375) {
+      assert.equal(await page.locator('#rail').isVisible(), false);
+      assert.equal(await page.locator('#main').evaluate(node => node.getBoundingClientRect().width), 375);
+      await page.screenshot({ path: resolve(output, 'mobile-375.png') });
+    }
     if (width === 1440) await page.screenshot({ path: resolve(output, 'desktop-1440.png') });
     await page.locator('.top-tools [data-view="files"]').click();
-    await page.locator('.file-tree-root').waitFor();
+    await page.locator('#panel .file-tree-root').waitFor();
     await assertNoOverflow(page);
+    await page.locator('#panel .turns-close').click();
+    if (width <= 760) await chatMenu.click();
     await page.locator('#rail-bottom [data-view="settings"]').click();
     await page.locator('.settings-system-links').waitFor();
     await assertNoOverflow(page);
   }
   checks.push('widths_375_768_1024_1440_no_overflow');
-  const localized = { en: [['System', 'Files', 'Context'], ['Settings']], fr: [['Système', 'Fichiers', 'Contexte'], ['Réglages']], zh: [['系统', '文件', '上下文'], ['设置']] };
+  const localized = { en: [['System', 'Files', 'Context frame', 'Skills'], ['Settings']], fr: [['Système', 'Fichiers', 'Cadre de contexte', 'Compétences'], ['Réglages']], zh: [['系统', '文件', '上下文帧', '技能'], ['设置']] };
   for (const [lang, labels] of Object.entries(localized)) {
     await page.evaluate(value => localStorage.setItem('helene.ui-language', value), lang);
     await page.reload();
@@ -480,41 +523,29 @@ try {
     assert.deepEqual(await page.locator('.top-tools .rail-item').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))), labels[0]);
     assert.deepEqual(await page.locator('#rail-bottom .rail-item').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))), labels[1]);
     await page.locator('.top-tools [data-view="files"]').click();
-    await page.locator('.file-tree-root').waitFor();
+    await page.locator('#panel .file-tree-root').waitFor();
     await assertNoOverflow(page);
+    await page.locator('#panel .turns-close').click();
     await page.locator('#rail-bottom [data-view="settings"]').click();
     await page.locator('.settings-system-links').waitFor();
     await assertNoOverflow(page);
   }
   await page.evaluate(() => localStorage.setItem('helene.ui-language', 'ru'));
   checks.push('en_fr_zh_accessible_labels_and_layout');
-  await fetch(`${url}/__fixture/set`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ busy: false }),
-  });
-  await fetch(`${url}/__fixture/idle`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  await fixture('set', { busy: false });
+  await fixture('link', {});
   await page.reload();
   await assertAtBottom(page);
   if (await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed'))) await page.locator('#toggle-panel').click();
-  assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), false);
-  await page.waitForTimeout(400);
-  await page.locator('.turns-empty').waitFor();
-  assert.equal(await page.locator('#panel .turn').count(), 0);
-  assert.equal(await page.locator('#panel .turn[data-run="run-detail"]').count(), 0);
-  assert.equal(await page.locator('#panel .turn[data-run="run-old"]').count(), 0);
-  assert.equal(await page.locator('#panel .turn[data-run="run-older"]').count(), 0);
-  assert.equal(await page.locator('#panel .turns-n').textContent(), '');
-  assert.match(await page.locator('.turns-empty').textContent(), /Нет активного хода/);
-  await page.screenshot({ path: resolve(output, 'desktop-idle-execution.png') });
-  checks.push('idle_execution_does_not_resurrect_history');
-  await fetch(`${url}/__fixture/empty`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  await page.reload();
-  await assertAtBottom(page);
-  assert.equal(await page.locator('#app').evaluate(node => node.classList.contains('panel-collapsed')), false);
-  await page.locator('.turns-empty').waitFor();
-  assert.match(await page.locator('.turns-empty').textContent(), /Нет активного хода/);
-  assert.match(await page.locator('.turns-empty').textContent(), /Вызовы инструментов появятся здесь/);
-  await page.screenshot({ path: resolve(output, 'desktop-empty-execution.png') });
-  checks.push('empty_execution_names_the_next_tool_call');
+  await page.locator('.activity-empty').waitFor();
+  assert.equal(await page.locator('.activity-empty').textContent(), 'Нет активных шагов');
+  await page.locator('.turn-activity > summary').click();
+  await page.locator('.activity-steps-raw summary').filter({ hasText: 'Historical model' }).waitFor();
+  assert.equal(await page.locator('.activity-steps-raw summary').count(), 1);
+  await page.locator('.activity-steps-raw summary').click();
+  await page.waitForFunction(() => document.querySelector('.activity-steps-raw pre')?.textContent?.includes('Saved reply'));
+  assert.equal(JSON.parse(await page.locator('.activity-steps-raw pre').textContent()).text, 'Saved reply');
+  checks.push('idle_panel_loads_linked_archived_reply_lazily_after_reload');
   assert.deepEqual(errors, []);
   await context.close();
   await writeFile(resolve(output, 'PASS.json'), JSON.stringify({ ok: true, checks, errors }, null, 2));

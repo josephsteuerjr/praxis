@@ -12,6 +12,7 @@ const dist = process.env.HELENE_UI_FIXTURE_DIST
   : fileURLToPath(new URL('../../dist/', import.meta.url));
 const version = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8')).version;
 let pid = 4100, stopped = false, alive = true, busy = true, phase = 'model', room = 'window';
+let activityTool = 'shell';
 let run = 'run-20260930T190000000000Z-abcdef01', since = Date.now()/1000;
 let receipt = null, interruptScope = '', voiceReads = 0, voiceInFlight = 0, maxVoiceInFlight = 0;
 let voiceDelay = 0, voiceBusy = 'both', holdInterrupt = false;
@@ -24,7 +25,7 @@ const messages = Array.from({length:36}, (_, i) => ({timestamp:new Date(Date.now
 const stamp = () => new Date().toISOString();
 const state = () => ({agent:'Hélène',owner:'Егор',level:busy?'live':'ok',phrase:'На связи',action:null,
   runner:{alive,busy:busy&&alive,run:busy?run:'',since,pid,age_s:0,ever:true},
-  activity:busy&&alive?{run_id:run,phase,tool:phase==='tool'?'shell':'',chat_id:room,kind:'chat_turn',event_seq:5}:null,
+  activity:busy&&alive?{run_id:run,phase,tool:phase==='tool'?activityTool:'',chat_id:room,kind:'chat_turn',event_seq:5}:null,
   brain:{configured:true,model:'fixture',base_url:'',last_call_at:null,last_error:null,last_error_raw:null},
   relay:{used:false,authorized:true},telegram:{enabled:false},next_wake:null,alarms:[],sleep:null,anatomy:true});
 const runs = () => [{id:run,kind:'chat_turn',status:busy?'running':'done',chat_id:room,created_at:stamp(),goal_head:'Проверка окна'}];
@@ -77,6 +78,7 @@ async function route(path,method='GET',body=null) {
     if(body.pulse!==undefined)pulseOverride=body.pulse;
     if(body.reconnect)for(const socket of sockets)socket.end();
     if(body.phase!==undefined)phase=body.phase;
+    if(body.activityTool!==undefined)activityTool=body.activityTool;
     if(body.busy!==undefined)busy=body.busy;
     if(body.room!==undefined)room=body.room;
     if(body.run!==undefined){run=body.run;since=Date.now()/1000;}

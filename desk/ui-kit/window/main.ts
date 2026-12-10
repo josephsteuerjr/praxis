@@ -24,7 +24,7 @@ import { mountPanelWidths } from "./panel-widths";
 import { activityWords, engineOperationObserved, engineWords, type EngineOperation, type OwnerState } from "./session";
 import { watchShellVersion } from "../../ui-kit/version";
 import { setResultFetcher } from "../../ui-kit/steps";
-import { bindFail, esc, failHTML, fmtAge, fmtDur, fmtK, fmtTs, humanError, q, toast } from "../../ui-kit/window/lib";
+import { bindFail, esc, failHTML, fmtAge, fmtDur, fmtK, fmtTs, humanError, q, safeRender, toast } from "../../ui-kit/window/lib";
 import { LOCAL_AGENT, LEGACY_WINDOW_KEY, PRODUCT_NAME, S, setLocalAgent, setProductName, WINDOW_ROOM, foreignHarness, isWindowRoom, runIsRecent, type AgentState, type Pending, type Room, type View } from "../../ui-kit/window/state";
 import { hostInfo } from "../../ui-kit/window/host";
 import { clientIsMac, kbdLabel, platformOf } from "../../ui-kit/platform";
@@ -43,6 +43,7 @@ import * as files from "../../ui-kit/window/views/files";
 import * as journal from "../../ui-kit/window/views/journal";
 import * as anatomy from "../../ui-kit/window/views/anatomy";
 import { mountVoiceComposer, mountVoiceAttachment } from "./voice-composer";
+import * as turnActivity from "./turn-activity";
 import * as learn from "../../ui-kit/window/views/learn";
 import * as settings from "../../ui-kit/window/views/settings-frame";
 import { releaseNotice, type ReleaseSummary } from './release-notice';
@@ -146,22 +147,18 @@ export function start(opts: WindowOptions): void {
   const composerBox = q<HTMLElement>(".composer-box");
 
   const activityRow = document.createElement("div");
-  activityRow.className = opts.claudeLayout ? "composer-tools" : "composer-status";
+  activityRow.className = "composer-status";
   const activityLabel = document.createElement("span");
   activityLabel.className = "composer-activity";
   activityLabel.setAttribute("aria-live", "polite");
   const turnControls = document.createElement("div");
   turnControls.className = "composer-turn-controls";
   const composerMeta = document.createElement("div");
-  composerMeta.className = opts.claudeLayout ? "composer-foot" : "composer-meta";
+  composerMeta.className = "composer-meta";
   if (opts.claudeLayout) {
-    const right = document.createElement("div");
-    right.className = "composer-meta";
-    const hint = q<HTMLElement>(".composer-hint");
-    activityRow.append(attachBtn, q<HTMLElement>("#mic"));
-    right.append(composerTarget, hint, turnControls, send);
-    composerMeta.append(activityRow, right);
-    composerBox.replaceChildren(say, attachInput, activityLabel, composerMeta);
+    send.before(turnControls);
+    composerMeta.append(composerTarget, activityRow);
+    composer.prepend(composerMeta);
   } else {
     activityRow.append(activityLabel, turnControls);
     composerMeta.append(composerTarget, activityRow);
@@ -301,8 +298,10 @@ export function start(opts: WindowOptions): void {
     const blocked = !!ownerState?.stopped || !!engineOperation || !channelAvailable;
     const target = talk.currentTurn();
     send.hidden = opts.claudeLayout === true && !!target && !say.value.trim();
-    activityLabel.textContent = blocked ? "" : activityWords(S.agentState?.activity);
-    activityLabel.title = !blocked && S.agentState?.activity?.tool ? S.agentState.activity.tool : "";
+    if (!opts.claudeLayout) {
+      activityLabel.textContent = blocked ? "" : activityWords(S.agentState?.activity);
+      activityLabel.title = !blocked && S.agentState?.activity?.tool ? S.agentState.activity.tool : "";
+    }
     talk.onStateChange(blocked, opts.claudeLayout === true && !!say.value.trim());
     readQueued.hidden = blocked || !target || !(say.value.trim() || attachments.length
       || S.pending.some(p => p.room === S.room && p.state === "queued"));
@@ -518,6 +517,7 @@ export function start(opts: WindowOptions): void {
     talk: '<path d="M4 5.5h12v8H8l-4 3z"/>',
     plans: '<rect x="3.5" y="4" width="13" height="12" rx="2"/><path d="M6.5 2.8v2.5M13.5 2.8v2.5M6.5 8h7M6.5 11h4"/>',
     frame: '<path d="M3.5 6.5V4.8c0-.7.6-1.3 1.3-1.3h1.7M13.5 3.5h1.7c.7 0 1.3.6 1.3 1.3v1.7M16.5 13.5v1.7c0 .7-.6 1.3-1.3 1.3h-1.7M6.5 16.5H4.8c-.7 0-1.3-.6-1.3-1.3v-1.7"/><circle cx="10" cy="10" r="2.6"/>',
+    skills: '<path d="M3.5 4.5h4v11h-4zM7.5 4.5h4v11h-4zM12.5 5.5l3.5-1 3 10-3.5 1z"/>',
     files: '<path d="M5 3.5h7l3 3V16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M11.8 3.8v3h3M6.7 10h6.6M6.7 13h4.5"/>',
     journal: '<path d="M10 3.2 17 16H3L10 3.2Z"/><path d="M10 7.5v4M10 14.1v.1"/>',
     anatomy: '<circle cx="10" cy="10" r="6.7"/><path d="M10 9v4M10 6.7v.1"/>',
@@ -537,21 +537,26 @@ export function start(opts: WindowOptions): void {
   ];
   const LEARN_SECTION = { id: "learn" as View, label: uiText("ui.ui.kit.window.main.d76df572cb"), kicker: uiText("ui.ui.kit.window.main.1959124974"), key: "9" };
   const SYSTEM_SHORTCUT = { id: "anatomy" as View, label: uiText("ui.ui.kit.window.main.6da215b1bd"), kicker: uiText("ui.ui.kit.window.main.119b1e1d7d"), key: "4" };
+  const FRAME_SECTION = { id: "frame" as View, label: uiText("ui.ui.kit.window.views.learn.0216bc169a"), kicker: "", key: "3" };
+  const SKILLS_SECTION = { id: "skills" as View, label: uiText("ui.ui.kit.window.views.anatomy.29db437a92"), kicker: "", key: "5" };
   const CLAUDE_SHORTCUTS: Array<{ id: View; label: string; kicker: string; key: string }> = [
     { id: "talk", label: uiText("ui.ui.kit.window.main.917bb52293"), kicker: "", key: "1" },
     { id: "files", label: uiText("ui.ui.kit.window.main.9088ca9c0d"), kicker: uiText("ui.ui.kit.window.main.d656da2a59"), key: "2" },
-    { id: "frame", label: uiText("ui.ui.kit.window.main.ec399d9949"), kicker: uiText("ui.ui.kit.window.main.41fc4fab01"), key: "3" },
+    FRAME_SECTION,
     SYSTEM_SHORTCUT,
+    SKILLS_SECTION,
   ];
   const SECTIONS = opts.claudeLayout ? CLAUDE_SHORTCUTS : ALL_SECTIONS;
   // Подвал отдельно от рабочих сочетаний, чтобы не дублировать основную навигацию.
   // VIEW_SECTIONS сохраняет имена системных разделов и при компактной полке.
-  const TOP_LINKS = opts.claudeLayout ? [SYSTEM_SHORTCUT, ...CLAUDE_SHORTCUTS.slice(1, 3)] : [];
+  const TOP_LINKS = opts.claudeLayout ? [SYSTEM_SHORTCUT, CLAUDE_SHORTCUTS[1], FRAME_SECTION, SKILLS_SECTION] : [];
   const FOOT: Array<{ id: View; label: string; kicker: string; key: string }> = [
     ...(opts.claudeLayout ? [] : [LEARN_SECTION]),
     { id: "settings", label: uiText("ui.ui.kit.window.main.985b5e0f2c"), kicker: uiText("ui.ui.kit.window.main.a4a859dc61"), key: "," },
   ];
-  const VIEW_SECTIONS = [...ALL_SECTIONS, LEARN_SECTION, ...FOOT];
+  const VIEW_SECTIONS = [...SECTIONS, ...ALL_SECTIONS, LEARN_SECTION, ...FOOT];
+  const toolScreen = (id: View) => opts.claudeLayout === true && (id === "frame" || id === "skills");
+  let returnFromToolScreen: View = "talk";
 
   // Подписи клавиш — по КЛАВИАТУРЕ, на которой открыто окно (⌘ на Mac): это
   // знает браузер, и ответа оболочки ждать не надо. Обработчик ниже слушает и
@@ -566,7 +571,10 @@ export function start(opts: WindowOptions): void {
     b.setAttribute("aria-label", label);
     b.title = label;
     b.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true">${ICONS[id]}</svg><span>${esc(label)}</span><kbd>${esc(kbdLabel("Ctrl+" + key, clientMac))}</kbd>`;
-    b.addEventListener("click", () => void show(id));
+    b.addEventListener("click", () => {
+      if (opts.claudeLayout && S.view === "talk" && id === "files") openInspector(id);
+      else void show(id);
+    });
     return b;
   }
 
@@ -584,15 +592,63 @@ export function start(opts: WindowOptions): void {
   // Панели сворачиваются как в IDE и помнят состояние.
   const railBtn = q<HTMLButtonElement>("#toggle-rail");
   const panelBtn = q<HTMLButtonElement>("#toggle-panel");
+  const mobileWindow = () => opts.claudeLayout === true && matchMedia("(max-width:760px)").matches;
+  const railLabel = railBtn.getAttribute("aria-label") || "";
+  const railTitle = kbdLabel(railBtn.title, clientMac);
+  let toolBack: HTMLButtonElement | undefined;
+  type InspectorTab = "steps" | "files";
+  let inspectorTab: InspectorTab = "steps";
+  let inspectorOwner: HTMLButtonElement = panelBtn;
+  const inspectorButtons = new Map<InspectorTab, HTMLButtonElement>();
+  const inspectorViews = new Map<InspectorTab, HTMLElement>();
+  let inspectorHeading: HTMLElement;
   if (opts.claudeLayout) {
     railBtn.classList.add("edge-button");
+    railBtn.setAttribute("aria-controls", "rail");
+    railBtn.insertAdjacentHTML("beforeend", `<svg class="chats-icon" viewBox="0 0 20 20" aria-hidden="true">${ICONS.talk}</svg>`);
     panelBtn.classList.add("edge-button");
     const tools = document.createElement("div");
     tools.className = "top-tools";
     q<HTMLElement>("#head").prepend(railBtn);
+    toolBack = document.createElement("button");
+    toolBack.type = "button";
+    toolBack.className = "edge-button tool-back";
+    toolBack.hidden = true;
+    toolBack.setAttribute("aria-label", uiText("window.tool_back"));
+    toolBack.title = uiText("window.tool_back");
+    toolBack.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15 10H5m0 0 4-4m-4 4 4 4"/></svg>';
+    toolBack.addEventListener("click", async () => {
+      const screen = S.view;
+      const destination = returnFromToolScreen;
+      await show(destination, { quiet: true });
+      if (S.view === destination) tools.querySelector<HTMLButtonElement>(`[data-view="${screen}"]`)?.focus({ preventScroll: true });
+    });
+    railBtn.after(toolBack);
     for (const link of TOP_LINKS) tools.append(railButton(link.id, link.label, link.key));
     tools.append(panelBtn);
     q<HTMLElement>("#head").append(tools);
+    inspectorButtons.set("steps", panelBtn);
+    inspectorButtons.set("files", tools.querySelector<HTMLButtonElement>('[data-view="files"]')!);
+    for (const button of inspectorButtons.values()) button.setAttribute("aria-controls", "panel");
+    const header = document.createElement("div");
+    header.className = "inspector-head";
+    inspectorHeading = document.createElement("h2");
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "turns-close edge-button";
+    close.setAttribute("aria-label", uiText("turn_activity.close_panel"));
+    close.title = uiText("turn_activity.close_panel");
+    close.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5.5 5.5 9 9M14.5 5.5l-9 9" /></svg>';
+    close.addEventListener("click", closeInspector);
+    header.append(inspectorHeading, close);
+    panelBox.replaceChildren(header);
+    for (const tab of inspectorButtons.keys()) {
+      const body = document.createElement("section");
+      body.className = `inspector-body inspector-${tab}`;
+      inspectorViews.set(tab, body);
+      panelBox.append(body);
+    }
+    turnActivity.mountSide(inspectorViews.get("steps")!);
   }
   // Подсказки кнопок из index.html написаны с Ctrl+ — на Mac переписываем на ⌘.
   for (const b of [railBtn, panelBtn, roomAdd]) b.title = kbdLabel(b.title, clientMac);
@@ -609,10 +665,27 @@ export function start(opts: WindowOptions): void {
   function syncInert() {
     const overlay = opts.claudeLayout === true && S.view === "talk"
       && !app.classList.contains("panel-collapsed") && matchMedia("(max-width:1180px)").matches;
-    railBox.inert = overlay || app.classList.contains("rail-collapsed");
+    const mobile = mobileWindow();
+    if (opts.claudeLayout && !mobile) app.classList.remove("narrow-navigation");
+    const navigation = mobile && app.classList.contains("narrow-navigation");
+    if (opts.claudeLayout) {
+      railBtn.title = mobile ? uiText("shell.chats") : railTitle;
+      railBtn.setAttribute("aria-label", mobile ? uiText("shell.chats") : railLabel);
+      railBtn.setAttribute("aria-pressed", String(mobile ? navigation : !app.classList.contains("rail-collapsed")));
+      if (mobile) railBtn.setAttribute("aria-expanded", String(navigation));
+      else railBtn.removeAttribute("aria-expanded");
+    }
+    railBox.inert = overlay || (mobile ? !navigation : app.classList.contains("rail-collapsed"));
     panelBox.inert = app.classList.contains("panel-collapsed");
-    view.inert = overlay;
-    composer.inert = overlay;
+    view.inert = overlay || navigation;
+    composer.inert = overlay || navigation;
+  }
+  function setMobileNavigation(open: boolean, focus = false) {
+    app.classList.toggle("narrow-navigation", open);
+    syncInert();
+    if (!focus) return;
+    if (open) (railBox.querySelector<HTMLButtonElement>('.room-select[aria-current="true"]') || roomAdd).focus({ preventScroll: true });
+    else railBtn.focus({ preventScroll: true });
   }
   function setCollapsed(which: "rail" | "panel", on: boolean, animate = false) {
     app.classList.toggle("no-anim", !animate);
@@ -634,7 +707,46 @@ export function start(opts: WindowOptions): void {
       // без хранилища панели просто не запомнятся
     }
     (which === "rail" ? railBtn : panelBtn).setAttribute("aria-pressed", String(!on));
+    if (which === "panel" && opts.claudeLayout) syncInspector();
     syncInert();
+  }
+  function syncInspector() {
+    const open = S.view === "talk" && !app.classList.contains("panel-collapsed");
+    for (const [tab, button] of inspectorButtons) {
+      if (tab !== "steps" && S.view !== "talk") button.removeAttribute("aria-pressed");
+      else button.setAttribute("aria-pressed", String(open && tab === inspectorTab));
+      inspectorViews.get(tab)!.hidden = tab !== inspectorTab;
+    }
+    const button = inspectorButtons.get(inspectorTab)!;
+    inspectorHeading.textContent = inspectorTab === "steps" ? uiText("ui.ui.kit.steps.b517109e50") : button.getAttribute("aria-label");
+    if (!open || inspectorTab === "steps") return;
+    const body = inspectorViews.get(inspectorTab)!;
+    const key = [cfg.base, cfg.key, cfg.agent].join("\n");
+    if (body.dataset.scope === key) return;
+    body.dataset.scope = key;
+    const root = document.createElement("div");
+    body.replaceChildren(root);
+    void safeRender(root, () => files.renderSide(root));
+  }
+  function openInspector(tab: InspectorTab, toggle = true) {
+    if (mobileWindow()) setMobileNavigation(false);
+    if (toggle && inspectorTab === tab && !app.classList.contains("panel-collapsed")) {
+      closeInspector();
+      return;
+    }
+    const changed = inspectorTab !== tab;
+    inspectorTab = tab;
+    inspectorOwner = inspectorButtons.get(tab)!;
+    if (changed) panelBox.scrollTop = 0;
+    setCollapsed("panel", false, true);
+    if (matchMedia("(max-width:1180px)").matches) {
+      panelBox.tabIndex = -1;
+      panelBox.focus({ preventScroll: true });
+    }
+  }
+  function closeInspector() {
+    setCollapsed("panel", true, true);
+    inspectorOwner.focus({ preventScroll: true });
   }
   setCollapsed("rail", readFlag("frame.rail"));
   setCollapsed("panel", readFlag("frame.panel") || (opts.claudeLayout === true && matchMedia("(max-width:1180px)").matches));
@@ -647,6 +759,7 @@ export function start(opts: WindowOptions): void {
       app.classList.toggle(side+"-collapsed",collapsed);
       (side === "rail" ? railBtn : panelBtn).setAttribute("aria-pressed",String(!collapsed));
     }
+    if (opts.claudeLayout) syncInspector();
     syncInert();
     window.dispatchEvent(new Event("resize"));
   });
@@ -658,6 +771,11 @@ export function start(opts: WindowOptions): void {
     if (!event.persisted) { disposeWidths(); disposeMedia(); disposeTextMenu(); disposeSelects(); window.removeEventListener("helene:appearance",appearanceChanged); window.removeEventListener("resize",syncInert); colorScheme.removeEventListener("change",appearanceChanged); }
   });
   function togglePanel(which: "rail" | "panel") {
+    if (which === "rail" && mobileWindow()) {
+      if (S.view === "talk" && !app.classList.contains("panel-collapsed")) setCollapsed("panel", true);
+      setMobileNavigation(!app.classList.contains("narrow-navigation"), true);
+      return;
+    }
     if(!opts.claudeLayout && which==='rail' && matchMedia('(max-width:760px)').matches){
       const open=app.classList.toggle('narrow-navigation');
       if(open){app.classList.remove('narrow-activity');panelBtn.setAttribute('aria-pressed','false');}
@@ -680,15 +798,17 @@ export function start(opts: WindowOptions): void {
     } else if (S.view === "talk") say.focus({ preventScroll: true });
   }
   railBtn.addEventListener("click", () => togglePanel("rail"));
-  document.getElementById('rail')?.addEventListener('click',e=>{if((e.target as Element).closest('button'))app.classList.remove('narrow-navigation');});
+  if (!opts.claudeLayout) railBox.addEventListener('click',e=>{if((e.target as Element).closest('button'))app.classList.remove('narrow-navigation');});
   document.addEventListener('keydown',event=>{
     if(event.key!=='Escape')return;
     if(opts.claudeLayout && S.view==='talk' && matchMedia('(max-width:1180px)').matches && !app.classList.contains('panel-collapsed')){
-      setCollapsed('panel',true,true);panelBtn.focus({preventScroll:true});event.preventDefault();
+      closeInspector();event.preventDefault();
     }else if(app.classList.contains('narrow-activity')){
       app.classList.remove('narrow-activity');panelBtn.setAttribute('aria-pressed','false');panelBtn.focus();event.preventDefault();
     }else if(app.classList.contains('narrow-navigation')){
-      app.classList.remove('narrow-navigation');railBtn.setAttribute('aria-pressed','false');railBtn.focus();event.preventDefault();
+      if (mobileWindow()) setMobileNavigation(false, true);
+      else { app.classList.remove('narrow-navigation');railBtn.setAttribute('aria-pressed','false');railBtn.focus(); }
+      event.preventDefault();
     }
   });
   document.addEventListener('click',event=>{
@@ -697,16 +817,22 @@ export function start(opts: WindowOptions): void {
       app.classList.remove('narrow-activity');panelBtn.setAttribute('aria-pressed','false');
     }
     if(app.classList.contains('narrow-navigation') && !target.closest('#rail,#toggle-rail')){
-      app.classList.remove('narrow-navigation');railBtn.setAttribute('aria-pressed','false');
+      if (mobileWindow()) setMobileNavigation(false);
+      else { app.classList.remove('narrow-navigation');railBtn.setAttribute('aria-pressed','false'); }
     }
   });
-  panelBtn.addEventListener("click", () => togglePanel("panel"));
+  panelBtn.addEventListener("click", () => opts.claudeLayout ? openInspector("steps") : togglePanel("panel"));
   addEventListener("frame-live-action", (event) => {
     const button = document.querySelector("[data-live-runs]");
     if (button) button.textContent = uiText("ui.ui.kit.window.main.cb7ef50958", {p0: String((event as CustomEvent<string>).detail)});
   });
   addEventListener("frame-live-runs", async () => {
     if(S.view!=='talk')await show('talk');
+    if (opts.claudeLayout) {
+      turnActivity.showActive();
+      openInspector("steps", false);
+      return;
+    }
     setCollapsed("panel", false, true);
     if(!opts.claudeLayout && matchMedia('(max-width:760px)').matches){app.classList.add('narrow-activity');panelBtn.setAttribute('aria-pressed','true');}
     void panel.revealLiveRun();
@@ -740,7 +866,8 @@ export function start(opts: WindowOptions): void {
       const s = SECTIONS[Number(e.code.slice(5)) - 1];
       if (s) {
         e.preventDefault();
-        void show(s.id);
+        if (opts.claudeLayout && S.view === "talk" && s.id === "files") openInspector(s.id);
+        else void show(s.id);
       }
     }
   });
@@ -756,7 +883,8 @@ export function start(opts: WindowOptions): void {
     talk,
     plans,
     wakes,
-    frame,
+    frame: { render: (root: HTMLElement) => frame.render(root, opts.claudeLayout ? S.room : undefined) },
+    skills: { render: (root: HTMLElement) => files.render(root, { tree: true, skills: true }) },
     files: { render: (root: HTMLElement) => files.render(root, { tree: opts.claudeLayout === true }) },
     journal,
     anatomy,
@@ -769,11 +897,11 @@ export function start(opts: WindowOptions): void {
       if (!opts.claudeLayout) return;
       const nav = root.querySelector<HTMLElement>(".settings-nav");
       if (!nav || nav.querySelector(".settings-system-links")) return;
-      const box = document.createElement("div");
+      const box = document.createElement("details");
       box.className = "settings-system-links";
-      const title = document.createElement("div");
+      const title = document.createElement("summary");
       title.className = "settings-nav-heading";
-      title.textContent = uiText("ui.ui.kit.window.main.6da215b1bd");
+      title.textContent = uiText("turn_activity.system_sections");
       box.append(title);
       const links: Array<[View, string]> = [
         ["anatomy", uiText("ui.ui.kit.window.main.6da215b1bd")],
@@ -889,11 +1017,15 @@ export function start(opts: WindowOptions): void {
     }
     const gen = ++showSeq;
     const from = S.view;
+    if (toolScreen(id) && !toolScreen(from)) returnFromToolScreen = from;
     if (from === "now" && id !== "now") now.dispose();
     // Plans owns mounted-only polling and in-flight detail reads. Its cached
     // page survives navigation, its network/listeners must not survive it.
     if (from === "plans" && id !== "plans") plans.dispose();
-    if (from === 'talk' && id !== 'talk') panel.dispose();
+    if (from === 'talk' && id !== 'talk') {
+      if (app.classList.contains("claude-layout")) turnActivity.pause();
+      else panel.dispose();
+    }
     // Прокрутку помним, только если в #view правда лежит узел ТОГО раздела: в него умеет
     // писать напрямую ветка отказа загрузки комнат, и чужая прокрутка уехала бы в память.
     if (from !== id && pages.get(from)?.parentNode === viewInner) {
@@ -908,6 +1040,10 @@ export function start(opts: WindowOptions): void {
       }
     }
     syncRail();
+    if (toolBack) {
+      railBtn.hidden = toolScreen(id);
+      toolBack.hidden = !toolScreen(id);
+    }
     const section = VIEW_SECTIONS.find((s) => s.id === id);
     headKicker.textContent = section ? section.kicker : "";
     if (id !== "talk") {
@@ -919,6 +1055,7 @@ export function start(opts: WindowOptions): void {
     panelBox.hidden = !talking;
     app.classList.toggle("with-panel", talking);
     panelBtn.hidden = !talking;
+    if (app.classList.contains("claude-layout")) syncInspector();
     syncInert();
     const page = pageFor(id);
     const blank = !page.firstChild;
@@ -1001,6 +1138,7 @@ export function start(opts: WindowOptions): void {
   //: это можно было просто медленно печатая.
   let renaming = "";
   function selectRoom(room: Room) {
+    if (mobileWindow()) setMobileNavigation(false);
     roomPicked = true;
     if (room.key === S.room) {
       void show("talk", { quiet: true });
@@ -1148,6 +1286,7 @@ export function start(opts: WindowOptions): void {
       if (room.stub) {
         toast(uiText("ui.ui.kit.window.main.83822ae462"));
       }
+      if (mobileWindow()) setMobileNavigation(true);
       startRename(room);
     } catch (e) {
       toast(uiText("ui.ui.kit.window.main.1796b31ce1") + humanError(e).text);
@@ -1397,7 +1536,8 @@ export function start(opts: WindowOptions): void {
         ? S.runs.some((r) => r.status === "running" && runIsRecent(r))
         : !!s.runner?.busy && !!s.runner?.alive;
       if (busy || wasBusy) {
-        panel.tick(busy);
+        if (opts.claudeLayout) turnActivity.sync();
+        else panel.tick(busy);
       }
       // Ход закончился при молчаливом WS: HTTP-поллинг видит busy→idle —
       // дёргаем ленту сами, иначе ответ ждёт ручного refresh (11.10).
@@ -1681,7 +1821,8 @@ export function start(opts: WindowOptions): void {
     if (ev.t === "health") void refreshState();
     if (ev.t === "llm") {
       void refreshPulse();
-      panel.onLlm();
+      if (opts.claudeLayout) turnActivity.schedule();
+      else panel.onLlm();
       now.onEvent("llm");
     }
     if (ev.t === "run") {

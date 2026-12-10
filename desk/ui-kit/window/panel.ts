@@ -159,9 +159,8 @@ function stepRows(d: RunDetail, withFrame = true): StepRow[] {
   if(d.manifest?.status==='in_doubt')rows.push({key:'uncertainty',cls:'st st-uncertainty is-attention',
     html:esc(uiText('run.outcome.evidence_needed'))});
   const live = d.manifest?.status === "running";
-  const claude = globalThis.document?.querySelector("#app")?.classList.contains("claude-layout") === true;
   const origin = clean(runOriginText(d.origin));
-  if (origin && !claude) {
+  if (origin) {
     rows.push({ key: "origin", cls: "st st-origin", html:
       uiText("ui.ui.kit.window.panel.f756532d1f", {p0: String(icon("origin")), p1: String(esc(clip(origin, 300)))}) +
       openLink(d) });
@@ -191,7 +190,7 @@ function stepRows(d: RunDetail, withFrame = true): StepRow[] {
       rows.push({key:tkey,cls:`st st-hand tool-row${summary.active?' is-live':''}${summary.failed?' is-failed':''}${summary.attention?' is-attention':''}`,html:
         `<button type="button" class="st-line st-toggle" aria-expanded="false">`+
         `<span class="tool-outcome" title="${esc(summary.label)}" aria-label="${esc(summary.label)}">${summary.icon}</span>`+
-        `<code class="st-label">${esc(globalThis.document?.querySelector("#app")?.classList.contains("claude-layout") ? (ACTIONS[t.tool || ""] || t.tool || uiText("ui.ui.kit.window.panel.ea299cc892")) : (t.tool || uiText("ui.ui.kit.window.panel.ea299cc892")))}</code><span class="st-what" title="${esc(summary.target)}">${esc(clip(summary.target.replace(/\s+/g,' '),180))}</span>`+
+        `<code class="st-label">${esc(t.tool || uiText("ui.ui.kit.window.panel.ea299cc892"))}</code><span class="st-what" title="${esc(summary.target)}">${esc(clip(summary.target.replace(/\s+/g,' '),180))}</span>`+
         `<span class="st-state">${esc(summary.state)}</span><span class="st-duration">${esc(summary.duration)}</span></button>`+
         uiText("ui.ui.kit.window.panel.1d741521b5", {p0: String(toolTraceHTML(t,tkey,runId)), p1: String(i+1), p2: String(meta?' · '+esc(meta):'')})});
     });
@@ -226,7 +225,6 @@ function openLink(d: RunDetail): string {
 
 interface Col {
   box: HTMLElement;
-  claude: boolean;
   room: string;
   inner: HTMLElement;
   head: HTMLElement;
@@ -260,29 +258,23 @@ function mountCol(): Col {
   if (col) scroll.unmountColumn(col.scroller);
   // This subtree belongs to the selected agent, not the selected conversation.
   // Keep its keyed expansions/payload cursor when only the room changes.
-  const claude = q<HTMLElement>("#app").classList.contains("claude-layout");
-  if (!claude) {
-    if (!forgeRoot) {
-      forgeRoot = document.createElement('section'); forgeRoot.className = 'turns-forge';
-      forgeView = forgePanel(forgeRoot, undefined, 2500, {compact: true,
-        onPlans: () => dispatchEvent(new CustomEvent('frame-go', {detail: {view: 'now', openAgents: true}}))});
-    }
-    if (!workRoot) {
-      workRoot=document.createElement('section');
-      const renderWork=workActivity(workRoot,{reviewers:false});
-      observeActivity(()=>cfg.base+'\n'+cfg.key+'\n'+cfg.agent,value=>{renderWork(value);forgeView?.setReviewers(value)});
-    }
+  if (!forgeRoot) {
+    forgeRoot = document.createElement('section'); forgeRoot.className = 'turns-forge';
+    forgeView = forgePanel(forgeRoot, undefined, 2500, {compact: true,
+      onPlans: () => dispatchEvent(new CustomEvent('frame-go', {detail: {view: 'now', openAgents: true}}))});
+  }
+  if (!workRoot) {
+    workRoot=document.createElement('section');
+    const renderWork=workActivity(workRoot,{reviewers:false});
+    observeActivity(()=>cfg.base+'\n'+cfg.key+'\n'+cfg.agent,value=>{renderWork(value);forgeView?.setReviewers(value)});
   }
   box.innerHTML = uiText("ui.ui.kit.window.panel.77c204938f");
   const inner = box.querySelector<HTMLElement>(".turns-inner")!;
-  if (!claude && forgeRoot && workRoot) {
-    inner.append(forgeRoot);
-    inner.prepend(workRoot);
-    forgeView!.start();
-  }
+  inner.append(forgeRoot);
+  inner.prepend(workRoot);
+  forgeView!.start();
   const c: Col = {
     box,
-    claude,
     room: S.room,
     inner,
     head: box.querySelector<HTMLElement>(".turns-head")!,
@@ -302,18 +294,6 @@ function mountCol(): Col {
     stripHTML: "",
     painted: false,
   };
-  if (claude) {
-    c.head.querySelector(".turns-title")!.textContent = uiText("ui.ui.kit.steps.b517109e50");
-    const source = q<HTMLButtonElement>("#toggle-panel");
-    const close = document.createElement("button");
-    close.type = "button";
-    close.className = "turns-close edge-button";
-    close.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5.5 5.5 9 9M14.5 5.5l-9 9" /></svg>';
-    close.title = source.title;
-    close.setAttribute("aria-label", source.getAttribute("aria-label") || source.title);
-    close.addEventListener("click", () => source.click());
-    c.head.append(close);
-  }
   if (!box.dataset.turnsBound) {
     box.dataset.turnsBound = "1";
     box.addEventListener("click", onClick);
@@ -451,7 +431,7 @@ async function openTurn(el: HTMLElement, id: string, animate: boolean) {
     // The parent owns this reveal; simultaneous row growth would change its target.
     steps!.set(stepRows(d, !first), { animate: false });
     let full = body.querySelector<HTMLDetailsElement>(".turn-full");
-    if (!col?.claude && !full) {
+    if (!full) {
       full = document.createElement("details"); full.className = "turn-full";
       full.innerHTML = uiText("ui.ui.kit.window.panel.bde953eb09");
       body.append(full);
@@ -610,8 +590,7 @@ export async function render(): Promise<void> {
   if (col !== c) return;
   const byRun = new Map(S.runs.map((r) => [r.id, r]));
   const liveId = liveRunId();
-  const mapped = turns.slice().reverse().map((t) => rowOf(t, byRun.get(t.run_id), liveId));
-  const rows = c.claude ? mapped.filter((row) => row.id === liveId) : mapped;
+  const rows = turns.slice().reverse().map((t) => rowOf(t, byRun.get(t.run_id), liveId));
   // Идущий ход, которого ещё нет в chat-turns (слово не сказано), — сверху.
   if (liveId && !rows.some((r) => r.id === liveId)) {
     const run = byRun.get(liveId);
@@ -627,10 +606,7 @@ export async function render(): Promise<void> {
   for (const key of openedHands) if (!visible.has(key.slice(0, key.indexOf('/')))) openedHands.delete(key);
   c.head.querySelector(".turns-n")!.textContent = rows.length ? String(rows.length) : "";
   c.empty.hidden = rows.length > 0;
-  if (!rows.length) {
-    if (c.claude) c.empty.innerHTML = uiText("ui.ui.kit.window.panel.no_active_run");
-    else c.empty.innerHTML = uiText("ui.ui.kit.window.panel.a94414bd84");
-  }
+  if (!rows.length) c.empty.innerHTML = uiText("ui.ui.kit.window.panel.a94414bd84");
   c.scroller.preserve(() => c.list.set(rows, { animate: c.painted }));
   c.painted = true;
   void paintStrip(rows);
@@ -643,7 +619,7 @@ async function paintStrip(rows: TurnRow[]) {
   const c = col;
   if (!c) return;
   const first = rows[0];
-  if (c.claude || !first) {
+  if (!first) {
     c.strip.parentElement!.hidden = true;
     return;
   }

@@ -644,7 +644,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
     proxyToggle, proxyFields, gatewayHint);
   syncTg();
   if (tgMode === "account" && draft.telegram.api_id) void accCall("status");
-  cards.push(inGroup(card("Telegram", tgBox), GROUP.brain));
+  cards.push(inGroup(card("Telegram", tgBox), GROUP.connections));
   // 2.8.12 (owner, 20.11): «where the proxy comes from» and «who goes
   // through it» are separate. Hélène bridges are sources (the frame mounts
   // them into networkSources); Telegram and the relay each choose a route.
@@ -686,7 +686,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
   let sourcesLoaded = false;
   loadSources();
   document.addEventListener('helene-bridges-changed', loadSources);
-  cards.push(inGroup(card(uiText('connections.title'),networkSettings),GROUP.brain));
+  cards.push(inGroup(card(uiText('connections.title'),networkSettings),GROUP.connections));
 
   // --- ограда рук (песочница | интерактивный) и ОТДЕЛЬНО от неё служба
   //
@@ -834,10 +834,11 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
     // общем списке из четырнадцати, вперемешку с моделью и телефоном.
     groups: [
       { id: GROUP.agent, label: uiText("ui.app.src.settings.agent.d5fd08be28") },
-      { id: GROUP.brain, label: uiText("ui.app.src.settings.agent.962dca1688") },
-      { id: GROUP.rights, label: uiText("ui.app.src.settings.agent.6a1fcd29f4") },
-      { id: GROUP.app, label: uiText("ui.app.src.settings.agent.075f39ec5a") },
-      { id: GROUP.look, label: uiText("ui.app.src.settings.agent.9022ba3739") },
+      { id: GROUP.brain, label: uiText("turn_activity.settings_models") },
+      { id: GROUP.connections, label: uiText("turn_activity.settings_connections") },
+      { id: GROUP.rights, label: uiText("turn_activity.settings_access") },
+      { id: GROUP.look, label: uiText("turn_activity.settings_interface") },
+      { id: GROUP.app, label: uiText("turn_activity.settings_application") },
     ],
     // Подпись у изданий разная: здесь имя агента правит того, кто живёт рядом.
     namesHint:

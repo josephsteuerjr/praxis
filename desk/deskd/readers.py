@@ -2056,7 +2056,7 @@ _MD_GROUPS = (
 _MD_SCAN_CAP = 20_000
 
 
-def md_tree() -> list[dict]:
+def md_tree(*, skills: bool = False) -> list[dict]:
     """Её маркдауны по корням: имя, размер, свежесть. Без рекурсии в runs.
 
     Обход идёт ДО КОНЦА, и только потом сортировка по свежести. Было наоборот:
@@ -2068,7 +2068,8 @@ def md_tree() -> list[dict]:
     """
     out: list[dict] = []
     base = tree()
-    for label, rel in _MD_GROUPS:
+    groups = (("Skills", "soul/skills"),) if skills else _MD_GROUPS
+    for label, rel in groups:
         root = base / rel
         if not root.is_dir():
             continue
@@ -2077,6 +2078,8 @@ def md_tree() -> list[dict]:
             for path in root.rglob("*.md"):
                 relative = _posix_rel(path, base)
                 if relative is None or "/runs/" in relative or "/.state/" in relative:
+                    continue
+                if skills and not relative.startswith(rel + "/"):
                     continue
                 try:
                     stat = path.stat()

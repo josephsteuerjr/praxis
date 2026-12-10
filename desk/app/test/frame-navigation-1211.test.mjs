@@ -23,7 +23,8 @@ const safeRender=(target,fn)=>{void fn().catch(e=>{
  target.querySelector('button').onclick=()=>safeRender(target,fn);
 })};
 globalThis.__frameStand={
- S:{rooms:[{key:'other',name:'Другой чат'},{key:'window-abcdef12',name:'Проект Rocket'}],agent:'Atlas',stream:'dm-window'},
+ S:{rooms:[{key:'other',name:'Другой чат'},{key:'window-abcdef12',name:'Проект Rocket'}],agent:'Atlas',stream:'dm-window',roomName:'Новый чат'},
+ LEGACY_WINDOW_KEY:'pult',WINDOW_ROOM:'window',
  isWindowRoom:x=>x==='window'||x.startsWith('window-'),esc,fmtN:String,md:esc,
  q:(selector,root)=>root.querySelector(selector),
  safeRender,
@@ -42,7 +43,7 @@ globalThis.__frameStand={
 const temp=mkdtempSync(join(tmpdir(),'helene-frame-'));
 try{
  let source=readFileSync(new URL('../../ui-kit/window/views/frame.ts',import.meta.url),'utf8').replace(/^import .*;\r?\n/gm,'');
- source='const {api,esc,fmtN,md,q,safeRender,S,isWindowRoom}=globalThis.__frameStand;\n'+source;
+ source='const {api,esc,fmtN,md,q,safeRender,S,isWindowRoom,LEGACY_WINDOW_KEY,WINDOW_ROOM}=globalThis.__frameStand;\n'+source;
  const file=join(temp,'frame.ts');writeFileSync(file,source);
  const {render,captureTime}=await import(pathToFileURL(file));
  await render(box);await tick();
@@ -91,5 +92,10 @@ try{
  failPage=false;box.querySelector('#retry-page').click();await tick();
  assert.equal(box.querySelector('#cap-new').options.length,60);
  assert.equal(box.querySelector('#cap-status').textContent,'');assert.equal(errors.length,0);
+ await render(box,'window-1234');
+ assert.match(box.querySelector('#frame-main').textContent,/захватов нет/);
+ assert.equal(box.querySelectorAll('[data-stream]').length,3);
+ await render(box,'other');await tick();
+ assert.equal(box.querySelector('[aria-current="true"]').dataset.stream,'dm-other');
  console.log('frame-navigation: names, selection, paging, local time, schemas, unavailable captures, escaping, stream metrics and racing success/failure PASS');
 }finally{delete globalThis.__frameStand;rmSync(temp,{recursive:true,force:true})}

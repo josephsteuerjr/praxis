@@ -10740,9 +10740,9 @@
     "zh": "27c9758d"
   },
   "ui.ui.kit.window.views.anatomy.9193355332": {
-    "en": "91933553",
-    "fr": "91933553",
-    "zh": "91933553"
+    "en": "9097285e",
+    "fr": "9097285e",
+    "zh": "9097285e"
   },
   "ui.ui.kit.window.views.anatomy.42bd082ad4": {
     "en": "42bd082a",
@@ -22118,5 +22118,90 @@
     "en": "63d46076",
     "fr": "63d46076",
     "zh": "63d46076"
+  },
+  "turn_activity.thinking": {
+    "en": "e4976738",
+    "fr": "e4976738",
+    "zh": "e4976738"
+  },
+  "turn_activity.editing": {
+    "en": "f30f15a1",
+    "fr": "f30f15a1",
+    "zh": "f30f15a1"
+  },
+  "turn_activity.edited_thinking": {
+    "en": "7ec07c1f",
+    "fr": "7ec07c1f",
+    "zh": "7ec07c1f"
+  },
+  "turn_activity.no_steps": {
+    "en": "0b6874d2",
+    "fr": "0b6874d2",
+    "zh": "0b6874d2"
+  },
+  "turn_activity.waiting_steps": {
+    "en": "778f797b",
+    "fr": "778f797b",
+    "zh": "778f797b"
+  },
+  "turn_activity.result_unavailable": {
+    "en": "e801430d",
+    "fr": "e801430d",
+    "zh": "e801430d"
+  },
+  "turn_activity.result_partial": {
+    "en": "12e21139",
+    "fr": "12e21139",
+    "zh": "12e21139"
+  },
+  "turn_activity.close_panel": {
+    "en": "19275c6b",
+    "fr": "19275c6b",
+    "zh": "19275c6b"
+  },
+  "turn_activity.back_to_files": {
+    "en": "f2296740",
+    "fr": "f2296740",
+    "zh": "f2296740"
+  },
+  "turn_activity.system_sections": {
+    "en": "90b87577",
+    "fr": "90b87577",
+    "zh": "90b87577"
+  },
+  "turn_activity.settings_models": {
+    "en": "78a19a5d",
+    "fr": "78a19a5d",
+    "zh": "78a19a5d"
+  },
+  "turn_activity.settings_connections": {
+    "en": "fe230e6f",
+    "fr": "fe230e6f",
+    "zh": "fe230e6f"
+  },
+  "turn_activity.settings_access": {
+    "en": "d4439260",
+    "fr": "d4439260",
+    "zh": "d4439260"
+  },
+  "turn_activity.settings_interface": {
+    "en": "517c6d91",
+    "fr": "517c6d91",
+    "zh": "517c6d91"
+  },
+  "turn_activity.settings_application": {
+    "en": "26b855cc",
+    "fr": "26b855cc",
+    "zh": "26b855cc"
+  },
+  "window.tool_back": {
+    "en": "1a9fb1f3",
+    "fr": "1a9fb1f3",
+    "zh": "1a9fb1f3"
+  },
+  "window.skills_empty": {
+    "en": "5332f5cd",
+    "fr": "5332f5cd",
+    "zh": "5332f5cd"
   }
 }

@@ -945,6 +945,10 @@ async def _r_forge(c: Call):
     return await asyncio.to_thread(reader)
 
 
+async def _r_md_tree(c: Call):
+    return await asyncio.to_thread(readers.md_tree, skills=c.query.get("scope") == "skills")
+
+
 async def _r_program_invoke(c: Call):
     from deskd import program
     from deskd.phone_settings import SettingsError
@@ -1804,7 +1808,7 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/api/agent-config", _r_agent_config_save),
     Route("GET", "/api/self-review", _r_self_review),
     Route("POST", "/api/self-review", _r_self_review),
-    Route("GET", "/api/md-tree", _reader(lambda: readers.md_tree())),
+    Route("GET", "/api/md-tree", _r_md_tree),
     # Обе ручки окно и телефон опрашивают каждые несколько секунд; рубеж от
     # 500-х стоит ВНУТРИ readers.state/readers.health — он общий на оба канала.
     Route("GET", "/api/health", _reader(lambda: readers.health())),
