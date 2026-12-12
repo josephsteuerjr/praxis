@@ -69,6 +69,7 @@ export interface Run {
   kind: string;
   status: string;
   terminal_status?: string;
+  road_wait?: { family: string; attempt: number; limit: number; not_before: string };
   chat_id?: string | number | null;
   chat_title?: string;
   goal_head?: string;

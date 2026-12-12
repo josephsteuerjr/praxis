@@ -22268,5 +22268,25 @@
     "en": "4997a514",
     "fr": "4997a514",
     "zh": "4997a514"
+  },
+  "turn_activity.empty_response": {
+    "en": "7248a31f",
+    "fr": "7248a31f",
+    "zh": "7248a31f"
+  },
+  "turn_activity.torn_stream": {
+    "en": "08f3b275",
+    "fr": "08f3b275",
+    "zh": "08f3b275"
+  },
+  "turn_activity.connection": {
+    "en": "740571e1",
+    "fr": "740571e1",
+    "zh": "740571e1"
+  },
+  "turn_activity.retry": {
+    "en": "6eb408d9",
+    "fr": "6eb408d9",
+    "zh": "6eb408d9"
   }
 }

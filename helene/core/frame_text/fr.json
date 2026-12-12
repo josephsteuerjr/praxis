@@ -3641,5 +3641,14 @@
   "schema.tool.skill_purpose": "Une ligne : le résultat utile apporté par cette compétence",
   "schema.tool.skill_trigger": "Une ligne sans | : quand ouvrir avant d’agir et ce que l’on perd en sautant la lecture",
   "schema.tool.skill_domains": "Situations de résidence ; [] lorsque resident=''",
-  "schema.tool.skill_resident": "Court repère permanent ; '' retire la résidence"
+  "schema.tool.skill_resident": "Court repère permanent ; '' retire la résidence",
+  "forge.search.missing": "Chemin introuvable",
+  "forge.search.partial": "Recherche incomplète",
+  "forge.search.none": "Aucun résultat.",
+  "forge.search.failure": "Échec de la recherche",
+  "forge.search.regex": "Expression régulière incorrecte",
+  "forge.search.io": "Certains fichiers ou dossiers sont inaccessibles",
+  "forge.search.limit": "Limite de taille ou de temps atteinte",
+  "forge.search.matches": "Limite de 200 résultats atteinte",
+  "forge.search.mask": "Parcours par motif non vérifié"
 }

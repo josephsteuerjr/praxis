@@ -4452,5 +4452,9 @@
   "turn_activity.unknown": "Outcome unconfirmed",
   "turn_activity.more": "Show more",
   "turn_activity.input": "Arguments",
-  "turn_activity.output": "Result"
+  "turn_activity.output": "Result",
+  "turn_activity.empty_response": "The model returned an empty response",
+  "turn_activity.torn_stream": "Response stream interrupted",
+  "turn_activity.connection": "Model connection failed",
+  "turn_activity.retry": "{reason}. Attempt {attempt} of {limit}. Next retry at or after {time}."
 }

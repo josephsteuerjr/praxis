@@ -1,0 +1,88 @@
+"""Local stream and search boundary tests. No provider or owner files."""
+import json
+from pathlib import Path
+import shutil
+import tempfile
+from types import SimpleNamespace as N
+import unittest
+
+import forge_search_step
+import llm
+
+
+def packet(text='', calls=(), end=None):
+    return N(choices=[N(delta=N(content=text, tool_calls=calls), finish_reason=end)])
+
+
+def call(i=0, ident='a', name='read', args='{}'):
+    return N(index=i, id=ident, function=N(name=name, arguments=args))
+
+
+class Stream(unittest.TestCase):
+    def answer(self, *chunks):
+        return llm._guard_answer(llm._openai_from_stream(iter(chunks), 'local'))
+
+    def test_completed_multi_call_without_usage(self):
+        out = self.answer(packet(calls=[call(), call(1, 'b')]), packet(end='tool_calls'))
+        self.assertEqual([b['id'] for b in out.blocks], ['a', 'b'])
+        self.assertTrue(out.final_seen)
+        self.assertFalse(out.usage_seen)
+
+    def test_torn_or_contradictory_stream(self):
+        for stream in (
+            [packet('secret')],
+            [packet('secret', end='stop'), packet(end='stop')],
+            [packet('secret', end='stop'), packet('again')],
+            [packet(calls=[call()]), packet(calls=[call(ident='b')], end='tool_calls')],
+            [packet(calls=[call()]), packet(calls=[call(name='write')], end='tool_calls')],
+        ):
+            with self.subTest(stream=stream), self.assertRaises(llm.TornStreamError) as caught:
+                self.answer(*stream)
+            facts = llm.failure_facts(caught.exception)
+            self.assertNotIn('secret', json.dumps(facts))
+            self.assertEqual(facts['stop'], 'error')
+
+    def test_empty_frame_and_http_error_privacy(self):
+        with self.assertRaises(llm.EmptyResponseError) as caught:
+            self.answer(packet(end='stop'))
+        facts = llm.failure_facts(caught.exception)
+        self.assertEqual((facts['visible'], facts['final_seen'], facts['tools']), (False, True, 0))
+        exc = ValueError('secret')
+        exc._attempt_model = 'model-a'
+        exc._attempt_framework = 'https://secret'
+        exc.response = N(status_code=404, content='secret')
+        self.assertEqual(llm.failure_facts(exc), {'http_status':404, 'model':'model-a'})
+
+
+class Search(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.target = self.root / 'one.txt'
+        self.target.write_text('target abc')
+        (self.root / 'two.txt').write_text('neighbor abc')
+
+    def search(self, rg=None, **opts):
+        return forge_search_step.execute(dict({'root': str(self.root), 'path': str(self.target),
+            'query': 'abc', 'rg': rg, 'skip_dirs': [], 'glob': ''}, **opts))
+
+    def test_scope_and_caps(self):
+        value = self.search()
+        self.assertIn('target', value['content'])
+        self.assertNotIn('neighbor', value['content'])
+        self.assertEqual(self.search(glob='../*')['outcome'], 'refused')
+        self.target.write_text('a' * 70000)
+        self.assertEqual(self.search()['outcome'], 'partial')
+        self.target.write_text('abc\n' * 210)
+        self.assertEqual(self.search()['outcome'], 'partial')
+
+    @unittest.skipUnless(shutil.which('rg'), 'ripgrep unavailable')
+    def test_rg_single_and_overflow(self):
+        rg = shutil.which('rg')
+        value = self.search(rg)
+        self.assertIn('target', value['content'])
+        self.assertNotIn('neighbor', value['content'])
+        self.target.write_text('abc\n' * 24000)
+        self.assertEqual(self.search(rg)['outcome'], 'partial')
+

@@ -3641,5 +3641,14 @@
   "schema.tool.skill_purpose": "One line: the useful result this skill provides",
   "schema.tool.skill_trigger": "One line without |: when to open before acting and what is lost by skipping the read",
   "schema.tool.skill_domains": "Residency situations; [] when resident=''",
-  "schema.tool.skill_resident": "Short resident guidance; '' removes residency"
+  "schema.tool.skill_resident": "Short resident guidance; '' removes residency",
+  "forge.search.missing": "Path not found",
+  "forge.search.partial": "Incomplete search",
+  "forge.search.none": "No matches.",
+  "forge.search.failure": "Search failed",
+  "forge.search.regex": "Invalid regular expression",
+  "forge.search.io": "Some files or folders are inaccessible",
+  "forge.search.limit": "Size or time limit reached",
+  "forge.search.matches": "Reached the limit of 200 matches",
+  "forge.search.mask": "Pattern traversal could not be verified"
 }

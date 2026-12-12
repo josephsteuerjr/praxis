@@ -3641,5 +3641,14 @@
   "schema.tool.skill_purpose": "一行：该技能提供的有用结果",
   "schema.tool.skill_trigger": "不含 | 的一行：何时在操作前打开，以及不读会漏掉什么",
   "schema.tool.skill_domains": "常驻情境；resident='' 时为 []",
-  "schema.tool.skill_resident": "简短的常驻文本；'' 表示取消常驻"
+  "schema.tool.skill_resident": "简短的常驻文本；'' 表示取消常驻",
+  "forge.search.missing": "找不到路径",
+  "forge.search.partial": "搜索不完整",
+  "forge.search.none": "没有匹配项。",
+  "forge.search.failure": "搜索失败",
+  "forge.search.regex": "正则表达式无效",
+  "forge.search.io": "某些文件或文件夹无法访问",
+  "forge.search.limit": "已达到大小或时间限制",
+  "forge.search.matches": "已达到 200 个匹配项的上限",
+  "forge.search.mask": "无法确认是否已遍历全部匹配路径"
 }

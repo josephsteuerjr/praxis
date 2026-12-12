@@ -13002,8 +13002,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                     "model_failed", call_id=call_id, role="voice",
                     duration_ms=round((time.monotonic() - started) * 1000),
                     # Provider errors may echo the request body, including an
-                    # account-critical tool argument.  Durable logs keep the class only.
-                    error=type(exc).__name__,
+                    # account-critical tool argument. Only protocol facts go to this receipt.
+                    error=type(exc).__name__, protocol=llm.failure_facts(exc),
                 )
             except Exception:
                 log.exception("model failure receipt did not persist [%s]", current.run_id)

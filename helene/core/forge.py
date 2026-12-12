@@ -34,7 +34,7 @@ import time
 import uuid
 from contextlib import contextmanager, ExitStack
 from collections import deque
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 import forge_intelligence
@@ -2808,7 +2808,10 @@ def _inspect(task_id: str, action: str = "status", path: str = "", query: str = 
         import run_context
         import forge_search_step
         request = {'root':str(root), 'path':str(p), 'query':query,
-                   'glob':glob, 'rg':shutil.which('rg'), 'skip_dirs':sorted(_SKIP_DIRS)}
+                   'glob':glob, 'rg':shutil.which('rg'), 'skip_dirs':sorted(_SKIP_DIRS),
+                   'labels': {key: frame_language.text('forge.search.' + key)
+                              for key in ('missing', 'none', 'io', 'limit', 'matches', 'partial',
+                                          'failure', 'regex', 'mask')}}
         if run_context.current_run() is not None and not os.environ.get('PRAXIS_TEST'):
             import search_execution
             # Root/task admission above remains in the parent. Only the heavy
@@ -2818,7 +2821,7 @@ def _inspect(task_id: str, action: str = "status", path: str = "", query: str = 
             if value is None:
                 return InspectReply(frame_language.text('forge.io.50'), 'unknown')
         else:
-            value = forge_search_step.execute(request, runner=_run)
+            value = forge_search_step.execute(request)
         content = value['content']
         if value.get('cap'):content = _cap(content, value['cap'])
         return InspectReply(content, value['outcome'])
@@ -3182,8 +3185,9 @@ def _note_remote_run(command: str, cwd: str, reply: str) -> None:
     if not isinstance(row, dict):
         return
     result = row.get("remote_result") if isinstance(row.get("remote_result"), dict) else {}
-    code, status, place = result.get("exit", result.get("exit_code")), str(row.get("status")), str(row.get("cwd") or cwd)
-    tool_report.execution({"kind": "remote", "command": command, "cwd": place, "status": status, "exit_code": code,
+    code, status, place = result.get("exit", result.get("exit_code")), str(row.get("status")), str(row.get("cwd") or "")
+    location = {"cwd": place} if place else {"requested_cwd": str(cwd)}
+    tool_report.execution({"kind": "remote", "command": command, **location, "cwd_space": "remote", "status": status, "exit_code": code,
                            "operation_id": row.get("remote_id") or row.get("id")})
     tool_report.note(outcome="in_doubt" if status == "unknown" else
                      "ok" if status == "done" and code in (0, None) else "failed", target=place)
@@ -3325,7 +3329,7 @@ def run(task_id: str, command: str, cwd: str = ".", timeout: int = 600,
                           "scratch": [str(p) for p in scratch_paths]} if _argv is not None else {})
                 intent={"id":unit_id,"task_id":task_id,"command_custody":"foreground-group-v1",
                     "script_edit_context":script_binding,
-                    "command":command,**typed,"cwd":str(place),"created":_now(),"status":"starting",
+                    "command":command,**typed,"cwd":str(place),"cwd_space":"local","created":_now(),"status":"starting",
                     "parent_unit_id":parent_id,"log":str(log_path)}
                 _atomic_json(directory/'request.json',intent)
                 if _argv is not None:
@@ -3347,7 +3351,7 @@ def run(task_id: str, command: str, cwd: str = ".", timeout: int = 600,
                 _RUNNERS[int(proc.pid)] = proc
                 _atomic_json(directory / "request.json", {"id": unit_id, "task_id": task_id,
                     "command_custody": "foreground-group-v1", "script_edit_context":script_binding,
-                    "command": command, **typed, "cwd": str(place), "created": intent['created'], "status": "running",
+                    "command": command, **typed, "cwd": str(place), "cwd_space": "local", "created": intent['created'], "status": "running",
                     "supervisor_pid": proc.pid, "supervisor_started_at": born,
                     "parent_unit_id": parent_id, "log": str(log_path),
                     "command_identity": proc.custody_identity()})
@@ -3406,11 +3410,11 @@ def run(task_id: str, command: str, cwd: str = ".", timeout: int = 600,
                 _atomic_json(directory / "result.json", {"status": "done" if status == "ok" else status,
                     "code": code, "finished": _now(), "log": str(log_path), "duration_s": duration})
     out = log_path.read_text(encoding="utf-8", errors="replace")
-    _event(task_id, "command", command=command, cwd=str(place), code=code, status=status,
+    _event(task_id, "command", command=command, cwd=str(place), cwd_space="local", code=code, status=status,
            duration_s=duration, log=str(log_path), summary=f"{status} exit={code} {duration}s")
     note = frame_language.text('forge.execution.33', v1=f'{unresolved}') if unresolved else ""
     typed_receipt = {"argv": list(_argv), "program": program} if _argv is not None else {}
-    tool_report.execution({"kind": "process", "command": command, **typed_receipt, "cwd": str(place),
+    tool_report.execution({"kind": "process", "command": command, **typed_receipt, "cwd": str(place), "cwd_space": "local",
                            "status": status, "exit_code": code, "duration_s": duration, "log": str(log_path)})
     outcome = {"ok": "ok", "unknown": "in_doubt"}.get(status, "failed")
     if _argv is not None and proc is None:
@@ -3866,6 +3870,10 @@ def _admission_reason(task_id: str, parent_request_path: str = "", *, general: b
     if (BASE / 'memory' / '.panic').exists():
         return frame_language.text('forge.workers.12')
     parent_id, caller_request = _worker_parent(task_id, parent_request_path)
+    if caller_request.get("supervisor_publication_required") or caller_request.get("checkout_identity"):
+        root_error = _worker_root_error(task, caller_request)
+        if root_error:
+            return root_error
     caller, below = parent_id, ""
     seen: set[str] = set()
     while parent_id and parent_id not in seen:
@@ -3918,9 +3926,57 @@ def _shared_writer_reason(task_id: str, caller: str, executing_process: str = ""
     return frame_language.text('forge.workers.18') + ",".join(writers) if writers else ""
 
 
+def _checkout_identity(task: dict) -> list[list[int]]:
+    root = Path(task["root"])
+    checkout = task.get("worktree_root")
+    paths = (root, Path(checkout), Path(checkout) / ".git") if checkout else (root,)
+    observations = [path.stat(follow_symlinks=False) for path in paths]
+    return [[info.st_dev, info.st_ino] for info in observations]
+
+
+def _worker_root_error(task: dict, request: dict) -> str:
+    raw = task.get("root") or ""
+    scope = task.get("scope")
+    if task.get("device_id"):
+        return "" if raw and request.get("root") == raw else "remote_worker_root_mismatch"
+    if scope in {"host", "windows"}:
+        absolute = PureWindowsPath(raw).is_absolute() if scope == "windows" else raw.startswith("/")
+        return "" if absolute and request.get("root") == raw else "worker root no longer matches the remote task"
+    root = Path(raw)
+    checkout = task.get("worktree_root")
+    if (not root.is_absolute() or Path(request.get("root") or "") != root
+            or root.resolve() != root or not root.is_dir()):
+        return "worker root no longer matches the task's admitted directory"
+    if checkout:
+        worktree = Path(checkout)
+        if worktree.resolve() != worktree or not root.is_relative_to(worktree):
+            return "worker root escaped its admitted worktree"
+    expected = request.get("checkout_identity")
+    if expected is not None:
+        try:
+            if expected == _checkout_identity(task):
+                return ""
+        except OSError:
+            pass
+        return "worker checkout identity changed since admission"
+    return ""
+
+
+def _published_worker_owner(request: dict) -> bool:
+    if not request.get("supervisor_publication_required"):
+        return True
+    import forge_liveness
+    pid = os.getpid()
+    identity = request.get("process_identity") or {}
+    return (request.get("status") == "running" and request.get("supervisor_pid") == pid
+            and bool(identity.get("birth")) and identity == forge_liveness.capture(pid))
+
+
 def _worker_control_unlocked(request_path: str | Path) -> dict:
     path = Path(request_path).resolve()
     request = _read_json(path, {}) or {}
+    if not _published_worker_owner(request):
+        return {"allowed": False, "reason": "supervisor_identity_mismatch"}
     reason = _admission_reason(str(request.get("task_id") or ""), str(path))
     return {"allowed": not reason, "reason": reason}
 
@@ -4188,9 +4244,21 @@ def _kill_tree(pid: int, started_at: str = "", *, expect: str = "") -> str:
             # rc=1 (доступ запрещён) или rc=128 (не найден) прежде выглядели как «остановлен».
             # Издание: вывод taskkill читаем как UTF-8 с заменой — на русской консоли
             # (cp866) он иначе падал UnicodeDecodeError.
-            proc = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                                  capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=15)
+            from hand_transport import process_pin
+            import psutil
+            try:
+                # Hold the native handle throughout taskkill. A replacement with
+                # the same PID cannot pass a stale or absent birth check.
+                with process_pin(pid) as (_, created, live):
+                    if started_at != "native:" + repr(created) or not live():
+                        return KillTreeReply("process_identity_unconfirmed", status="unknown")
+                    proc = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                                          capture_output=True, text=True, encoding="utf-8",
+                                          errors="replace", timeout=15)
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                return KillTreeReply(frame_language.text('forge.execution.51'), status="already_exited")
+            except (psutil.Error, OSError):
+                return KillTreeReply("process_identity_unconfirmed", status="unknown")
             rc = int(proc.returncode)
             if rc == 0:
                 return KillTreeReply(frame_language.text('forge.execution.50'), status='stopped')
@@ -4341,7 +4409,7 @@ def _process_unlocked(task_id: str, action: str, process_id: str = "", command: 
             "id": unit_id, "task_id": task_id, "name": str(name or "").strip(),
             "command_custody": "group-v1",
             "parent_unit_id": parent_unit_id,
-            "command": command, **typed, "cwd": str(place), "timeout": max(0, int(timeout or 0)),
+            "command": command, **typed, "cwd": str(place), "cwd_space": "local", "timeout": max(0, int(timeout or 0)),
             "created": _now(), "status": "starting",
         }
         req = d / "request.json"
@@ -4984,7 +5052,7 @@ def _resume_child_wait(task_id: str, directory: Path, request: dict, beat) -> in
 def _launch_agent_unlocked(task_id: str, directory: Path, request: dict, beat) -> int:
     task = get(task_id) or {}
     script = _worker_script(task)
-    request.update(status="starting", queued_reason="")
+    request.update(status="starting", queued_reason="", supervisor_publication_required=True)
     _atomic_json(directory / "request.json", request)
     try:
         beat(lease_sec=20)
@@ -5239,7 +5307,7 @@ def _resume_agent(task_id: str, agent_id: str, expected_generation: str = "") ->
         result = _read_json(source / "result.json", {}) or {}
         if result.get("status") == "done":
             return {"status": "refused", "reason": frame_language.text('forge.workers.33')}
-        info = forge_runtime.continuation_info(source)
+        info = forge_runtime.continuation_info(source, allow_torn_tail=True)
         never_started = result.get("never_started") is True
         if not never_started and not info.get("safe"):
             return {"status": "refused", "reason": str(info.get("reason") or frame_language.text('forge.workers.34'))}
@@ -5249,14 +5317,15 @@ def _resume_agent(task_id: str, agent_id: str, expected_generation: str = "") ->
         directory = _unit_dir(task_id, "agents", unit)
         resumed = {k: v for k, v in request.items() if k not in {
             "id", "supervisor_pid", "supervisor_started_at", "continuation_source", "queued_reason",
-            "wait_launch_id"}}
+            "wait_launch_id", "process_identity"}}
         resumed.update(id=unit, created=_now(), status="queued", previous_unit_id=agent_id,
                        previous_result_sha256=_result_identity(source / "result.json"),
                        resume_of=agent_id)
         if not never_started:
             resumed["continuation_source"] = {"unit_dir": str(source.resolve()),
-                "generation": info["generation"], "checkpoint_sha256": info["checkpoint_sha256"]}
-            _atomic_json(directory / "resume.json", {"schema": 1,
+                "generation": info["generation"], "checkpoint_sha256": info["checkpoint_sha256"],
+                "journal": info["journal"]}
+            _atomic_json(directory / "resume.json", {"schema": 1, "journal": info["journal"],
                 "generation": info["generation"], "checkpoint_sha256": info["checkpoint_sha256"],
                 "authorized": True, "old_writer_ended": True, "task_control_permits": True})
         resumed["queued_reason"] = _agent_capacity(task_id, resumed) or frame_language.text('forge.workers.35')
@@ -5710,6 +5779,8 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
                     "spawned_by": str(spawned_by or ""),
                     "created": _now(), "status": "starting",
                 }
+                if not task.get("device_id") and task.get("scope", "self") == "self":
+                    request["checkout_identity"] = _checkout_identity(task)
                 if task.get("self_review"):
                     request["self_review"] = dict(task["self_review"])
                 if task.get("source_update"):

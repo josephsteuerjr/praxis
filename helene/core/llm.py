@@ -44,6 +44,40 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
+_PROVIDER_ADMISSION = _cv.ContextVar("provider_admission", default=None)
+_BOUND_PROVIDER_CONFIG = _cv.ContextVar("bound_provider_config", default=None)
+
+
+@contextlib.contextmanager
+def bind_provider_config():
+    import copy
+    snapshot = copy.deepcopy(_config())
+    token = _BOUND_PROVIDER_CONFIG.set(snapshot)
+    try:
+        yield
+    finally:
+        _BOUND_PROVIDER_CONFIG.reset(token)
+
+
+@contextlib.contextmanager
+def observe_live_provider_config():
+    token = _BOUND_PROVIDER_CONFIG.set(None)
+    try:
+        yield
+    finally:
+        _BOUND_PROVIDER_CONFIG.reset(token)
+
+
+@contextlib.contextmanager
+def bind_provider_admission(check):
+    """Run a durable caller's last admission check on the resolved route."""
+    token = _PROVIDER_ADMISSION.set(check)
+    try:
+        yield
+    finally:
+        _PROVIDER_ADMISSION.reset(token)
+
+
 _SINGLE_PROVIDER_ATTEMPT = _cv.ContextVar('single_provider_attempt', default=False)
 
 
@@ -466,6 +500,30 @@ class LLMResponse:
     account_route: str = ""
     service_tier_requested: str | None = None
     service_tier: str | None = None
+    final_seen: bool | None = None
+    usage_seen: bool | None = None
+
+
+def failure_facts(error: BaseException) -> dict:
+    """Bounded protocol metadata. No exception messages, provider bodies or URLs."""
+    facts = {}
+    status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is int and 100 <= status <= 599:
+        facts["http_status"] = status
+    for name in ("model", "framework"):
+        value = getattr(error, "_attempt_" + name, None)
+        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,120}", value) and "://" not in value:
+            facts[name] = value
+    partial = getattr(error, "partial", None) or getattr(error, "_empty_frame", None)
+    if isinstance(partial, LLMResponse):
+        facts.update(visible=bool(partial.text.strip()),
+                     tools=sum(1 for b in partial.blocks if b.get("type") == "tool_use"),
+                     fragments=sum(1 for b in partial.blocks if b.get("type") == "tool_use_fragment"),
+                     final_seen=partial.final_seen, usage_seen=partial.usage_seen,
+                     stop=partial.stop_reason if partial.stop_reason in
+                     {"error", "end_turn", "tool_use", "max_tokens", "stop_sequence", "refusal"} else "other")
+    return facts
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -663,6 +721,9 @@ def _config_stamp():
 
 def _config() -> dict:
     """Живой конфиг: перечитывается при смене отпечатка; нет файла — миграция из env."""
+    snapshot = _BOUND_PROVIDER_CONFIG.get()
+    if snapshot is not None:
+        return snapshot
     mtime = _config_stamp()
     if mtime is None:
         if _CACHE["cfg"] is None or _CACHE["mtime"] is not None:
@@ -1090,7 +1151,7 @@ def blocks_from_openai(msg) -> list:
         raw = getattr(fn, "arguments", "") or ""
         malformed = {MALFORMED_JSON_KEY: str(raw)[:MALFORMED_JSON_KEEP]}
         try:
-            args = json.loads(raw) if str(raw).strip() else {}
+            args = json.loads(raw) if str(raw).strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
         except Exception:
             args = malformed
         if not isinstance(args, dict):
@@ -1336,7 +1397,9 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
         # Keep its evidence on the non-retryable partial-response path.
         raise TornStreamError(out.text[:200] or "provider output has no complete visible answer", partial=out)
     if not out.blocks and not out.text.strip():
-        raise EmptyResponseError(out.text[:200] or "пустой ответ (ни текста, ни инструмента)")
+        empty = EmptyResponseError("пустой ответ (ни текста, ни инструмента)")
+        empty._empty_frame = out
+        raise empty
     # ⚠ Три пути расходились ещё и ЗДЕСЬ, и это нашлось прогоном, а не глазами. Ответ из
     # одних пробелов на стриминговом пути был пустотой (`"".join(parts).strip()` съедал его
     # до нуля блоков), а на anthropic и на не-стриминговом openai проезжал наверх готовым
@@ -1346,7 +1409,9 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
     if not out.text.strip() and not any(
             (b or {}).get("type") in {"tool_use", "tool_use_fragment"}
             for b in (out.blocks or ())):
-        raise EmptyResponseError("пустой ответ (блок есть, знаков в нём нет)")
+        empty = EmptyResponseError("пустой ответ (блок есть, знаков в нём нет)")
+        empty._empty_frame = out
+        raise empty
     if str(out.stop_reason or "") == "error":
         # Текст/блоки есть, но канал закончил ошибкой — оборванный стрим, НЕ пустота.
         log.warning("llm: стрим %s/%s оборван ошибкой уже после %d знаков и %d блоков — "
@@ -2516,7 +2581,8 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
                "in": _openai_fresh_in(usage, cached),
                "out": int(getattr(usage, "completion_tokens", 0) or 0),
                **({"cache_read": cached} if cached else {})},
-        framework="openai", model=model, service_tier=_observed_service_tier(resp))
+        framework="openai", model=model, service_tier=_observed_service_tier(resp),
+        final_seen=bool(getattr(choice, "finish_reason", None)), usage_seen=usage is not None)
 
 
 def _openai_fresh_in(usage, cached: int) -> int:
@@ -2600,6 +2666,7 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
     parts: list[str] = []
     tools_acc: dict[int, dict] = {}
     finish = "error"
+    final_seen = invalid = usage_seen = False
     reasoning = {"reasoning_content": [], "reasoning": []}
     reasoning_details = []
     u_in = u_out = u_cached = 0
@@ -2647,6 +2714,7 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
                     raise typed
             u = getattr(chunk, "usage", None)
             if u is not None:
+                usage_seen = True
                 u_in = int(getattr(u, "prompt_tokens", 0) or 0) or u_in
                 u_out = int(getattr(u, "completion_tokens", 0) or 0) or u_out
                 u_cached = _openai_cached_tokens(u) or u_cached
@@ -2658,6 +2726,8 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
             if speed_route and reason in _SPEED_RELAY_FAILURES:
                 reject_speed()
             d = getattr(ch, "delta", None)
+            if final_seen and (reason or getattr(d, "content", None) or getattr(d, "tool_calls", None)):
+                invalid = True
             if d is not None:
                 for key in reasoning:
                     value = getattr(d, key, None)
@@ -2675,25 +2745,31 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
                     idx = int(getattr(tc, "index", 0) or 0)
                     slot = tools_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
                     if getattr(tc, "id", None):
+                        if slot["id"] and slot["id"] != tc.id: invalid = True
                         slot["id"] = tc.id
                     fn = getattr(tc, "function", None)
                     if fn is not None:
                         if getattr(fn, "name", None):
+                            if slot["name"] and slot["name"] != fn.name: invalid = True
                             slot["name"] = fn.name
                         if getattr(fn, "arguments", None):
                             slot["args"] += fn.arguments
                             if slot["name"] == "reply":
                                 model_preview.feed("reply_args", fn.arguments)
             if reason:
+                final_seen = True
                 finish = "error" if reason in ("upstream_torn", "upstream_error") else reason
     except Exception as exc:
         if not _stream_transport_error(exc):
             raise
         finish = "error"
         transport_error = exc
+    if invalid:
+        finish = "error"
     result = _openai_stream_result(parts, tools_acc, finish, u_in, u_out, u_cached, model,
                                    observation=observations.receipt())
     result.service_tier = actual_tier
+    result.final_seen, result.usage_seen = final_seen, usage_seen
     payload = messages_to_openai([{"role": "assistant", "content": result.blocks}])[0]
     for key, fragments in reasoning.items():
         if fragments:
@@ -2723,7 +2799,7 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
     for idx in sorted(tools_acc):
         s = tools_acc[idx]
         if not s["name"]:
-            if _OPENAI_STOP.get(finish, finish) in {"error", "max_tokens"}:
+            if _PROVIDER_ADMISSION.get() or _OPENAI_STOP.get(finish, finish) in {"error", "max_tokens"}:
                 # Начало tool-call уже приехало, даже если имя ещё не успело. Это не
                 # исполнимый tool_use, но и не пустота: partial обязан удержать факт,
                 # чтобы общий сторож дал TornStreamError, а не same-channel retry.
@@ -2732,10 +2808,10 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
             continue
         malformed = {MALFORMED_JSON_KEY: str(s["args"])[:MALFORMED_JSON_KEEP]}
         try:
-            args = json.loads(s["args"]) if (s["args"] or "").strip() else {}
+            args = json.loads(s["args"]) if (s["args"] or "").strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
         except Exception:
             args = malformed
-        blocks.append({"type": "tool_use", "id": s["id"] or f"call_{idx}",
+        blocks.append({"type": "tool_use", "id": s["id"] or ("" if _PROVIDER_ADMISSION.get() else f"call_{idx}"),
                        "name": s["name"],
                        "input": args if isinstance(args, dict) else malformed})
     # ⚠ 15.08.2026, найдено враждебной сверкой. `finish_reason='error'` НЕ имеет права
@@ -3286,6 +3362,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                     code=str(_hold.get("code") or ""), slot=str(_hold.get("slot") or ""),
                     resets_at=_hold.get("until"), synthetic=True)
             _hold["probed_at"] = _time.time()
+        if admit := _PROVIDER_ADMISSION.get():
+            admit(fw, model)
         resp, net_retries, empty_retries = _call_retrying_net(
             fw, model, retries=(1 if end_after_spoken else None),
             system=system, messages=messages, tools=tools,
@@ -3345,6 +3423,10 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                     cc=(int(_u["cache_creation"]) if "cache_creation" in _u else -1))
         return resp
     except Exception as e:
+        try:
+            e._attempt_model, e._attempt_framework = model, fw
+        except (AttributeError, TypeError):
+            pass
         if call_abandoned():
             # Ход, заказавший этот вызов, уже остановлен; вызов — призрак,
             # доделывающийся в фоне. Его сбой не событие канала: ни удержаний

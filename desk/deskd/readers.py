@@ -552,7 +552,17 @@ def list_runs(limit: int = 80, kind: str = "", before: str = "",
             terminal = manifest.get("terminal") or {}
             chat_id = context.get("delivery_chat_id") or context.get("origin_chat_id")
             title_view = _run_title_projection(month / name, manifest) if with_titles else ("", None)
+            delay = {}
+            if manifest.get("status") == "paused" and run_kind == "chat_turn":
+                change = next((e for e in reversed(tail_jsonl(month / name / "events.jsonl", 32))
+                               if e.get("kind") == "status_changed"), {})
+                details = change.get("details") or {}
+                wait = details.get("road_wait") if isinstance(details, dict) else None
+                if isinstance(wait, dict) and change.get("to_status") == "paused":
+                    delay["road_wait"] = {key: wait.get(key) for key in
+                                          ("family", "attempt", "limit", "not_before")}
             out.append({
+                **delay,
                 "id": name,
                 "created_at": manifest.get("created_at") or "",
                 "updated_at": manifest.get("updated_at") or "",

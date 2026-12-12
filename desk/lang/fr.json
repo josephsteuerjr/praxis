@@ -4452,5 +4452,9 @@
   "turn_activity.unknown": "Résultat non confirmé",
   "turn_activity.more": "Afficher plus",
   "turn_activity.input": "Arguments",
-  "turn_activity.output": "Résultat"
+  "turn_activity.output": "Résultat",
+  "turn_activity.empty_response": "La réponse du modèle est vide",
+  "turn_activity.torn_stream": "Flux de réponse interrompu",
+  "turn_activity.connection": "Échec de la connexion au modèle",
+  "turn_activity.retry": "{reason}. Tentative {attempt} sur {limit}. Nouvelle tentative à partir de {time}."
 }

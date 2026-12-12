@@ -56,7 +56,19 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
         pid = forge._spawn_runner(self.script, d/'request.json', d/'supervisor.log')
         proc = forge._RUNNERS[pid]
         self.addCleanup(lambda: forge._RUNNERS.pop(pid, None))
-        self.addCleanup(proc.stop_tree)
+        def settle():
+            import psutil
+            owned = []
+            for name in ('child.pid', 'grandchild.pid'):
+                try:
+                    owned.append(psutil.Process(int((d/name).read_text())))
+                except (FileNotFoundError, psutil.NoSuchProcess):
+                    pass
+            ok, reason = proc.stop_tree()
+            self.assertTrue(ok, reason)
+            _, alive = psutil.wait_procs(owned, timeout=5)
+            self.assertFalse(alive)
+        self.addCleanup(settle)
         request = forge._read_json(d/'request.json')
         request.update(supervisor_pid=pid, supervisor_started_at=forge._proc_started_at(pid), status='running')
         forge._atomic_json(d/'request.json', request)
@@ -152,6 +164,14 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
         self.assertEqual(self.history(d), before)
         self.assertEqual(forge._unit_state(d)['status'], 'failed')
 
+    def test_pid_reuse_at_signal_boundary_refuses_even_after_precheck(self):
+        pid = os.getpid()
+        with mock.patch.object(forge, '_kill_identity', return_value=''), \
+                mock.patch.object(subprocess, 'run') as signal:
+            for stamp in ('', 'native:0.0'):
+                self.assertEqual(forge._kill_tree_state(forge._kill_tree(pid, stamp)), 'unknown')
+            signal.assert_not_called()
+
     def test_wrong_generation_never_signals(self):
         d = self.unit(); proc = self.launch(d)
         result = forge.control(self.tid, 'stop', d.name, 'wrong-generation')
@@ -163,7 +183,7 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
         d = self.unit('proc-denied', 'processes'); proc = self.launch(d)
         forge._atomic_json(d/'result.json', {'status':'done'})
         with mock.patch.object(custody, 'stop_job', side_effect=PermissionError('fixture access denied')):
-            self.assertIn('unconfirmed', forge.process(self.tid, 'stop', process_id=d.name))
+            self.assertIn('fixture access denied', forge.process(self.tid, 'stop', process_id=d.name))
         self.assertEqual(forge._unit_state(d)['status'], 'unknown')
         self.assertIsNone(proc.poll())
         self.assertFalse((d/custody.FILE).exists())

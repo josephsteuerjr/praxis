@@ -4452,5 +4452,9 @@
   "turn_activity.unknown": "结果未确认",
   "turn_activity.more": "显示更多",
   "turn_activity.input": "参数",
-  "turn_activity.output": "结果"
+  "turn_activity.output": "结果",
+  "turn_activity.empty_response": "模型返回了空响应",
+  "turn_activity.torn_stream": "响应流中断",
+  "turn_activity.connection": "模型连接失败",
+  "turn_activity.retry": "{reason}。第 {attempt} 次尝试，共 {limit} 次。下次重试不早于 {time}。"
 }

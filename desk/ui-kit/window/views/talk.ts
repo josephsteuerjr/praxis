@@ -105,7 +105,23 @@ async function readArchive(peer: string): Promise<Msg[]> {
 /** Ходы, которые не дошли до конца — на месте, под перепиской. */
 const readFailures = new Set<string>();
 try { for (const key of JSON.parse(localStorage.getItem("helene-read-failures") || "[]")) readFailures.add(String(key)); } catch { /* storage unavailable */ }
+function waitingNotices(): string {
+  return roomRuns().filter(r => r.status === "paused" && r.road_wait).map(r => {
+    const wait = r.road_wait!;
+    const date = new Date(wait.not_before);
+    if (!Number.isFinite(date.getTime()) || !Number.isInteger(wait.attempt) || !Number.isInteger(wait.limit)) return "";
+    const reason = wait.family === "empty_response" ? uiText("turn_activity.empty_response")
+      : wait.family === "torn_stream" ? uiText("turn_activity.torn_stream")
+      : /^http_[0-9]{3}$/.test(wait.family) ? "HTTP " + wait.family.slice(5) : uiText("turn_activity.connection");
+    const text = uiText("turn_activity.retry", {reason, attempt: String(wait.attempt),
+      limit: String(wait.limit), time: date.toLocaleString()});
+    return '<div class="notice road-wait">' + esc(text) + '</div>';
+  }).join("");
+}
 function failedNotices(): string {
+  return waitingNotices() + terminalNotices();
+}
+function terminalNotices(): string {
   // Окно суток: иначе один сбой месячной давности висел красной плашкой при
   // каждом открытии Чата.
   const since = Date.now() - 24 * 3600 * 1000;

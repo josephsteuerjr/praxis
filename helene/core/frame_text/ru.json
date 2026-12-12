@@ -3641,5 +3641,14 @@
   "schema.tool.skill_purpose": "Одна строка: какой полезный результат даёт навык",
   "schema.tool.skill_trigger": "Одна строка без |: когда открыть до действия и что теряется без чтения",
   "schema.tool.skill_domains": "Ситуации резидентности; [] когда resident=''",
-  "schema.tool.skill_resident": "Короткий постоянный текст; '' снимает резидентность"
+  "schema.tool.skill_resident": "Короткий постоянный текст; '' снимает резидентность",
+  "forge.search.missing": "Путь не найден",
+  "forge.search.partial": "Поиск неполный",
+  "forge.search.none": "Ничего не найдено.",
+  "forge.search.failure": "Сбой поиска",
+  "forge.search.regex": "Ошибка регулярного выражения",
+  "forge.search.io": "Часть файлов или папок недоступна",
+  "forge.search.limit": "Достигнут лимит объёма или времени",
+  "forge.search.matches": "Достигнут предел в 200 совпадений",
+  "forge.search.mask": "Полнота обхода по маске не подтверждена"
 }

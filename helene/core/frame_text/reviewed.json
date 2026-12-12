@@ -3641,5 +3641,14 @@
   "schema.tool.skill_purpose": "5ad5eecd4109f32c",
   "schema.tool.skill_trigger": "e4988b59770b4cba",
   "schema.tool.skill_domains": "64d86d843481ccab",
-  "schema.tool.skill_resident": "dd5e417cbfcedd2b"
+  "schema.tool.skill_resident": "dd5e417cbfcedd2b",
+  "forge.search.missing": "b3df17595ee7a3e1",
+  "forge.search.partial": "f3ee5c753857ca57",
+  "forge.search.none": "481203828a2f99aa",
+  "forge.search.failure": "14bd5076f84a2794",
+  "forge.search.regex": "3f1f5e4ee6948834",
+  "forge.search.io": "8960d86cda8110e1",
+  "forge.search.limit": "b33a4e2255a43137",
+  "forge.search.matches": "2f270ca53e647c87",
+  "forge.search.mask": "df25e8a6346bef4c"
 }

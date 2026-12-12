@@ -4452,5 +4452,9 @@
   "turn_activity.unknown": "Исход не подтверждён",
   "turn_activity.more": "Показать ещё",
   "turn_activity.input": "Аргументы",
-  "turn_activity.output": "Результат"
+  "turn_activity.output": "Результат",
+  "turn_activity.empty_response": "Модель вернула пустой ответ",
+  "turn_activity.torn_stream": "Поток ответа оборвался",
+  "turn_activity.connection": "Сбой связи с моделью",
+  "turn_activity.retry": "{reason}. Попытка {attempt} из {limit}. Повтор не раньше {time}."
 }
