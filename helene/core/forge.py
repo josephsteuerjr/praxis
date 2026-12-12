@@ -287,7 +287,10 @@ def _mutation_lock(task_id: str, timeout: float = 60.0, *, create_task_dir: bool
                     owner_pid = int(parts[0])
                     idle_sec = time.time() - path.stat().st_mtime
                     if len(parts) >= 3:
-                        if not _owner_alive(owner_pid, parts[1]):
+                        # Native stamps are "native:<seconds>". The PID and
+                        # nonce are the outer fields, all inner fields form
+                        # the original birth stamp (also accepts Linux ticks).
+                        if not _owner_alive(owner_pid, ":".join(parts[1:-1])):
                             stale, why = True, "держатель мёртв"
                         elif LOCK_IDLE_ABANDONED_SEC > 0 and idle_sec > LOCK_IDLE_ABANDONED_SEC:
                             stale, why = True, (f"держатель жив, но не подаёт признаков "

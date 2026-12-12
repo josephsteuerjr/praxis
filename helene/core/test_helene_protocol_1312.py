@@ -84,6 +84,23 @@ class Fallback(unittest.TestCase):
 
 
 class ConcurrentLedger(unittest.TestCase):
+    def test_native_birth_stamp_never_releases_the_active_task_lock(self):
+        import forge
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home, patch.object(forge, 'TASKS_DIR', Path(home)):
+            stamp = forge._proc_started_at(os.getpid()) if os.name == 'nt' else 'native:123456.75'
+            self.assertTrue(stamp.startswith('native:'))
+            with patch.object(forge, '_proc_started_at', return_value=stamp):
+                task = 'code-11aa22bb'
+                with forge._mutation_lock(task):
+                    locked = Path(home) / task / '.mutation.lock'
+                    initial = locked.read_bytes()
+                    with self.assertRaises(TimeoutError), forge._mutation_lock(task, timeout=.1):
+                        self.fail('a second writer acquired a lock still owned by this process')
+                    self.assertEqual(locked.read_bytes(), initial)
+                self.assertFalse(locked.exists())
+
     def test_existing_lock_file_is_not_read_against_the_current_writer(self):
         import forge_usage
         import threading
