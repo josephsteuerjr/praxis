@@ -3650,5 +3650,6 @@
   "forge.search.io": "Some files or folders are inaccessible",
   "forge.search.limit": "Size or time limit reached",
   "forge.search.matches": "Reached the limit of 200 matches",
-  "forge.search.mask": "Pattern traversal could not be verified"
+  "forge.search.mask": "Pattern traversal could not be verified",
+  "skills.write_pending": "Skill files could not be verified. Check skill-write.pending.json."
 }

@@ -202,7 +202,7 @@ def _source_line(row: dict) -> str:
 
 
 def render(skills_dir: Path, *, limit: int | None = None,
-           domain: str | None = None, ctx=None) -> tuple[str, list[dict]]:
+           domain: str | None = None, ctx=None, exclude: str = "") -> tuple[str, list[dict]]:
     """Resident text for one factual situation plus an inclusion report for every resident."""
     try:
         rows = entries(skills_dir)
@@ -213,6 +213,8 @@ def render(skills_dir: Path, *, limit: int | None = None,
     blocks: list[str] = []
     used = 0
     for row in rows:
+        if exclude and row["slug"].casefold() == exclude.casefold():
+            continue
         row["chars"] = len(row["text"])
         row["in_frame"] = False
         row["situation"] = selected_domain

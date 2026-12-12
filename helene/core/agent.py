@@ -2816,29 +2816,27 @@ def tool_write_skill(name: str, content: str, purpose: str, trigger: str,
     except ValueError as exc:
         return frame_language.text('skills.write_invalid', field=str(exc),
                                    domains=", ".join(resident_skills.DOMAIN_ALIASES))
-    SKILLS_DIR.mkdir(parents=True, exist_ok=True)
-    folder = SKILLS_DIR / slug
-    folder.mkdir(parents=True, exist_ok=True)
-    meta_path = folder / resident_skills.METADATA_NAME
-    resident_path = folder / resident_skills.RESIDENT_NAME
-    if any(candidate.is_symlink() for candidate in (folder, path, meta_path, resident_path)):
-        return frame_language.text('skills.write_invalid', field='symlink',
-                                   domains=", ".join(resident_skills.DOMAIN_ALIASES))
-    if not body.startswith("#"):
-        body = f"# {name}\n\n{body}"
-    path.write_text(body + "\n", encoding="utf-8")
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    if resident_body:
-        resident_path.write_text(resident_body + "\n", encoding="utf-8")
-    elif resident_path.exists() and not resident_path.is_symlink():
-        resident_path.unlink()
-    _ensure_skill_index_line(slug, name, meta["trigger"])
-    _reindex(path)
-    sha = selfgit.snapshot(f"write_skill: {slug}")
+    import skill_writer
+    def snapshot(_files):
+        _reindex(path)
+        return selfgit.snapshot(f"write_skill: {slug}")
+
     try:
-        immune.enqueue(sha, f"write_skill: {slug}")  # 9.2: ревью вдогонку
-    except Exception:
-        log.debug("immune.enqueue не удался", exc_info=True)
+        receipt = skill_writer.write(
+            SKILLS_DIR, BASE / "memory" / ".state", slug, name, body,
+            metadata=meta, resident=resident_body, index_builder=_ensure_skill_index_line,
+            on_written=snapshot,
+        )
+    except ValueError as exc:
+        return frame_language.text('skills.write_invalid', field=str(exc),
+                                   domains=", ".join(resident_skills.DOMAIN_ALIASES))
+    except skill_writer.RecoveryRequired:
+        return _noted("in_doubt", frame_language.text('skills.write_pending'))
+    if receipt.get("snapshot"):
+        try:
+            immune.enqueue(receipt["snapshot"], f"write_skill: {slug}")
+        except Exception:
+            log.debug("immune.enqueue не удался", exc_info=True)
     origin = ""
     if str(from_note or "").strip():
         try:
@@ -2854,11 +2852,11 @@ def tool_write_skill(name: str, content: str, purpose: str, trigger: str,
                                origin=origin, residency=residency)
 
 
-def _ensure_skill_index_line(slug: str, name: str, trigger: str = "") -> None:
+def _ensure_skill_index_line(slug: str, name: str, trigger: str = "", *, source: str | None = None) -> str:
     """Add or revise one trigger without disturbing the rest of an authored INDEX."""
     import re
     idx = SKILLS_DIR / "INDEX.md"
-    text = _read(idx)
+    text = _read(idx) if source is None else source
     link = re.escape(f"]({slug}.md)")
     table = re.compile(r"^(\|\s*\[[^\]\n]+\]\([^)\n]+/"
                        + re.escape(f"{slug}.md") + r"\)\s*\|\s*)[^|\n]+(\|)$", re.M)
@@ -2876,9 +2874,9 @@ def _ensure_skill_index_line(slug: str, name: str, trigger: str = "") -> None:
         text, count = bullet.subn(lambda match: match.group(1) + " — " + trigger, text)
         changed = changed or bool(count)
     if changed or re.search(link, text):
-        if changed:
+        if changed and source is None:
             idx.write_text(text, encoding="utf-8")
-        return
+        return text
     line = f"- [{name}]({slug}.md)" + (f" — {trigger}" if trigger else "")
     selected = frame_language.text('skills.written_heading')
     # Keep a known heading already authored in this home, even after a later
@@ -2891,7 +2889,9 @@ def _ensure_skill_index_line(slug: str, name: str, trigger: str = "") -> None:
         title = frame_language.text('skills.index_title')
         text = (text.rstrip() + f"\n\n{marker}\n") if text.strip() else f"{title}\n\n{marker}\n"
     text = text.rstrip() + f"\n{line}\n"
-    idx.write_text(text, encoding="utf-8")
+    if source is None:
+        idx.write_text(text, encoding="utf-8")
+    return text
 
 
 def _exit_process() -> None:  # вынесено для тестов
@@ -10651,26 +10651,33 @@ def _persona_text(ctx: "ChannelContext | None" = None) -> str:
         parts.append(frame_trace.mark("persona.voice", "persona", "md", "\n\n---\n" + voice))
     else:
         frame_trace.absent("persona.voice", "persona", "md", "empty")
-    resident, _resident_rows = resident_skills.render(SKILLS_DIR, ctx=ctx)
-    if resident:
-        parts.append(frame_trace.mark("persona.resident_skills", "persona", "md",
-                                      "\n\n---\n" + resident))
-    else:
-        frame_trace.absent("persona.resident_skills", "persona", "md", "empty")
-    # 03.12.2026 (слово владельца): осознание себя на Hélène — как у Праксис. После постоянных
-    # частей навыков стоит своя библиотека: карта этого тела и каталог навыков с диска, в каждом
-    # ходе и для любой аудитории. Полный текст навыка читается по требованию (`self_map`).
-    # До сих пор персона не бросала никогда (дисциплина `resident_skills`) — и библиотека не
-    # станет первой: её сбой назван прибору и в журнале, а ход идёт без неё.
-    import self_map
-    reason, library = "lever", ""          # владелец выключил библиотеку своей настройкой
-    if self_map.enabled():
-        reason = "empty"
-        try:
-            library = self_map.render(SKILLS_DIR)
-        except Exception:
-            log.warning("своя библиотека не собралась — ход идёт без неё", exc_info=True)
-            library, reason = "", "error"
+    import skill_writer
+    with skill_writer.reading(BASE / "memory" / ".state") as snapshot:
+        if snapshot.slug is None:
+            resident = ""
+        else:
+            resident, _resident_rows = resident_skills.render(SKILLS_DIR, ctx=ctx, exclude=snapshot.slug)
+        if resident:
+            parts.append(frame_trace.mark("persona.resident_skills", "persona", "md",
+                                          "\n\n---\n" + resident))
+        else:
+            frame_trace.absent("persona.resident_skills", "persona", "md", "empty")
+        # 03.12.2026 (слово владельца): осознание себя на Hélène — как у Праксис. После постоянных
+        # частей навыков стоит своя библиотека: карта этого тела и каталог навыков с диска, в каждом
+        # ходе и для любой аудитории. Полный текст навыка читается по требованию (`self_map`).
+        # До сих пор персона не бросала никогда (дисциплина `resident_skills`) — и библиотека не
+        # станет первой: её сбой назван прибору и в журнале, а ход идёт без неё.
+        import self_map
+        reason, library = "lever", ""          # владелец выключил библиотеку своей настройкой
+        if self_map.enabled():
+            reason = "empty"
+            try:
+                library = self_map.render(SKILLS_DIR) if not snapshot.notice else self_map.body_map()
+            except Exception:
+                log.warning("своя библиотека не собралась — ход идёт без неё", exc_info=True)
+                library, reason = "", "error"
+        if snapshot.notice:
+            library = (library + "\n\n" + frame_language.text('skills.write_pending')).strip()
     if library:
         parts.append(frame_trace.mark("persona.self_library", "persona", "md",
                                       "\n\n---\n" + library))

@@ -3650,5 +3650,6 @@
   "forge.search.io": "某些文件或文件夹无法访问",
   "forge.search.limit": "已达到大小或时间限制",
   "forge.search.matches": "已达到 200 个匹配项的上限",
-  "forge.search.mask": "无法确认是否已遍历全部匹配路径"
+  "forge.search.mask": "无法确认是否已遍历全部匹配路径",
+  "skills.write_pending": "无法确认技能文件的一致性。请检查 skill-write.pending.json。"
 }

@@ -15,7 +15,7 @@ def writers(directory):
     functions=[node for node in ast.parse(source).body if isinstance(node,ast.FunctionDef)
                and node.name in ('tool_write_skill','_ensure_skill_index_line')]
     calls=[]
-    namespace={'SKILLS_DIR':directory,'frame_language':frame_language,
+    namespace={'SKILLS_DIR':directory, 'BASE':directory/'.fixture','frame_language':frame_language,
         'resident_skills':resident_skills,'json':__import__('json'),
         '_read':lambda path:path.read_text(encoding='utf-8') if path.exists() else '',
         '_slug':lambda value:'sample',
@@ -113,6 +113,76 @@ class SkillIndexLanguage(unittest.TestCase):
             self.assertIn('new trigger',index)
             self.assertNotIn('old trigger',index)
             self.assertEqual(index.count('](sample.md)'),1)
+
+
+class SkillJournal(unittest.TestCase):
+    def setUp(self):
+        import skill_writer
+        self.writer = skill_writer
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.ns, self.calls = writers(self.directory)
+        self.state = self.ns["BASE"] / 'memory/.state'
+        self.journal = self.state / 'skill-write.pending.json'
+        self.save('original')
+        self.published = self.snapshot()
+
+    def save(self, text):
+        return self.ns["tool_write_skill"]("skill", "# " + text, "purpose " + text,
+            "trigger " + text, ["always"], "resident " + text)
+
+    def snapshot(self):
+        return {key: path.read_bytes() for key, path in
+                self.writer._paths(self.directory, 'sample').items()}
+
+    def test_partial_publish_rolls_back_before_retry(self):
+        from unittest.mock import patch
+        publish = self.writer._publish
+        def fail_index(path, value):
+            if path.name == "INDEX.md":
+                raise OSError("fixture disk full")
+            return publish(path, value)
+        with patch.object(self.writer, '_publish', side_effect=fail_index):
+            with self.assertRaises(OSError):
+                self.save("changed")
+        self.assertEqual(self.published, self.snapshot())
+        self.assertFalse(self.journal.exists())
+        self.save("retry")
+        self.assertTrue(all(b"retry" in value for value in self.snapshot().values()))
+
+    def test_crash_between_two_files_is_recovered(self):
+        from unittest.mock import patch
+        publish = self.writer._publish
+        def interrupt(path, value):
+            if path.name == "INDEX.md":
+                raise KeyboardInterrupt
+            return publish(path, value)
+        with patch.object(self.writer, '_publish', side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.save("partial")
+        with self.writer.reading(self.state) as reading:
+            self.assertEqual(reading.slug, "sample")
+            self.assertNotIn("partial", resident_skills.render(
+                self.directory, exclude=reading.slug)[0])
+        self.save("recovered")
+        self.assertFalse(self.journal.exists())
+        self.assertTrue(all(b"recovered" in value for value in self.snapshot().values()))
+
+    def test_conflicting_external_edit_survives(self):
+        from unittest.mock import patch
+        self.ns["_noted"] = lambda status, message:status
+        publish = self.writer._publish
+        def conflict(path, value):
+            if path.name == "INDEX.md":
+                (self.directory/'sample.md').write_bytes(b"foreign")
+                raise OSError("fixture conflict")
+            return publish(path, value)
+        with patch.object(self.writer, '_publish', side_effect=conflict):
+            self.assertEqual(self.save("new"), "in_doubt")
+        self.assertEqual(self.save("retry"), "in_doubt")
+        self.assertEqual(self.snapshot()["body"], b"foreign")
+        self.assertTrue(self.journal.exists())
 
 
 if __name__=='__main__':unittest.main()
