@@ -83,6 +83,27 @@ class Fallback(unittest.TestCase):
                          dict(http_status=404, framework="openai", model="gpt-fb", fallback=True))
 
 
+class ConcurrentLedger(unittest.TestCase):
+    def test_existing_lock_file_is_not_read_against_the_current_writer(self):
+        import forge_usage
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as home:
+            directory = Path(home)
+            (directory / '.usage.lock').write_bytes(b"0")
+            ready = threading.Barrier(4, timeout=5)
+            def record(n):
+                ready.wait()
+                for suffix in range(3):
+                    forge_usage.record(directory, unit_id=str(n), generation='g',
+                                       call_id=str(suffix), kind='model_start', usage=None)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(record, range(4)))
+            events = forge_usage.rows(directory)
+            self.assertEqual(len(events), 12)
+            self.assertEqual(len({event['event_id'] for event in events}), 12)
+
+
 class Search(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

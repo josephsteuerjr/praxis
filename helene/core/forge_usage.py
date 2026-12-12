@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 import uuid
 from forge_runtime import _sync_directory as sync_directory
@@ -21,10 +22,18 @@ def _lock(directory):
     with (directory/'.usage.lock').open('a+b') as handle:
         if os.name=='nt':
             import msvcrt
+            # A byte-range lock may extend past EOF. Reading its first byte
+            # before acquisition races another writer and fails with EACCES.
+            deadline = time.monotonic() + 10
             handle.seek(0)
-            if not handle.read(1):handle.write(b'\0');handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(),msvcrt.LK_LOCK,1)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.02)
         else:
             import fcntl
             fcntl.flock(handle.fileno(),fcntl.LOCK_EX)

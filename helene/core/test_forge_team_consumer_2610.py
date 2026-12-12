@@ -255,7 +255,7 @@ class TeamConsumers:
             self.stack.enter_context(mock.patch.object(forge, "_proc_started_at",
                 lambda pid: process_birth(pid) if pid == os.getpid() else "thread-test"))
             self.stack.enter_context(mock.patch.object(forge, "_pid_alive",
-                lambda pid, *_: bool(self.threads.get(pid) and self.threads[pid].is_alive())))
+                lambda pid, *_: pid == os.getpid() or bool(self.threads.get(pid) and self.threads[pid].is_alive())))
             self.stack.enter_context(mock.patch.object(forge, "_group_live_members", return_value=False))
             for name in ("Popen", "run", "call", "check_output"):
                 self.stack.enter_context(mock.patch.object(forge.subprocess, name,
