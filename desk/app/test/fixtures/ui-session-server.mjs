@@ -90,6 +90,7 @@ async function route(path,method='GET',body=null) {
   }
   if(!alive) throw Object.assign(Error('Движок выключен'),{status:503});
   if(p==='/api/state') return state();
+  if(p==='/api/forge/live') return {workers:[]};
   if(p==='/api/runs') return url.searchParams.get('audience')==='operator' ? [] : runs();
   if(p==='/api/chats') return [{peer_id:'window',title:'Hélène',kind:'window',messages:messages.length,mtime_ns:Date.now()*1e6}];
   if(p==='/api/chat/window') return messages;

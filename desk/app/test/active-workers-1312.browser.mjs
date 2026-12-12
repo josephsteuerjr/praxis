@@ -30,6 +30,8 @@ extendFixture(undefined, async path=>path==='/config.js'?{type:'text/javascript'
   if(p==='/api/chats')return ['window','alpha'].map(peer_id=>({peer_id,title:peer_id,kind:peer_id==='window'?'window':'telegram',messages:archive.length,mtime_ns:Date.now()*1e6}));
   if(p==='/api/chat/window')return archive;
   if(p==='/api/chat/alpha')return [{text:'Другая комната',timestamp:iso(0)}];
+  if(p==='/api/runs'&&ended==='paused')return [{id:run,status:ended,kind:'chat_turn',chat_id:'window',
+    created_at:iso(0),road_wait:{attempt:3,limit:10,not_before:iso(95000),family:'empty_response'}}];
   if(p==='/api/runs')return [{id:run,status:ended||'running',kind:'chat_turn',chat_id:'window',created_at:iso(run===a?-2500:0)}];
   if(p.startsWith('/api/run/')){
     const id=p.split('/')[3];
@@ -65,6 +67,15 @@ try {
   await step.hover();
   report.hover=await step.evaluate(n=>getComputedStyle(n).textDecorationLine);
   await shot('01-hover');
+  await page.evaluate(()=>{
+    window.framesSeen=[];
+    function sample(){
+      const live=[...document.querySelectorAll('.turn-activity[data-live="true"]:not([hidden])')];
+      window.framesSeen.push(live.map(node=>node.previousElementSibling?.querySelector('.msg-body')?.textContent));
+      window.frameTicket=requestAnimationFrame(sample);
+    }
+    sample();
+  });
   run=b;phase='tool';tool='edit';seq=4;
   await pulse();
   await sleep(350);
@@ -124,6 +135,12 @@ try {
     run=a;phase='model';seq=2;await pulse();
     await sleep(350);
     assert.deepEqual(await read(),prior);
+    const frames=await page.evaluate(()=>{cancelAnimationFrame(window.frameTicket);return window.framesSeen;});
+    const firstNew=frames.findIndex(f=>f.includes('Теперь проверь и работу субагентов.'));
+    assert.ok(firstNew>=0 && frames.length>10);
+    assert.ok(frames.every(f=>f.length<=1),'two live statuses in a single frame');
+    assert.ok(frames.slice(firstNew).every(f=>!f.length||f[0]==='Теперь проверь и работу субагентов.'),'stale anchor');
+    report.motion={frames:frames.length,firstNew};
     run=b;phase='tool';seq=8;await pulse();
     await page.locator('#view').evaluate(el=>el.scrollTop=278);
     await sleep(700);
@@ -154,6 +171,11 @@ try {
     assert.equal(await live.count(),0);
     await shot('06-cancelled');
     report.cancelled=true;
+    ended='paused'; await pulse();
+    await page.locator('.road-wait').waitFor();
+    report.retry=await page.locator('.road-wait').textContent();
+    assert.match(report.retry,/пустой ответ.*3 из 10.*[0-9]{2}:[0-9]{2}/);
+    await shot('07-wait');
   }
 } finally {
   await shot('last');

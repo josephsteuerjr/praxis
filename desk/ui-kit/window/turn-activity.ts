@@ -6,7 +6,7 @@ import { api, cfg } from "./api";
 import { humanError } from "./lib";
 import * as scroll from "./scroll";
 import { activityWords } from "./session";
-import { foreignHarness, LEGACY_WINDOW_KEY, runIsRecent, S, WINDOW_ROOM } from "./state";
+import { foreignHarness, LEGACY_WINDOW_KEY, runIsRecent, S, WINDOW_ROOM, type AgentState } from "./state";
 
 type Iteration = NonNullable<RunDetail["iterations"]>[number];
 interface Step {
@@ -200,7 +200,7 @@ function activityCaption(id: string, detail?: RunDetail): string {
   const iteration = detail?.iterations?.at(-1);
   const tools = detail?.iterations?.flatMap(i => i.tools || []) || [];
   const last = tools.at(-1);
-  const activity = clocks.get(scope)?.phase?.activity;
+  const activity = clocks.get(scope)?.phase;
   const phase = activity?.run_id === id ? activity.phase : iteration?.status === "running" ? "model" : "";
   if (phase === "tool") {
     const tool = [...tools].reverse().find(item => item.tool === activity?.tool && !item.finished_at && !item.result);
@@ -285,7 +285,8 @@ function place(id: string, value: Receipt): void {
 }
 
 // A delayed heartbeat must not resurrect a superseded run, even after navigation.
-const clocks = new Map<string, { run: string; since: number; seq: number; phase: typeof S.agentState | undefined; closed: Set<string> }>();
+let clockKey: typeof cfg.key;
+const clocks = new Map<string, { run: string; since: number; seq: number; phase: AgentState["activity"]; closed: Set<string> }>();
 function currentRun(key: string) {
   const state = S.agentState;
   const candidate = activeRun();
@@ -307,7 +308,7 @@ function currentRun(key: string) {
     if (clock.closed.size > 200) clock.closed.delete(clock.closed.values().next().value!);
   }
   if (clock.run !== candidate || seq >= clock.seq) {
-    Object.assign(clock, {run: candidate, since, seq, phase: state});
+    Object.assign(clock, {run: candidate, since, seq, phase: state?.activity});
   }
   return candidate;
 }
@@ -315,7 +316,12 @@ function currentRun(key: string) {
 export function sync(root?: HTMLElement): void {
   if (root) chat = root;
   if (S.view !== "talk") return;
-  const key = [cfg.base, cfg.key, cfg.agent, S.room].join("\n");
+  if (clockKey !== cfg.key) {
+    clocks.clear();
+    scope = "";
+    clockKey = cfg.key;
+  }
+  const key = JSON.stringify([cfg.base, cfg.agent, S.room]);
   if (key !== scope) {
     for (const value of receipts.values()) value.node.remove();
     receipts.clear();
@@ -368,6 +374,7 @@ async function refresh(run: string): Promise<void> {
     if ((detail.manifest?.event_seq ?? Infinity) < (value.detail?.manifest?.event_seq || 0)) return;
     if (terminal(value.status) && !terminal(detail.manifest?.status)) return;
     value.status = detail.manifest?.status;
+    if (terminal(value.status)) clocks.get(scope)?.closed.add(run);
     value.detail = detail;
     value.rows = steps(detail);
     if (live && run === active && terminal(value.status)) { sync(); return; }
