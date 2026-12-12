@@ -3651,5 +3651,6 @@
   "forge.search.limit": "Limite de taille ou de temps atteinte",
   "forge.search.matches": "Limite de 200 résultats atteinte",
   "forge.search.mask": "Parcours par motif non vérifié",
-  "skills.write_pending": "Impossible de vérifier les fichiers de la compétence. Consultez skill-write.pending.json."
+  "skills.write_pending": "Impossible de vérifier les fichiers de la compétence. Consultez skill-write.pending.json.",
+  "schema.profile.help": "Consultez les schémas disponibles et votre profil d’outils. Les modifications prennent effet au prochain tour."
 }

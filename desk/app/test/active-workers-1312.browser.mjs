@@ -47,7 +47,8 @@ extendFixture(undefined, async path=>path==='/config.js'?{type:'text/javascript'
     const unit=q.get('unit_id'), generation=q.get('generation'), start=Number(q.get('after_seq'));
     assert.equal(q.get('task_id'),'code-'+unit.slice(-3));
     const name=unit==='agent-aaa'?'inspect':'run_command';
-    const rows=[{kind:'tool_start',input_ref:{sha256:'a'.repeat(64)}},{kind:'tool_dispatch'},...(more?[{kind:'tool_result',outcome:'confirmed',output_ref:{sha256:'b'.repeat(64)}}]:[])].map((r,i)=>({...r,tool:name,call_id:'same',seq:i+1,generation,iteration:2}));
+    const rows=[{kind:'tool_start',input_ref:{sha256:'a'.repeat(64)}},{kind:'tool_dispatch'},...(more?[{kind:'tool_result',outcome:'confirmed',output_ref:{sha256:'b'.repeat(64)}}]:[]),
+      ...(more&&unit==='agent-aaa'?[{kind:'tool_start'}, {kind:'tool_not_admitted'}]:[])].map((r,i)=>({...r,tool:name,call_id:'same',seq:i+1,generation,iteration:2}));
     if(unit==='agent-aaa'&&late)await sleep(1300);
     return {events:rows.slice(start),generation,next_offset:rows.length*100,next_after_seq:rows.length,has_more:false};
   }
@@ -113,7 +114,10 @@ try {
     assert.notEqual(await calls.first().evaluate(n=>getComputedStyle(n).outlineStyle),'none');
     late=false;
     await choices.first().click();
-    await calls.filter({hasText:'inspect'}).waitFor();
+    await calls.filter({hasText:'inspect'}).first().waitFor();
+    await calls.filter({hasText:'отказ'}).waitFor();
+    assert.equal(await calls.count(),2);
+    report.refused=true;
     workers=['agent-bbb'];
     await page.waitForFunction(()=>document.querySelectorAll('.worker-choice').length===1);
     assert.equal(await calls.count(),0);

@@ -3651,5 +3651,6 @@
   "forge.search.limit": "已达到大小或时间限制",
   "forge.search.matches": "已达到 200 个匹配项的上限",
   "forge.search.mask": "无法确认是否已遍历全部匹配路径",
-  "skills.write_pending": "无法确认技能文件的一致性。请检查 skill-write.pending.json。"
+  "skills.write_pending": "无法确认技能文件的一致性。请检查 skill-write.pending.json。",
+  "schema.profile.help": "查看可用的工具定义和工具配置。更改将在下一轮生效。"
 }

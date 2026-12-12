@@ -1,4 +1,5 @@
 import { t } from "../../lang/lang";
+import { toolSummary } from "../steps";
 import { api, cfg } from "./api";
 
 interface Worker { task_id: string; id: string; generation: string; birth: number; role: string; model: string }
@@ -64,12 +65,13 @@ function calls(worker: Worker, host: HTMLElement) {
       open.set(row.call_id, {el, state, raw, rows: []});
     }
     const call = open.get(row.call_id);
-    if (!call || !["tool_start","tool_dispatch","tool_result"].includes(row.kind)) return;
+    if (!call || !["tool_start","tool_dispatch","tool_result","tool_not_admitted"].includes(row.kind)) return;
     call.rows.push(row);
     call.raw.textContent = JSON.stringify(call.rows, null, 2);
-    if (row.kind !== "tool_result") return;
-    call.state.textContent = ["confirmed","ok"].includes(row.outcome || "") ? t("turn_activity.done")
-      : row.outcome === "failed" ? t("turn_activity.failed") : t("turn_activity.unknown");
+    if (row.kind !== "tool_result" && row.kind !== "tool_not_admitted") return;
+    const outcome = row.kind === "tool_not_admitted" ? "refused" : row.outcome;
+    call.state.textContent = ["confirmed","ok"].includes(outcome || "") ? t("turn_activity.done")
+      : toolSummary({tool: row.tool, outcome, status: "received"}).label;
     if (row.output_ref) payload(call.el, row.output_ref, t("turn_activity.output"));
     open.delete(row.call_id);
   }

@@ -408,7 +408,10 @@ class TeamConsumers:
             self._assert_desktop_projection(repaired)
 
     def _assert_desktop_projection(self, repaired):
-        app = next((parent / name for parent in CORE.parents for name in ('desk', 'app')
+        roots = list(CORE.parents)
+        if os.environ.get('HELENE_TEST_SOURCE_ROOT'):
+            roots.insert(0, Path(os.environ['HELENE_TEST_SOURCE_ROOT']))
+        app = next((parent / name for parent in roots for name in ('desk', 'app')
                     if (parent / name / 'deskd/forge_reader.py').is_file()), None)
         if app is None:
             self.skipTest('Desktop reader integration requires the app; core consumer assertions ran above')

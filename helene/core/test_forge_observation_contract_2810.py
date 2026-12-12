@@ -5,6 +5,7 @@ Run with helene/core first on sys.path. No models or external remote calls.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -144,7 +145,7 @@ class WorkerResultContract(unittest.TestCase):
                     0: {'name': 'inspect', 'id': 'partial-call', 'args': '{"action":"status"}'}
                 }, 'length', 1, 1, 0, 'offline-model'))
                 answer.text = text  # raw provider payload can contain trailing whitespace
-                with mock.patch.dict(__import__('os').environ, PRAXIS_FORGE_TRANSPORT_RETRIES='2',
+                with mock.patch.dict(os.environ, PRAXIS_FORGE_TRANSPORT_RETRIES='2',
                                      PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC='0'), \
                      mock.patch.object(forge_worker, '_system', return_value='offline'), \
                      mock.patch.object(llm, 'chat', return_value=answer) as chat, \

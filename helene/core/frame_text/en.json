@@ -3651,5 +3651,6 @@
   "forge.search.limit": "Size or time limit reached",
   "forge.search.matches": "Reached the limit of 200 matches",
   "forge.search.mask": "Pattern traversal could not be verified",
-  "skills.write_pending": "Skill files could not be verified. Check skill-write.pending.json."
+  "skills.write_pending": "Skill files could not be verified. Check skill-write.pending.json.",
+  "schema.profile.help": "Inspect the available schemas and your tool profile. Changes apply from the next run."
 }

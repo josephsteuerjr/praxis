@@ -114,4 +114,3 @@ class Search(unittest.TestCase):
         self.assertNotIn('neighbor', value['content'])
         self.target.write_text('abc\n' * 24000)
         self.assertEqual(self.search(rg)['outcome'], 'partial')
-

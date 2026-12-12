@@ -18478,7 +18478,8 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     if include_profile is None:
         include_profile = tool_profiles.load(BASE).active
     if include_profile and _profile_authorized(ctx):
-        tools.extend([DESCRIBE_TOOL, CALL_TOOL, TOOL_PROFILE_TOOL])
+        tools.extend([DESCRIBE_TOOL, CALL_TOOL,
+                      dict(TOOL_PROFILE_TOOL, description=frame_language.text("schema.profile.help"))])
     rank = {name: i for i, name in enumerate(name for _, names in HAND_GROUPS for name in names)}
     # Unknown/new hands stay before closing/owner-only schemas; stable sort retains their order.
     fallback = rank["end_turn"] - 0.5
