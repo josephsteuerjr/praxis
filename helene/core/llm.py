@@ -2413,6 +2413,15 @@ def cache_address(model: str, sys_text: str) -> str:
     return "praxis:%s:%s:%s" % (model or "?", mark or "-", room.group(1) if room else "-")
 
 
+def _tool_cache_address(model: str, system: str, tools: list | None) -> str:
+    address = cache_address(model, system)
+    if not address or not any(tool.get("name") == "tool_profile" for tool in tools or ()):
+        return address
+    content = tool_offerings.content_fingerprint(tools)
+    digest = hashlib.sha256(f"{address}\n{content}".encode("utf-8")).hexdigest()
+    return f"praxis:profile:{digest[:44]}"
+
+
 def _max_tokens_field(cli) -> str:
     """Имя потолка ответа — по АДРЕСАТУ клиента, не по имени модели.
 
@@ -2465,7 +2474,7 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
     tier = _request_service_tier(cli, service_tier)
     if tier is not None:
         kw["service_tier"] = tier
-    address = cache_address(model, sys_text)
+    address = _tool_cache_address(model, sys_text, tools)
     if address:
         kw["extra_body"] = {"prompt_cache_key": address}
     effort = _effective_effort(thinking, reasoning_effort)
@@ -3344,7 +3353,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
     _sys_len = len(_sys_text)
     _sys_sha = (hashlib.sha1(_sys_text.encode("utf-8", "replace")).hexdigest()[:8]
                 if _sys_text else "")
-    _key = cache_address(model, _sys_text) if _protocol(fw) == "openai" else ""
+    _key = _tool_cache_address(model, _sys_text, tools) if _protocol(fw) == "openai" else ""
     try:
         # 25.09: эндпойнт основной ноги закрыт лимитом подписки (RelayTerminalError ниже)
         # и есть запасная нога на ДРУГОМ эндпойнте — не ходим в реле за очередным
@@ -3558,7 +3567,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                         out_tokens=0, latency_ms=(_time.time() - t1) * 1000,
                         error=f"{type(e2).__name__}: {str(e2)[:120]}",
                         fallback=True, tools_digest=_tools, vision=fallback_vision_used, images=fallback_image_stats,
-                        key=(cache_address(resolved_fb_model, _sys_text) if _protocol(other) == "openai" else ""),
+                        key=(_tool_cache_address(resolved_fb_model, _sys_text, tools) if _protocol(other) == "openai" else ""),
                         sys_sha8=_sys_sha, sys_len=_sys_len)
             raise
         _note_truncation(resp, role)   # фолбэк-модель обрывается ровно так же
@@ -3593,7 +3602,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                         effort=str(role_effort or ""),
                         stop=str(getattr(resp, "stop_reason", "") or ""),
                         fallback=True, tools_digest=_tools, vision=fallback_vision_used, images=fallback_image_stats,
-                        key=(cache_address(resolved_fb_model, _sys_text) if _protocol(other) == "openai" else ""),
+                        key=(_tool_cache_address(resolved_fb_model, _sys_text, tools) if _protocol(other) == "openai" else ""),
                         sys_sha8=_sys_sha, sys_len=_sys_len,
                         cc=(int(_fu["cache_creation"]) if "cache_creation" in _fu else -1))
         except Exception:

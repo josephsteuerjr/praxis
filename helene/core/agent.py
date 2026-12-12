@@ -45,7 +45,7 @@ import threading as _threading
 import time
 import unicodedata
 import uuid
-from collections import deque
+from collections import Counter, deque
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -121,6 +121,7 @@ import stewardship
 import tasks
 import telegram_topics
 import tool_offerings
+import tool_profile as tool_profiles
 import tool_text_en
 import turns
 import unanswered
@@ -3643,7 +3644,9 @@ def tool_my_capabilities() -> str:
         offered = None
         if ctx is not None:
             try:
-                offered = [str(t.get("name") or "") for t in catalog_tools_for(ctx)]
+                plan = _TOOL_OFFERING.get()
+                catalog = plan.catalog if plan is not None else catalog_tools_for(ctx)
+                offered = [str(t.get("name") or "") for t in catalog]
             except Exception:
                 offered = None   # лучше промолчать о руках, чем соврать про них
         return capabilities.describe(_active_scope(), offered=offered)
@@ -9299,6 +9302,7 @@ HAND_PURPOSE = {'browser': 'открыть и проверить страниц�
  'reconcile_run': 'закрыть застрявший прогон in_doubt',
  'describe': 'показать схему руки из указателя',
  'call': 'позвать руку из указателя по имени',
+ 'tool_profile': 'текущий профиль инструментов и выбор схем для следующих ходов',
  'python': 'выполнить Python с готовым h',
  'run_command': 'запустить программу точным argv, без shell',
  'code_query': 'свидетельства по коду дома, задачи или внешнего дерева: определения, вызовы и ссылки; '
@@ -9310,6 +9314,9 @@ HAND_PURPOSE = {'browser': 'открыть и проверить страниц�
  'clear_owner_marks': 'посмотреть или снять метки правок владельца после их учёта'}
 
 _TOOL_CATALOG: ContextVar["dict | None"] = ContextVar("praxis_tool_catalog", default=None)
+_TOOL_OFFERING: ContextVar[tool_offerings.OfferingPlan | None] = ContextVar(
+    "praxis_tool_offering", default=None,
+)
 
 def tool_pointers_enabled() -> bool:
     """Старые call/describe указатели; off — все схемы родные (h.hand только для скриптов)."""
@@ -9363,13 +9370,15 @@ def _hands_contract_text() -> str:
 
 
 @frame_language.pinned
-def hands_pointer_text(catalog: list) -> str:
+def hands_pointer_text(catalog: list, native_names: frozenset[str] | None = None) -> str:
     """Frame-language navigation, with stable tool signatures and schema descriptions."""
+    profile = native_names is not None
+    native_names = NATIVE_HAND_NAMES if native_names is None else native_names
     by_name = {str(t.get("name") or ""): t for t in catalog
-               if isinstance(t, dict) and t.get("name")}
-    natives = [n for n in by_name if n in NATIVE_HAND_NAMES]
+               if isinstance(t, dict) and t.get("name") and (not profile or "type" not in t)}
+    natives = [n for n in by_name if n in native_names]
     provider = [str(t.get("type") or "web_search") for t in catalog
-                if isinstance(t, dict) and not t.get("name") and t.get("type")]
+                if isinstance(t, dict) and (profile or not t.get("name")) and t.get("type")]
     lines = [frame_language.text('hands.pointer.title'),
              frame_language.text('hands.pointer.natives', names=", ".join(sorted(natives)),
                                  provider=frame_language.text('hands.pointer.provider') if provider else ""),
@@ -9378,11 +9387,11 @@ def hands_pointer_text(catalog: list) -> str:
     placed: set[str] = set()
     for group, names in HAND_GROUPS:
         rows = [f"{_hand_signature(by_name[n])} — {_hand_purpose(by_name[n])}" for n in names
-                if n in by_name and n not in NATIVE_HAND_NAMES]
+                if n in by_name and n not in native_names]
         placed.update(n for n in names if n in by_name)
         if rows:
             lines.append(f"— {frame_language.owned_label(group)}: " + "; ".join(rows) + ".")
-    rest = [n for n in sorted(by_name) if n not in placed and n not in NATIVE_HAND_NAMES]
+    rest = [n for n in sorted(by_name) if n not in placed and n not in native_names]
     if rest:
         lines.append(f"— {frame_language.text('hands.pointer.other')}: " + "; ".join(
             f"{_hand_signature(by_name[n])} — {_hand_purpose(by_name[n])}" for n in rest) + ".")
@@ -9405,17 +9414,18 @@ def _catalog_for_turn() -> dict:
 
 
 @contextlib.contextmanager
-def _bind_tool_catalog(ctx: "ChannelContext", override: list | None = None):
-    catalog = None
-    try:
-        catalog = {str(t.get("name") or ""): t for t in (catalog_tools_for(ctx) if override is None else override)
-                   if isinstance(t, dict) and t.get("name")}
-    except Exception:
-        catalog = None
+def _bind_tool_catalog(ctx: "ChannelContext", override: list | None = None, *,
+                       plan: tool_offerings.OfferingPlan | None = None):
+    tools = plan.catalog if plan is not None else override
+    if tools is None:
+        tools = catalog_tools_for(ctx, include_profile=False)
+    catalog = {t["name"]: t for t in tools if isinstance(t, dict) and t.get("name") and "type" not in t}
     token = _TOOL_CATALOG.set(catalog)
+    offering_token = _TOOL_OFFERING.set(plan)
     try:
         yield
     finally:
+        _TOOL_OFFERING.reset(offering_token)
         _TOOL_CATALOG.reset(token)
 
 
@@ -9451,39 +9461,32 @@ def _parse_call_args(args_json) -> dict:
     return parsed
 
 
-def _unwrap_dispatch(block: dict, *, offered: set[str] | None = None) -> tuple[dict, bool, str | None]:
+def _unwrap_dispatch(block: dict, *, enabled: bool | None = None) -> tuple[dict, bool, str | None]:
     """`call(name, args_json)` → блок внутренней руки, ДО durable-записи и воронки.
 
     Возвращает (блок, переписан_ли, текст_отказа). Отказ — результат руки, а не
     исключение: модель видит, что не так, и ход жив. Власть не расширяется: имя
     сверяется с каталогом ЭТОГО хода (`catalog_tools_for(ctx)`), а не с TOOL_IMPL.
     """
-    if (not isinstance(block, dict) or block.get("name") != "call"
-            or (not tool_pointers_enabled() and "call" not in (offered or ()))):
+    if not isinstance(block, dict) or block.get("name") != "call":
+        return block, False, None
+    if not (tool_pointers_enabled() if enabled is None else enabled):
         return block, False, None
     raw = block.get("input") if isinstance(block.get("input"), dict) else {}
-    inner = str(raw.get("name") or "").strip()
-    catalog = _catalog_for_turn()
-    if not inner:
-        return block, False, "call: не названа рука — call(name, args_json); имена в указателе"
-    tool = catalog.get(inner)
-    if tool is None or inner in ("call",):
-        close = difflib.get_close_matches(inner, list(catalog), n=4, cutoff=0.5)
-        return block, False, (f"call: руки «{inner}» в этом ходе нет"
-                              + (f"; похожие: {', '.join(close)}" if close else ""))
+    catalog = {name: schema for name, schema in _catalog_for_turn().items() if "type" not in schema}
+    inner, args, refusal = tool_offerings.resolve_pointer_call(raw, catalog)
+    if refusal:
+        return block, False, refusal
     if not callable(TOOL_IMPL.get(inner)):
         return block, False, f"call: у руки «{inner}» нет исполнителя в этом ходе"
-    try:
-        args = tool_offerings.parse_call_args(raw.get("args_json"))
-    except Exception as exc:
-        return block, False, (f"call({inner}): аргументы не разобрались как JSON-объект — "
-                              f"{type(exc).__name__}: {str(exc)[:120]}. Схема: describe({inner})")
     return dict(block, name=inner, input=args), True, None
 
 
 def tool_call(name: str = "", args_json: str = "") -> str:
     """Прямой путь (вне тул-цикла: scout, resume без переписи). Тул-цикл сюда не заходит:
     там `call` переписывается во внутреннюю руку ещё до durable-записи."""
+    if not tool_pointers_enabled():
+        return "call: disabled"
     block, dispatched, note = _unwrap_dispatch({"name": "call", "input": {
         "name": name, "args_json": args_json}})
     if note is not None:
@@ -9495,6 +9498,127 @@ def tool_call(name: str = "", args_json: str = "") -> str:
 
 TOOL_IMPL["describe"] = tool_describe
 TOOL_IMPL["call"] = tool_call
+
+def _pointer_catalog_evidence(tools: list | None, secrets: tuple[str, ...]) -> dict:
+    plan = _TOOL_OFFERING.get()
+    if plan is not None:
+        if tools != plan.tools:
+            raise DurableExecutionError("model tools differ from the run's saved tool profile")
+        return _scrub_critical_value(plan.evidence(), secrets)
+    if not any(row.get("name") == "call" for row in tools or ()):
+        return {}
+    catalog = [schema for schema in _catalog_for_turn().values() if "type" not in schema]
+    return {"tool_catalog": _scrub_critical_value(catalog, secrets)}
+
+
+
+TOOL_PROFILE_TOOL = {
+    "name": "tool_profile",
+    "description": "Посмотреть доступные схемы и свой профиль. Изменение действует со следующего хода.",
+    "input_schema": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": ["show", *tool_profiles.ACTIONS]},
+            "scope": {"type": "string", "enum": ["global", "room"]},
+            "mode": {"type": "string", "enum": list(tool_profiles.MODES)},
+            "native": {"type": "array", "items": {"type": "string"}},
+            "names": {"type": "array", "items": {"type": "string"}},
+            "expected_revision": {"type": "integer", "minimum": 0},
+            "rollback_of": {"type": "string"},
+            "reason": {"type": "string"},
+        },
+        "required": ["action"],
+    },
+}
+
+
+def _tool_profile_room(ctx: "ChannelContext") -> str:
+    room = str(ctx.room_chat_id or "")
+    return room.split("__topic__", 1)[0]
+
+
+def _profile_summary(plan: tool_offerings.OfferingPlan) -> dict:
+    profile = plan.profile
+    pointer = profile.pop("pointer_text")
+    return dict(profile, schema_chars=len(json.dumps(plan.tools, ensure_ascii=False)),
+                pointer_chars=len(pointer), native_count=len(profile["native_names"]),
+                on_demand_count=len(profile["on_demand_names"]))
+
+
+def tool_tool_profile(action: str = "show", scope: str = "global", mode: str = "",
+                      native: list | None = None, names: list | None = None,
+                      expected_revision: int | None = None, rollback_of: str = "",
+                      reason: str = "") -> str:
+    ctx = _TURN_CHANNEL.get()
+    frozen = _TOOL_OFFERING.get()
+    try:
+        if ctx is None or not _profile_authorized(ctx) or frozen is None:
+            raise tool_profiles.ProfileError("В этом ходе профиль инструментов недоступен.")
+        if scope not in ("global", "room") or (scope == "room" and not _tool_profile_room(ctx)):
+            raise tool_profiles.ProfileError("Укажи global или room в ходе с комнатой.")
+        room = _tool_profile_room(ctx)
+        current = run_context.current_run()
+        if action == "show":
+            if any((mode, rollback_of, reason)) or any(
+                item is not None for item in (native, names, expected_revision)
+            ):
+                raise tool_profiles.ProfileError("Для show нужны только action и scope.")
+            ledger = tool_profiles.load(BASE)
+            effective = _tool_offering_plan(ctx, ledger=ledger) or frozen
+            summary = _profile_summary(effective)
+            deferred = set(summary["on_demand_names"])
+            counts = Counter(
+                row["tool"] for row in (_runs().events(current.run_id) if current else ())
+                if row.get("kind") == "tool_started" and row.get("tool") in deferred
+            )
+            result = {
+                "ok": True, "expected_revision": ledger.revision,
+                "catalog_names": list(tool_offerings.offered_names(effective.catalog)),
+                "effective": summary, "frozen": _profile_summary(frozen),
+                "global_policy": ledger.latest.get(("global", "")),
+                "room_override": ledger.latest.get(("room", room)),
+                "env": {key: os.getenv(key, "") for key in (
+                    "PRAXIS_TOOLS_POINTERS", "PRAXIS_NATIVE_HANDS", "PRAXIS_TOOL_PROFILE_OVERRIDE",
+                )},
+                "usage_recommendations": {
+                    "source": "current_run", "applied_automatically": False,
+                    "items": [{"name": name, "calls": count} for name, count in counts.most_common()],
+                },
+                "diagnostic": ledger.diagnostic or summary["diagnostic"],
+            }
+        else:
+            catalog = frozen.catalog
+            known = tool_offerings.local_function_names(catalog)
+            pinned = (tool_offerings.PROFILE_CORE | owner_telegram_tools.NAMES).intersection(known)
+            event, before, after = tool_profiles.change(
+                BASE, action=action, scope=scope, room_id=room if scope == "room" else "",
+                expected_revision=expected_revision, known=known, pinned=pinned,
+                reason=reason, run_id=current.run_id if current else "",
+                mode=mode, native=native, names=names, rollback_of=rollback_of,
+            )
+            prior = _tool_offering_plan(ctx, ledger=before, catalog=catalog)
+            following = _tool_offering_plan(ctx, ledger=after, catalog=catalog)
+            assert prior is not None and following is not None
+            result = {
+                "ok": True, "event_id": event["event_id"], "revision": event["revision"],
+                "scope": event["scope"], "room_id": event["room_id"], "effective_from": "next_run",
+                "current_run_unchanged": True, "state": event["state"],
+                "before_content_sha256": prior.profile["tools_content_sha256"],
+                "after_content_sha256": following.profile["tools_content_sha256"],
+            }
+        return _noted("ok", json.dumps(result, ensure_ascii=False))
+    except tool_profiles.RevisionConflict as exc:
+        return _noted("refused", json.dumps({
+            "ok": False, "error": str(exc), "expected_revision": exc.revision,
+        }, ensure_ascii=False))
+    except tool_profiles.CommitUncertain as exc:
+        return _noted("in_doubt", json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+    except (tool_profiles.ProfileError, OSError, TimeoutError) as exc:
+        return _noted("refused", json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+
+
+TOOL_IMPL["tool_profile"] = tool_tool_profile
+
 
 TASK_CONTROL_TOOL = {
     "name": "task_control",
@@ -10776,6 +10900,7 @@ def _build_prompt_parts(
     scope: str | None = None,
     ctx: "ChannelContext | None" = None,
     include_deployment_notice: bool = False,
+    offering_plan: tool_offerings.OfferingPlan | None = None,
 ) -> tuple[str, str, str]:
     """Return cacheable persona, typed system context and full lower-role evidence.
 
@@ -10844,10 +10969,18 @@ def _build_prompt_parts(
         if work_loop.reply_hand_enabled() else
         (frame_language.text('owned.agent.411ba0dc732c'))),
     ]
-    if tool_pointers_enabled():
+    if offering_plan is not None:
+        profile = offering_plan.profile
+        if profile["pointer_text"]:
+            tail.append(frame_trace.mark("contract.hands_pointer", "dynamic", "text",
+                                         profile["pointer_text"]))
+        else:
+            frame_trace.absent("contract.hands_pointer", "dynamic", "text",
+                               "profile_diagnostic" if profile["diagnostic"] else "profile_full")
+    elif tool_pointers_enabled():
         with pre_model_timing.span("old_context.hands_pointer"):
             tail.append(frame_trace.mark("contract.hands_pointer", "dynamic", "text",
-                                         hands_pointer_text(catalog_tools_for(ctx))))
+                                         hands_pointer_text(catalog_tools_for(ctx, include_profile=False))))
     else:
         frame_trace.absent("contract.hands_pointer", "dynamic", "text", "lever_off")
     with pre_model_timing.span("old_context.desires"):
@@ -12271,6 +12404,8 @@ def _tool_has_side_effect(name: str, call_input: dict) -> bool:
         return windows_mcp_tools.has_side_effect(name, call_input)
     if name in owner_telegram_tools.NAMES:
         return owner_telegram_rpc.mutates(name, call_input)
+    if name == "tool_profile":
+        return call_input.get("action", "show") != "show"
     if name == "coding_review":
         import forge_review
         try:
@@ -12476,7 +12611,22 @@ def _durable_tool_input(name: str, call_input: dict) -> dict:
     the constructor plus an opaque process-keyed commitment, not plaintext arguments.
     """
     value = copy.deepcopy(dict(call_input or {}))
-    if name != "telegram_account" or not _critical_telegram_tool_input(value):
+    if name == "call":
+        target = tool_offerings.pointer_target(value)
+        if target in {"telegram_account", "yegor_mtproto"}:
+            try:
+                wrapped = tool_offerings.parse_call_args(value.get("args_json"))
+            except (ValueError, RecursionError):
+                # The wrapper cannot dispatch this value. Preserve only an invalid
+                # JSON marker so recovery can reproduce the inert refusal.
+                return {"name": target, "args_json": "["}
+            wrapped = tool_offerings.dispatch_input(target, wrapped)
+            if _critical_telegram_tool_input(wrapped):
+                return {"name": target, "args_json": json.dumps(
+                    _durable_tool_input(target, wrapped), ensure_ascii=False,
+                )}
+        return value
+    if name not in {"telegram_account", "yegor_mtproto"} or not _critical_telegram_tool_input(value):
         return value
     if (_critical_param_marker_version(value.get("params")) == "v2"
             and value.get("params_json") in (None, "")
@@ -12550,11 +12700,26 @@ def _merged_secret_values(*groups: tuple[str, ...] | list[str]) -> tuple[str, ..
 def _critical_secret_values_from_blocks(blocks: list | tuple) -> tuple[str, ...]:
     groups: list[tuple[str, ...]] = []
     for block in blocks or ():
-        if (isinstance(block, dict) and block.get("type") == "tool_use"
-                and block.get("name") == "telegram_account"
-                and isinstance(block.get("input"), dict)):
-            groups.append(_critical_secret_values(block["input"]))
+        critical = _critical_block_input(block)
+        if critical is not None:
+            groups.append(_critical_secret_values(critical))
     return _merged_secret_values(*groups)
+
+
+def _critical_block_input(block: object) -> dict | None:
+    if (not isinstance(block, dict) or block.get("type") != "tool_use"
+            or not isinstance(block.get("input"), dict)):
+        return None
+    name, args = block.get("name"), block["input"]
+    if name == "call" and tool_offerings.pointer_target(args) in {"telegram_account", "yegor_mtproto"}:
+        try:
+            args = tool_offerings.parse_call_args(args.get("args_json"))
+        except (ValueError, RecursionError):
+            return {"params": args.get("args_json")}
+        return args if _critical_telegram_tool_input(args) else None
+    if name in {"telegram_account", "yegor_mtproto"} and _critical_telegram_tool_input(args):
+        return args
+    return None
 
 
 def _critical_secret_values_from_messages(messages: list[dict]) -> tuple[str, ...]:
@@ -12594,7 +12759,7 @@ def _scrub_critical_value(value: object, secret_values: tuple[str, ...]):
 
 def _durable_tool_output(name: str, call_input: dict, output: object) -> str:
     text = str(output)
-    if name != "telegram_account":
+    if name not in {"telegram_account", "yegor_mtproto"}:
         return text
     return _scrub_critical_text(text, _critical_secret_values(call_input))
 
@@ -12875,6 +13040,7 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                       if served is not None and served["status"] == "served" else {})
     if current is not None:
         _run_status_gate(phase="before model input")
+        pointer_evidence = _pointer_catalog_evidence(tools, prior_secrets)
         try:
             safe_provider_messages = _durable_model_messages(provider_messages)
             if provider_messages is not messages:
@@ -12894,7 +13060,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 # приезжала к ней дампом объекта. Заодно ломались кэш-маркеры: блоки
                 # переставали быть блоками, а repr выбирает кавычки по содержимому, поэтому
                 # один и тот же текст давал разные байты и убивал префиксный кэш.
-                json.dumps({**rollback_input, **({"keat": keat_receipt} if keat_receipt is not None else {}),
+                json.dumps({**rollback_input, **pointer_evidence,
+                            **({"keat": keat_receipt} if keat_receipt is not None else {}),
                             "system": _scrub_critical_value(system, prior_secrets),
                             "messages": safe_provider_messages,
                             "signed_thinking_omitted": input_signed_thinking_omitted,
@@ -12907,8 +13074,21 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 idempotent=True,
                 metadata=frame_meta,
             )
+            profile_metrics = {}
+            if profile := pointer_evidence.get("tool_profile"):
+                profile_metrics["tool_profile"] = {
+                    **{key: profile[key] for key in (
+                        "mode", "scope", "revision", "source_event_id", "env_override",
+                        "tools_names_sha256", "tools_content_sha256", "pointer_sha256",
+                    )},
+                    "schema_chars": len(json.dumps(tools, ensure_ascii=False)),
+                    "pointer_chars": len(profile["pointer_text"]),
+                    "native_count": len(profile["native_names"]),
+                    "on_demand_count": len(profile["on_demand_names"]),
+                }
             _run_event_strict("model_started", call_id=call_id, role="voice",
-                              message_count=len(messages), tool_count=len(tools or ()))
+                              message_count=len(messages), tool_count=len(tools or ()),
+                              **profile_metrics)
         except RunStopped:
             raise
         except Exception as exc:
@@ -12948,6 +13128,7 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                     _runs().store_result(
                         current.run_id,
                         json.dumps({
+                            **pointer_evidence,
                             "system": _scrub_critical_value(system, prior_secrets),
                             "messages": safe_legacy_messages,
                             "signed_thinking_omitted": _history_omits_signed_thinking(
@@ -15053,6 +15234,18 @@ def _tool_result_metadata(before: tuple[dict, ...], execution: dict | None = Non
     return metadata
 
 
+def _record_pointer_refusal(current: run_context.RunContext, call_id: str,
+                            args: dict, refusal: str) -> dict:
+    _run_status_gate(phase="before pointer refusal")
+    manager = _runs()
+    manager.start_tool(current.run_id, call_id, "call", _durable_tool_input("call", args),
+                       side_effect=False)
+    return manager.store_result(
+        current.run_id, refusal, call_id=call_id, name="call", idempotent=True,
+        metadata={"schema": _TOOL_RESULT_METADATA_SCHEMA, "outcome": "refused", "outbound": []},
+    )
+
+
 def _resume_result_image(run_id: str, call_name: str, call_input: dict,
                          result_ref: dict) -> tuple[dict, ...]:
     """Restore completed observation/generated pixels from an immutable ArtifactRef."""
@@ -15159,8 +15352,25 @@ class _AgentResumeRuntime:
         self.channel, self.snapshot = _load_exact_run_channel(
             self.manager, plan.context,
         )
+        state = (plan.checkpoint if plan.kind in {"continue_checkpoint", "checkpoint_control"}
+                 else plan.model_input) or {}
+        self.offering_plan = (tool_offerings.OfferingPlan.from_evidence(state)
+                              if "tool_profile" in state else None)
+        self.pointer_catalog = None
+        offered = state.get("tools") or []
+        if any(isinstance(row, dict) and row.get("name") == "call" for row in offered):
+            catalog = tool_offerings.saved_pointer_catalog(state)
+            if catalog is None:
+                # Legacy evidence establishes only the offered function schemas.
+                names = tool_offerings.local_function_names(offered)
+                catalog = [row for row in offered if row.get("name") in names]
+            self.pointer_catalog = {row["name"]: row for row in catalog}
         if plan.kind in run_executor.EXECUTABLE_KINDS:
             self._validate_current_authority()
+            if any(call.state != "completed" and call.name != "call"
+                   and _critical_block_input(self._pointer_block(call.call_id)) is not None
+                   for call in plan.tool_calls):
+                raise DurableExecutionError("account-critical pointer requires a new exact call")
             missing = sorted({
                 call.name for call in plan.tool_calls
                 if call.state != "completed" and not callable(TOOL_IMPL.get(call.name))
@@ -15248,10 +15458,14 @@ class _AgentResumeRuntime:
         history_token = _TURN_HISTORY.set(list(self.snapshot.get("history") or ()))
         outbound_token = _TURN_OUTBOUND.set(self.outbound)
         guard_token = _TURN_MEDIA_GUARD.set(self.guard_notes)
+        catalog_token = _TOOL_CATALOG.set(self.pointer_catalog)
+        offering_token = _TOOL_OFFERING.set(self.offering_plan)
         try:
             with run_context.bind_run(current):
                 yield current
         finally:
+            _TOOL_OFFERING.reset(offering_token)
+            _TOOL_CATALOG.reset(catalog_token)
             _TURN_MEDIA_GUARD.reset(guard_token)
             _TURN_OUTBOUND.reset(outbound_token)
             _TURN_HISTORY.reset(history_token)
@@ -15337,10 +15551,10 @@ class _AgentResumeRuntime:
             )
 
     def _execute_tool(self, *, call_id: str, name: str, call_input: dict,
-                      replay_basis: str = "") -> dict:
+                      replay_basis: str = "", pointer_block: dict | None = None) -> dict:
         with self.bind() as current:
             _run_status_gate(phase=f"before resumed tool {name}")
-            side_effect = _tool_has_side_effect(name, call_input)
+            side_effect = name != "call" and _tool_has_side_effect(name, call_input)
             idempotency_key = _tool_idempotency_key(
                 current, call_id, name, call_input,
             )
@@ -15353,14 +15567,27 @@ class _AgentResumeRuntime:
                     raise DurableExecutionError(
                         f"outstanding tool {call_id} changed after planning")
                 side_effect = bool(prior.get("side_effect"))
-                idempotency_key = str(prior.get("idempotency_key") or "")
+                recorded_key = str(prior.get("idempotency_key") or "")
                 if (replay_basis == "read_only" and prior.get("side_effect") is not False):
                     raise DurableExecutionError("read-only replay lost its durable classification")
                 if (replay_basis == "idempotency_key"
-                        and (prior.get("idempotent") is not True or not idempotency_key)):
+                        and (prior.get("idempotent") is not True or not recorded_key
+                             or (pointer_block is not None and recorded_key != idempotency_key))):
                     raise DurableExecutionError("keyed replay lost its idempotency evidence")
+                idempotency_key = recorded_key
             elif prior is not None:
                 raise DurableExecutionError(f"pending tool {call_id} was already started")
+            if name == "call":
+                if pointer_block is None or (prior is not None and replay_basis != "read_only"):
+                    raise DurableExecutionError("refused pointer lacks an inert dispatch record")
+                _, dispatched, refusal = _unwrap_dispatch(pointer_block, enabled=True)
+                if dispatched:
+                    if prior is None:
+                        raise DurableExecutionError("pending pointer refusal differs from saved catalog")
+                    target = tool_offerings.pointer_target(call_input)
+                    refusal = f"call: у руки «{target}» нет исполнителя в этом ходе"
+                result_ref = _record_pointer_refusal(current, call_id, call_input, refusal)
+                return {"result_ref": result_ref, "content": _result_for_model(result_ref)}
             implementation = TOOL_IMPL.get(name)
             if not callable(implementation):
                 raise DurableExecutionError(
@@ -15372,8 +15599,12 @@ class _AgentResumeRuntime:
             execution = {
                 "run_id": current.run_id, "call_id": call_id, "tool": name,
                 "args": dict(call_input), "side_effect": bool(side_effect),
-                "idempotency_key": idempotency_key,
+                "replay": replay_basis, "idempotency_key": idempotency_key,
             }
+            if pointer_block is not None:
+                execution.update(_tool_request_projection(
+                    pointer_block, self.plan.model_input["tools"], name, call_input,
+                ))
             outbound_before = _tool_outbound_snapshot()
             token = _TOOL_EXECUTION.set(execution)
             execution["report"] = tool_report.new()
@@ -15453,13 +15684,20 @@ class _AgentResumeRuntime:
     def execute_pending_tool(self, request: run_executor.PendingToolRequest) -> dict:
         return self._execute_tool(
             call_id=request.call_id, name=request.name, call_input=request.input,
+            pointer_block=self._pointer_block(request.call_id),
         )
 
     def replay_outstanding_tool(self, request: run_executor.ReplayToolRequest) -> dict:
         return self._execute_tool(
             call_id=request.call_id, name=request.name, call_input=request.input,
             replay_basis=request.replay_basis,
+            pointer_block=self._pointer_block(request.call_id),
         )
+
+    def _pointer_block(self, call_id: str) -> dict | None:
+        return next((block for block in (self.plan.model_output or {}).get("blocks", ())
+                     if isinstance(block, dict) and block.get("type") == "tool_use"
+                     and block.get("id") == call_id and block.get("name") == "call"), None)
 
     def _route_and_reply(self, text: str) -> tuple[str, telegram_topics.TopicRoute,
                                                    int | None]:
@@ -17734,7 +17972,7 @@ def _tool_request_projection(block: dict, tools: list, name: str, call_input: di
     """The offered schema and original call, using the existing durable redaction boundary."""
     raw_name = str(block.get('name') or '')
     safe_args = _durable_tool_input(name, call_input)
-    if name == 'telegram_account' and _critical_telegram_tool_input(call_input):
+    if name in {'telegram_account', 'yegor_mtproto'} and _critical_telegram_tool_input(call_input):
         # A generic call wrapper contains serialized critical arguments too.
         original = ({'name': name, 'args_json': json.dumps(safe_args, ensure_ascii=False)}
                     if raw_name == 'call' else safe_args)
@@ -17990,8 +18228,11 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
     outbound = [dict(item) for item in _tool_outbound_snapshot()]
     secrets = _critical_secret_values_from_messages(messages)
     safe_messages = _durable_model_messages(messages)
+    offering_evidence = _pointer_catalog_evidence(tools, secrets)
     checkpoint = {
-        "schema": "praxis.tool-loop-checkpoint.v1",
+        **offering_evidence,
+        "schema": (run_resume.CHECKPOINT_SCHEMA_V2 if "tool_profile" in offering_evidence
+                   else run_resume.CHECKPOINT_SCHEMA),
         "iteration": int(iteration),
         "signed_thinking_omitted": _history_omits_signed_thinking(messages, safe_messages),
         # 02.08: близнец той же ошибки, что в `_model_call`, и он опаснее. Отсюда
@@ -18010,9 +18251,11 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         checkpoint["max_tokens"] = int(max_tokens)
     payload = json.dumps(checkpoint, ensure_ascii=False, indent=2, default=str)
     try:
+        initial = iteration == 0 and "tool_profile" in offering_evidence
         return _runs().store_result(
             current.run_id, payload,
-            call_id=f"checkpoint-{uuid.uuid4().hex}", name="tool-loop-checkpoint",
+            call_id="checkpoint-initial" if initial else f"checkpoint-{uuid.uuid4().hex}",
+            name="tool-loop-checkpoint", idempotent=initial,
             inline_chars=0 if _history_has_signed_thinking(messages) else 256,
             media_type="application/json; charset=utf-8",
             event_kind="run_checkpoint",
@@ -18144,7 +18387,7 @@ def _continue_after_max_tokens(*, resp, current, system, messages: list[dict], t
     return next_max_tokens
 
 
-def catalog_tools_for(ctx: "ChannelContext") -> list:
+def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = None) -> list:
     """Полный список рук хода — напрямую, через h.hand или старый pointer `call`.
 
     Единственный сборщик списка (контракт A1, CONTRACTS.md). Раньше он жил внутри
@@ -18222,6 +18465,10 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
     # сообщение, и оно уже закрывает ход прежним путём.
     if work_loop.active_for(_current_run_kind()):
         tools = tools + [TASK_CONTROL_TOOL]
+    if include_profile is None:
+        include_profile = tool_profiles.load(BASE).active
+    if include_profile and _profile_authorized(ctx):
+        tools.extend([DESCRIBE_TOOL, CALL_TOOL, TOOL_PROFILE_TOOL])
     rank = {name: i for i, name in enumerate(name for _, names in HAND_GROUPS for name in names)}
     # Unknown/new hands stay before closing/owner-only schemas; stable sort retains their order.
     fallback = rank["end_turn"] - 0.5
@@ -18233,7 +18480,28 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
     return tool_language.apply(tools, fallback=tool_text_en.apply)
 
 
-def offered_tools_for(ctx: "ChannelContext") -> list:
+def _profile_authorized(ctx: "ChannelContext") -> bool:
+    return bool(ctx.owner or ctx.praxis_self)
+
+
+def _tool_offering_plan(ctx: "ChannelContext", *, ledger: tool_profiles.Ledger | None = None,
+                        catalog: list | None = None) -> tool_offerings.OfferingPlan | None:
+    if not _profile_authorized(ctx):
+        return None
+    ledger = tool_profiles.load(BASE) if ledger is None else ledger
+    if not ledger.active:
+        return None
+    current = run_context.current_run()
+    forge_run = current is not None and (current.kind == "task_window" or bool(current.forge_task_id))
+    return tool_offerings.OfferingPlan.build(
+        catalog_tools_for(ctx, include_profile=True) if catalog is None else catalog,
+        selection=ledger.select(_tool_profile_room(ctx), forge_run=forge_run),
+        pinned=owner_telegram_tools.NAMES,
+        render_pointer=hands_pointer_text,
+    )
+
+
+def offered_tools_for(ctx: "ChannelContext", plan: tool_offerings.OfferingPlan | None = None) -> list:
     """Руки, фактически уезжающие в `tools` в ходе с этим ctx.
 
     При указателях (`tool_pointers_enabled`) — родные плюс `describe` и `call`;
@@ -18241,7 +18509,9 @@ def offered_tools_for(ctx: "ChannelContext") -> list:
     и он же едет в кадр строками «имя(аргументы) — назначение».
     Рычаг `PRAXIS_TOOLS_POINTERS=off` возвращает прежний полный манифест байт-в-байт.
     """
-    full = catalog_tools_for(ctx)
+    if plan is not None:
+        return plan.tools
+    full = catalog_tools_for(ctx, include_profile=False)
     if not tool_pointers_enabled():
         return full
     natives = [t for t in full
@@ -18323,9 +18593,7 @@ def _append_captured_messages(messages: list[dict], additions: list[dict]) -> No
     """Capture newly created loop roles, never reconstruct them at selection."""
     try:
         critical = any(
-            isinstance(block, dict) and block.get("type") == "tool_use"
-            and block.get("name") == "telegram_account"
-            and _critical_telegram_tool_input(block.get("input") or {})
+            _critical_block_input(block) is not None
             for row in additions if isinstance(row.get("content"), list)
             for block in row["content"]
         )
@@ -18510,8 +18778,21 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             # `call(name, args_json)` переписывается во внутреннюю руку ЗДЕСЬ — до
             # durable-записи, побочных эффектов и потолка времени: воронка одна на всех,
             # и в ленте модели остаётся её собственный вызов `call`.
-            b, dispatched, dispatch_note = _unwrap_dispatch(b, offered=offered_names)
+            b, dispatched, dispatch_note = _unwrap_dispatch(b, enabled="call" in offered_names)
             if dispatch_note is not None:
+                current = run_context.current_run()
+                if current is not None and not llm.is_malformed_json_input(b["input"]):
+                    try:
+                        ref = _record_pointer_refusal(
+                            current, str(b["id"]), tool_offerings.dispatch_input("call", b["input"]),
+                            dispatch_note,
+                        )
+                    except RunStopped:
+                        raise
+                    except Exception as exc:
+                        _stop_for_durability(current.run_id, phase="pointer refusal persistence",
+                                             uncertain_effect=False, error=exc)
+                    dispatch_note = _result_for_model(ref)
                 tool_results.append({"type": "tool_result", "tool_use_id": b["id"],
                                      "content": dispatch_note})
                 if tool_trace is not None:
@@ -18526,7 +18807,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 # Имя из каталога ЭТОГО хода, позванное напрямую (модель запомнила его
                 # из указателя): власть та же, что у `call`, — каталог хода, а не
                 # TOOL_IMPL целиком.
-                if tool_pointers_enabled() and b.get("name") in _catalog_for_turn():
+                if (_TOOL_OFFERING.get() is None and tool_pointers_enabled()
+                        and b.get("name") in _catalog_for_turn()):
                     dispatched = True
                 else:
                     raise DurableExecutionError(
@@ -18550,8 +18832,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             # their defaults, so nulls are removed on every provider path.
             # Review dispatch normalizes known optional nulls after rejecting
             # malformed required fields and unknown keywords.
-            call_input = (dict(b["input"]) if b["name"] == "coding_review" else
-                          {k: v for k, v in b["input"].items() if v is not None})
+            call_input = tool_offerings.dispatch_input(b["name"], b["input"])
             current = run_context.current_run()
             _run_status_gate(phase=f"before tool {b['name']}")
             side_effect = _tool_has_side_effect(b["name"], call_input)
@@ -18851,6 +19132,7 @@ def _voice_impl(
         ctx = ChannelContext.from_legacy(chat_id, is_dm=is_dm, owner=is_owner, known=known, scope=scope)
     elif ctx.chat_id is None and chat_id is not None:
         ctx = replace(ctx, chat_id=chat_id)
+    offering_plan = _tool_offering_plan(ctx) if not no_tools and tools_override is None else None
     chat_id, is_dm, is_owner, known, scope = ctx.chat_id, ctx.is_dm, ctx.owner, ctx.known, ctx.scope
     history, user_msg = frame_continuation.admit_bound(ctx, history, user_msg)
     # Issue only the delivered original; history has opaque references, not lookup.
@@ -18892,8 +19174,10 @@ def _voice_impl(
     # Настоящая реплика лежит в `ctx.origin_text`; полный текст остаётся запасным путём.
     recall_query = str(getattr(ctx, "origin_text", "") or "").strip() or query_text
     with keat_economy.collect() as economy_sources:
+        profile_options = {"offering_plan": offering_plan} if offering_plan is not None else {}
         persona, dynamic, memory_evidence = _build_prompt_parts(
             speaker, query=recall_query, ctx=ctx, include_deployment_notice=True,
+            **profile_options,
         )
     pre_model_timing.mark(preparation_timer, "old_context")
     evidence_parts = [memory_evidence.strip()] if memory_evidence.strip() else []
@@ -18992,6 +19276,8 @@ def _voice_impl(
         tools = list(tools_override)  # PASS 12.1 (ревизия 06.07): именованный safe-набор
     elif no_tools:
         tools = []  # легаси-путь без тулов вовсе
+    elif offering_plan is not None:
+        tools = offered_tools_for(ctx, offering_plan)
     else:
         tools = offered_tools_for(ctx)
     # Тень нового кадра (план: _state/ПЛАН-ТЕНИ-17.08.md): собирается ЗДЕСЬ, где живой
@@ -19047,7 +19333,7 @@ def _voice_impl(
             capture_state, messages=messages,
             fallback_current={'role': 'user', 'content': legacy_current})
     with pre_model_timing.safe_bind(preparation_timer), \
-         _bind_tool_catalog(ctx, tools_override), \
+         _bind_tool_catalog(ctx, tools_override, plan=offering_plan), \
          frame_measure.bind(system=system, ctx=ctx, live_sections=frame_trace.sections), \
          frame_serve.bind(system=system, ctx=ctx, dynamic=dynamic), \
          keat_economy.bind(ctx, current_user, "\n\n".join(evidence_parts), economy_sources), \
