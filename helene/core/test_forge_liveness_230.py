@@ -36,7 +36,7 @@ class LivenessDiscovery(unittest.TestCase):
                 self.assertEqual(forge.tick_queued(), [])
         paths = [Path(call.args[0]) for call in writes.call_args_list]
         self.assertTrue(paths)
-        self.assertEqual(set(paths), {active / 'liveness.json'})
+        self.assertEqual(set(paths), {active / 'liveness.json', forge.TASKS_DIR.parent / 'live-workers.json'})
         self.assertEqual(json.loads((active / 'liveness.json').read_bytes())['state'], 'alive')
         self.spawn.assert_not_called()
         # New unit under the already observed task remains discoverable.

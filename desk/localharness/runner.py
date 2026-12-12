@@ -1324,7 +1324,7 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
         _agent.BOUNDARY_DELIVERS_UNSPOKEN = bool(_deliver_unspoken or birth)
     desk.sent.clear()
     started = time.time()
-    _set_busy(True, chat_id=room)
+    _set_busy(True, chat_id=room, source_id=source_id)
     envelope = None
     try:
         envelope = _run_turn(room, convo, speaker, ctx, media_refs=media_refs)
@@ -2221,7 +2221,8 @@ def _write_reader(inbox: Path) -> None:
         "autonomy": {"protocol": 1, "paused": owner_stop.paused(), "stopped": owner_stop.stopped()},
         "fold": _FOLD_ACTIVE[0],
         "busy": bool(_busy["busy"]), "run": str(_busy["run"] or ""),
-        "since": float(_busy["since"] or 0.0), "chat_id": _busy["chat_id"]})
+        "since": float(_busy["since"] or 0.0), "chat_id": _busy["chat_id"],
+        "source_id": _busy.get("source_id", "")})
 
 
 def _heartbeat_forever(inbox: Path) -> None:
@@ -2423,9 +2424,12 @@ def _sleep_seed_once() -> None:
         log.warning("сон: отсчёт не засеялся — первый сон решит её умолчание", exc_info=True)
 
 
-def _set_busy(on: bool, run: str = "", *, chat_id: str = "") -> None:
+def _set_busy(on: bool, run: str = "", *, chat_id: str = "", source_id: str = "") -> None:
+    # Preserve the ingress identity if the initial busy claim gains its run id.
+    if on and run and _busy.get("busy") and not _busy.get("run") and _busy.get("chat_id") == str(chat_id):
+        source_id = source_id or _busy.get("source_id", "")
     state = bool(on), str(run or ""), str(chat_id) if on else ""
-    if state == (_busy.get("busy"), _busy.get("run"), _busy.get("chat_id")):
+    if state == (_busy.get("busy"), _busy.get("run"), _busy.get("chat_id")) and not source_id:
         # Heartbeat owns freshness. Publishing an unchanged idle status here
         # used to wake our own inbox watch and spin the entire consumer loop.
         return
@@ -2434,6 +2438,7 @@ def _set_busy(on: bool, run: str = "", *, chat_id: str = "") -> None:
     if (on and str(run or "") != "sleep") or (
             not on and _busy["busy"] and _busy["run"] != "sleep"):
         _LAST_ACTIVITY[0] = time.time()
+    _busy["source_id"] = str(source_id) if on else ""
     _busy["busy"], _busy["run"] = bool(on), str(run or "")
     _busy["since"] = time.time() if on else 0.0
     _busy["chat_id"] = str(chat_id) if on else ""

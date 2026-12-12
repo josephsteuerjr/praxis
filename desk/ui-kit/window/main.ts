@@ -719,6 +719,7 @@ export function start(opts: WindowOptions): void {
     }
     const button = inspectorButtons.get(inspectorTab)!;
     inspectorHeading.textContent = inspectorTab === "steps" ? uiText("ui.ui.kit.steps.b517109e50") : button.getAttribute("aria-label");
+    turnActivity.inspectWorkers(open && inspectorTab === "steps");
     if (!open || inspectorTab === "steps") return;
     const body = inspectorViews.get(inspectorTab)!;
     const key = [cfg.base, cfg.key, cfg.agent].join("\n");
@@ -1023,6 +1024,7 @@ export function start(opts: WindowOptions): void {
     // page survives navigation, its network/listeners must not survive it.
     if (from === "plans" && id !== "plans") plans.dispose();
     if (from === 'talk' && id !== 'talk') {
+      talk.leaveRoom();
       if (app.classList.contains("claude-layout")) turnActivity.pause();
       else panel.dispose();
     }
@@ -1085,7 +1087,7 @@ export function start(opts: WindowOptions): void {
     // Лента чата липнет к низу и масштабируется; её узел масштаба ставит сама talk.render.
     if (!talking) scroll.sectionShown(false, null);
     else scroll.sectionShown(true, page.querySelector<HTMLElement>(".talk-zoom"));
-    if (blank) page.classList.add("page-in");
+    if (blank && !(talking && app.classList.contains("claude-layout"))) page.classList.add("page-in");
     // Re-selecting a section (including reconnect) is a refresh, not navigation.
     // Restore through the physics owner: DOM scroll events arrive too late to
     // prevent an old follow/animation target from overwriting the saved position.
@@ -1144,6 +1146,7 @@ export function start(opts: WindowOptions): void {
       void show("talk", { quiet: true });
       return;
     }
+    talk.leaveRoom();
     S.room = room.key;
     S.roomName = room.name;
     renderRooms();

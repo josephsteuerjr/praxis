@@ -13,7 +13,7 @@ const voiceArrivals = new VoiceArrivals();
 // событие хода — отсюда прыжки и «сообщение уходит вниз» (слово владельца 28.09). Плашки хода
 // и ошибок стоят ВНИЗУ, у поля ввода: наверху 250 сообщений их никто не видел.
 import { KeyedList } from "../../feed/keyed";
-import { api, post } from "../api";
+import { api, cfg, post } from "../api";
 import { artifactCaption, mediaDescriptor, paperMediaHTML } from "../../paper-media";
 import { deliveryWords, type FoldState } from "../../memory-fold";
 import { replyPreview } from "../../reply-preview";
@@ -64,7 +64,7 @@ interface Msg {
 /** Строка ленты: день или сообщение. `html` — и содержимое, и подпись «изменилось ли». */
 type Row =
   | { kind: "day"; key: string; label: string }
-  | { kind: "msg"; key: string; cls: string; at: string; html: string; own: string; messageId: string; run: string };
+  | { kind: "msg"; key: string; cls: string; at: string; html: string; own: string; messageId: string; source: string; run: string };
 
 /** Узлы страницы чата — создаются один раз на страницу (комната сменилась — страница новая). */
 interface Dom {
@@ -76,6 +76,7 @@ interface Dom {
   empty: HTMLElement;
   notices: HTMLElement;
   painted: boolean;
+  read?: object;
   noticesHTML: string;
   emptyHTML: string;
 }
@@ -303,6 +304,7 @@ function buildRows(rows: Msg[], peer: string): Row[] {
       cls,
       at: m.timestamp || "",
       messageId: String(m.source_message_id || ""),
+      source: m.source_id || "",
       run: windowish && m.outgoing && !system
         ? /^telegram-outbox:(run-\d{8}T\d{6,}Z?-[0-9a-f]{8}):tool:/.exec(m.delivery_key || "")?.[1] || "" : "",
       html: `<div class="msg-head">${head}</div>${reply}<div class="msg-body">${body}${media}</div>`,
@@ -321,6 +323,7 @@ function makeRow(r: Row): HTMLElement {
     el.className = `msg ${r.cls}`;
     el.dataset.at = r.at;
     el.dataset.messageId = r.messageId;
+    el.dataset.source = r.source;
     el.dataset.replyRun = r.run;
     el.innerHTML = r.html;
   }
@@ -359,12 +362,13 @@ function skeleton(page: HTMLElement, peer: string): Dom {
     feed: new KeyedList<Row>(page.querySelector<HTMLElement>(".feed")!, {
       key: (r) => r.key,
       create: makeRow,
-      same: (a, b) => (a.kind === "day" ? b.kind === "day" && a.label === b.label : b.kind === "msg" && a.html === b.html && a.cls === b.cls && a.messageId === b.messageId && a.run === b.run),
+      same: (a, b) => (a.kind === "day" ? b.kind === "day" && a.label === b.label : b.kind === "msg" && a.html === b.html && a.cls === b.cls && a.messageId === b.messageId && a.run === b.run && a.source === b.source),
       update(el, r) {
         if (r.kind === "day") { el.textContent = r.label; return; }
         el.className = `msg ${r.cls}`;
         el.innerHTML = r.html;
         el.dataset.messageId = r.messageId;
+        el.dataset.source = r.source;
         el.dataset.replyRun = r.run;
         el.dataset.at = r.at;
       },
@@ -460,6 +464,41 @@ function paintNotices(dom: Dom, html: string) {
 
 }
 
+// Store only viewport geometry, scoped by installation and room. Reopen through
+// the scroller before the first painted frame, including after a window reload.
+let savePosition: (() => void) | undefined;
+export function leaveRoom() {
+  savePosition?.();
+  savePosition = undefined;
+}
+function restorePosition(dom: Dom, inline: boolean) {
+  const sc = scroll.view();
+  if (!sc) return;
+  if (!inline) { sc.toBottom(false); return; }
+  const key = "helene.position." + JSON.stringify([cfg.base, cfg.agent, S.agent, dom.peer]);
+  let top = NaN;
+  try { top = Number(localStorage.getItem(key) ?? NaN); } catch { /* private window */ }
+  if (Number.isFinite(top) && top >= 0) sc.scrollTo(top, false);
+  else sc.toBottom(false);
+  let timer = 0;
+  const save = () => {
+    if (!dom.page.isConnected || S.view !== "talk" || !dom.painted) return;
+    try {
+      if (sc.el.scrollHeight - sc.el.clientHeight - sc.el.scrollTop < 5) localStorage.removeItem(key);
+      else localStorage.setItem(key, String(Math.max(0, sc.el.scrollTop)));
+    } catch { /* optional storage */ }
+  };
+  const changed = () => { clearTimeout(timer); timer = window.setTimeout(save, 180); };
+  sc.el.addEventListener("scroll", changed, { passive: true });
+  window.addEventListener("pagehide", save);
+  savePosition = () => {
+    clearTimeout(timer);
+    sc.el.removeEventListener("scroll", changed);
+    window.removeEventListener("pagehide", save);
+    save();
+  };
+}
+
 export async function render(container: HTMLElement): Promise<void> {
   root = container;
   const title = q<HTMLElement>("#head-title");
@@ -471,15 +510,19 @@ export async function render(container: HTMLElement): Promise<void> {
   let dom = doms.get(container);
   if (!dom || dom.peer !== peer) dom = skeleton(container, peer);
   const inlineActivity = !!container.closest(".claude-layout");
+  if (dom.painted && inlineActivity && !savePosition && S.view === "talk") restorePosition(dom, true);
   if (inlineActivity) turnActivity.sync(container);
   if (S.view === "talk") scroll.sectionShown(true, dom.zoom);
   // Сорванное чтение и пустая комната давали ОДИН результат [] — и обрыв связи
   // стирал всю переписку. Теперь пусто — только после успешного ответа, а при обрыве
   // лента остаётся той, что была (её узлы никуда не деваются).
+  const ticket = dom.read = {};
+  const current = () => doms.get(container) === dom && dom.read === ticket && S.room === peer;
   let rows: Msg[];
   try {
     rows = await readArchive(peer);
   } catch (e) {
+    if (!current()) return;
     if (!dom.painted) {
       dom.empty.hidden = false;
       dom.emptyHTML = "";
@@ -490,7 +533,7 @@ export async function render(container: HTMLElement): Promise<void> {
     paintNotices(dom, uiText("ui.ui.kit.window.views.talk.bcc1960376", {p0: String(esc(humanError(e).text))}));
     return;
   }
-  if (doms.get(container) !== dom || S.room !== peer) return; // комната сменилась, пока читали
+  if (!current()) return; // комната сменилась, пока читали
   // Подтверждённые лентой пузыри «отправляется…» снимаем — и их строки ленты встают
   // на место пузыря без роста: подмена одного на другое не должна мигать.
   const freshVoice = voiceArrivals.observe(S.agent+'|'+peer,rows.filter(m=>mediaDescriptor(m)?.kind==='audio').map(m=>({key:String(m.media_path),at:m.timestamp||''})),voicePreferences().autoplay);
@@ -525,11 +568,11 @@ export async function render(container: HTMLElement): Promise<void> {
   paintNotices(d, stubNotice() + brainNotice() + failedNotices());
   // История пришла после начального homeScroll на пустой странице. Ставим
   // низ до первого кадра с сообщениями; последующие обновления следуют плавно.
-  if (firstPaint && S.view === "talk" && container.isConnected) scroll.view()?.toBottom(false);
+  if (inlineActivity) turnActivity.sync(container);
+  if (firstPaint && S.view === "talk" && container.isConnected) restorePosition(dom, inlineActivity);
   void paintFold(container, peer);
   // Прокрутку ведёт каркас (`homeScroll`) и физика окна: прилипшая лента сама едет к новому.
-  if (inlineActivity) turnActivity.sync(container);
-  else await panel.render();
+  if (!inlineActivity) await panel.render();
 }
 
 // Memory is authored by the acting agent. The chat has no hot counter or force

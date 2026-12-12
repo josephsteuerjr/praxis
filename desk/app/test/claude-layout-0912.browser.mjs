@@ -62,6 +62,7 @@ extendFixture(undefined, async path => {
     throw Object.assign(Error('Optional synthetic view is unavailable'), { status: 503 });
   }
   if (p.startsWith('/api/run/') && p.endsWith('/cancel')) cancelId = decodeURIComponent(p.split('/')[3]);
+  if (p === '/api/forge/live') return { workers: [] };
   if (p === '/api/forge/tasks') return { active: [], recent: [], next_cursor: null };
   if (p === '/api/phone/activity') return { reviewers: [], recent_reviewers: [] };
   if (p === '/api/shadow') return ['window', 'alpha', 'beta'].map(peer => ({ stream: 'dm-' + peer, captures: 1 }));

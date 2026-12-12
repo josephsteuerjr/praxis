@@ -10,8 +10,8 @@ export interface AgentState {
   phrase: string;
   display_phrase?: unknown;
   action: { label: string; target: string; display_label?: unknown } | null;
-  runner: { alive: boolean; age_s: number | null; busy: boolean; run: string; since: number; ever?: boolean; pid?: number };
-  activity?: { run_id: string; phase: "model" | "tool" | "working"; tool: string; chat_id: string; kind: string; event_seq: number } | null;
+  runner: { alive: boolean; age_s: number | null; busy: boolean; run: string; since: number; source_id?: string; ever?: boolean; pid?: number };
+  activity?: { run_id: string; phase: "model" | "tool" | "working"; tool: string; chat_id: string; kind: string; event_seq: number; origin_ids?: string[] } | null;
   brain: {
     configured: boolean;
     model: string;

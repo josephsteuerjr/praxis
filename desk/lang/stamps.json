@@ -22203,5 +22203,70 @@
     "en": "5332f5cd",
     "fr": "5332f5cd",
     "zh": "5332f5cd"
+  },
+  "turn_activity.done": {
+    "en": "c045c25a",
+    "fr": "c045c25a",
+    "zh": "c045c25a"
+  },
+  "turn_activity.answer": {
+    "en": "5cfcac6a",
+    "fr": "5cfcac6a",
+    "zh": "5cfcac6a"
+  },
+  "turn_activity.cancelled": {
+    "en": "23a2a9bf",
+    "fr": "23a2a9bf",
+    "zh": "23a2a9bf"
+  },
+  "turn_activity.failed": {
+    "en": "bf22dfee",
+    "fr": "bf22dfee",
+    "zh": "bf22dfee"
+  },
+  "turn_activity.workers": {
+    "en": "39b71e47",
+    "fr": "39b71e47",
+    "zh": "39b71e47"
+  },
+  "turn_activity.unverified": {
+    "en": "50b533d5",
+    "fr": "50b533d5",
+    "zh": "50b533d5"
+  },
+  "turn_activity.events_error": {
+    "en": "dfbe5657",
+    "fr": "dfbe5657",
+    "zh": "dfbe5657"
+  },
+  "turn_activity.waiting": {
+    "en": "75a6b942",
+    "fr": "75a6b942",
+    "zh": "75a6b942"
+  },
+  "turn_activity.pending": {
+    "en": "59a28f1b",
+    "fr": "59a28f1b",
+    "zh": "59a28f1b"
+  },
+  "turn_activity.unknown": {
+    "en": "d8df0710",
+    "fr": "d8df0710",
+    "zh": "d8df0710"
+  },
+  "turn_activity.more": {
+    "en": "c6826c78",
+    "fr": "c6826c78",
+    "zh": "c6826c78"
+  },
+  "turn_activity.input": {
+    "en": "751a142a",
+    "fr": "751a142a",
+    "zh": "751a142a"
+  },
+  "turn_activity.output": {
+    "en": "4997a514",
+    "fr": "4997a514",
+    "zh": "4997a514"
   }
 }

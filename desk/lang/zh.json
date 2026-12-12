@@ -4439,5 +4439,18 @@
   "turn_activity.settings_interface": "界面",
   "turn_activity.settings_application": "应用",
   "window.tool_back": "返回",
-  "window.skills_empty": "暂无技能。"
+  "window.skills_empty": "暂无技能。",
+  "turn_activity.done": "已完成",
+  "turn_activity.answer": "回复",
+  "turn_activity.cancelled": "已取消",
+  "turn_activity.failed": "失败",
+  "turn_activity.workers": "活跃的子智能体",
+  "turn_activity.unverified": "无法验证活跃的子智能体",
+  "turn_activity.events_error": "无法读取工具调用",
+  "turn_activity.waiting": "正在等待工具调用…",
+  "turn_activity.pending": "运行中",
+  "turn_activity.unknown": "结果未确认",
+  "turn_activity.more": "显示更多",
+  "turn_activity.input": "参数",
+  "turn_activity.output": "结果"
 }

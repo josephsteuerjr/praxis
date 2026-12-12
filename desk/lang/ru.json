@@ -4439,5 +4439,18 @@
   "turn_activity.settings_interface": "Интерфейс",
   "turn_activity.settings_application": "Приложение",
   "window.tool_back": "Назад",
-  "window.skills_empty": "Пока нет навыков."
+  "window.skills_empty": "Пока нет навыков.",
+  "turn_activity.done": "Выполнено",
+  "turn_activity.answer": "Ответ",
+  "turn_activity.cancelled": "Отменено",
+  "turn_activity.failed": "Ошибка",
+  "turn_activity.workers": "Активные субагенты",
+  "turn_activity.unverified": "Не удалось проверить активных субагентов",
+  "turn_activity.events_error": "Не удалось прочитать вызовы",
+  "turn_activity.waiting": "Ожидание вызовов…",
+  "turn_activity.pending": "В работе",
+  "turn_activity.unknown": "Исход не подтверждён",
+  "turn_activity.more": "Показать ещё",
+  "turn_activity.input": "Аргументы",
+  "turn_activity.output": "Результат"
 }

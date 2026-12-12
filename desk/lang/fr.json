@@ -4439,5 +4439,18 @@
   "turn_activity.settings_interface": "Interface",
   "turn_activity.settings_application": "Application",
   "window.tool_back": "Retour",
-  "window.skills_empty": "Il n’y a pas encore de compétences."
+  "window.skills_empty": "Il n’y a pas encore de compétences.",
+  "turn_activity.done": "Terminé",
+  "turn_activity.answer": "Réponse",
+  "turn_activity.cancelled": "Annulé",
+  "turn_activity.failed": "Échec",
+  "turn_activity.workers": "Sous-agents actifs",
+  "turn_activity.unverified": "Impossible de vérifier les sous-agents actifs",
+  "turn_activity.events_error": "Impossible de lire les appels d’outils",
+  "turn_activity.waiting": "En attente d’appels d’outils…",
+  "turn_activity.pending": "En cours",
+  "turn_activity.unknown": "Résultat non confirmé",
+  "turn_activity.more": "Afficher plus",
+  "turn_activity.input": "Arguments",
+  "turn_activity.output": "Résultat"
 }

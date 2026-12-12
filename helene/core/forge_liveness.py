@@ -31,6 +31,7 @@ def observe(directory: Path, request: dict, write) -> dict:
     directory = Path(directory)
     pid = request.get('supervisor_pid')
     identity = request.get('process_identity')
+    bound = False
     state, basis = 'unknown', 'process_identity_unavailable'
     if request.get('status') == 'queued' and not pid:
         state, basis = 'not_started', 'queued_before_process_admission'
@@ -45,11 +46,20 @@ def observe(directory: Path, request: dict, write) -> dict:
                 state, basis = 'exited', 'zombie'
             elif process.is_running():
                 state, basis = 'alive', 'exact_pid_and_birth'
+                # The inspector needs stronger evidence than physical liveness.
+                # Compare whole arguments, not a substring or a reused PID.
+                argv = process.cmdline()
+                bound = (len(argv) == 4 and argv[-2] == '--request'
+                         and Path(argv[-1]).resolve() == (directory / 'request.json').resolve()
+                         and Path(argv[1]).name in {'forge_worker.py', 'self_review_worker.py',
+                                                    'source_update_worker.py', 'forge_review_worker.py'}
+                         and process.is_running() and psutil.Process(pid).create_time() == identity['birth'])
             else:
                 state, basis = 'exited', 'process_not_running'
         except ImportError:
             basis = 'process_adapter_unavailable'
         except Exception as exc:
+            state = 'unknown'
             if type(exc).__name__ == 'NoSuchProcess':
                 state, basis = 'exited', 'exact_process_absent'
             else:
@@ -58,7 +68,7 @@ def observe(directory: Path, request: dict, write) -> dict:
            'unit_id': request.get('id') or directory.name, 'supervisor_pid': pid,
            'process_identity': identity, 'state': state, 'basis': basis,
            'observed_at': dt.datetime.now(dt.timezone.utc).isoformat(),
-           'observer_pid': os.getpid()}
+           'observer_pid': os.getpid(), 'request_bound': bound}
     write(directory / 'liveness.json', row)
     return row
 
@@ -77,6 +87,8 @@ def refresh(tasks_root: Path, write, current: dict, interval: float = 2.5) -> se
         return set()
     _last[key] = now
     retired = set()
+    workers = []
+    incomplete = False
     for directory in current:
         try:
             request = json.loads((directory / 'request.json').read_bytes())
@@ -85,12 +97,19 @@ def refresh(tasks_root: Path, write, current: dict, interval: float = 2.5) -> se
             terminal = (directory / 'result.json').is_file()
             prior_path = directory / 'liveness.json'
             prior = json.loads(prior_path.read_bytes()) if prior_path.is_file() else {}
-            if (terminal and prior.get('state') in {'exited', 'not_started'}
+            if (isinstance(prior, dict) and prior.get('schema') == 1
+                    and prior.get('unit_id') == directory.name and prior.get('task_id') == directory.parents[1].name
+                    and (prior.get('state') == 'exited' or terminal and prior.get('state') == 'not_started')
                     and prior.get('supervisor_pid') == request.get('supervisor_pid')
                     and prior.get('process_identity') == request.get('process_identity')):
-                retired.add(directory)
+                if terminal:
+                    retired.add(directory)
                 continue
             row = observe(directory, request, write)
+            if not terminal and row.get('request_bound') and request.get('status') == 'running':
+                workers.append([directory.parents[1].name, directory.name])
+            if not terminal and str(row.get('basis', '')).startswith('probe_'):
+                incomplete = True
             identity = request.get('process_identity')
             if terminal and (row['state'] in {'exited', 'not_started'} or
                     not isinstance(identity, dict) or identity.get('adapter') != 'psutil-v1'):
@@ -101,6 +120,17 @@ def refresh(tasks_root: Path, write, current: dict, interval: float = 2.5) -> se
             if not directory.is_dir():
                 retired.add(directory)
         except (OSError, ValueError, TypeError):
-            # Keep the last observation; unreadable is not absence or exit.
+            incomplete = True
             continue
+    # Disposable discovery hint only. The reader validates each fresh proof and
+    # terminal marker again. Never scan the whole archive from a UI poll.
+    index = root.parent / 'live-workers.json'
+    if root.is_dir():
+        snapshot = {'schema': 1, 'workers': sorted(workers), 'incomplete': incomplete}
+        try:
+            previous = json.loads(index.read_bytes())
+        except (OSError, ValueError):
+            previous = None
+        if snapshot != previous:
+            write(index, snapshot)
     return retired

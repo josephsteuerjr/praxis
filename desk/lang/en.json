@@ -4439,5 +4439,18 @@
   "turn_activity.settings_interface": "Interface",
   "turn_activity.settings_application": "Application",
   "window.tool_back": "Back",
-  "window.skills_empty": "There are no skills yet."
+  "window.skills_empty": "There are no skills yet.",
+  "turn_activity.done": "Completed",
+  "turn_activity.answer": "Reply",
+  "turn_activity.cancelled": "Cancelled",
+  "turn_activity.failed": "Failed",
+  "turn_activity.workers": "Active subagents",
+  "turn_activity.unverified": "Could not verify active subagents",
+  "turn_activity.events_error": "Could not read tool calls",
+  "turn_activity.waiting": "Waiting for tool calls…",
+  "turn_activity.pending": "Running",
+  "turn_activity.unknown": "Outcome unconfirmed",
+  "turn_activity.more": "Show more",
+  "turn_activity.input": "Arguments",
+  "turn_activity.output": "Result"
 }

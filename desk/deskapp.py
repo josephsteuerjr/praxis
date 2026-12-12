@@ -1030,6 +1030,10 @@ async def _forge_owner(c: Call, fn, *args, **kwargs):
         return Fail(exc.status, str(exc), "forge_record")
 
 
+async def _r_forge_live(c: Call):
+    return await _forge_owner(c, forge_reader.live_workers)
+
+
 async def _r_forge_tasks(c: Call):
     if c.query.get('view') == 'active':
         from deskd import forge_snapshot
@@ -1779,6 +1783,7 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/api/phone/forge/tasks", _r_phone_forge_tasks),
     Route("GET", "/api/phone/forge/events", _r_phone_forge_events),
     Route("GET", "/api/phone/forge/payload", _r_phone_forge_payload),
+    Route("GET", "/api/forge/live", _r_forge_live),
     Route("GET", "/api/forge/tasks", _r_forge_tasks),
     Route("GET", "/api/forge/task", _r_forge_task),
     Route("GET", "/api/forge/events", _r_forge_events),

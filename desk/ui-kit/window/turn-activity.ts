@@ -1,3 +1,4 @@
+import { workerInspector } from "./worker-inspector";
 import { t } from "../../lang/lang";
 import { ACTIONS, subject, type RunDetail, type ToolDetail } from "../steps";
 import { toolTarget } from "../tool-lens";
@@ -25,6 +26,7 @@ function targetOf(tool: ToolDetail): string {
 }
 
 function toolCaption(tool: ToolDetail, target = targetOf(tool)): string {
+  if (["reply", "telegram.deliver"].includes(tool.tool || "")) return t("turn_activity.answer");
   if (["edit", "edit_file"].includes(tool.tool || "") && target) {
     return t("turn_activity.editing", { path: target });
   }
@@ -141,6 +143,8 @@ interface Receipt {
   rows: Step[];
   detail?: RunDetail;
   anchor?: HTMLElement;
+  source?: string;
+  status?: string;
   reading?: object;
 }
 
@@ -154,12 +158,16 @@ let timer = 0;
 let request: { run: string; scope: string } | undefined;
 const receipts = new Map<string, Receipt>();
 
+let workers: ReturnType<typeof workerInspector> | undefined;
+export function inspectWorkers(on: boolean) { workers?.watch(on); }
+
 export function mountSide(host: HTMLElement): void {
   const list = document.createElement("div");
   list.className = "activity-steps activity-steps-raw";
   sideEmpty = document.createElement("p");
   sideEmpty.className = "activity-empty";
   host.append(list, sideEmpty);
+  workers = workerInspector(host, list, sideEmpty);
   side = mountSteps(list, true);
   paintSide();
 }
@@ -169,7 +177,7 @@ function paintSide(): void {
   const rows = receipts.get(id)?.rows || [];
   side?.(id, rows);
   if (sideEmpty) {
-    sideEmpty.hidden = rows.length > 0;
+    sideEmpty.hidden = rows.length > 0 || !!workers?.selected();
     sideEmpty.textContent = t(id ? "turn_activity.waiting_steps" : "turn_activity.no_steps");
   }
 }
@@ -182,6 +190,7 @@ function activeRun(): string {
   const { activity, runner } = S.agentState || {};
   if (foreignHarness()) return S.runs.find(r => inRoom(r.chat_id) && r.status === "running" && runIsRecent(r))?.id || "";
   if (!runner?.alive || !runner.busy || !runner.run || runner.run === "sleep") return "";
+  if (S.agentState && "activity" in S.agentState && (!activity || activity.run_id !== runner.run)) return "";
   const run = S.runs.find(r => r.id === runner.run);
   const key = activity?.run_id === runner.run && activity.chat_id ? activity.chat_id : run?.chat_id;
   return inRoom(key) ? runner.run : "";
@@ -191,13 +200,14 @@ function activityCaption(id: string, detail?: RunDetail): string {
   const iteration = detail?.iterations?.at(-1);
   const tools = detail?.iterations?.flatMap(i => i.tools || []) || [];
   const last = tools.at(-1);
-  const activity = S.agentState?.activity;
+  const activity = clocks.get(scope)?.phase?.activity;
   const phase = activity?.run_id === id ? activity.phase : iteration?.status === "running" ? "model" : "";
   if (phase === "tool") {
     const tool = [...tools].reverse().find(item => item.tool === activity?.tool && !item.finished_at && !item.result);
     return toolCaption(tool || { tool: activity?.tool });
   }
   if (phase === "model") {
+    if (iteration?.status === "running" && iteration.preview?.reply) return t("turn_activity.answer");
     if (last && ["edit", "edit_file"].includes(last.tool || "") && ["ok", "confirmed"].includes(last.outcome || "")) {
       const path = targetOf(last);
       if (path) return t("turn_activity.edited_thinking", { path });
@@ -214,6 +224,7 @@ function receipt(id: string): Receipt {
   const label = document.createElement("summary");
   const body = document.createElement("div");
   node.className = "turn-activity";
+  node.dataset.run = id;
   body.className = "activity-steps";
   node.append(label, body);
   const value: Receipt = { node, label, paint: mountSteps(body, false), rows: [] };
@@ -229,24 +240,76 @@ function receipt(id: string): Receipt {
   return value;
 }
 
+function terminal(status?: string) {
+  return ["done", "cancelled", "canceled", "failed"].includes(status || "");
+}
+
+function historyCaption(id: string, value: Receipt) {
+  const run = S.runs.find(r => r.id === id);
+  const status = value.status || run?.terminal_status || run?.status;
+  if (status === "cancelled" || status === "canceled") return t("turn_activity.cancelled");
+  if (status === "failed") return t("turn_activity.failed");
+  if (status === "done" || (!status && value.anchor?.dataset.replyRun === id)) return t("turn_activity.done");
+  return t("ui.ui.kit.steps.b517109e50");
+}
+
 function place(id: string, value: Receipt): void {
   if (!chat) return;
   const live = active === id;
-  const label = live ? activityCaption(id, value.detail) : t("ui.ui.kit.steps.b517109e50");
+  const label = live ? activityCaption(id, value.detail) : historyCaption(id, value);
   if (value.label.textContent !== label) value.label.textContent = label;
-  value.node.hidden = !live && !!value.detail && !value.rows.length;
+  value.node.dataset.live = String(live);
+  value.node.hidden = !live && !!value.detail && !value.rows.length && !terminal(value.status);
   if (value.node.hidden && selected === id) selected = "";
   value.paint(id, value.rows);
-  if ((!value.anchor?.isConnected || !value.node.isConnected) && live) {
-    const messages = [...chat.querySelectorAll<HTMLElement>(".msg:not(.system)")].reverse();
-    const start = S.agentState?.runner?.since ? S.agentState.runner.since * 1000
-      : Date.parse(value.detail?.manifest?.created_at || S.runs.find(r => r.id === id)?.created_at || "");
-    const since = Number.isFinite(start) ? Math.floor(start / 1000) * 1000 : Date.now();
-    value.anchor = messages.find(el => Date.parse(el.dataset.at || "") <= since) || messages[0];
+  if (live && value.anchor?.dataset.replyRun !== id) {
+    const runner = S.agentState?.runner;
+    const activity = S.agentState?.activity;
+    if (runner?.run === id && runner.source_id) value.source = runner.source_id;
+    const messages = [...chat.querySelectorAll<HTMLElement>(".msg:not(.system):not(.pending)")].reverse();
+    const origin = activity?.run_id === id ? activity.origin_ids?.at(-1) : "";
+    if (value.source) value.anchor = messages.find(el => el.dataset.source === value.source);
+    else if (origin) value.anchor = messages.find(el => el.dataset.messageId === origin);
+    else {
+      const start = runner?.since ? runner.since * 1000 : Date.parse(value.detail?.manifest?.created_at || "");
+      // Legacy readers lack the ingress id. Never borrow a previous reply.
+      value.anchor = messages.find(el => el.matches(".own") && (!Number.isFinite(start) || Date.parse(el.dataset.at || "") <= start));
+    }
   }
-  if (value.anchor?.isConnected && value.node.previousSibling !== value.anchor) value.anchor.after(value.node);
-  // An autonomous run can produce steps before there is a visible chat message.
-  if (!value.node.isConnected && live && !value.anchor) chat.querySelector(".feed")?.after(value.node);
+  if (value.anchor && chat.contains(value.anchor)) {
+    if (value.node.previousSibling !== value.anchor) value.anchor.after(value.node);
+  } else if (live) {
+    const feed = chat.querySelector(".feed");
+    if (feed && value.node.previousSibling !== feed) feed.after(value.node);
+  } else value.node.remove();
+}
+
+// A delayed heartbeat must not resurrect a superseded run, even after navigation.
+const clocks = new Map<string, { run: string; since: number; seq: number; phase: typeof S.agentState | undefined; closed: Set<string> }>();
+function currentRun(key: string) {
+  const state = S.agentState;
+  const candidate = activeRun();
+  const clock = clocks.get(key) || { run: "", since: 0, seq: 0, phase: undefined, closed: new Set<string>() };
+  if (!clocks.has(key)) {
+    if (clocks.size >= 100) clocks.delete(clocks.keys().next().value!);
+    clocks.set(key, clock);
+  }
+  if (!candidate) return "";
+  const since = state?.runner?.since || 0;
+  const seq = state?.activity?.event_seq || 0;
+  const status = receipts.get(candidate)?.status;
+  if (terminal(status)) clock.closed.add(candidate);
+  if (clock.closed.has(candidate) || (since && since < clock.since)) {
+    return active === clock.run && !clock.closed.has(active) ? active : "";
+  }
+  if (clock.run && clock.run !== candidate) {
+    clock.closed.add(clock.run);
+    if (clock.closed.size > 200) clock.closed.delete(clock.closed.values().next().value!);
+  }
+  if (clock.run !== candidate || seq >= clock.seq) {
+    Object.assign(clock, {run: candidate, since, seq, phase: state});
+  }
+  return candidate;
 }
 
 export function sync(root?: HTMLElement): void {
@@ -257,12 +320,18 @@ export function sync(root?: HTMLElement): void {
     for (const value of receipts.values()) value.node.remove();
     receipts.clear();
     scope = key;
+    request = undefined;
+    pause();
     active = selected = "";
   }
-  const id = activeRun();
+  const id = currentRun(key);
   const previous = active;
   active = id;
-  if (id && id !== previous) selected = "";
+  if (id !== previous) {
+    pause();
+    request = undefined;
+    if (id) selected = "";
+  }
   scroll.preserve(() => {
     for (const anchor of chat?.querySelectorAll<HTMLElement>(".msg[data-reply-run]:not([data-reply-run=''])") || []) {
       const run = anchor.dataset.replyRun!;
@@ -273,7 +342,7 @@ export function sync(root?: HTMLElement): void {
     for (const [run, value] of receipts) {
       if (run === id || run === previous) continue;
       if (value.anchor?.isConnected) {
-        if (value.node.previousSibling !== value.anchor) place(run, value);
+        if (value.node.previousSibling !== value.anchor || value.node.dataset.live === "true") place(run, value);
       } else {
         value.node.remove();
         receipts.delete(run);
@@ -282,7 +351,7 @@ export function sync(root?: HTMLElement): void {
     }
   });
   paintSide();
-  if (previous && previous !== id) void refresh(previous);
+  if (previous && previous !== id && !terminal(receipts.get(previous)?.status)) void refresh(previous);
   if (id && !timer && !request) schedule(id === previous ? 250 : 0);
 }
 
@@ -296,11 +365,15 @@ async function refresh(run: string): Promise<void> {
   try {
     const detail = await api<RunDetail>(`/api/run/${encodeURIComponent(run)}`);
     if (scope !== ticket.scope || receipts.get(run) !== value || value.reading !== ticket || detail.id !== run) return;
+    if ((detail.manifest?.event_seq ?? Infinity) < (value.detail?.manifest?.event_seq || 0)) return;
+    if (terminal(value.status) && !terminal(detail.manifest?.status)) return;
+    value.status = detail.manifest?.status;
     value.detail = detail;
     value.rows = steps(detail);
+    if (live && run === active && terminal(value.status)) { sync(); return; }
     scroll.preserve(() => place(run, value));
     paintSide();
-    if (detail.manifest?.status === "running") dispatchEvent(new CustomEvent("frame-run-detail", { detail }));
+    if (live && run === active && detail.manifest?.status === "running") dispatchEvent(new CustomEvent("frame-run-detail", { detail }));
   } catch (error) {
     if (scope === ticket.scope && value.reading === ticket && sideEmpty && run === (selected || active) && !value.detail) {
       sideEmpty.textContent = humanError(error).text;

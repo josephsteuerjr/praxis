@@ -1458,7 +1458,7 @@ def reconcile_submitted_tasks() -> int:
 
 
 def _task_last_trace(task_id: str, task: dict) -> float:
-    """Самый свежий МЕСТНЫЙ след жизни задачи (события, task.json, каталоги юнитов).
+    """Время последней рабочей записи. Само наблюдение liveness.json меняет mtime каталога.
     Удалённых операций отсюда не видно — это честно сказано в тексте пробуждения."""
     stamps = [_wake_parse_iso(str(task.get("created") or "")),
               _wake_parse_iso(str(task.get("updated") or ""))]
@@ -1474,10 +1474,12 @@ def _task_last_trace(task_id: str, task: dict) -> float:
             continue
         try:
             for unit in base.iterdir():
-                try:
-                    stamps.append(unit.stat().st_mtime)
-                except OSError:
-                    pass
+                for name in ("request.json", "events.jsonl", "checkpoint.json", "progress.json",
+                             "result.json", "state.json", "handoff.json", "stop.json", "stop-request.json"):
+                    try:
+                        stamps.append((unit / name).stat().st_mtime)
+                    except OSError:
+                        pass
         except OSError:
             pass
     return max(stamps or [0.0])
