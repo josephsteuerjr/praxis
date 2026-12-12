@@ -24,6 +24,34 @@ class EmptyWindowDeliveries(unittest.TestCase):
             self.assertEqual(room.sent, [''])
             life.record_message.assert_not_called()
 
+    def test_python_file_hook_replay_after_window_restart_retains_one_attachment(self):
+        from localharness import transport
+        from types import SimpleNamespace
+        from contextvars import ContextVar
+        with tempfile.TemporaryDirectory() as folder:
+            tree = Path(folder)
+            source = tree/'check.txt'
+            source.write_bytes(b'checked bytes')
+            key = 'telegram-outbox:run-fixture:tool:one'
+            scope = ContextVar('execution', default={'idempotency_key':key})
+            agent = SimpleNamespace(_TELETHON={}, _TOOL_EXECUTION=scope, TOOL_IMPL={})
+            def deliver():
+                desks = transport.Desks(tree, 'Owner', 'Window')
+                transport.install(agent, desks)
+                return agent._TELETHON['send_file'](str(source), 'fixture', 'window')
+            first = deliver()
+            self.assertEqual(first, deliver())
+            lines = (tree/'memory/groups/window.jsonl').read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            row = json.loads(lines[0])
+            self.assertEqual(row['delivery_key'], key)
+            self.assertIn(row['message_id'], first)
+            self.assertEqual((tree/row['media_path']).read_bytes(), b'checked bytes')
+            source.write_bytes(b'other')
+            with self.assertRaises(ValueError):
+                deliver()
+            self.assertEqual((tree/'memory/groups/window.jsonl').read_text(encoding="utf-8").splitlines(), lines)
+
     def test_nonempty_whitespace_incoming_and_media_marker_are_preserved(self):
         with tempfile.TemporaryDirectory() as folder:
             life = Mock()

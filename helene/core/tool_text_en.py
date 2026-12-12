@@ -796,7 +796,8 @@ def coverage(tools: list | None) -> dict:
 # Здесь та же дисциплина, что у схем: русские литералы в `agent.py` остаются источником
 # правды и внутренней документацией, модели уезжает проекция, у каждой строки записан
 # отпечаток оригинала. Правят русскую строку — `coverage()` краснеет её именем.
-POINTER_PURPOSE: dict[str, str] = {'browser': "open and inspect a page in the current run's headless browser",
+POINTER_PURPOSE: dict[str, str] = {'tool_profile': 'inspect the tool profile and choose schemas for future runs',
+ 'browser': "open and inspect a page in the current run's headless browser",
  'clear_owner_marks': 'inspect or clear owner edit marks after incorporating the edits',
  'generate_image': 'generate or edit an image with the independent relay image model',
  'add_alias': 'bind an alias name to an existing dossier',
@@ -948,7 +949,8 @@ POINTER_HEAD: dict[str, str] = {
 
 # Отпечатки русских оригиналов: ключ → sha8. Ключи назначений — имя руки; ключи групп —
 # "group:<русское имя>"; ключи шапки — "head:<поле>".
-POINTER_SHA: dict[str, str] = {'browser': '967b9286',
+POINTER_SHA: dict[str, str] = {'tool_profile': 'eb901d9c',
+ 'browser': '967b9286',
  'clear_owner_marks': '6b626517',
  'generate_image': '7e0b4ac0',
  'add_alias': '3d8914ec',

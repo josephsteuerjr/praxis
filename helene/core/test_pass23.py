@@ -423,7 +423,8 @@ new file mode 100644
         self.assertEqual(chat.call_count, 3)
         result = forge._read_json(request_path.parent / "result.json")
         self.assertEqual(result["status"], "error")
-        self.assertIn("BrokenChannelError: request refused before provider admission", result["error"])
+        self.assertEqual(result["error"], "BrokenChannelError")
+        self.assertNotIn(str(refused), json.dumps(result))
         self.assertEqual(result["trace"], [])
         import forge_runtime
         attempts = [row for row in forge_runtime.read_events(request_path.parent)['events']

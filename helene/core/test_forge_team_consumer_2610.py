@@ -250,6 +250,7 @@ class TeamConsumers:
         (self.root / "seed.txt").write_text("consumer source", encoding="utf-8")
         if not self.process_mode:
             self.stack.enter_context(mock.patch.object(forge, "_spawn_runner", self.spawn_thread))
+            self.stack.enter_context(mock.patch.object(forge, "_published_worker_owner", self.thread_owns_request))
             process_birth = forge._proc_started_at
             self.stack.enter_context(mock.patch.object(forge, "_proc_started_at",
                 lambda pid: process_birth(pid) if pid == os.getpid() else "thread-test"))
@@ -267,6 +268,12 @@ class TeamConsumers:
         self.threads[pid] = thread
         thread.start()
         return pid
+
+    def thread_owns_request(self, request):
+        if not request.get("supervisor_publication_required"):
+            return True
+        return (request.get("status") == "running"
+                and self.threads.get(request.get("supervisor_pid")) is threading.current_thread())
 
     def join_workers(self):
         for thread in list(self.threads.values()):

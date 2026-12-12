@@ -76,6 +76,44 @@ class ActiveWorkers(unittest.TestCase):
         self.put(self.work/'task.json', dict(id=self.work.name,status='lost'))
         self.assertEqual(self.ids(), [])
 
+    def test_paused_run_projects_only_retry_facts(self):
+        from deskd import readers
+        folder = self.tree / 'memory/runs/2026-12/run-20261213T043100Z-00000001'
+        manifest = dict(status='paused', context=dict(kind='chat_turn', origin_chat_id='window'))
+        self.put(folder/'manifest.json', manifest)
+        wait = dict(family='empty_response', attempt=3, limit=10, not_before='2026-12-13T04:31:00Z')
+        self.put(folder/'events.jsonl', dict(kind='status_changed', to_status='paused',
+                 details={'road_wait':dict(wait, error='hidden')}))
+        with patch.object(readers, 'tree', return_value=self.tree):
+            self.assertEqual(readers.list_runs(with_titles=False)[0]['road_wait'], wait)
+            self.put(folder/'manifest.json', dict(manifest, status='running'))
+            self.assertNotIn('road_wait', readers.list_runs(with_titles=False)[0])
+
+    def test_new_home_has_no_workers(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(forge_reader.live_workers(Path(home))['workers'], [])
+
+    def test_process_matches_incremental_journal_until_result(self):
+        import forge_runtime
+        directory, worker = self.worker('agent-journal')
+        journal = forge_runtime.Journal(directory)
+        self.addCleanup(journal.close)
+        journal.start(self.units[directory], {'next_boundary':'model_ready'})
+        journal.event('tool_start', tool='inspect', call_id='one', input_ref=journal.payload('request'))
+        journal.progress('tool')
+        self.assertEqual(self.observe(), [directory.name])
+        generation = forge_reader.live_workers(self.tree)['workers'][0]['generation']
+        page = forge_reader.events(self.tree, self.work.name, directory.name, generation=generation)
+        self.assertEqual(page['events'][-1]['kind'], 'tool_start')
+        journal.event('tool_result', call_id='one', tool='inspect', outcome='ok', output_ref=journal.payload('answer'))
+        update = forge_reader.events(self.tree, self.work.name, directory.name, generation=generation,
+                                     offset=page['next_offset'], after_seq=page['next_after_seq'])
+        self.assertEqual([r['kind'] for r in update['events']], ['tool_result'])
+        self.assertEqual(update['events'][0]['generation'], generation)
+        self.put(directory/'result.json', {'status':'done'})
+        self.assertIsNone(worker.poll())
+        self.assertEqual(self.ids(), [])
+
     def test_queue_and_unreadable(self):
         a, proc = self.worker('agent-a')
         self.put(a/'request.json', {**self.units[a], 'status':'queued'})

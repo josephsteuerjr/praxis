@@ -191,6 +191,11 @@ class EmptyResponseError(BrokenChannelError):
     """
 
 
+    def __init__(self, *args, frame=None):
+        super().__init__(*args)
+        self._empty_frame = frame
+
+
 class RunawayGenerationError(BrokenChannelError):
     """Explicit relay ceiling; no model result or tool invocation was admitted."""
     code = 'runaway_generation'
@@ -510,6 +515,8 @@ def failure_facts(error: BaseException) -> dict:
     status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
     if type(status) is int and 100 <= status <= 599:
         facts["http_status"] = status
+    if getattr(error, "_attempt_fallback", False) is True:
+        facts["fallback"] = True
     for name in ("model", "framework"):
         value = getattr(error, "_attempt_" + name, None)
         if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,120}", value) and "://" not in value:
@@ -1397,9 +1404,7 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
         # Keep its evidence on the non-retryable partial-response path.
         raise TornStreamError(out.text[:200] or "provider output has no complete visible answer", partial=out)
     if not out.blocks and not out.text.strip():
-        empty = EmptyResponseError("пустой ответ (ни текста, ни инструмента)")
-        empty._empty_frame = out
-        raise empty
+        raise EmptyResponseError("пустой ответ (ни текста, ни инструмента)", frame=out)
     # ⚠ Три пути расходились ещё и ЗДЕСЬ, и это нашлось прогоном, а не глазами. Ответ из
     # одних пробелов на стриминговом пути был пустотой (`"".join(parts).strip()` съедал его
     # до нуля блоков), а на anthropic и на не-стриминговом openai проезжал наверх готовым
@@ -1409,9 +1414,7 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
     if not out.text.strip() and not any(
             (b or {}).get("type") in {"tool_use", "tool_use_fragment"}
             for b in (out.blocks or ())):
-        empty = EmptyResponseError("пустой ответ (блок есть, знаков в нём нет)")
-        empty._empty_frame = out
-        raise empty
+        raise EmptyResponseError("пустой ответ (блок есть, знаков в нём нет)", frame=out)
     if str(out.stop_reason or "") == "error":
         # Текст/блоки есть, но канал закончил ошибкой — оборванный стрим, НЕ пустота.
         log.warning("llm: стрим %s/%s оборван ошибкой уже после %d знаков и %d блоков — "
@@ -3555,6 +3558,11 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                          system=system, messages=fallback_messages, tools=tools,
                          max_tokens=mt, thinking=None, reasoning_effort=role_effort, service_tier=selected_tier)
         except Exception as e2:
+            try:
+                e2._attempt_model, e2._attempt_framework = resolved_fb_model, other
+                e2._attempt_fallback = True
+            except (AttributeError, TypeError):
+                pass
             if getattr(e2, 'service_tier_attempted', False) and not call_abandoned():
                 st.update(service_tier_requested=getattr(e2, 'service_tier_requested', None),
                           service_tier_actual=getattr(e2, 'service_tier_actual', None))

@@ -412,7 +412,7 @@ class Coordination(unittest.TestCase):
         raw = (d / "result.json").read_bytes()
         forge._atomic_json(d / "progress.json", {"generation": "old-generation"})
         info = {"safe": True, "generation": "old-generation", "checkpoint_sha256": "a" * 64,
-                "journal": {"prefix_bytes": 107, "sha256": "b" * 64, "seq": 2}}
+                "journal": {"prefix_size": 107, "prefix_sha256": "b" * 64, "last_seq": 2}}
         with mock.patch.object(forge, "_writer_ended", return_value=True), \
              mock.patch("forge_runtime.continuation_info", return_value=info):
             self.assertEqual(forge.control(self.tid, "resume", d.name, "wrong")["status"], "refused")

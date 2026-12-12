@@ -9461,7 +9461,8 @@ def _parse_call_args(args_json) -> dict:
     return parsed
 
 
-def _unwrap_dispatch(block: dict, *, enabled: bool | None = None) -> tuple[dict, bool, str | None]:
+def _unwrap_dispatch(block: dict, *, enabled: bool | None = None,
+                     offered: set[str] | None = None) -> tuple[dict, bool, str | None]:
     """`call(name, args_json)` → блок внутренней руки, ДО durable-записи и воронки.
 
     Возвращает (блок, переписан_ли, текст_отказа). Отказ — результат руки, а не
@@ -9470,7 +9471,9 @@ def _unwrap_dispatch(block: dict, *, enabled: bool | None = None) -> tuple[dict,
     """
     if not isinstance(block, dict) or block.get("name") != "call":
         return block, False, None
-    if not (tool_pointers_enabled() if enabled is None else enabled):
+    if enabled is None:
+        enabled = "call" in offered if offered is not None else tool_pointers_enabled()
+    if not enabled:
         return block, False, None
     raw = block.get("input") if isinstance(block.get("input"), dict) else {}
     catalog = {name: schema for name, schema in _catalog_for_turn().items() if "type" not in schema}
@@ -10907,7 +10910,6 @@ def _build_prompt_parts(
     scope: str | None = None,
     ctx: "ChannelContext | None" = None,
     include_deployment_notice: bool = False,
-    offering_plan: tool_offerings.OfferingPlan | None = None,
 ) -> tuple[str, str, str]:
     """Return cacheable persona, typed system context and full lower-role evidence.
 
@@ -10976,6 +10978,7 @@ def _build_prompt_parts(
         if work_loop.reply_hand_enabled() else
         (frame_language.text('owned.agent.411ba0dc732c'))),
     ]
+    offering_plan = _TOOL_OFFERING.get()
     if offering_plan is not None:
         profile = offering_plan.profile
         if profile["pointer_text"]:
@@ -19181,11 +19184,13 @@ def _voice_impl(
     # Настоящая реплика лежит в `ctx.origin_text`; полный текст остаётся запасным путём.
     recall_query = str(getattr(ctx, "origin_text", "") or "").strip() or query_text
     with keat_economy.collect() as economy_sources:
-        profile_options = {"offering_plan": offering_plan} if offering_plan is not None else {}
-        persona, dynamic, memory_evidence = _build_prompt_parts(
-            speaker, query=recall_query, ctx=ctx, include_deployment_notice=True,
-            **profile_options,
-        )
+        profile_token = _TOOL_OFFERING.set(offering_plan)
+        try:
+            persona, dynamic, memory_evidence = _build_prompt_parts(
+                speaker, query=recall_query, ctx=ctx, include_deployment_notice=True,
+            )
+        finally:
+            _TOOL_OFFERING.reset(profile_token)
     pre_model_timing.mark(preparation_timer, "old_context")
     evidence_parts = [memory_evidence.strip()] if memory_evidence.strip() else []
     # ⚠ СОСЕД ПО КОНВЕРТУ — ТОЖЕ ЧУЖОЙ ТЕКСТ. `extra_evidence` приходит из ориентации хода

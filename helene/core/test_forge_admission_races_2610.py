@@ -108,7 +108,8 @@ class AdmissionRaces(unittest.TestCase):
         source = self.unit(result={'status': 'stopped', 'result': 'partial'})
         old_result = (source / 'result.json').read_bytes()
         forge._atomic_json(source / 'progress.json', {'generation': 'generation1'})
-        info = {'safe': True, 'generation': 'generation1', 'checkpoint_sha256': 'c' * 64}
+        info = {'safe': True, 'generation': 'generation1', 'checkpoint_sha256': 'c' * 64,
+                'journal': {'prefix_size': 107, 'prefix_sha256': 'd' * 64, 'last_seq': 2}}
         with mock.patch.object(forge, '_writer_ended', return_value=True), \
              mock.patch('forge_runtime.continuation_info', return_value=info):
             self.assertEqual(forge.control(self.tid, 'resume', source.name, 'wrong')['status'], 'refused')
@@ -409,6 +410,9 @@ class AdmissionRaces(unittest.TestCase):
             unit = directory / 'agents' / f'agent-{index:08x}'
             forge._atomic_json(unit / 'request.json', {'id': unit.name, 'task_id': tid, 'status': 'running'})
             forge._atomic_json(unit / 'result.json', {'status': 'done'})
+        # The coordinator publishes one empty index for a new home, once.
+        # All subsequent ticks, including a cold archive discovery, stay read-only.
+        forge._atomic_json(tasks.parent / 'live-workers.json', {'schema':1, 'workers':[], 'incomplete':False})
         real_read = forge._read_json
         baseline_times = []
         # Exact old global discovery/drain path for settled requests; no process seam reached.

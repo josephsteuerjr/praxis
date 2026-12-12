@@ -688,6 +688,13 @@ def install(agent_mod, desks: Desks) -> None:
             kind = "image"
         note = str(caption or "").strip()
         if rel:
+            scope = getattr(agent_mod, "_TOOL_EXECUTION", None)
+            execution = scope.get() if scope is not None else None
+            key = str((execution or {}).get("idempotency_key") or "")
+            if key:
+                message_id = desk.deliver_once(note, key=key, media_path=rel, media_kind=kind)
+                desk.sent.append(note)
+                return f"Отправлено → {desks.speaker} (окно Hélène, вложение {src.name}, id {message_id})"
             desk.archive(note, outgoing=True, media_path=rel, media_kind=kind)
             desk.life(note or f"[вложение: {src.name}]", direction="out", actor=desk.agent_name,
                       source_id=f"file-{int(time.time() * 1000)}")

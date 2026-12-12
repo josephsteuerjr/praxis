@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -95,10 +96,10 @@ class StopCustody(unittest.TestCase):
         def fake_run(cmd, **kw):
             return sp.CompletedProcess(cmd, 1, stdout="", stderr="ОШИБКА: доступ запрещён")
         with mock.patch.object(forge, "_kill_identity", return_value=""), \
-                mock.patch.object(forge, "_proc_started_at", return_value="x"), \
+                mock.patch("hand_transport.process_pin", return_value=nullcontext((None, 42.0, lambda: True))), \
                 mock.patch.object(forge.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(forge.os, "name", "nt"):
-            msg = forge._kill_tree(4242, "x", expect="req")
+            msg = forge._kill_tree(4242, "native:42.0", expect="req")
         self.assertIn("не остановлен", msg)
         self.assertIn("rc=1", msg)
 

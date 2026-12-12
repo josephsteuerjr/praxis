@@ -184,6 +184,12 @@ def _recovered_status(folder: Path, result: dict) -> str | None:
 def live_workers(tree: Path) -> dict:
     """Owner-only, bounded projection of physical workers observed by Forge."""
     root = _inside(Path(tree), Path(tree) / "memory" / ".forge")
+    # No task store on a new installation. A populated store without a
+    # coordinator snapshot, in contrast, is an unverified read.
+    try:
+        (root / "tasks").stat()
+    except FileNotFoundError:
+        return {"workers": [], "incomplete": False, "valid_ms": 6000}
     index = _read(root, "live-workers.json", required=True)
     if index.get("schema") != 1 or not isinstance(index.get("workers"), list):
         raise ReadError("Invalid live worker index", 503)

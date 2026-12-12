@@ -4,6 +4,7 @@ import signal
 import subprocess
 from types import SimpleNamespace
 import unittest
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import forge
@@ -31,8 +32,9 @@ class TerminationEvidence(unittest.TestCase):
         for code, status in [(0, 'stopped'), (128, 'already_exited'), (1, 'unknown')]:
             with self.subTest(code=code), patch.object(forge, 'os', SimpleNamespace(name='nt')), \
                  patch.object(forge, '_kill_identity', return_value=''), \
+                 patch("hand_transport.process_pin", return_value=nullcontext((None, 42.0, lambda: True))), \
                  patch.object(forge.subprocess, 'run', return_value=subprocess.CompletedProcess([], code, '', 'raw Русский 中文')) as run:
-                result = forge._kill_tree(12345, 'born')
+                result = forge._kill_tree(12345, 'native:42.0')
             self.assertIsInstance(result, forge.KillTreeReply)
             self.assertEqual(result.termination, status)
             self.assertEqual(run.call_args.args[0], ['taskkill', '/PID', '12345', '/T', '/F'])

@@ -28,6 +28,14 @@ class Stream(unittest.TestCase):
         self.assertTrue(out.final_seen)
         self.assertFalse(out.usage_seen)
 
+    def test_empty_metadata_survives_provider_process_transport(self):
+        import model_step
+        with self.assertRaises(llm.EmptyResponseError) as original:
+            self.answer(packet(end='stop'))
+        with self.assertRaises(llm.EmptyResponseError) as received:
+            model_step._raise(model_step._error(original.exception))
+        self.assertEqual(llm.failure_facts(received.exception), llm.failure_facts(original.exception))
+
     def test_torn_or_contradictory_stream(self):
         for stream in (
             [packet('secret')],
@@ -52,6 +60,27 @@ class Stream(unittest.TestCase):
         exc._attempt_framework = 'https://secret'
         exc.response = N(status_code=404, content='secret')
         self.assertEqual(llm.failure_facts(exc), {'http_status':404, 'model':'model-a'})
+
+
+class Fallback(unittest.TestCase):
+    def test_http_failure_identifies_the_effective_fallback(self):
+        from unittest.mock import patch
+        import test_llm
+        fixture = test_llm.TestFallback()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.addCleanup(fixture.tearDown)
+        fixture._arm()
+        llm.use_test_client(test_llm.FakeAnthropic(error=test_llm.RateLimitError("429")))
+        fake = test_llm.FakeOpenAI()
+        llm.use_test_client(fake, "openai")
+        class NotFoundError(Exception):
+            status_code = 404
+        with patch.object(fake, 'create', side_effect=NotFoundError("missing")):
+            with self.assertRaises(NotFoundError) as raised:
+                llm.chat("voice", messages=[{"role":"user", "content":"fixture"}])
+        self.assertEqual(llm.failure_facts(raised.exception),
+                         dict(http_status=404, framework="openai", model="gpt-fb", fallback=True))
 
 
 class Search(unittest.TestCase):

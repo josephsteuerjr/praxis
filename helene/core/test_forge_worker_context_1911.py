@@ -73,7 +73,7 @@ class WorkerContext(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.object(forge_worker, '_route_identity', return_value='fixed-test-route'))
-        self.spawn = stack.enter_context(mock.patch.object(forge, '_spawn_runner', return_value=271828))
+        self.spawn = stack.enter_context(mock.patch.object(forge, '_spawn_runner', return_value=os.getpid()))
         stack.enter_context(mock.patch.object(forge, '_pid_alive', return_value=True))
         stack.enter_context(mock.patch.object(forge, 'observe_liveness'))
         stack.enter_context(mock.patch.object(forge, 'emit_unit_event'))

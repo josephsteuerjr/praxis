@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import command_execution
@@ -89,8 +90,9 @@ class ForgeRunLanguage(unittest.TestCase):
                 for code,status,key in [(0,'stopped','50'),(128,'already_exited','51'),(1,'unknown','52')]:
                     with self.subTest(ui=ui,frame=language,code=code),self.settings(ui,language), \
                          patch.object(forge,'os',SimpleNamespace(name='nt')),patch.object(forge,'_kill_identity',return_value=''), \
+                         patch("hand_transport.process_pin", return_value=nullcontext((None, 42.0, lambda: True))), \
                          patch.object(forge.subprocess,'run',return_value=subprocess.CompletedProcess([],code,'',RAW)) as run:
-                        result=forge._kill_tree(12345,'born')
+                        result=forge._kill_tree(12345,'native:42.0')
                         kwargs={'v1':'1','v3':RAW} if code==1 else {}
                         self.assertEqual(str(result),fl.text('forge.execution.'+key,**kwargs))
                         self.assertEqual(result.termination,status)
