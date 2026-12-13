@@ -373,7 +373,8 @@ def relay_child(base: Path, cfg: dict, tree: Path, env: dict, *, check_port: boo
     архив переноса привозил `data/relay/local_auth` и `model.base_url` на
     петлю, а поднимать реле на той стороне было нечем.
     """
-    if not (_relay_block(cfg).get("enabled") or (cfg.get("images") or {}).get("enabled") is True):
+    from localharness.standalone_relay import audio_enabled
+    if not (_relay_block(cfg).get("enabled") or (cfg.get("images") or {}).get("enabled") is True or audio_enabled(cfg)):
         if looks_like_local_relay(cfg):
             print("[serverboot] ⚠ мозг агента смотрит в локальное реле, но relay.enabled "
                   "не стоит — реле не поднимаю, и модель отвечать не будет", flush=True)

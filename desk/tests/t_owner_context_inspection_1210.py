@@ -118,11 +118,10 @@ class Inspection(unittest.TestCase):
             tree = Path(tmp)
             current = json.loads((DESK/"resources/update-inspection.json").read_text(encoding="utf8"))["version"]
             req = update_inspection.ensure(tree, {"id": "request", "to_version": current})
-            # Every earlier goal stays for direct upgrades; 3.3.0 adds resident skill
-            # metadata and the reviewed Claude window immediately after the 3.2.0 goals.
+            # Direct upgrades keep every preceding goal alongside the current changes.
             self.assertEqual({g["id"] for g in req["goals"]}, {
                 "runtime", "durable_runs", "owner_inputs", "browser_playwright",
-                "resident_skills", "claude_window",
+                "resident_skills", "claude_window", "clip_voice", "active_workers",
                 "tasks_panel", "voice_cards", "stop_receipt",
                 "self_library", "room_orientation", "memory_fold",
                 "frame_scope", "room_tape", "stock_skills", "scroll_physics",

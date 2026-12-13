@@ -934,7 +934,8 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
         const imageError = images.collect(out);
         if (imageError) return imageError;
         if (provider === "chatgpt") out.relay = keepBlock(out.relay, { key: out.model.key });
-        if (images.enabled() && !String(out.relay?.key || "").trim()) {
+        const audioRelay=voice.enabled() && ['auto','astra'].includes(String(draft.voice?.recognition));
+        if ((images.enabled() || audioRelay) && !String(out.relay?.key || "").trim()) {
           out.relay = keepBlock(out.relay, { key: keys.chatgpt || newRelayKey(), port: Number(relayBlock.port) || RELAY_PORT });
         }
         // Ключи неактивных провайдеров переживают смену вкладки.
@@ -1050,6 +1051,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
         // лежало. Модель качается отдельно и в конфиг не пишется: в нём стоит
         // ВЫБОР, а что скачано — знает дерево.
         out.voice = keepBlock(out.voice, {
+          ...draft.voice,
           enabled: voice.enabled(),
           model: voice.model(),
           keep_loaded: voice.keepLoaded(),

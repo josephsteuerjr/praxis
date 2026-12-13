@@ -48,8 +48,11 @@ def build(source,output,*,version,arch,relay):
     requirements+='\n'.join(dict.fromkeys([*deskpkg.DEPS_CHANNEL,*deskpkg.DEPS_RUNNER,'PyYAML','psutil','PySocks']))+'\n'
     write('requirements.txt',requirements.encode())
     for name in ('LICENSE','NOTICE'):write(name,(source/name).read_bytes())
+    for name in ('licenses/media/LGPL-3.txt','licenses/media/GPL-3.txt'):
+        if (source/'desk/installer'/name).is_file():
+            write(name,(source/'desk/installer'/name).read_bytes())
     write('THIRD-PARTY.md',(source/'desk/installer/THIRD-PARTY.md').read_bytes())
-    for name in ('praxis-relay-headless','LICENSE','LICENSE-APACHE','NOTICE','BUILD-PASSPORT.json'):
+    for name in ('praxis-relay-headless','LICENSE','LICENSE-APACHE','NOTICE','BUILD-PASSPORT.json','source.zip','README.md'):
         if (relay/name).is_file():write('relay-product/'+name,(relay/name).read_bytes(),0o755 if name=='praxis-relay-headless' else 0o644)
     write('helene.json',(source/'desk/server/helene.server.json').read_bytes())
     for name in ('data','components','component-store','component-state'):(output/name).mkdir(exist_ok=True)

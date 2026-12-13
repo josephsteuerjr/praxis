@@ -10,6 +10,8 @@ import { t as uiText, locale, UiError } from "../../lang/lang";
 // Состояние спрашивается у КАНАЛА (`/api/voice`, тот же `localharness/voice.py`,
 // которым голос поднимает раннер), а не считается здесь: вторая правда о том,
 // скачана ли модель, разъехалась бы с первой молча.
+import { perception, voices, previewGallery } from './media-settings';
+import './media-settings.css';
 import { voiceOwnedText } from "../../ui-kit/window/voice-owned";
 import { voicePreferencesFields } from "../../ui-kit/window/voice-preferences";
 import { api, shell, channelURL } from "../../ui-kit/window/api";
@@ -26,6 +28,7 @@ interface VoiceModel {
 }
 
 interface VoiceState {
+  speech_epoch?: string;
   enabled: boolean;
   model: string;
   ready: boolean;
@@ -136,9 +139,11 @@ export function voiceCard(draft: Config): VoiceCard {
   const fetchBtn = button(uiText("ui.app.src.voicecard.3fcb297329"), "quiet", () => void start());
   actions.append(fetchBtn, note);
 
+  const inputOptions = perception(voice,()=>enabled);
+  const gallery = previewGallery();
   const onOff = toggle(uiText("ui.app.src.voicecard.f837894d3e"), enabled, (v) => {
     enabled = v;
-    voice.enabled = v;
+    voice.enabled = v;inputOptions.check();
     void refresh();
   });
   const keepOff = toggle(uiText("ui.app.src.voicecard.f036a094dd"), keep, (v) => {
@@ -226,6 +231,8 @@ export function voiceCard(draft: Config): VoiceCard {
       const shown = { ...state, model, enabled };
       if (!picker.el.childElementCount) drawPicker(shown);
       say(shown);
+      if(enabled && (voice.recognition==='auto'||voice.recognition==='astra'))
+        status.textContent=uiText("media.astrastatus")+' · '+status.textContent;
       // Речь приезжает тем же ответом канала — второй запрос разъезжался бы с
       // первым ровно тогда, когда владелец нажимает обе кнопки подряд.
       const speech = state.speech;
@@ -239,7 +246,7 @@ export function voiceCard(draft: Config): VoiceCard {
         deviceNote.textContent=speech.library.cuda_supported===false?uiText("ui.app.src.voicecard.f925355e29"):uiText("ui.app.src.voicecard.5b89d5d3be");
         if (names.join('\n') !== speakerSelect.dataset.catalog) {
           speakerSelect.replaceChildren(...names.map(name => new Option(name, name)));
-          const selected = String(voice.tts_speaker || speech.speaker || 'Ana Florence');
+          const selected = String(voice.tts_speaker || (speech.voice==='xtts' ? speech.speaker : '') || 'Ana Florence');
           if (!names.includes(selected)) speakerSelect.append(new Option(selected+uiText("ui.app.src.voicecard.cb0edfc0ab"), selected));
           speakerSelect.value = selected;
           speakerSelect.dataset.catalog = names.join('\n');
@@ -358,7 +365,7 @@ export function voiceCard(draft: Config): VoiceCard {
   let previewEpoch=0;
   let activePreview: {id:string; cancelURL:string; controller:AbortController}|null=null;
   const cancelPreview=()=>{
-    previewEpoch++;audio.pause();audio.removeAttribute('src');audio.hidden=true;
+    previewEpoch++;gallery.stop();audio.pause();audio.removeAttribute('src');audio.hidden=true;
     const current=activePreview;activePreview=null;
     if(current){current.controller.abort();void fetch(current.cancelURL,{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({request_id:current.id,cancel:true}),keepalive:true}).catch(()=>{});}
@@ -366,18 +373,25 @@ export function voiceCard(draft: Config): VoiceCard {
   };
   sample.oninput=()=>cancelPreview();
   const previewNote=el('span','receipt');
-  const previewBtn=button(uiText("ui.app.src.voicecard.adc537d82c"),'quiet',async()=>{
+  const identity=String(draft.agent?.name||'')+'@'+location.origin;
+  const lastKey='helene.fish.preview.id:'+identity;
+  const recover=button(uiText("media.recover"),'quiet',()=>void requestSample(true));
+  const previewBtn=button(uiText("ui.app.src.voicecard.adc537d82c"),'quiet',()=>void requestSample(false));
+  async function requestSample(replay:boolean){
     if (previewing) return;
+    if(!replay&&speakVoice==='fish'&&!window.confirm(uiText('media.charge')))return;
+    if(replay&&(speakVoice!=='fish'||!localStorage.getItem(lastKey)))return;
     cancelPreview();const epoch=previewEpoch;const controller=new AbortController();
-    const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
+    const id=replay?localStorage.getItem(lastKey)!:Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
+    if(speakVoice==='fish'&&!replay){localStorage.setItem(lastKey,id);recover.hidden=false}
     const url=channelURL('/api/voice/preview');
     activePreview={id,cancelURL:channelURL('/api/voice/intent'),controller};
-    previewing=true;previewBtn.disabled=true;previewNote.textContent=speakVoice==='fish'?uiText("ui.app.src.voicecard.5cd6d88974")+id:uiText("ui.app.src.voicecard.58d6b0676e");
+    previewing=true;previewBtn.disabled=true;previewNote.textContent=replay?'Fish · '+id:speakVoice==='fish'?uiText("ui.app.src.voicecard.5cd6d88974")+id:uiText("ui.app.src.voicecard.58d6b0676e");
     try {
       // Synthesis can exceed the event tunnel's 25s. Use the same authenticated
       // HTTP channel, not a second service or the model/Telegram transport.
       const response=await fetch(url,{method:'POST',signal:controller.signal,headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({request_id:id,voice:speakVoice,speaker:speakerSelect.value,language:voice.tts_language||'ru',
+        body:JSON.stringify({request_id:id,recover:replay,voice:speakVoice,speaker:speakVoice==="fish"?"":speakerSelect.value,language:voice.tts_language||'ru',
           reference:voice.tts_reference||'',fish_model:voice.fish_model,fish_voice:voice.fish_voice,fish_delivery:voice.fish_delivery,text:sample.value})});
       if(!response.ok)throw new Error(await response.text());
       const result=await response.json();
@@ -385,10 +399,11 @@ export function voiceCard(draft: Config): VoiceCard {
       if(epoch!==previewEpoch||!box.isConnected||url!==channelURL('/api/voice/preview'))return;
       const live=await api<VoiceState>('/api/voice');
       if(epoch!==previewEpoch||!box.isConnected||url!==channelURL('/api/voice/preview')
-        ||live.speech?.worker_phase==='paused'||live.speech?.enabled!==true)return;
+        ||result.speech_epoch!==live.speech_epoch||live.speech?.worker_phase==='paused'||live.speech?.enabled!==true)return;
       audio.src='data:audio/wav;base64,'+result.base64;audio.hidden=false;
-      await audio.play();previewNote.textContent=uiText("ui.app.src.voicecard.49b2ffebcc");
+      await audio.play();if(epoch!==previewEpoch)return;previewNote.textContent=uiText("ui.app.src.voicecard.49b2ffebcc");
     }catch(e){if(epoch===previewEpoch){
+      if(replay){previewNote.textContent=uiText('media.nosample');return}
       let outcome='unknown';
       if(speakVoice==='fish')try{const response=await fetch(channelURL('/api/voice/intent?request_id='+id));
         if(response.ok){const receipt=await response.json();outcome=receipt.status||'unknown';}}catch{}
@@ -396,17 +411,19 @@ export function voiceCard(draft: Config): VoiceCard {
         ? uiText("ui.app.src.voicecard.2ae59c2c0d")+id+' · '+outcome+uiText("ui.app.src.voicecard.c83a0b2921")+humanError(e).text:humanError(e).text;
     }
     }finally{if(epoch===previewEpoch){previewing=false;activePreview=null;void refresh()}}
-  });
+  }
   previewBtn.disabled=true;
   speechActions.append(previewBtn,previewNote);
   const stopPreview=button(uiText("ui.app.src.voicecard.069639047d"),'quiet',()=>{cancelPreview();previewNote.textContent=uiText("ui.app.src.voicecard.fc5ea4087d");void refresh()});
-  speechActions.append(stopPreview);
+  speechActions.append(stopPreview,recover);
+  const extraFields:Record<string,HTMLInputElement>={};
   for (const [key, title, fallback] of [
     ["tts_language", uiText("ui.app.src.voicecard.bce937aa57"), "ru"],
     ["tts_reference", uiText("ui.app.src.voicecard.34ba8077f3"), ""],
   ]) {
     const label = voiceField(title);
     const input = el("input", "field-input") as HTMLInputElement;
+    extraFields[key]=input;
     input.value = String(voice[key] || fallback);
     input.oninput = () => { cancelPreview();voice[key] = input.value; };
     label.append(input); speechFields.append(label);
@@ -488,15 +505,31 @@ export function voiceCard(draft: Config): VoiceCard {
     }
   };
 
-  box.append(voicePreferencesFields(), onOff, status, pickBox, actions, keepOff,
+  const favorites=voices(voice,identity,()=>{
+    cancelPreview();
+    speakVoice=String(voice.voice||'xtts');
+    fishModel.value=String(voice.fish_model||'');
+    fishVoice.value=String(voice.fish_voice||'');
+    fishDelivery.value=String(voice.fish_delivery||'');
+    speakerSelect.value=String(voice.tts_speaker||'Ana Florence');
+    delete speakerSelect.dataset.catalog;
+    deviceSelect.value=String(voice.tts_device||'cpu');
+    for(const [key,input] of Object.entries(extraFields))
+      input.value=String(voice[key]||(key==='tts_language'?'ru':''));
+    speechPicker.el.replaceChildren();
+    showProvider();void refresh();
+  });
+  box.addEventListener('input',()=>queueMicrotask(favorites.update));
+  box.addEventListener('change',()=>queueMicrotask(favorites.update));
+  box.append(voicePreferencesFields(), onOff, inputOptions.box, status, pickBox, actions, keepOff,
     el("p", "field-hint",
       uiText("ui.app.src.voicecard.193c1e810e")),
-    el("hr", "card-split"),
-    speakOff, speechPickBox, speechStatus, speechFields, fishFields,
-    (()=>{const field=voiceField(uiText("ui.app.src.voicecard.7e6a2f61ab"));field.append(sample);return field})(), audio, speechActions,
+    inputOptions.clip, el("hr", "card-split"),
+    speakOff, speechPickBox, speechStatus, speechFields, fishFields, favorites.row,
+    (()=>{const field=voiceField(uiText("ui.app.src.voicecard.7e6a2f61ab"));field.append(sample);return field})(), audio, speechActions, gallery.box,
     el("p", "field-hint",
       uiText("ui.app.src.voicecard.e729dcccfb")));
-  const showProvider=()=>{speechFields.hidden=speakVoice!=='xtts';fishFields.hidden=speakVoice!=='fish';speechBtn.hidden=speakVoice!=='xtts';speechNote.hidden=speakVoice!=='xtts'};
+  const showProvider=()=>{favorites.update();recover.hidden=speakVoice!=='fish'||!localStorage.getItem(lastKey);speechFields.hidden=speakVoice!=='xtts';fishFields.hidden=speakVoice!=='fish';speechBtn.hidden=speakVoice!=='xtts';speechNote.hidden=speakVoice!=='xtts'};
   showProvider();
   const observer=new MutationObserver(()=>{if(!box.isConnected){cancelPreview();fishKey.value='';observer.disconnect();if(timer)clearTimeout(timer)}});
   observer.observe(document.body,{childList:true,subtree:true});

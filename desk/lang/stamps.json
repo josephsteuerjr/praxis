@@ -14565,9 +14565,9 @@
     "zh": "3fcb2973"
   },
   "ui.app.src.voicecard.f837894d3e": {
-    "en": "f837894d",
-    "fr": "f837894d",
-    "zh": "f837894d"
+    "en": "5e87b5a7",
+    "fr": "5e87b5a7",
+    "zh": "5e87b5a7"
   },
   "ui.app.src.voicecard.f036a094dd": {
     "en": "f036a094",
@@ -14935,9 +14935,9 @@
     "zh": "7e6a2f61"
   },
   "ui.app.src.voicecard.e729dcccfb": {
-    "en": "e729dccc",
-    "fr": "e729dccc",
-    "zh": "e729dccc"
+    "en": "b89362b5",
+    "fr": "b89362b5",
+    "zh": "b89362b5"
   },
   "ui.app.src.voicecard.24a0d703af": {
     "en": "24a0d703",
@@ -14945,9 +14945,9 @@
     "zh": "24a0d703"
   },
   "ui.app.src.voicecard.2dc4e89ae1": {
-    "en": "2dc4e89a",
-    "fr": "2dc4e89a",
-    "zh": "2dc4e89a"
+    "en": "b5674b0d",
+    "fr": "b5674b0d",
+    "zh": "b5674b0d"
   },
   "ui.app.src.modecard.3f53fb8734": {
     "en": "3f53fb87",
@@ -22288,5 +22288,100 @@
     "en": "6eb408d9",
     "fr": "6eb408d9",
     "zh": "6eb408d9"
+  },
+  "media.mode": {
+    "en": "99e0e5a3",
+    "fr": "99e0e5a3",
+    "zh": "99e0e5a3"
+  },
+  "media.local": {
+    "en": "a0e541f2",
+    "fr": "a0e541f2",
+    "zh": "a0e541f2"
+  },
+  "media.auto": {
+    "en": "a43567f5",
+    "fr": "a43567f5",
+    "zh": "a43567f5"
+  },
+  "media.all": {
+    "en": "4840c399",
+    "fr": "4840c399",
+    "zh": "4840c399"
+  },
+  "media.warning": {
+    "en": "67bb4b4e",
+    "fr": "67bb4b4e",
+    "zh": "67bb4b4e"
+  },
+  "media.frames": {
+    "en": "ef0096d2",
+    "fr": "ef0096d2",
+    "zh": "ef0096d2"
+  },
+  "media.audio": {
+    "en": "45d64235",
+    "fr": "45d64235",
+    "zh": "45d64235"
+  },
+  "media.video": {
+    "en": "9b76b0ed",
+    "fr": "9b76b0ed",
+    "zh": "9b76b0ed"
+  },
+  "media.fav": {
+    "en": "26305314",
+    "fr": "26305314",
+    "zh": "26305314"
+  },
+  "media.saved": {
+    "en": "4d676ad3",
+    "fr": "4d676ad3",
+    "zh": "4d676ad3"
+  },
+  "media.reset": {
+    "en": "e9655f9d",
+    "fr": "e9655f9d",
+    "zh": "e9655f9d"
+  },
+  "media.apply": {
+    "en": "6d5eb64d",
+    "fr": "6d5eb64d",
+    "zh": "6d5eb64d"
+  },
+  "media.demo": {
+    "en": "c441318e",
+    "fr": "c441318e",
+    "zh": "c441318e"
+  },
+  "media.demonotice": {
+    "en": "ce228ab6",
+    "fr": "ce228ab6",
+    "zh": "ce228ab6"
+  },
+  "media.demofail": {
+    "en": "86452af2",
+    "fr": "86452af2",
+    "zh": "86452af2"
+  },
+  "media.recover": {
+    "en": "e4c8f036",
+    "fr": "e4c8f036",
+    "zh": "e4c8f036"
+  },
+  "media.nosample": {
+    "en": "8664cc1b",
+    "fr": "8664cc1b",
+    "zh": "8664cc1b"
+  },
+  "media.charge": {
+    "en": "bf48540b",
+    "fr": "bf48540b",
+    "zh": "bf48540b"
+  },
+  "media.astrastatus": {
+    "en": "2add588a",
+    "fr": "2add588a",
+    "zh": "2add588a"
   }
 }

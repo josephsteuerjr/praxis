@@ -162,6 +162,18 @@ class ToolProfileRuntimeTests(test_layer7.Base):
         catalog = agent.catalog_tools_for(self.channel, include_profile=False)
         return tool_profile.initialize(self.tmp, deploy_sha=FIXTURE_DEPLOY, catalog=catalog)
 
+    def test_clip_reader_present_in_persisted_model_input(self):
+        context = self.run_context("clip")
+        seen = []
+        def provider(*args, **kwargs):
+            seen.append(kwargs["system"])
+            return SimpleNamespace(blocks=[], text="fixture", stop_reason="end_turn")
+        self.voice(context, provider)
+        self.assertIn("h.video_read(path, question", json.dumps(seen))
+        saved = self.results(context, "model_input")
+        self.assertIn("h.video_read(path, question", json.dumps(saved[0]["system"]))
+        self.assertIn("python", json.dumps(saved[0]["tools"]))
+
     def run_context(self, suffix):
         return agent._create_durable_run(
             ctx=self.channel, kind="chat_turn", goal="fixture profile",

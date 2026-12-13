@@ -216,7 +216,7 @@ def dependency_overlay(donor, source, work, platform):
     target = overlay / site.relative_to(donor_runtime)
     target.mkdir(parents=True)
     subprocess.run([str(python), "-m", "pip", "install", "--only-binary=:all:",
-                    "--no-warn-script-location", "--target", str(target), *missing], check=True,
+                    "--no-compile", "--no-warn-script-location", "--target", str(target), *missing], check=True,
                    env={**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
     files = {}
     for file in sorted(target.rglob("*")):
@@ -277,17 +277,11 @@ def build(source, work, output, version, target, inputs, fetch):
     if tool_target not in inputs["targets"]:
         raise ValueError("Cross-assemble the ARM server on a supported desktop builder")
     tool_input = donor if tool_target == target else fetch(inputs["targets"][tool_target])
+    from embedded import compile_relay
+    native_relay = compile_relay(source, work, expected, is_server)
     receipt, output_hashes = fronts(source, tool_input, work)
     if is_server:
-        relay = work / "relay"
-        relay.mkdir()
-        with zipfile.ZipFile(donor) as z:
-            for info in z.infolist():
-                if info.filename.startswith("Helene/relay-product/") and not info.is_dir():
-                    name = path_name(info.filename.removeprefix("Helene/relay-product/"))
-                    if "/" in name:
-                        raise ValueError("Unexpected server relay path")
-                    (relay / name).write_bytes(z.read(info))
+        relay = native_relay
         built = server_build(source, work / "server", version=version, arch="arm64", relay=relay)
     else:
         bundle, bundle_hash = verification(source, donor, work, version)
@@ -307,11 +301,14 @@ def build(source, work, output, version, target, inputs, fetch):
         plan, changes, removed = portable_refresh.plan(
             donor, source, version, kind, expected_sha256=item["sha256"], frontend_receipt=receipt,
             verification_bundle=bundle, verification_sha256=bundle_hash, windows_bootstrap=bootstrap,
-            runtime_overlay=overlay, runtime_overlay_sha256=overlay_sha256)
+            runtime_overlay=overlay, runtime_overlay_sha256=overlay_sha256, relay_dir=native_relay)
         built = work / item["asset"].replace(inputs["version"], version, 1)
         portable_refresh.build(donor, built, plan, changes, removed, expected_plan=plan["sha256"])
     with zipfile.ZipFile(built) as z:
         origin = json.loads(z.read("Helene/RELEASE-ORIGIN.json"))
+        for file in native_relay.iterdir():
+            if z.read("Helene/relay-product/" + file.name) != file.read_bytes():
+                raise ValueError("Embedded relay drift in package: " + file.name)
         guide = z.read("Helene/START-HERE.md").decode()
         if (origin["version"] != version or origin["source_commit"] != json.loads((source/"RELEASE-ORIGIN.json").read_bytes())["commit"]
                 or origin["source_archive"] not in guide or origin["map"] not in guide

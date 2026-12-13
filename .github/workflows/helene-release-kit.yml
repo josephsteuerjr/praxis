@@ -45,8 +45,9 @@ jobs:
         run: |
           mkdir -p delivery
           case "$TARGET" in
-            fedora-*) image=fedora:44; install='dnf install -y git python3 which tar gzip' ;;
-            *) image=debian:bookworm; install='apt-get update && apt-get install -y git python3 ca-certificates' ;;
+            fedora-*) image=fedora:44; install='dnf install -y git python3 which tar gzip cargo gcc openssl-devel pkgconf-pkg-config' ;;
+            server-*) image=rust:1-bookworm; install='dpkg --add-architecture arm64 && apt-get update && apt-get install -y python3 gcc-aarch64-linux-gnu libssl-dev:arm64 qemu-user && rustup target add aarch64-unknown-linux-gnu' ;;
+            *) image=rust:1-bookworm; install='apt-get update && apt-get install -y python3 ca-certificates' ;;
           esac
           docker run --rm -v "$PWD:/job:ro" -v "$PWD/delivery:/out" -e TARGET -w /job "$image" sh -ec "$install && python3 ci_worker.py \"\$TARGET\" /out"
       - uses: actions/upload-artifact@v4

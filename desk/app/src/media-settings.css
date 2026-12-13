@@ -1,0 +1,10 @@
+.voice-settings .media-options {
+  display:grid; gap:10px; min-width:0; margin-block:8px;
+}
+.voice-settings .media-options .field-input {max-width:100%; min-width:0}
+.voice-settings .media-options .actions {display:flex; flex-wrap:wrap; gap:8px}
+.voice-settings .media-options .actions select {flex:1 1 9rem}
+.voice-settings .media-options summary {cursor:pointer; font-weight:550; padding:8px 0}
+.voice-settings .media-options audio {max-width:100%}
+.voice-settings [hidden] {display:none!important}
+.voice-settings .media-options .field-hint {margin:0; line-height:1.5}

@@ -348,7 +348,7 @@ def _requirements(source, core, platform):
 
 def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
          verification_bundle, verification_sha256, legacy_admission=False,
-         runtime_overlay=None, runtime_overlay_sha256='',windows_bootstrap=None,verification_tools=None):
+         runtime_overlay=None, runtime_overlay_sha256='',windows_bootstrap=None,verification_tools=None,relay_dir=None):
     donor, source = Path(donor).resolve(), Path(source).resolve()
     if platform not in PLATFORMS or not re.fullmatch(r'\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?', version):
         raise ValueError('Explicit platform and product semver release version required')
@@ -390,6 +390,10 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
             origins[name] = {'source': app_origins[name], **entry.identity()}
         if downloads is None:
             raise ValueError('Missing target component-downloads map')
+        for name in ('THIRD-PARTY.md','licenses/media/GPL-3.txt','licenses/media/LGPL-3.txt'):
+            notice = source / 'desk/installer' / name
+            if notice.is_file():
+                p.put(PREFIX + name, Entry(notice.read_bytes()))
         p.put(PREFIX + 'app/component-downloads.json', downloads)
         channel, combined = _requirements(source, core, platform)
         p.put(PREFIX + 'app/requirements-desk.txt', Entry(channel))
@@ -417,6 +421,17 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
             for name, entry in replacements.items():
                 p.put(PREFIX + name, entry)
             p.put_value('runtime-refresh.json', overlay_identity)
+        if relay_dir:
+            native = json.loads((relay_dir / "BUILD-PASSPORT.json").read_bytes())
+            binary = native["binary"]["name"]
+            if (binary != ("praxis-relay-headless.exe" if platform == "windows" else "praxis-relay-headless")
+                    or native["native_platform"] != p.value("python-app.json")["target"]
+                    or digest(relay_dir / binary) != native["binary"]["sha256"]
+                    or digest(relay_dir / "source.zip") != native["source_archive_sha256"]):
+                raise ValueError("Embedded relay differs from its native passport")
+            for name in (binary, "source.zip", "BUILD-PASSPORT.json", "LICENSE", "LICENSE-APACHE", "NOTICE", "README.md"):
+                p.put(PREFIX + 'relay-product/' + name,
+                      Entry((relay_dir / name).read_bytes(), "100755" if name == binary else "100644"))
         # Preconfigured distribution defaults are not the selected user's state.
         for name in ('helene.json', 'source-admission-state.json', 'python-migration.json', 'owner-stop.json'):
             p.put(PREFIX + name, None)

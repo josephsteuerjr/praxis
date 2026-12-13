@@ -11156,6 +11156,8 @@ def _build_prompt_parts(
     tail.append(frame_trace.mark("state.channel_facts", "dynamic", "text",
         frame_language.text('helper.agent._build_prompt_parts.10793', p0=f'{ctx.kind}', p1=f'{scope_fact}', p2=f'{room_id}', p3=f'{members_fact}', p4=f'{key_fact}')
     ))
+    tail.append(frame_trace.mark("contract.video_read", "dynamic", "text",
+        frame_language.text("media.how", example='print(h.video_read(path, question, start=0, seconds=12, frames=6, mute=False))')))
     tail_text = "".join(tail)
 
     # опциональные тиры по приоритету (метка для пропуска, заголовок, тело)

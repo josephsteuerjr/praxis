@@ -59,3 +59,5 @@ pytest>=8,<9
 httpx>=0.27,<1
 # Verified TLS tunneling for the optional web-tool proxy route.
 urllib3>=2.2,<3
+# In-process FFmpeg for explicit clip reads and incoming voice
+av==18.0.0

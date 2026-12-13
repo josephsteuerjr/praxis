@@ -643,6 +643,8 @@ def _normalize(cfg: dict) -> dict:
         out["immune"] = cfg["immune"]
     # Images are an independent resource, never a text/evaluator role.
     # Absent config stays disabled; deployment installs explicit values and receipt.
+    if isinstance(cfg.get("clip_settings"), dict):
+        out["clip_settings"] = {k: cfg["clip_settings"][k] for k in ("audio", "frames") if k in cfg["clip_settings"]}
     if isinstance(cfg.get("image_channel"), dict):
         out["image_channel"] = {key: str(cfg["image_channel"].get(key) or "") for key in ("base_url", "api_key")}
     if isinstance(cfg.get("images"), dict):

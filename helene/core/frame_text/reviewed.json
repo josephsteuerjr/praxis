@@ -3652,5 +3652,10 @@
   "forge.search.matches": "2f270ca53e647c87",
   "forge.search.mask": "df25e8a6346bef4c",
   "skills.write_pending": "d9d6be26bc19f2ae",
-  "schema.profile.help": "706698943e59ccaa"
+  "schema.profile.help": "706698943e59ccaa",
+  "media.asr": "e3315d4955f4458e",
+  "media.clip": "c0170626eb9ebf40",
+  "media.how": "926593c45c230cb0",
+  "media.disabled": "ba40b610547b6947",
+  "media.unavailable": "451d9e44739cf256"
 }

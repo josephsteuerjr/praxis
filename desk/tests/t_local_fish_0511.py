@@ -152,6 +152,19 @@ class LocalFish(unittest.TestCase):
         self.assertEqual(value['mime'],'audio/wav'); self.assertFalse((self.tree/'models').exists())
         self.assertFalse((self.tree/'memory/.state/xtts').exists())
 
+    def test_recover_paid_preview_after_lost_reply_without_resubmission(self):
+        request = dict(request_id=uuid.uuid4().hex, voice="fish", text="sample")
+        first = voice.preview(self.tree, self.config, request, timeout=3)
+        with patch.object(fish, "transport", side_effect=AssertionError("second charge")):
+            self.assertEqual(voice.preview(self.tree, self.config, dict(request, recover=True)), first)
+            with self.assertRaises(ValueError):
+                voice.preview(self.tree, self.config, dict(request, text="changed", recover=True))
+            with self.assertRaises(ValueError):
+                voice.preview(self.tree, self.config, dict(request, request_id=uuid.uuid4().hex, recover=True))
+            fish.cancel(self.tree, request["request_id"])
+            with self.assertRaises(ValueError):
+                voice.preview(self.tree, self.config, dict(request, recover=True))
+
     def test_fish_supervisor_never_requests_xtts_runtime_or_worker(self):
         from localharness import desktop_supervisor
         config=self.tree/'helene.json'

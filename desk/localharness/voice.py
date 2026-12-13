@@ -567,6 +567,33 @@ def preview(tree: Path, cfg: dict, request: dict, timeout=90, *, configuration=N
     selection={key:request[name] for name,key in (('speaker','tts_speaker'),
                ('language','tts_language'),('reference','tts_reference'), ('voice','voice'),
                ('fish_model','fish_model'),('fish_voice','fish_voice'),('fish_delivery','fish_delivery')) if name in request}
+    # A local receipt survives a dropped HTTP reply. Bind the audio to the
+    # profile revision, current key file, original proposal and fixed utterance.
+    fish = selection.get("voice", block(cfg).get("voice")) == "fish"
+    identity = request.get("request_id")
+    if fish and identity:
+        from localharness import fish_speech
+        import time
+        fish_speech._identity(identity)
+        stat = fish_speech.key_path(tree).stat()
+        stamp = [stat.st_ino, stat.st_mtime_ns, stat.st_size]
+        fingerprint = hashlib.sha256(json.dumps(
+            [identity, text, selection, block(cfg), cfg.get("_speech_epoch"), stamp],
+            sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        cache = fish_speech.home(tree) / ("sample-" + identity + ".json")
+        if request.get("recover") is True or cache.is_file():
+            if cache.is_symlink() or not cache.is_file():
+                raise ValueError("sample_unavailable")
+            data = _read(cache)
+            if (not data or data.get("stamp") != fingerprint or time.time() > data.get("until", 0)
+                    or not block(cfg).get("speak") or stopped()
+                    or (configuration and configuration() != cfg)
+                    or fish_speech.status(tree, identity).get("cancelled")
+                    or fish_speech.ipc.blocked(tree)):
+                raise ValueError("sample_expired")
+            return data["result"]
+    elif request.get("recover") is True:
+        raise ValueError("sample_unavailable")
     audio=speech_client.synthesize(text, Path(tree), Path(tree)/'media/tts-preview',
             configuration=configuration or (lambda: cfg), stopped=stopped, selection=selection,
             format='wav', timeout=timeout, request_id=request.get('request_id'))
@@ -574,7 +601,19 @@ def preview(tree: Path, cfg: dict, request: dict, timeout=90, *, configuration=N
         audio.check()
         if audio.path.stat().st_size>8*1024*1024:raise ValueError('Образец слишком велик')
         result={'mime':'audio/wav','base64':base64.b64encode(audio.path.read_bytes()).decode('ascii')}
+        if "_speech_epoch" in cfg:
+            result["speech_epoch"] = str(cfg["_speech_epoch"])
         audio.check()
+        if fish and identity:
+            fish_speech._private(cache, json.dumps(dict(stamp=fingerprint, until=time.time()+1800,
+                                                        result=result)).encode())
+            for old in cache.parent.glob("sample-*.json"):
+                try:
+                    if old.stat().st_mtime < time.time() - 1800:
+                        old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            audio.check()
         return result
     finally:
         audio.path.unlink(missing_ok=True)
@@ -626,6 +665,7 @@ def state(tree: Path, cfg: dict) -> dict:
     """Combined UI projection; recognition callers do not inspect synthesis."""
     out = stt_state(tree, cfg)
     out["speech"] = speech_state(tree, cfg)
+    out["speech_epoch"] = str(cfg.get("_speech_epoch", ""))
     return out
 
 

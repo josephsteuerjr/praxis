@@ -74,7 +74,8 @@ def start(tree, config, *, uid=None, gid=None, stopped=lambda: False):
                 if stopped() and body.get('action') != 'status':
                     raise ValueError('Аварийный стоп включён; сначала возобнови приложение')
                 cfg = json.loads(config.read_text('utf-8-sig'))
-                if not ((cfg.get('relay') or {}).get('enabled') or (cfg.get('images') or {}).get('enabled')):
+                from localharness.standalone_relay import audio_enabled
+                if not ((cfg.get('relay') or {}).get('enabled') or (cfg.get('images') or {}).get('enabled') or audio_enabled(cfg)):
                     raise ValueError('Сначала сохрани выбор подписки ChatGPT')
                 state = relay_login.action(SimpleNamespace(tree=tree, config=config), body, browser=False, timeout_sec=4)
                 from localharness.model_catalog import local_relay_revision

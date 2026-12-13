@@ -269,14 +269,14 @@ def subscription(body=None):
             descriptor,identity=_owner(path,tree)
             session_host._rpc(descriptor,'refresh',{'agent':identity})
             installed=True
-        elif not ((config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled')):
+        elif not ((config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled') or standalone_relay.audio_enabled(config)):
             raise SettingsError('Сначала сохрани выбор подписки ChatGPT')
         else:
             try:return relay_login.action(agent,body)
             except ValueError as exc:raise SettingsError(str(exc),409) from None
     component=standalone_relay.status(root)
     if not installed:return {'available':False,'component_ready':component['ready'],'installed':False,'note':'Для подписки нужен компонент praxis-relay.'}
-    if not ((config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled')):
+    if not ((config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled') or standalone_relay.audio_enabled(config)):
         return {'available':False,'installed':True,'note':'Сохрани выбор подписки ChatGPT, затем войди в аккаунт.'}
     try:state=python_relay.control(agent,'status')
     except (OSError,ValueError):return {'available':False,'installed':True,'note':'Реле ещё не подтвердило запуск. Обнови состояние через несколько секунд.'}

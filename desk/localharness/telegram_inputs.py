@@ -312,17 +312,24 @@ def prepare(runner, record, *, bound=False):
     if audio(record):
         source = source_path(runner._tree, record)
         if not bound:
-            runner._transcribe_path(source)
+            from localharness.speech_input import TELEGRAM_DM
+            dm = (record["is_dm"] and record["room"] == record["owner_id"]
+                  and record["sender_id"] == record["owner_id"]
+                  and "voice" in (record["row"].get("media_source") or {}))
+            token = TELEGRAM_DM.set(bool(dm))
+            try:
+                runner._transcribe_path(source)
+            finally:
+                TELEGRAM_DM.reset(token)
         receipt = runner.voice_admission.state(source)
         speech_sha = digest(source)
-        if (receipt.get("status") != "ready"
+        notice = receipt.get("notice") if receipt.get("status") == "error" else None
+        if ((not notice and (receipt.get("status") != "ready" or not str(receipt.get("transcript") or "").strip()))
                 or receipt.get("sha256") != speech_sha
-                or not str(receipt.get("transcript") or "").strip()
                 or (bound and speech_sha != record.get("speech_sha256"))):
             raise runner.voice_admission.VoicePending(
                 "Bound original has no matching recognized-speech receipt")
-        body = (body + "\n[Транскрипт голосового]: "
-                + str(receipt["transcript"])).strip()
+        body = (body + "\n" + (notice or "[Транскрипт голосового]: " + str(receipt["transcript"]))).strip()
     if not body.strip():
         raise ValueError("Telegram input has no admissible words")
     return {

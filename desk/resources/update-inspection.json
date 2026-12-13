@@ -1,5 +1,5 @@
 {
-  "version": "3.3.0",
+  "version": "3.4.0",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -71,6 +71,24 @@
         "en": "In chat, the live status opens the steps under the message. In the right panel the same steps open JSON, and the Files button opens the tree and preview. Frame and Skills open from their own buttons. On a narrow screen, chat uses the full width. Check navigation, reading position and stopping a turn",
         "fr": "Dans la conversation, le statut en cours déroule les étapes sous le message. À droite, les mêmes étapes ouvrent le JSON et le bouton Fichiers ouvre l’arborescence et l’aperçu. Cadre et Compétences ont chacun leur bouton. Sur un écran étroit, la conversation occupe toute la largeur. Vérifie la navigation, la position de lecture et l’arrêt d’un tour",
         "zh": "聊天中的实时状态在消息下方展开步骤。右侧面板的相同步骤可展开 JSON，文件按钮可打开文件树和预览。上下文帧和技能有各自的按钮。窄屏上聊天区域占满宽度。请检查页面切换、阅读位置和停止轮次"
+      }
+    },
+    {
+      "id": "clip_voice",
+      "title": "Проверь сохранённый голос и распознавание отдельно. Whisper работает локально. Авто отправляет в Astra только короткие личные голосовые владельца. Для ролика по запросу доступен h.video_read в Python. Проверь выбранный интервал, звук и возврат к сохранённому голосу",
+      "titles": {
+        "en": "Check the saved voice and recognition separately. Whisper is local. Auto sends only short private owner voice notes to Astra. Use h.video_read in Python for requested clips. Check the selected interval, sound and voice restoration",
+        "fr": "Vérifie séparément la voix enregistrée et la reconnaissance. Whisper reste local. Auto transmet à Astra uniquement les courts messages vocaux privés du propriétaire. Pour un extrait demandé, utilise h.video_read dans Python. Vérifie l’intervalle, le son et la restauration de la voix",
+        "zh": "分别检查已保存的声音和语音识别。Whisper 在本机运行。自动模式仅将所有者的简短私聊语音发送到 Astra。需要分析视频时可在 Python 中调用 h.video_read。请检查所选时段、音频和声音恢复"
+      }
+    },
+    {
+      "id": "active_workers",
+      "title": "Справа проверь активных субагентов и вызовы каждого. Под новым запросом должна остаться одна строка состояния. Проверь восстановление инструментов и отсутствие повторных действий после остановки",
+      "titles": {
+        "en": "Check active workers and their calls in the right panel. A new request should have one status line. Check tool recovery and ensure completed actions are not repeated after interruption",
+        "fr": "Vérifie les agents actifs et leurs appels à droite. Une seule ligne d’état doit accompagner la nouvelle demande. Vérifie la reprise des outils et l’absence de répétition des actions terminées après interruption",
+        "zh": "检查右侧的活动子智能体及各自的工具调用。新请求下应只有一行状态。检查工具恢复，确认中断后不会重复已完成的操作"
       }
     },
     {

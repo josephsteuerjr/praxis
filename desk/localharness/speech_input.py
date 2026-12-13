@@ -1,0 +1,68 @@
+"""Admission for opt-in speech. Deduplicate paid attempts even across lost replies."""
+from contextvars import ContextVar
+import hashlib
+import logging
+import os
+from pathlib import Path
+import threading
+
+from localharness import voice_admission
+from localharness.media_metadata import path_for
+
+TELEGRAM_DM = ContextVar("telegram_owner_voice", default=False)
+_LOCKS = [threading.RLock() for _ in range(32)]
+log = logging.getLogger(__name__)
+
+
+def recognize(source, local, *, settings, owner_dm, unavailable, signature):
+    source = Path(source)
+    mode = settings.get("recognition", "whisper")
+    enabled = settings.get("enabled") is True
+    allowed = enabled and (mode == "astra" or mode == "auto" and owner_dm)
+    with _LOCKS[hash(source) % len(_LOCKS)]:
+        with source.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        previous = voice_admission.state(source)
+        if previous.get("sha256") == digest and previous.get("status") == "ready":
+            return "[Транскрипт голосового]: " + previous["transcript"]
+        key = f"{signature}:{mode}:{enabled}:{owner_dm}"
+        if (previous.get("sha256") == digest and previous.get("signature") == key
+                and previous.get("notice") and not previous.get("retry_requested")):
+            return previous["notice"]
+        provider = "whisper"
+
+        def decode(path):
+            nonlocal provider
+            if allowed:
+                try:
+                    import video_read
+                    part = video_read.short_audio(path)
+                    # Atomic single-use admission belongs to the original recording,
+                    # independent of retry, a later configuration or a new process.
+                    claim = path_for(path, digest + "-astra")
+                    claim.parent.mkdir(parents=True, exist_ok=True)
+                    with claim.open("xb") as file:
+                        file.write(b"started\n")
+                        file.flush()
+                        os.fsync(file.fileno())
+                    text = video_read._ask([part], speech=True)
+                    provider = "astra"
+                    return text
+                except Exception as exc:
+                    log.info("Speech fallback (%s)", type(exc).__name__)
+            if enabled:
+                return local(path)
+            raise RuntimeError("recognition_disabled")
+
+        try:
+            result = voice_admission.resolve(source, decode, signature=key)
+        except voice_admission.VoicePending:
+            notice = unavailable(enabled)
+            voice_admission._write(source, dict(status="error", sha256=digest, signature=key,
+                                               notice=notice, error=notice))
+            return notice
+        row = voice_admission.state(source)
+        if row.get("sha256") != digest:
+            raise voice_admission.VoicePending("attachment_changed")
+        voice_admission._write(source, dict(row, provider=provider))
+        return result

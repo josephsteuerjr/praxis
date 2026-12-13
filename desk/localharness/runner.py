@@ -516,7 +516,18 @@ def _transcribe_path(src: Path) -> str:
         raise voice_admission.VoicePending(_voice_state['why']) from exc
     # Admission still binds the actual recording and caches its transcript. An
     # unchanged warm configuration performs no model/library readiness scan.
-    return voice_admission.resolve(src, _recognition.transcribe, signature=signature)
+    from localharness import speech_input
+    cfg = json.loads(boot.read_config_text(_voice_config_path))
+    settings = cfg.get("voice") or {}
+    own_window = (src.name.startswith("voice-") and
+                  (Path(_tree) / "memory/.control/desk_inbox/attachments").resolve() in src.resolve().parents)
+    def notice(enabled):
+        if not enabled:
+            return _frame_word("media.disabled", "[Распознавание выключено. Запись сохранена.]")
+        return _frame_word("media.unavailable", "[Запись сохранена без расшифровки. Проверьте Whisper и настройки речи.]")
+    return speech_input.recognize(src, _recognition.transcribe, signature=signature,
+                                  settings=settings, owner_dm=own_window or speech_input.TELEGRAM_DM.get(),
+                                  unavailable=notice)
 
 
 @_frame_pinned

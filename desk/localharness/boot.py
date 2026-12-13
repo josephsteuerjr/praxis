@@ -2006,6 +2006,10 @@ def _brain_config(cfg: dict) -> dict:
     from deskd.readers import RELAY_PORT_DEFAULT
     relay_port = _int_or(relay.get("port") or RELAY_PORT_DEFAULT, RELAY_PORT_DEFAULT, what="relay.port")
     relay_key = str(relay.get("key") or (voice.get("key") if relay.get("enabled") else "") or "")
+    perception = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {}
+    count = perception.get("video_frames", 6)
+    out["clip_settings"] = {"audio": perception.get("video_audio", True) is True,
+                            "frames": count if type(count) is int and 1 <= count <= 12 else 6}
     out["image_channel"] = {"base_url": f"http://127.0.0.1:{relay_port}", "api_key": relay_key}
     return out
 
