@@ -53,7 +53,12 @@ def main():
                             file.chmod(0o755)
                 probe=Path(z.extract("Helene/tree/room_identity.py",work/"smoke"))
                 browser = b"playwright==" in z.read("Helene/app/requirements-desk.txt")
-                acceptance = "import av; assert av.__version__ == '18.0.0'; " + ("import playwright, greenlet; " if browser else "")
+                acceptance = (
+                    "import av, io, wave; assert av.__version__ == '18.0.0'; "
+                    "wav=io.BytesIO(); w=wave.open(wav,'wb'); w.setparams((1,2,16000,0,'NONE','')); "
+                    "w.writeframes(bytes(32000)); w.close(); wav.seek(0); "
+                    "c=av.open(wav, metadata_errors='ignore'); assert next(c.decode(audio=0)).samples>0; c.close(); "
+                ) + ("import playwright, greenlet; " if browser else "")
                 run(work/"smoke/Helene"/runtime,"-I","-c",
                     acceptance + "import runpy,sys; m=runpy.run_path(sys.argv[1]); assert m['root_chat_id']({}) is None; print(sys.version)",probe)
         (destination/(target+"-native.json")).write_text(json.dumps({"commit":candidate["commit"],

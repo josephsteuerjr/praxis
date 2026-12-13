@@ -1302,7 +1302,6 @@ pub async fn cli() -> Result<()> {
             action = "login_device";
         }
     }
-    if action == "check-media" { return crate::core::chat_completions::check_media(); }
     if matches!(action, "version" | "--version" | "-V") {
         println!(
             "Praxis Relay {} (independent relay; Codex-compatible upstream protocol)",

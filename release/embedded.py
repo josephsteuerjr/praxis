@@ -28,7 +28,7 @@ def probe(command):
                    {"type": "text", "text": "test"}]
         request = {"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": content}]}
         result = subprocess.run([*command, "check-media"], input=json.dumps(request).encode(),
-                                capture_output=True, timeout=60)
+                                capture_output=True, timeout=120)
         if allowed:
             if result.returncode or json.loads(result.stdout) != {
                     "parts": ["input_image", "input_audio", "input_text"], "completion": True}:
@@ -62,7 +62,8 @@ def compile_relay(source, work, target, server):
                    PKG_CONFIG_ALLOW_CROSS="1",
                    PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu="/usr/lib/aarch64-linux-gnu/pkgconfig")
         build /= triple
-        launcher = ["qemu-aarch64", "-E", "LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu", "-L", "/usr/aarch64-linux-gnu"]
+        launcher = ["qemu-aarch64", "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+                    "--library-path", "/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu"]
     subprocess.run(cmd, check=True, cwd=src, env=env)
     for name in ("NOTICE", "LICENSE", "LICENSE-APACHE", "README.md"):
         shutil.copyfile(src / name, out / name)

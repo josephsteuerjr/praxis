@@ -197,6 +197,13 @@ def dependency_overlay(donor, source, work, platform):
         raise ValueError("The donor runtime site-packages is missing")
     changed = {name for name in old.keys() & new.keys() if old[name] != new[name]}
     additions = set(new) - set(old)
+    # 3.3 declared av for the optional Whisper component only. The desktop
+    # interpreter has no PyAV payload. Never overlay an existing copy or
+    # replace a donor version, including partially installed shared libraries.
+    if ("av" in changed and old["av"] == "av<15" and new["av"] == "av==18.0.0"
+            and not any(re.match(r"^av(?:$|[.-])", p.name, re.I) for p in site.iterdir())):
+        changed.remove("av")
+        additions.add("av")
     affected = sorted(changed | additions)
     unsatisfied = _unsatisfied_requirements(python, [new[name] for name in affected])
     unsatisfied_names = set(_requirements_by_name("\n".join(unsatisfied).encode()))
@@ -225,6 +232,8 @@ def dependency_overlay(donor, source, work, platform):
         if not file.is_file():
             continue
         name = (Path("runtime") / file.relative_to(overlay / "runtime")).as_posix()
+        if (donor_runtime / name).exists():
+            raise ValueError("New runtime dependency collides with donor payload: " + name)
         files[name] = {"sha256": digest(file), "size": file.stat().st_size,
                        "mode": "100755" if file.stat().st_mode & 0o100 else "100644"}
     if not files:

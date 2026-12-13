@@ -105,6 +105,11 @@ impl AppState {
     }
 }
 
+/// Offline diagnostics do not initialize networking, account state or worker threads.
+pub fn check_media() -> anyhow::Result<()> {
+    core::chat_completions::check_media()
+}
+
 pub async fn cli_main() -> anyhow::Result<()> {
     service::cli().await
 }
