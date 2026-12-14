@@ -1047,11 +1047,18 @@ def _valid_compact(meta: dict[str, Any], text: str, path: Path, memory_dir: Path
     return True
 
 
-def _compact_file_index(path: Path, memory_dir: Path,
+def _compact_file_index(path: Path, memory_dir: Path, *, text: str | None = None,
                         ) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
     counts: dict[str, int] = {}
     candidates: dict[str, dict[str, Any]] = {}
-    meta, text = _load_json_first_line(path, _ARTIFACT_META_RE, 2)
+    if text is None:
+        meta, text = _load_json_first_line(path, _ARTIFACT_META_RE, 2)
+    else:
+        if len(text) > 2_000_000:
+            raise ValueError(f"oversized canonical compact: {path}")
+        first = text.partition("\n")[0].strip()
+        match = _ARTIFACT_META_RE.fullmatch(first)
+        meta = _json_object(match.group(2)) if match else {}
     identity = meta
     if not identity:
         lines = text.splitlines()

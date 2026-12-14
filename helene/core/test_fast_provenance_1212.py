@@ -173,3 +173,22 @@ class IncrementalIndex(unittest.TestCase):
         mp._carry_resolutions(idx, changed)
         self.assertFalse(mp.compact_validity_batch(parsed, changed)["node-1"]["valid"])
         self.assertTrue(mp.compact_validity_batch(parsed, idx)["node-1"]["valid"])
+
+
+class ReuseInput(unittest.TestCase):
+    def test_detached_compact_text_does_not_reread_path(self):
+        import memory_provenance as provenance
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.md"
+            self.assertEqual(provenance._compact_file_index(missing, root, text="invalid"), ({}, {}))
+            with self.assertRaises(ValueError):
+                provenance._compact_file_index(missing, root, text="a"*2_000_001)
+
+    def test_exact_membership_not_rediscovered_during_parse(self):
+        import memory_life as life
+        from unittest.mock import patch
+        with patch.object(life, "_member_keys", side_effect=AssertionError("re-read membership")):
+            self.assertEqual(life._parse_place_compacts("room", members=()), ({}, False))

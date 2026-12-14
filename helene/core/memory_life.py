@@ -2826,7 +2826,7 @@ def _copy_compact_parse(item: tuple[dict, str]) -> tuple[dict, str]:
     return fresh, recap
 
 
-def _parse_place_compacts(chat_id: str | int) -> tuple[dict[str, tuple[dict, str]], bool]:
+def _parse_place_compacts(chat_id: str | int, *, members=None) -> tuple[dict[str, tuple[dict, str]], bool]:
     """Прочитать с диска все компакты места. Самая дорогая половина — и общая для
     обоих графов, поэтому она отдельно: разбор один, фильтров два.
 
@@ -2839,7 +2839,7 @@ def _parse_place_compacts(chat_id: str | int) -> tuple[dict[str, tuple[dict, str
     legacy_seen = False
     walked: list[str] = []
     seen: set[str] = set()
-    for member in _member_keys(expected_chat):
+    for member in (_member_keys(expected_chat) if members is None else members):
         cdir = _compact_dir(member)
         if not cdir.exists():
             continue
