@@ -17,6 +17,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -633,6 +634,8 @@ def _default_state(chat_id: str | int) -> dict:
 
 def _load_state(chat_id: str | int, *, rebuild: bool = False) -> dict:
     path = _state_path(chat_id)
+    if rebuild and path.with_suffix(".dirty").exists():
+        return rebuild_state(chat_id)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("hot"), list):
@@ -646,7 +649,9 @@ def _load_state(chat_id: str | int, *, rebuild: bool = False) -> dict:
 
 def _save_state(state: dict) -> None:
     state["updated_at"] = _utc_iso()
-    _atomic_json(_state_path(state.get("chat_id", "chat")), state)
+    path = _state_path(state.get("chat_id", "chat"))
+    _atomic_json(path, state)
+    path.with_suffix(".dirty").unlink(missing_ok=True)
 
 
 def _event_file(ts: float | None = None) -> Path:
@@ -716,12 +721,67 @@ def _append_record(record: dict) -> None:
     if written != len(payload):
         raise OSError("short canonical event append")
     if not payload.startswith(b"\n"):
-        _note_indexed_append(path, json.loads(payload), before, after, written)
+        _note_indexed_append(path, json.loads(payload), before, after, payload)
 
 
-def canonical_event_text(text, direction) -> str:
-    """Existing ingress policy, shared by life writer and exact archive receipts."""
-    return str(text or "").strip() if str(direction or "internal") == "in" else str(text or "")
+def _note_indexed_append(path, record, before, after, payload):
+    written = len(payload)
+    # Only an observed exact append over the same cached source can advance the
+    # accelerator. Concurrent append/replacement/truncation falls back to parsing.
+    if before is None or (before.st_dev, before.st_ino, before.st_size + written) != (
+            after.st_dev, after.st_ino, after.st_size):
+        return
+    key = str(path)
+    old = (before.st_size, before.st_mtime_ns, before.st_ino, before.st_ctime_ns, before.st_dev)
+    new = (after.st_size, after.st_mtime_ns, after.st_ino, after.st_ctime_ns, after.st_dev)
+    with _EVENTS_CACHE_GUARD:
+        parsed = _EVENTS_CACHE.get(key)
+        if parsed is not None and parsed[0] == old:
+            held = sum(v[0][0] for k, v in _EVENTS_CACHE.items() if k != key)
+            if events_cache_enabled() and held + after.st_size <= _EVENTS_CACHE_LIMIT:
+                original = parsed[1]
+                extra = _EventDay([_event_copy(record)])
+                day = _EventDay(original + extra)
+                if isinstance(original, _EventDay):
+                    day._generation = original._generation
+                    if original._bytes_hash is not None:
+                        day._bytes_hash = original._bytes_hash.copy()
+                        day._bytes_hash.update(payload)
+                index = getattr(original, "_messages", None)
+                if index is not None:
+                    # The prior day can still be in use. Reuse its immutable keys
+                    # and rank only the just-committed row; never mutate that view.
+                    day._messages = index + extra.conversation_rows()
+                _EVENTS_CACHE[key] = (new, day)
+            else:
+                _EVENTS_CACHE.pop(key, None)
+    old_lookup = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    new_lookup = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    with _EVENT_LOOKUPS_LOCK:
+        hit = _EVENT_LOOKUPS.get(key)
+        if hit is not None and hit[0] == old_lookup:
+            held = sum(v[0][2] for k, v in _EVENT_LOOKUPS.items() if k != key)
+            if not events_cache_enabled() or held + after.st_size > _EVENTS_CACHE_LIMIT:
+                _EVENT_LOOKUPS.pop(key, None)
+                return
+            ids, dedupe, native = hit[1:]
+            ids.setdefault(str(record.get("id")), []).append(record)
+            if record.get("kind") == "conversation_message":
+                if record.get("dedupe_key"):
+                    dedupe.setdefault(str(record["dedupe_key"]), []).append(record)
+                tg = memory_provenance.telegram_message_key(record)
+                if tg is not None:
+                    native.setdefault(tg[1], []).append(record)
+            _EVENT_LOOKUPS[key] = (new_lookup, ids, dedupe, native)
+
+
+def canonical_event_text(text: str, direction: str = "internal") -> str:
+    """Exact life bytes for producers that also stamp an archive receipt.
+
+    Only incoming text is stripped; outgoing chunk-edge whitespace is meaningful.
+    """
+    value = str(text or "")
+    return value.strip() if str(direction or "internal") == "in" else value
 
 
 def append_event(kind: str, *, chat_id: str | int | None = None, actor: str = "Praxis",
@@ -775,42 +835,6 @@ def events_cache_enabled() -> bool:
     return raw not in ("off", "0", "false", "no")
 
 
-def _note_indexed_append(path, record, before, after, written):
-    # Only an observed exact append over the same cached source can advance the
-    # accelerator. Concurrent append/replacement/truncation falls back to parsing.
-    if before is None or (before.st_dev, before.st_ino, before.st_size + written) != (
-            after.st_dev, after.st_ino, after.st_size):
-        return
-    key = str(path)
-    old = (before.st_size, before.st_mtime_ns, before.st_ino, before.st_ctime_ns, before.st_dev)
-    new = (after.st_size, after.st_mtime_ns, after.st_ino, after.st_ctime_ns, after.st_dev)
-    with _EVENTS_CACHE_GUARD:
-        parsed = _EVENTS_CACHE.get(key)
-        if parsed is not None and parsed[0] == old:
-            held = sum(v[0][0] for k, v in _EVENTS_CACHE.items() if k != key)
-            if events_cache_enabled() and held + after.st_size <= _EVENTS_CACHE_LIMIT:
-                _EVENTS_CACHE[key] = (new, parsed[1] + [_event_copy(record)])
-            else:
-                _EVENTS_CACHE.pop(key, None)
-    old_lookup = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-    new_lookup = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-    with _EVENT_LOOKUPS_LOCK:
-        hit = _EVENT_LOOKUPS.get(key)
-        if hit is not None and hit[0] == old_lookup:
-            held = sum(v[0][2] for k, v in _EVENT_LOOKUPS.items() if k != key)
-            if not events_cache_enabled() or held + after.st_size > _EVENTS_CACHE_LIMIT:
-                _EVENT_LOOKUPS.pop(key, None)
-                return
-            ids, dedupe, native = hit[1:]
-            ids.setdefault(str(record.get("id")), []).append(record)
-            if record.get("kind") == "conversation_message":
-                if record.get("dedupe_key"):
-                    dedupe.setdefault(str(record["dedupe_key"]), []).append(record)
-                tg = memory_provenance.telegram_message_key(record)
-                if tg is not None:
-                    native.setdefault(tg[1], []).append(record)
-            _EVENT_LOOKUPS[key] = (new_lookup, ids, dedupe, native)
-
 def _note_events_cache_overflow(path: Path, *, held: int, size: int, cache: str) -> None:
     """Файл дня не влез под потолок — сказать вслух (не чаще раза в 10 минут на процесс).
 
@@ -827,48 +851,57 @@ def _note_events_cache_overflow(path: Path, *, held: int, size: int, cache: str)
                 "%d B (PRAXIS_EVENTS_CACHE_MB); этот файл разбирается заново на каждый вызов",
                 cache, path.name, size, held, _EVENTS_CACHE_LIMIT)
 
-def _lookup_events(*, event_id=None, dedupe_key=None, native_id=None) -> list[dict]:
-    found = []
-    paths = sorted(EVENTS_DIR.glob("*.jsonl")) if EVENTS_DIR.exists() else []
-    live = {str(p) for p in paths}
-    with _EVENT_LOOKUPS_LOCK:
-        for stale in set(_EVENT_LOOKUPS) - live:
-            _EVENT_LOOKUPS.pop(stale, None)
-        for path in paths:
-            st = path.stat()  # an unreadable source is not proof of no duplicate
-            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-            key = str(path)
-            cached = _EVENT_LOOKUPS.get(key)
-            if cached is None or cached[0] != stamp or not events_cache_enabled():
-                ids, dedupe, native = {}, {}, {}
-                for row in _event_file_records(path):
-                    ids.setdefault(str(row.get("id")), []).append(row)
-                    if row.get("kind") != "conversation_message":
-                        continue
-                    if row.get("dedupe_key"):
-                        dedupe.setdefault(str(row["dedupe_key"]), []).append(row)
-                    tg = memory_provenance.telegram_message_key(row)
-                    if tg is not None:
-                        native.setdefault(tg[1], []).append(row)
-                cached = (stamp, ids, dedupe, native)
-                # Honor the existing cache switch/byte budget. Big days are queried
-                # correctly without retaining a second unbounded history index.
-                held = sum(v[0][2] for k, v in _EVENT_LOOKUPS.items() if k != key)
-                end = path.stat()
-                stable = stamp == (end.st_dev, end.st_ino, end.st_size,
-                                   end.st_mtime_ns, end.st_ctime_ns)
-                if stable and events_cache_enabled() and held + st.st_size <= _EVENTS_CACHE_LIMIT:
-                    _EVENT_LOOKUPS[key] = cached
-                else:
-                    _EVENT_LOOKUPS.pop(key, None)
-                    if stable and events_cache_enabled():
-                        _note_events_cache_overflow(path, held=held, size=st.st_size,
-                                                    cache="lookups")
-            index, value = ((cached[1], str(event_id)) if event_id is not None else
-                            (cached[2], str(dedupe_key)) if dedupe_key is not None else
-                            (cached[3], int(native_id)))
-            found.extend(_event_copy(row) for row in index.get(value, ()))
-    return sorted(found, key=lambda r: (_epoch(r.get("ts")), str(r.get("id", ""))))
+
+
+class _EventDay(list):
+    """Derived keys live only as long as the exact parsed day, never by date alone."""
+    _messages = None
+
+    def __init__(self, rows=()):
+        super().__init__(rows)
+        # Identity belongs to this parse. A generation only proves that the
+        # earlier rows are an unchanged prefix for the ordinary room reader.
+        self._generation = object()
+        self._bytes_hash = None
+
+    def _index_bytes(self, data, previous, signature):
+        """Hash complete JSONL bytes once, including delimiters and whitespace.
+
+        Another process can append between our writes. A strict reader can
+        also refresh the cache. Neither may inherit an unrelated generation.
+        The caller checks that the predecessor is still current at publication.
+        """
+        if previous is not None:
+            stamp, old = previous
+            size = stamp[0]
+            if (isinstance(old, _EventDay) and old._bytes_hash is not None
+                    and stamp[2] == signature[2] and stamp[4] == signature[4]
+                    and size <= len(data) and len(old) <= len(self)):
+                view = memoryview(data)
+                check = hashlib.sha256(view[:size])
+                if check.digest() == old._bytes_hash.digest():
+                    self._generation = old._generation
+                check.update(view[size:])
+                self._bytes_hash = check
+                return
+        self._bytes_hash = hashlib.sha256(data)
+
+    def conversation_rows(self):
+        index = self._messages
+        if index is None:
+            rows = []
+            for rec in self:
+                if rec.get("kind") != "conversation_message":
+                    continue
+                stamp = rec.get("ts")
+                # Naive datetimes depend on local timezone at read time.
+                key = ((_epoch(stamp), str(rec.get("id", "")))
+                       if isinstance(stamp, str) and len(stamp) == 24 and stamp[10] == "T"
+                       and stamp.endswith("Z") and stamp[19] == "."
+                       else None)
+                rows.append((str(rec.get("chat_id")), key, rec))
+            self._messages = index = rows
+        return index
 
 
 def _event_file_records(path: Path, *, strict: bool = False) -> list[dict]:
@@ -890,15 +923,16 @@ def _event_file_records(path: Path, *, strict: bool = False) -> list[dict]:
     signature = (stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns, stat.st_dev)
     key = str(path)
     enabled = events_cache_enabled()
-    if enabled and not strict:
+    if enabled:
         with _EVENTS_CACHE_GUARD:
             hit = _EVENTS_CACHE.get(key)
-        if hit is not None and hit[0] == signature:
+        if not strict and hit is not None and hit[0] == signature:
             return hit[1]
     try:
         # 26.09 (ревью W3 S6): только "\n" — U+2028 внутри текста реплики не режет запись.
         with path.open("rb") as source:
-            lines = source.read(stat.st_size).decode(
+            data = source.read(stat.st_size)
+            lines = data.decode(
                 "utf-8", errors="strict" if strict else "ignore").split("\n")
     except FileNotFoundError:
         return []
@@ -907,6 +941,7 @@ def _event_file_records(path: Path, *, strict: bool = False) -> list[dict]:
             raise
         return []
     records: list[dict] = []
+    complete = True
     for line in lines:
         if not line.strip():
             continue
@@ -915,18 +950,30 @@ def _event_file_records(path: Path, *, strict: bool = False) -> list[dict]:
         except Exception as exc:
             if strict:
                 raise ValueError(f"corrupt canonical event row in {path}") from exc
+            complete = False
             continue
         if isinstance(rec, dict):
             records.append(rec)
+        else:
+            complete = False
     current = path.stat()
     stable = signature == (current.st_size, current.st_mtime_ns, current.st_ino,
                            current.st_ctime_ns, current.st_dev)
-    if enabled and stable:
+    # A short read or missing final delimiter cannot be extended by one
+    # record: a future append may finish (or break) the last JSON object.
+    if enabled and stable and len(data) == stat.st_size and (not data or data.endswith(b"\n")):
         overflow = None
+        day = _EventDay(records)
+        if complete and len(data) <= _EVENTS_CACHE_LIMIT:
+            day._index_bytes(data, hit, signature)
         with _EVENTS_CACHE_GUARD:
             held = sum(sig[0] for name, (sig, _rows) in _EVENTS_CACHE.items() if name != key)
             if held + stat.st_size <= _EVENTS_CACHE_LIMIT:
-                _EVENTS_CACHE[key] = (signature, records)
+                # Never fork one prefix into two different suffixes during
+                # overlapping parses. A stale parse cannot publish over a winner.
+                if _EVENTS_CACHE.get(key) is hit:
+                    records = day
+                    _EVENTS_CACHE[key] = (signature, records)
             else:
                 _EVENTS_CACHE.pop(key, None)
                 overflow = held
@@ -996,7 +1043,7 @@ def _event_paths(*, strict: bool = False) -> list[Path]:
 def iter_events(*, chat_id: str | int | None = None, kinds: set[str] | None = None,
                 limit: int | None = None,
                 where: Callable[[dict], bool] | None = None,
-                strict: bool = False) -> list[dict]:
+                strict: bool = False, _capture: _RevisionProjection | None = None) -> list[dict]:
     """События одного разговора.
 
     Фильтр — по МЕСТУ (`_same_place`), а не по строке ключа: событие сказано в
@@ -1014,11 +1061,38 @@ def iter_events(*, chat_id: str | int | None = None, kinds: set[str] | None = No
     out: list[dict] = []
     belongs: dict[str, bool] = {}
     bound, resolve = _place_read_resolver() if chat_id is not None else ({}, None)
+    if chat_id is not None and kinds == {"conversation_message"} and where is None:
+        # Keep route resolution per call. Index only immutable event attributes.
+        # Ties retain file and line order, even when two aliases share one place.
+        from operator import itemgetter
+        matched = []
+        for path in _event_paths(strict=strict):
+            day = _event_file_records(path, strict=strict)
+            if _capture is not None and isinstance(day, _EventDay):
+                _capture.days[path] = weakref.ref(day)
+            if not isinstance(day, _EventDay):
+                day = _EventDay(day)
+            for key, order, rec in day.conversation_rows():
+                hit = belongs.get(key)
+                if hit is None:
+                    hit = (memory_provenance.same_conversation(key, chat_id, bound)
+                           or resolve(key) == resolve(chat_id))
+                    belongs[key] = hit
+                if hit:
+                    if order is None:
+                        order = (_epoch(rec.get("ts")), str(rec.get("id", "")))
+                    matched.append((order, rec))
+        if _capture is not None:
+            _capture.membership = belongs
+        matched.sort(key=itemgetter(0))
+        if limit is not None:
+            matched = matched[-limit:]
+        return [_event_copy(rec) for _order, rec in matched]
     for path in _event_paths(strict=strict):
         for rec in _event_file_records(path, strict=strict):
             if kinds and rec.get("kind") not in kinds:
                 continue
-            if where is not None and not where(rec):
+            if where is not None and not where(_event_copy(rec)):
                 continue
             if chat_id is not None:
                 key = str(rec.get("chat_id"))
@@ -1041,6 +1115,134 @@ def get_event(event_id: str) -> dict | None:
     return None
 
 
+# Derived exact-key lookups over the existing day-file cache. A changed day is
+# re-indexed; unchanged historical days are never filtered/copied/sorted per ingress.
+# No durable state or new authority: all keys refer to immutable JSONL rows.
+_EVENT_LOOKUPS = {}
+_EVENT_LOOKUPS_LOCK = threading.RLock()
+
+
+def _lookup_day_locked(path):
+    """Materialize one day under _EVENT_LOOKUPS_LOCK, always stat before reading."""
+    st = path.stat()  # an unreadable source is not proof of no duplicate
+    stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    key = str(path)
+    cached = _EVENT_LOOKUPS.get(key)
+    if cached is None or cached[0] != stamp:
+        ids, dedupe, native = {}, {}, {}
+        records = _event_file_records(path)
+        for row in records:
+            ids.setdefault(str(row.get("id")), []).append(row)
+            if row.get("kind") != "conversation_message":
+                continue
+            if row.get("dedupe_key"):
+                dedupe.setdefault(str(row["dedupe_key"]), []).append(row)
+            tg = memory_provenance.telegram_message_key(row)
+            if tg is not None:
+                native.setdefault(tg[1], []).append(row)
+        cached = (stamp, ids, dedupe, native)
+        # Honor the existing cache switch/byte budget. Big days are queried
+        # correctly without retaining a second unbounded history index.
+        held = sum(v[0][2] for k, v in _EVENT_LOOKUPS.items() if k != key)
+        end = path.stat()
+        stable = stamp == (end.st_dev, end.st_ino, end.st_size,
+                           end.st_mtime_ns, end.st_ctime_ns)
+        if (stable and isinstance(records, _EventDay) and events_cache_enabled()
+                and held + st.st_size <= _EVENTS_CACHE_LIMIT):
+            _EVENT_LOOKUPS[key] = cached
+        else:
+            _EVENT_LOOKUPS.pop(key, None)
+            if stable and events_cache_enabled() and held + st.st_size > _EVENTS_CACHE_LIMIT:
+                _note_events_cache_overflow(path, held=held, size=st.st_size,
+                                            cache="lookups")
+    return cached
+
+
+def _lookup_events(*, event_id=None, dedupe_key=None, native_id=None) -> list[dict]:
+    found = []
+    paths = sorted(EVENTS_DIR.glob("*.jsonl")) if EVENTS_DIR.exists() else []
+    live = {str(p) for p in paths}
+    with _EVENT_LOOKUPS_LOCK:
+        for stale in set(_EVENT_LOOKUPS) - live:
+            _EVENT_LOOKUPS.pop(stale, None)
+        for path in paths:
+            cached = _lookup_day_locked(path)
+            index, value = ((cached[1], str(event_id)) if event_id is not None else
+                            (cached[2], str(dedupe_key)) if dedupe_key is not None else
+                            (cached[3], int(native_id)))
+            found.extend(_event_copy(row) for row in index.get(value, ()))
+    return sorted(found, key=lambda r: (_epoch(r.get("ts")), str(r.get("id", ""))))
+
+
+def _warm_revision_places(days, cursors):
+    """Prime at most two frequently revised places from already loaded days.
+
+    Only existing numeric cursors can be selected. No adoption, binding, fold,
+    state save or delivery. Ordinary reads recheck source and route identity.
+    """
+    from collections import Counter
+    import room_revisions
+    if os.name != "posix" or os.getenv("PRAXIS_VOLATILE_ROOM_GRAPH", "1") != "1":
+        return 0
+    known = {place for _, place in cursors}
+    counts = Counter()
+    for day in days:
+        for key, _, row in day.conversation_rows():
+            if key in known and memory_provenance.telegram_revision_kind(row) in {"edit", "delete"}:
+                counts[key] += 1
+    warmed = 0
+    for place, count in counts.most_common(2):
+        if count < 2 or str(place_key(place)) != place:
+            continue
+        with _state_write_guard(place):
+            room_revisions.read(place, place.partition("__topic__")[0])
+            _both_graphs(place, _ordinary=True)
+        warmed += 1
+    return warmed
+
+
+def warm_ingress() -> None:
+    """Populate normal, versioned readers before the first live edit.
+
+    No place writes, cursor advancement, fold, or publication. Every subsequent
+    read still checks the generation of its files and resolves current routes.
+    """
+    if not events_cache_enabled() or os.getenv("PRAXIS_WARM_INGRESS", "1") != "1":
+        return
+    start = time.perf_counter()
+    try:
+        memory_provenance.enable_verified_days(MEM_DIR)
+        # Never hold the lookup lock across the entire cold parse. Admissions
+        # can publish a newer day while the next file is being read.
+        tail_days = []
+        for path in _event_paths(strict=True):
+            day = _event_file_records(path)
+            if isinstance(day, _EventDay):
+                day.conversation_rows()
+                tail_days = [*tail_days[-1:], day]
+                with _EVENT_LOOKUPS_LOCK:
+                    _lookup_day_locked(path)
+        parsed = time.perf_counter()
+        evidence = memory_provenance.claim_evidence_index(MEM_DIR)
+        indexed = time.perf_counter()
+        # Numeric conversation cursors only. Do not bind a place or write
+        # any cursor. Later readers re-check membership and provenance.
+        recent = sorted((path.stat().st_mtime_ns, path.stem)
+                        for path in STATE_DIR.glob("*.json")
+                        if re.fullmatch(r"-?[0-9]+(?:__topic__[0-9]+)?", path.stem))
+        for _, place in recent[-1:]:
+            _both_graphs(place, evidence=evidence)
+        priming = time.perf_counter()
+        warmed = _warm_revision_places(tail_days, recent)
+        log.info("revision_warmup places=%d ms=%.3f", warmed,
+                 (time.perf_counter()-priming)*1000)
+        log.info("ingress_cache days_ms=%.3f proof_ms=%.3f graphs_ms=%.3f places=%d reused_days=%d",
+                 (parsed-start)*1000, (indexed-parsed)*1000,
+                 (priming-indexed)*1000, int(bool(recent)), memory_provenance._VERIFIED_DAY_HITS)
+    except Exception:
+        log.warning("ingress cache warmup failed, regular reads remain authoritative", exc_info=True)
+
+
 def _recent_duplicate(chat_id, key: str, state: dict) -> dict | None:
     if not key:
         return None
@@ -1051,13 +1253,74 @@ def _recent_duplicate(chat_id, key: str, state: dict) -> dict | None:
     return None
 
 
+class _RevisionProjection:
+    """Single-use, call-local evidence. Never stored in the ledger or state."""
+    def __init__(self, source, place, mid, event_id):
+        self.source = source
+        self.place = place
+        self.mid = mid
+        self.event_id = event_id
+        self.inputs = None
+        self.days = {}
+        self.membership = None
+
+    def _same_days(self, place):
+        # Only the exact immutable day objects that fed iter_events count.
+        # Short/tolerant reads aren't published. Append replaces the object.
+        # Weak references can't pin old days or alias a recycled address.
+        if self.membership is None or not self.days or not events_cache_enabled():
+            return False
+        try:
+            if _event_paths(strict=True) != list(self.days):
+                return False
+            for path, ref in self.days.items():
+                day = ref()
+                if day is None or day is not _event_file_records(path):
+                    return False
+            bound, resolve = _place_read_resolver()
+            return all(hit == (memory_provenance.same_conversation(key, place, bound)
+                               or resolve(key) == resolve(place))
+                       for key, hit in self.membership.items())
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def matches(self, place, mid, lineage, state):
+        inputs, self.inputs = self.inputs, None
+        if (inputs is None or place != self.place or mid != self.mid
+                or self.event_id not in lineage or inputs[0] != state
+                or self.source != _revision_inputs(place)):
+            return False
+        # A stat stamp alone cannot detect an earlier incomplete tolerant read.
+        # Verify the actual day inputs and re-read both graphs in their original order.
+        return (self._same_days(place)
+                and _revision_graph_inputs(*_both_graphs(place, _ordinary=True)) == inputs[1])
+
+
+def _revision_graph_inputs(presentable, coverage, legacy):
+    return (tuple(presentable.items()), tuple(coverage.items()), legacy)
+
+
+def _revision_inputs(place):
+    # The canonical set includes all days, compacts and bindings. Even a change
+    # outside this room may alter collision/coverage evidence. A failed stat
+    # forfeits the optimization, never the committed edit or normal projection.
+    try:
+        return (tuple(_member_keys(place)),
+                memory_provenance.publication_evidence_stamp(MEM_DIR))
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def record_message(chat_id: str | int, line: str, *, actor: str = "", direction: str = "in",
                    source: str = "telegram", source_id: str | int | None = None,
                    is_dm: bool | None = None, salience: int = 2, ts: float | None = None,
                    time_quality: str = "observed", dedupe_key: str = "",
                    revision_order: int | None = None, telegram_account: str = "",
                    keat_occurrence: dict | None = None,
-                   logical_send: dict | None = None) -> dict:
+                   logical_send: dict | None = None,
+                   _projection_out: dict | None = None) -> dict:
+    if _projection_out is not None:
+        _projection_out.clear()
     # Write-ahead invalidation also covers direct canonical revision writers and
     # duplicate replay, before JSONL/hot-state revision effects.
     if source in ("telegram", "botapi") and source_id is not None:
@@ -1065,14 +1328,18 @@ def record_message(chat_id: str | int, line: str, *, actor: str = "", direction:
         if native.isdecimal() and sep and (revision == "delete" or revision.startswith("edit:")):
             import keat_live
             keat_live.invalidate_native(chat_id, int(native))
+    timing_start = time.perf_counter()
     place = adopt_place(chat_id)
+    adopted_at = time.perf_counter()
     with _state_write_guard(place), _WRITE_LOCK:
+        locked_at = time.perf_counter()
         # Место закреплено ДО замка: один и тот же точный ключ используется для всего
         # read/derive/save, даже если изменяемый реестр маршрутов уточнится посередине.
         state = _load_state(place, rebuild=True)
         dup = _recent_duplicate(chat_id, dedupe_key, state)
         if dup:
             return dup
+        looked_up_at = time.perf_counter()
         rec = append_event(
             "conversation_message", chat_id=chat_id, actor=actor or str(line).split(":", 1)[0],
             direction=direction, text=str(line), source=source, source_id=source_id,
@@ -1087,6 +1354,7 @@ def record_message(chat_id: str | int, line: str, *, actor: str = "", direction:
                    if revision_order is not None else {}),
             },
         )
+        appended_at = time.perf_counter()
         revision_kind = memory_provenance.telegram_revision_kind(rec)
         lineage = []
         telegram_key = memory_provenance.telegram_message_key(rec)
@@ -1097,8 +1365,23 @@ def record_message(chat_id: str | int, line: str, *, actor: str = "", direction:
                 [row for row in _lookup_events(native_id=native) if _same_place(row.get("chat_id"), chat_id)],
                 native,
             )
-        if revision_kind in {"edit", "delete"} or len(lineage) > 1:
-            state = rebuild_state(chat_id)
+        if revision_kind in {"edit", "delete"} and rec["id"] not in lineage:
+            raise OSError("committed revision absent from canonical lookup")
+        rebuilt = revision_kind in {"edit", "delete"} or len(lineage) > 1
+        if rebuilt:
+            # The projector has already persisted the chronological dedupe
+            # window. Re-appending an edit here would evict an unrelated key.
+            capture = (_projection_out is not None and revision_kind in {"edit", "delete"}
+                       and telegram_key is not None and source == "telegram")
+            inputs = _revision_inputs(place) if capture else None
+            if inputs is None:
+                state = rebuild_state(chat_id)
+            else:
+                proof = _RevisionProjection(inputs, place, native, rec["id"])
+                state = rebuild_state(chat_id, _capture=proof)
+                if (proof.inputs is not None and state.get("chat_id") == place
+                        and any(item.get("id") == rec["id"] for item in state.get("dedupe", ()))):
+                    _projection_out["_projected"] = proof
         else:
             state["hot"].append({
                 "id": rec["id"], "ts": rec["ts"], "line": rec["text"],
@@ -1107,15 +1390,24 @@ def record_message(chat_id: str | int, line: str, *, actor: str = "", direction:
                 "source_id": rec.get("source_id"), "source": rec.get("source"),
                 "chat": rec.get("chat_id"), "meta": dict(rec.get("meta") or {}),
             })
-        if dedupe_key:
+        if not rebuilt and dedupe_key:
             state["dedupe"] = (state.get("dedupe") or [])[-399:] + [
                 {"key": dedupe_key, "id": rec["id"]}]
-        _save_state(state)
+        derived_at = time.perf_counter()
+        if not rebuilt:
+            _save_state(state)
+        log.info("life_admission_timing adopt_ms=%.3f lock_wait_ms=%.3f lookup_ms=%.3f "
+                 "append_ms=%.3f derive_ms=%.3f state_save_ms=%.3f rebuild=%s",
+                 (adopted_at-timing_start)*1000, (locked_at-adopted_at)*1000,
+                 (looked_up_at-locked_at)*1000, (appended_at-looked_up_at)*1000,
+                 (derived_at-appended_at)*1000, (time.perf_counter()-derived_at)*1000,
+                 rebuilt)
         return rec
 
 
 def note_message_revision(chat_id: str | int, message_id: int, line: str, *,
-                          actor: str = "Telegram", ts: float | None = None) -> dict:
+                          actor: str = "Telegram", ts: float | None = None,
+                          _projected: _RevisionProjection | None = None) -> dict:
     """Re-materialise one Telegram lineage after an append-only edit/delete event.
 
     The event writer already appended the immutable revision.  Rebuilding the derived
@@ -1167,14 +1459,18 @@ def note_message_revision(chat_id: str | int, message_id: int, line: str, *,
                 "chat_id": str(chat_id), "message_id": int(message_id), "matched": True,
                 "collapsed": len(remove),
             }
+        lineage = set(lineage_ids)
+        if _projected is not None and _projected.matches(chat_id, wanted, lineage, state):
+            return {"chat_id": str(chat_id), "message_id": wanted,
+                    "matched": True, "collapsed": 0}
         before = sum(
             1 for item in state.get("hot") or []
-            if str(item.get("id") or "") in set(lineage_ids)
+            if str(item.get("id") or "") in lineage
         )
         state = rebuild_state(chat_id)
         after = sum(
             1 for item in state.get("hot") or []
-            if str(item.get("id") or "") in set(lineage_ids)
+            if str(item.get("id") or "") in lineage
         )
         return {
             "chat_id": str(chat_id), "message_id": int(message_id), "matched": True,
@@ -1227,71 +1523,131 @@ def _legacy_summary(chat_id: str | int) -> str:
     return ""
 
 
-def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000) -> dict:
+def _epoch_telegram_collector(peer_id, rows):
+    peer = str(peer_id)
+
+    def collect(event, key, deleted):
+        if key[0] == peer:
+            signature = (str(event.get("source_id") or ""),
+                         str(event.get("direction") or ""), str(event.get("text", "")))
+            rows.append((key[1], str(event.get("id")), signature, deleted))
+
+    return collect
+
+
+def epoch_telegram_rows(messages, peer_id):
+    """Immutable tape join data. No mutable event metadata escapes the snapshot."""
+    rows = []
+    collect = _epoch_telegram_collector(peer_id, rows)
+    for event in messages:
+        revision = memory_provenance.telegram_revision(event)
+        if revision is not None:
+            collect(event, revision[0], revision[1] == "delete")
+    return rows
+
+
+def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
+                   tape_peer: str | int | None = None, _joins=None) -> dict:
     """One coherent read of uncovered bytes and independently proved coverage.
 
     Absence in hot is not evidence of a fold. State-only/changed residuals and
     unindexable events are preserved; this reader neither folds nor repairs them.
     """
     import copy
+    started = time.perf_counter()
 
     place = str(place_key(chat_id))
     with _state_write_guard(place):
-        messages = iter_events(chat_id=place, kinds={"conversation_message"})
-        presentable, coverage, _legacy = _both_graphs(place)
-        covered = {str(eid) for meta, _text in coverage.values()
-                   for eid in meta.get("source_event_ids") or ()}
-        current = memory_provenance.current_conversation_events(messages)
+        locked = time.perf_counter()
+        members = _member_keys(place)
+        members_at = time.perf_counter()
+        view = None
+        if tape_peer is None:
+            messages = iter_events(chat_id=place, kinds={"conversation_message"})
+        else:
+            import room_revisions
+            view, messages = room_revisions.read(place, tape_peer)
+        events_at = time.perf_counter()
+        presentable, coverage, _legacy = _both_graphs(place, members=members, _ordinary=True)
+        graphs_at = time.perf_counter()
+        # Last read of shared state. Events, parsed graphs and hot rows are
+        # detached from the stores; projecting this cut need not block writers.
+        state_hot = _load_state(place, rebuild=False).get("hot") or ()
+    released = time.perf_counter()
+    covered = {str(eid) for meta, _text in coverage.values()
+               for eid in meta.get("source_event_ids") or ()}
+    if view is not None:
+        telegram_rows = view.telegram.copy()
+        current = view.uncovered(covered)
+        current_ids, by_id = view.current, view.by_id
+        if _joins is not None:
+            _joins.append(view.joins())
+    else:
+        telegram_rows = []
+        collect = _epoch_telegram_collector(tape_peer, telegram_rows) if tape_peer is not None else None
+        current = memory_provenance.current_conversation_events(messages, on_telegram=collect)
         current_ids = {str(row.get("id")) for row in current}
         by_id = {str(row.get("id")): row for row in messages}
-        hot, identities = [], set()
+    hot, identities = [], set()
 
-        def append(item, *, residual=False):
-            direction = str(item.get("direction") or "")
-            actor = str(item.get("actor") or "")
-            if direction not in ("in", "out"):
-                direction = "out" if actor.casefold() in _OWN_NAMES else "in"
-            row = dict(id=item.get("id"), source_id=item.get("source_id"),
-                       source=item.get("source"), chat=item.get("chat"),
-                       line=str(item.get("line", "")), actor=actor,
-                       direction=direction, ts=item.get("ts"),
-                       meta=copy.deepcopy(item.get("meta") or {}),
-                       unprovable=bool(item.get("unprovable") or residual),
-                       state_residual=residual)
-            identity = (str(row["id"]), str(row["source_id"]), direction, row["line"])
-            if identity not in identities:
-                identities.add(identity)
-                hot.append(row)
+    def append(item, *, residual=False):
+        direction = str(item.get("direction") or "")
+        actor = str(item.get("actor") or "")
+        if direction not in ("in", "out"):
+            direction = "out" if actor.casefold() == "praxis" else "in"
+        row = dict(id=item.get("id"), source_id=item.get("source_id"),
+                   source=item.get("source"), chat=item.get("chat"),
+                   line=str(item.get("line", "")), actor=actor,
+                   direction=direction, ts=item.get("ts"),
+                   meta=copy.deepcopy(item.get("meta") or {}),
+                   unprovable=bool(item.get("unprovable") or residual),
+                   state_residual=residual)
+        identity = (str(row["id"]), str(row["source_id"]), direction, row["line"])
+        if identity not in identities:
+            identities.add(identity)
+            hot.append(row)
 
-        for event in current:
-            if str(event.get("id")) not in covered:
-                append(dict(event, line=event.get("text", ""), chat=event.get("chat_id"),
-                            unprovable=not memory_provenance.event_row_indexable(event)))
-        for item in _load_state(place, rebuild=False).get("hot") or ():
-            if not isinstance(item, dict):
-                continue
-            event = by_id.get(str(item.get("id")))
-            exact = event is not None and all(
-                str(event.get(a) or "") == str(item.get(b) or "")
-                for a, b in (("text", "line"), ("direction", "direction"),
-                             ("source_id", "source_id")))
-            if exact and str(event.get("id")) not in current_ids:
-                continue
-            if not (exact and str(event.get("id")) in covered):
-                append(item, residual=not exact)
-        material = {"place": place, "members": sorted(map(str, _member_keys(place))),
-                    "coverage": [[cid, meta, hashlib.sha256(text.encode()).hexdigest()]
-                                 for cid, (meta, text) in sorted(coverage.items())]}
-        boundary = hashlib.sha256(json.dumps(
-            material, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        # Reuse ROOM recap policy against THIS graph, not a second disk read.
-        # All uncovered source bytes above remain intact; only the historical
-        # recap projection uses the existing widest+recent disclosure policy.
-        summary = render_context_summary(presentable, max_chars=summary_max_chars)
-        return copy.deepcopy(dict(place=place, boundary=boundary, hot=hot,
-                                  events=messages, covered_event_ids=sorted(covered),
+    for event in current:
+        if str(event.get("id")) not in covered:
+            append(dict(event, line=event.get("text", ""), chat=event.get("chat_id"),
+                        unprovable=not memory_provenance.event_row_indexable(event)))
+    for item in state_hot:
+        if not isinstance(item, dict):
+            continue
+        event = by_id.get(str(item.get("id")))
+        exact = event is not None and all(
+            str(event.get(a) or "") == str(item.get(b) or "")
+            for a, b in (("text", "line"), ("direction", "direction"),
+                         ("source_id", "source_id")))
+        if exact and str(event.get("id")) not in current_ids:
+            continue
+        if not (exact and str(event.get("id")) in covered):
+            append(item, residual=not exact)
+    material = {"place": place, "members": sorted(map(str, members)),
+                "coverage": [[cid, meta, hashlib.sha256(text.encode()).hexdigest()]
+                             for cid, (meta, text) in sorted(coverage.items())]}
+    boundary = hashlib.sha256(json.dumps(
+        material, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    # Reuse ROOM recap policy against THIS graph, not a second disk read.
+    # All uncovered source bytes above remain intact; only the historical
+    # recap projection uses the existing widest+recent disclosure policy.
+    summary = render_context_summary(presentable, max_chars=summary_max_chars)
+    snapshot = copy.deepcopy(dict(place=place, boundary=boundary, hot=hot,
+                                  covered_event_ids=sorted(covered),
                                   current_event_ids=sorted(current_ids),
                                   summary=summary))
+    if tape_peer is None:
+        snapshot["events"] = copy.deepcopy(messages)
+    else:
+        snapshot["telegram_rows"] = telegram_rows
+    finished = time.perf_counter()
+    log.info("life snapshot [%s]: wait_ms=%.3f members_ms=%.3f events_ms=%.3f "
+             "graphs_ms=%.3f assemble_ms=%.3f members=%d events=%d held_ms=%.3f total_ms=%.3f",
+             place, (locked-started)*1000, (members_at-locked)*1000,
+             (events_at-members_at)*1000, (graphs_at-events_at)*1000,
+             (finished-graphs_at)*1000, len(members), len(by_id) if view is not None else len(messages),
+             (released-locked)*1000, (finished-started)*1000)
+    return snapshot
 
 
 def bootstrap_legacy(chat_id: str | int, lines: list[str], *, summary: str = "",
@@ -1850,7 +2206,7 @@ def _read_compact_candidate(path: Path, chat_id: str | int) -> tuple[dict, str]:
             or any(type(value) is not str or not _COMPACT_ID_RE.fullmatch(value) for value in compact_ids)
             or len(event_ids) != len(set(event_ids))
             or len(compact_ids) != len(set(compact_ids))
-            or (event_ids and compact_ids)):
+            or (event_ids and len(compact_ids) > 1)):
         return {}, ""
     legacy = meta["legacy"]
     if legacy:
@@ -1859,6 +2215,9 @@ def _read_compact_candidate(path: Path, chat_id: str | int) -> tuple[dict, str]:
     elif (not _UTC_MILLIS_RE.fullmatch(meta["first_ts"])
           or not _UTC_MILLIS_RE.fullmatch(meta["last_ts"])):
         return {}, ""
+    elif event_ids and compact_ids:
+        if meta["event_count"] <= len(event_ids):
+            return {}, ""
     elif event_ids:
         if meta["tier"] != 1 or meta["depth"] != 1 or meta["event_count"] != len(event_ids):
             return {}, ""
@@ -2545,19 +2904,32 @@ def _canonical_compact_graph(chat_id: str | int, *, presentable: bool = True,
             parsed_pair[1])
 
 
-def _both_graphs(chat_id: str | int, *, evidence: dict | None = None
+def _both_graphs(chat_id: str | int, *, evidence: dict | None = None, members=None, _ordinary=False
                  ) -> tuple[dict[str, tuple[dict, str]], dict[str, tuple[dict, str]], bool]:
     """(показ, покрытие, legacy) за ОДИН разбор файлов и ОДИН снимок индекса.
 
     Оба графа обязаны быть из одной эпохи: иначе состояние склеивается из двух
     разных моментов, а между ними успевает прийти сообщение.
     """
-    parsed_pair = _parse_place_compacts(chat_id)
+    parsed_pair = (_parse_place_compacts(chat_id) if members is None else
+                   _parse_place_compacts(chat_id, members=members))
+    if not parsed_pair[0]:
+        return {}, {}, parsed_pair[1]
+    if (_ordinary and evidence is None and os.name in ('posix', 'nt') and events_cache_enabled()
+            and os.environ.get('PRAXIS_VOLATILE_ROOM_GRAPH', '1') == '1'):
+        import room_graphs
+        shown, covered = room_graphs.resolve(MEM_DIR, str(chat_id), parsed_pair[0],
+                                             _filter_compact_graph)
+        return shown, covered, parsed_pair[1]
     if evidence is None:
         evidence = memory_provenance.claim_evidence_index(MEM_DIR)
-    return (_filter_compact_graph(parsed_pair[0], evidence, presentable=True),
-            _filter_compact_graph(parsed_pair[0], evidence, presentable=False),
-            parsed_pair[1])
+    shown, covered = _filter_both_graphs(parsed_pair[0], evidence)
+    return shown, covered, parsed_pair[1]
+
+
+def _filter_both_graphs(parsed, evidence):
+    return (_filter_compact_graph(parsed, evidence, presentable=True),
+            _filter_compact_graph(parsed, evidence, presentable=False))
 
 
 def _filter_compact_graph(parsed: dict[str, tuple[dict, str]], evidence: dict, *,
@@ -2572,31 +2944,46 @@ def _filter_compact_graph(parsed: dict[str, tuple[dict, str]], evidence: dict, *
     #   presentable=False — «было ли это уже свёрнуто»: покрытие для пересборки.
     # Сверка разобранной шапки с индексом провенанса остаётся в ОБОИХ режимах: она про
     # то, что файл соответствует канону, а не про свежесть ревизии.
-    resolve = (memory_provenance.compact_evidence if presentable
-               else memory_provenance.compact_coverage)
-    parsed = {
+    #
+    # 05.12: граф спрашивает у индекса только ВАЛИДНОСТЬ свёрток — без упорядоченных
+    # листьев и без полного вывода поддерева на каждом предке: для rolling-цепочки
+    # это было Θ(n²) на каждый холодный индекс, под замком места (2856 поколений —
+    # 360 с и больше). Решение то же, и принимает его тот же `_resolve_compact_node`;
+    # подробно —
+    # `memory_provenance.compact_validity_batch`. Полные ответы по-прежнему считает
+    # `compact_evidence`/`compact_coverage`, но лишь когда их кто-то спрашивает.
+    admitted = {
         compact_id: item
         for compact_id, item in parsed.items()
         if strict_compacts.get(compact_id) == item[0]
-        and resolve(compact_id, evidence).get("valid") is True
+    }
+    proved = memory_provenance.compact_validity_batch(
+        admitted, evidence, require_current=presentable)
+    parsed = {
+        compact_id: item
+        for compact_id, item in admitted.items()
+        if proved.get(compact_id, {}).get("valid") is True
     }
     events = evidence.get("events") or {}
-    if not parsed:
-        return {}
     current_event_ids = evidence.get("current_event_ids") or ()
-    if not isinstance(current_event_ids, (set, frozenset)):
+    if presentable and not isinstance(current_event_ids, (set, frozenset)):
         current_event_ids = set(current_event_ids)
     resolved: dict[str, bool] = {}
+    membership = {}
+    places = evidence.get("places")
 
-    def valid(compact_id: str, stack: frozenset[str] = frozenset()) -> bool:
-        if compact_id in resolved:
-            return resolved[compact_id]
-        if compact_id in stack or compact_id not in parsed:
-            return False
+    def belongs(source, target):
+        pair = (str(source), str(target))
+        if pair not in membership:
+            membership[pair] = memory_provenance.same_conversation(source, target, places)
+        return membership[pair]
+
+    # The resolver proves every child has strictly smaller depth. Recheck
+    # local parser membership and event shape in dependency order.
+    for compact_id in sorted(parsed, key=lambda cid: parsed[cid][0]["depth"]):
         meta = parsed[compact_id][0]
-        next_stack = stack | {compact_id}
+        ok = True
         if meta["source_event_ids"]:
-            ok = True
             for event_id in meta["source_event_ids"]:
                 row = events.get(event_id)
                 # Свежесть ревизии — единственное, что различает два режима.
@@ -2607,30 +2994,20 @@ def _filter_compact_graph(parsed: dict[str, tuple[dict, str]], evidence: dict, *
                         or row.get("schema") != "praxis.life.event.v1"
                         or row.get("id") != event_id
                         or (presentable and event_id not in current_event_ids)
-                        or not _same_conversation(row.get("chat_id"), meta["chat_id"])
+                        or not belongs(row.get("chat_id"), meta["chat_id"])
                         or row.get("kind") != "conversation_message"):
                     ok = False
                     break
-        else:
-            children = [parsed.get(parent_id) for parent_id in meta["source_compact_ids"]]
-            ok = bool(children) and all(
-                child is not None
-                and child[0]["tier"] < meta["tier"]
-                and child[0]["depth"] < meta["depth"]
-                and valid(parent_id, next_stack)
-                for parent_id, child in zip(meta["source_compact_ids"], children)
-            )
-            if ok:
-                ok = meta["event_count"] == sum(
-                    child[0]["event_count"] for child in children if child is not None)
-        resolved[compact_id] = bool(ok)
-        return bool(ok)
+        # The resolver has proved edge shape and counts. A child must also be in
+        # this place's parsed graph, in both coverage and presentation modes.
+        resolved[compact_id] = ok and all(resolved.get(child_id, False)
+                                          for child_id in meta["source_compact_ids"])
 
-    return {compact_id: item for compact_id, item in parsed.items() if valid(compact_id)}
+    return {compact_id: item for compact_id, item in parsed.items() if resolved[compact_id]}
 
 
-def rebuild_state(chat_id: str | int) -> dict:
-    """Reconstruct canonical hot/frontier, retaining unproved state-only content.
+def rebuild_state(chat_id: str | int, *, _capture: _RevisionProjection | None = None) -> dict:
+    """Reconstruct canonical hot/frontier, retaining unproved state-only bytes.
 
     Восстанавливается состояние МЕСТА: события собираются по всем его ключам, покрытыми
     считаются те, что уже вошли в любой канонический компакт места. Событие не может
@@ -2639,6 +3016,8 @@ def rebuild_state(chat_id: str | int) -> dict:
     """
     place = str(place_key(chat_id))
     with _state_write_guard(place):
+        if _capture is not None:
+            return _rebuild_state_locked(place, _capture=_capture)
         return _rebuild_state_locked(place)
 
 
@@ -2680,21 +3059,34 @@ def _foldable_hot_rows(messages, current_event_ids, covered_events
     return foldable, unprovable
 
 
-def _rebuild_state_locked(chat_id: str | int) -> dict:
+def _rebuild_state_locked(chat_id: str | int, *, persist: bool = True,
+                          _capture: _RevisionProjection | None = None,
+                          evidence: dict | None = None) -> dict:
     """Implementation of :func:`rebuild_state` under the exact-place state guard."""
     chat_id = str(chat_id)
     # Состав места, на котором мы сейчас пересоберём курсор, закрепляется в журнале.
     # Иначе достижимость исторических компактов из комнаты держалась бы на одном
     # реестре: он вправе уточниться, и блок молча выпал бы из её сводки — при том что
     # сам компакт остаётся каноническим (вторая адверсарка 25.07).
-    bind_place(chat_id, _member_keys(chat_id))
-    previous_hot = _load_state(chat_id, rebuild=False).get("hot") or []
+    if persist:
+        bind_place(chat_id, _member_keys(chat_id))
+    previous = _load_state(chat_id, rebuild=False)
+    previous_hot = previous.get("hot") or []
     state = _default_state(chat_id)
-    messages = iter_events(chat_id=chat_id, kinds={"conversation_message"})
-    current_messages = memory_provenance.current_conversation_events(messages)
-    current_event_ids = {
-        str(row.get("id")) for row in current_messages if str(row.get("id") or "")
-    }
+    view = None
+    if persist and evidence is None:
+        import room_revisions
+        view, messages = room_revisions.read(chat_id, chat_id.partition("__topic__")[0], _capture)
+    else:
+        messages = iter_events(chat_id=chat_id, kinds={"conversation_message"}, strict=not persist,
+                               **({"_capture": _capture} if _capture is not None else {}))
+    if view is not None:
+        current_event_ids = view.current
+    else:
+        current_messages = memory_provenance.current_conversation_events(messages)
+        current_event_ids = {
+            str(row.get("id")) for row in current_messages if str(row.get("id") or "")
+        }
     # ПОКРЫТИЕ считается по одному графу, ПОКАЗ — по другому (её решение 21.08).
     #
     # `covered_events` берётся из графа ПОКРЫТИЯ: правка одного сообщения больше не
@@ -2705,13 +3097,17 @@ def _rebuild_state_locked(chat_id: str | int) -> dict:
     # правили, годна как покрытие, но её recap может нести прежний текст, и в текущей
     # памяти ему не место. Такая свёртка становится `needs_refresh` — она наблюдаема
     # через `refresh_debt`, не исчезает и не считается исправной.
-    presentable, coverage, legacy_seen = _both_graphs(chat_id)
+    presentable, coverage, legacy_seen = _both_graphs(chat_id, evidence=evidence, _ordinary=persist)
     covered_metas = [item[0] for item in coverage.values()]
     shown_metas = [item[0] for item in presentable.values()]
     covered_events = {str(e) for m in covered_metas
                       for e in (m.get("source_event_ids") or [])}
     consumed_compacts = {str(c) for m in shown_metas
                          for c in (m.get("source_compact_ids") or [])}
+    if view is not None:
+        # All rows are unique on this path. Preserve the source order of just
+        # the surviving hot set. Full id lookup and dedupe are independent.
+        messages = view.uncovered(covered_events)
     foldable, unprovable = _foldable_hot_rows(messages, current_event_ids, covered_events)
     # Недоказуемая строка ОСТАЁТСЯ в кольце и в живой ленте — это сказанное, и из
     # разговора его убирать нельзя (первая попытка выкинуть их из кольца уронила
@@ -2730,35 +3126,38 @@ def _rebuild_state_locked(chat_id: str | int) -> dict:
             "место %s: %d событий индекс доказательств не принимает — в ленте они "
             "остаются, в свёртку не идут (%s)", chat_id, len(unprovable),
             ", ".join(sorted(marked)[:3]))
-    # Canonical coverage cannot prove coverage of changed/state-only bytes in the
-    # previous cursor. Keep those explicitly quarantined, never foldable. Compare
-    # content and its provenance, not ID alone; exact old revisions remain governed
-    # by the canonical graph and must not be resurrected after edits or folds.
-    fields = (("id", "id"), ("text", "line"), ("direction", "direction"),
-              ("source_id", "source_id"), ("actor", "actor"),
-              ("source", "source"), ("chat_id", "chat"))
-    canonical = {
-        tuple(str(event.get(source) or "") for source, _ in fields)
-        for event in messages
-    }
-    residuals = set()
+    # A rebuild proves canonical coverage, not coverage of bytes that exist only
+    # in the old cursor. Keep those bytes explicitly unprovable: an unrelated
+    # authored fold (including its prepare step) must not silently erase them.
+    # Exact historical revisions, unlike changed/state-only rows, remain governed
+    # by the canonical current/coverage graph and must not be resurrected.
+    by_id = view.by_id if view is not None else {str(row.get("id")): row for row in messages}
     for item in previous_hot:
         if not isinstance(item, dict):
             continue
-        identity = tuple(str(item.get(target) or "") for _, target in fields)
-        if identity not in canonical and identity not in residuals:
+        event = by_id.get(str(item.get("id")))
+        exact = event is not None and all(
+            str(event.get(a) or "") == str(item.get(b) or "")
+            for a, b in (("text", "line"), ("direction", "direction"),
+                         ("source_id", "source_id")))
+        if not exact:
             state["hot"].append(dict(item, unprovable=True, state_residual=True))
-            residuals.add(identity)
-    # Empty delivery receipts remain auditable, without inventing recap coverage.
-    state["empty_delivery_receipts"] = [str(row["id"]) for row in messages
-                                         if _empty_window_delivery(row)]
+    all_rows = view.by_id.values() if view is not None else messages
+    state["empty_delivery_receipts"] = [str(row["id"]) for row in all_rows
+                                        if _empty_window_delivery(row)]
     state["frontier"] = [m for m in shown_metas
                          if str(m.get("id")) not in consumed_compacts]
-    state["dedupe"] = [{"key": r.get("dedupe_key"), "id": r.get("id")} for r in messages
-                       if r.get("dedupe_key")][-400:]
-    state["bootstrap_v1"] = legacy_seen or any(
-        r.get("source") == "legacy_buffer" for r in messages)
-    _save_state(state)
+    state["dedupe"] = (view.dedupe() if view is not None else [
+        {"key": r.get("dedupe_key"), "id": r.get("id")} for r in messages
+        if r.get("dedupe_key")][-400:])
+    # A legacy event/compact proves imported content, not completion of its batch.
+    # Reconciliation must not turn an interrupted bootstrap into a completion receipt.
+    state["bootstrap_v1"] = bool(previous.get("bootstrap_v1"))
+    if persist:
+        _save_state(state)
+        if _capture is not None:
+            _capture.inputs = (
+                state, _revision_graph_inputs(presentable, coverage, legacy_seen))
     return state
 
 
@@ -2964,23 +3363,131 @@ def _refresh_current_targets(events: dict, current_ids, chat: str) -> dict[str, 
 
 
 def _refresh_graph_leaves(compact_id: str, graph: dict[str, tuple[dict, str]],
-                          memo: dict[str, tuple[str, ...]],
-                          stack: frozenset[str] = frozenset()) -> tuple[str, ...]:
+                          memo: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    """Walk a validated graph in history order, including inherited and direct events.
+
+    06.12. В `memo` остаётся только спрошенная свёртка. Прежде запоминалась каждая пройденная:
+    у rolling-поколения i листья занимают i мест, и на цепочке из n поколений это n²/2 ссылок
+    (2856 — 4,1 млн) на каждом снимке просроченного места. Ответ тот же: дети по порядку
+    наследования, затем свои события; свёртка, уже попавшая в `memo`, берётся оттуда.
+    """
     if compact_id in memo:
         return memo[compact_id]
-    if compact_id in stack or compact_id not in graph:
-        return ()
-    meta = graph[compact_id][0]
-    direct = tuple(str(x) for x in (meta.get("source_event_ids") or ()))
-    if direct:
-        memo[compact_id] = direct
-        return direct
     leaves: list[str] = []
-    next_stack = stack | {compact_id}
-    for child_id in meta.get("source_compact_ids") or ():
-        leaves.extend(_refresh_graph_leaves(str(child_id), graph, memo, next_stack))
-    memo[compact_id] = tuple(leaves)
-    return memo[compact_id]
+    pending = [(compact_id, False)]
+    while pending:
+        cid, children_done = pending.pop()
+        if cid in memo:
+            leaves.extend(memo[cid])
+        elif children_done:
+            # Rolling extends inherited history in this order. Refresh uses
+            # it both for exact source selection and replacement matching.
+            leaves.extend(graph[cid][0]["source_event_ids"])
+        else:
+            pending.append((cid, True))
+            pending.extend((child, False)
+                           for child in reversed(graph[cid][0]["source_compact_ids"]))
+    memo[compact_id] = result = tuple(leaves)
+    return result
+
+
+class _PresentableLeaves:
+    """Листья показной свёртки в порядке истории — по требованию, а не все сразу.
+
+    05.12.2026. Прежде `_refresh_snapshot` разбирал листья ВСЕХ показных свёрток места на
+    каждом снимке. У rolling-цепочки поколение i наследует i листьев, и на 2856 поколениях
+    это 4,08 млн скопированных ссылок — Θ(n²) — даже когда просроченных групп нет и
+    листья никто не спросит. Спрашивают их только кандидаты замены по целям группы
+    (`_refresh_candidate_positions`), и только те кандидаты, что попали в выбор.
+    Ответ тот же: `get` показной свёртки отдаёт её упорядоченные листья, прочей — `default`.
+
+    06.12.2026. Как только группа просрочена, кандидаты замены спрашивают листья каждого
+    показного предка своих целей — а это вся длинная цепочка, и снова n²/2. Теперь
+    `target_positions` отвечает на вопрос кандидата (`_refresh_candidate_positions`) без
+    листьев: см. `_refresh_target_positions`. `get` остаётся тем же ответом для тех,
+    кому нужны именно листья.
+    """
+
+    __slots__ = ("_graph", "_memo")
+
+    def __init__(self, graph: dict[str, tuple[dict, str]]) -> None:
+        self._graph = graph
+        self._memo: dict[str, tuple[str, ...]] = {}
+
+    def get(self, compact_id: str, default=None):
+        if compact_id not in self._graph:
+            return default
+        return _refresh_graph_leaves(compact_id, self._graph, self._memo)
+
+    def target_positions(self, compact_id: str, target_pos: dict[str, int], memo: dict | None = None):
+        """Ответ `_refresh_candidate_positions` для показной свёртки этого графа, без листьев."""
+        if compact_id not in self._graph:
+            return None
+        ordered = _refresh_target_positions(compact_id, self._graph, target_pos,
+                                            {} if memo is None else memo)
+        if not ordered or ordered is _REFRESH_UNORDERED:
+            return None
+        return set(ordered)
+
+
+class _RefreshCandidates:
+    """Показные свёртки, у которых событие лежит в листьях (своё или унаследованное).
+
+    Тот же справочник, что прежний `candidate_by_event`, собранный по требованию.
+    Листья свёртки — её собственные события и листья её детей, значит кандидат — это
+    владелец события и все его показные предки; трёх словарей линейного размера хватает,
+    чтобы собрать их для одного события, когда его спросят. Ответ тот же множество."""
+
+    __slots__ = ("_graph", "_holders", "_parents", "_memo")
+
+    def __init__(self, graph: dict[str, tuple[dict, str]]) -> None:
+        self._graph = graph
+        self._holders: dict[str, set[str]] | None = None
+        self._parents: dict[str, list[str]] = {}
+        self._memo: dict[str, set[str]] = {}
+
+    def _prepare(self) -> None:
+        holders: dict[str, set[str]] = {}
+        parents: dict[str, list[str]] = {}
+        for compact_id, (meta, _recap) in self._graph.items():
+            for event_id in meta["source_event_ids"]:
+                holders.setdefault(str(event_id), set()).add(compact_id)
+            for child_id in meta["source_compact_ids"]:
+                parents.setdefault(str(child_id), []).append(compact_id)
+        self._holders, self._parents = holders, parents
+
+    def get(self, event_id, default=None):
+        event_id = str(event_id)
+        found = self._memo.get(event_id)
+        if found is None:
+            if self._holders is None:
+                self._prepare()
+            found = set()
+            pending = list(self._holders.get(event_id, ()))
+            while pending:
+                compact_id = pending.pop()
+                if compact_id not in found:
+                    found.add(compact_id)
+                    pending.extend(self._parents.get(compact_id, ()))
+            self._memo[event_id] = found
+        return found
+
+
+class _RefreshCandidatesBefore:
+    """Тот же справочник глазами старой расписки: свёртки, написанные не позже её."""
+
+    __slots__ = ("_base", "_stamp")
+
+    def __init__(self, base, stamp: str) -> None:
+        self._base = base
+        self._stamp = stamp
+
+    def get(self, event_id, default=None):
+        found = self._base.get(event_id, default)
+        if not found:
+            return found
+        return {compact_id for compact_id in found
+                if compact_id.split("-", 2)[1] <= self._stamp}
 
 
 def _refresh_stale_subtree(root_id: str, coverage: dict[str, tuple[dict, str]],
@@ -2988,18 +3495,17 @@ def _refresh_stale_subtree(root_id: str, coverage: dict[str, tuple[dict, str]],
     ordered: list[str] = []
     seen: set[str] = set()
 
-    def walk(compact_id: str) -> None:
+    pending = [root_id]
+    while pending:
+        compact_id = pending.pop()
         if compact_id in seen:
-            return
+            continue
         seen.add(compact_id)
         if compact_id in stale:
             ordered.append(compact_id)
         item = coverage.get(compact_id)
         if item:
-            for child_id in item[0].get("source_compact_ids") or ():
-                walk(str(child_id))
-
-    walk(root_id)
+            pending.extend(str(child) for child in reversed(item[0].get("source_compact_ids") or ()))
     return ordered
 
 
@@ -3013,8 +3519,53 @@ def _refresh_roots(coverage: dict[str, tuple[dict, str]], stale: set[str]) -> li
     return sorted(stale - consumed, reverse=True)
 
 
+#: Итог свёртки в `_refresh_target_positions`: цели среди её листьев идут не по порядку истории
+#: либо повторяются — кандидатом такая свёртка не годится (как и при полном списке листьев).
+_REFRESH_UNORDERED = object()
+
+
+def _refresh_target_positions(compact_id: str, graph: dict[str, tuple[dict, str]],
+                              target_pos: dict[str, int], memo: dict) -> list[int] | object:
+    """Позиции целей группы среди листьев свёртки — в порядке истории — либо `_REFRESH_UNORDERED`.
+
+    Тот же ответ, что у полного списка листьев: у свёртки это позиции её детей (по порядку
+    наследования), затем её собственных событий; пустой список — целей среди листьев нет.
+    Считается снизу вверх и хранится в `memo` на вызов (одна группа). Итог каждой свёртки —
+    не длиннее числа целей, а не все её листья, поэтому длинная цепочка стоит поколение,
+    а не поколение, взятое столько раз, сколько у него листьев (06.12, n²/2 → n).
+    """
+    pending = [(compact_id, False)]
+    while pending:
+        cid, children_done = pending.pop()
+        if cid in memo:
+            continue
+        meta = graph[cid][0]
+        children = meta["source_compact_ids"]
+        if not children_done:
+            pending.append((cid, True))
+            pending.extend((child, False) for child in reversed(children) if child not in memo)
+            continue
+        ordered: list[int] | object = []
+        for child in children:
+            part = memo[child]
+            if part is _REFRESH_UNORDERED:
+                ordered = _REFRESH_UNORDERED
+                break
+            ordered.extend(part)
+        if ordered is not _REFRESH_UNORDERED:
+            ordered.extend(target_pos[str(event_id)] for event_id in meta["source_event_ids"]
+                           if str(event_id) in target_pos)
+            if any(later <= earlier for earlier, later in zip(ordered, ordered[1:])):
+                ordered = _REFRESH_UNORDERED
+        memo[cid] = ordered
+    return memo[compact_id]
+
+
 def _refresh_candidate_positions(compact_id: str, target_pos: dict[str, int],
-                                 presentable_leaves: dict[str, tuple[str, ...]]) -> set[int] | None:
+                                 presentable_leaves, memo: dict | None = None) -> set[int] | None:
+    fast = getattr(presentable_leaves, "target_positions", None)
+    if fast is not None:
+        return fast(compact_id, target_pos, memo)
     leaves = presentable_leaves.get(compact_id)
     if not leaves:
         return None
@@ -3028,14 +3579,15 @@ def _refresh_choose_replacements(group: dict, snapshot: dict,
                                  initial: Iterable[str] = ()) -> tuple[list[str], set[int]]:
     target_ids = group["target_ids"]
     target_pos = {event_id: index for index, event_id in enumerate(target_ids)}
-    chosen: list[str] = []
+    positions: dict = {}                    # ответы кандидатов этой группы, по одному на свёртку
+    chosen: dict[str, set[int]] = {}
     covered: set[int] = set()
     for compact_id in dict.fromkeys(initial):
         indexes = _refresh_candidate_positions(
-            compact_id, target_pos, snapshot["presentable_leaves"])
+            compact_id, target_pos, snapshot["presentable_leaves"], positions)
         if indexes is None or indexes & covered:
             continue
-        chosen.append(compact_id)
+        chosen[compact_id] = indexes
         covered.update(indexes)
     candidate_ids: set[str] = set()
     for event_id in target_ids:
@@ -3044,20 +3596,33 @@ def _refresh_choose_replacements(group: dict, snapshot: dict,
     choices: list[tuple[int, int, str, set[int]]] = []
     for compact_id in candidate_ids:
         indexes = _refresh_candidate_positions(
-            compact_id, target_pos, snapshot["presentable_leaves"])
+            compact_id, target_pos, snapshot["presentable_leaves"], positions)
         if indexes is not None:
             choices.append((-len(indexes), min(indexes), compact_id, indexes))
     for _neg_count, _first, compact_id, indexes in sorted(choices):
         if indexes & covered:
-            continue
-        chosen.append(compact_id)
+            if not indexes - covered:
+                continue
+            # A strict parent may extend coverage by replacing its own pinned
+            # descendants, not by displacing an unrelated overlapping recap.
+            graph = snapshot["presentable"]
+            pending = list(graph[compact_id][0]["source_compact_ids"])
+            if not pending:
+                continue
+            overlapping = {cid for cid, positions in chosen.items() if positions & indexes}
+            descendants: set[str] = set()
+            while pending and not overlapping <= descendants:
+                child_id = pending.pop()
+                if child_id not in descendants:
+                    descendants.add(child_id)
+                    pending.extend(graph[child_id][0]["source_compact_ids"])
+            if not all(cid in descendants and chosen[cid] <= indexes for cid in overlapping):
+                continue
+            for cid in overlapping:
+                del chosen[cid]
+        chosen[compact_id] = indexes
         covered.update(indexes)
-    chosen.sort(key=lambda compact_id: (
-        min(_refresh_candidate_positions(
-            compact_id, target_pos, snapshot["presentable_leaves"]) or {10**18}),
-        compact_id,
-    ))
-    return chosen, covered
+    return sorted(chosen, key=lambda cid: (min(chosen[cid]), cid)), covered
 
 
 def _refresh_validate_receipt(row: dict, group: dict, snapshot: dict) -> dict | None:
@@ -3106,13 +3671,10 @@ def _refresh_validate_receipt(row: dict, group: dict, snapshot: dict) -> dict | 
     # excluded.  This proves canonical shape, not cryptographic caller identity.
     receipt_stamp = str(row["id"]).split("-", 2)[1]
     historical = dict(snapshot)
-    historical["candidate_by_event"] = {
-        event_id: {
-            compact_id for compact_id in compact_ids
-            if compact_id.split("-", 2)[1] <= receipt_stamp
-        }
-        for event_id, compact_ids in snapshot["candidate_by_event"].items()
-    }
+    # Та же выборка «не позже расписки», без разбора всего справочника: свёртка
+    # отсеивается в момент, когда её спрашивают по цели группы (05.12).
+    historical["candidate_by_event"] = _RefreshCandidatesBefore(
+        snapshot["candidate_by_event"], receipt_stamp)
     initial = list((group.get("receipt") or {}).get("replacement_compact_ids") or ())
     canonical, _canonical_covered = _refresh_choose_replacements(
         group, historical, initial)
@@ -3121,9 +3683,10 @@ def _refresh_validate_receipt(row: dict, group: dict, snapshot: dict) -> dict | 
     target_pos = {event_id: index for index, event_id in enumerate(group["target_ids"])}
     covered: set[int] = set()
     previous_first = -1
+    positions: dict = {}
     for compact_id in replacements:
         indexes = _refresh_candidate_positions(
-            compact_id, target_pos, snapshot["presentable_leaves"])
+            compact_id, target_pos, snapshot["presentable_leaves"], positions)
         if indexes is None or indexes & covered:
             return None
         first = min(indexes)
@@ -3144,10 +3707,6 @@ def _refresh_validate_receipt(row: dict, group: dict, snapshot: dict) -> dict | 
     }
 
 
-def _filter_both_graphs(parsed, evidence):
-    return (_filter_compact_graph(parsed, evidence, presentable=True),
-            _filter_compact_graph(parsed, evidence, presentable=False))
-
 def _refresh_snapshot(chat_id: str, *, evidence: dict | None = None,
                       _debt_only: bool = False) -> dict:
     """Full view by default. A debt poll only needs global IDs for stale roots."""
@@ -3166,16 +3725,15 @@ def _refresh_snapshot(chat_id: str, *, evidence: dict | None = None,
         presentable, coverage, _legacy = _both_graphs(chat, evidence=evidence)
     events = evidence.get("events") or {}
 
-    presentable_leaves: dict[str, tuple[str, ...]] = {}
+    # 05.12: листья показных свёрток и «событие → кандидаты» строятся по требованию —
+    # их спрашивают только кандидаты замены просроченной группы (см. классы выше).
+    presentable_leaves = _PresentableLeaves(presentable)
+    candidate_by_event = _RefreshCandidates(presentable)
     coverage_leaves: dict[str, tuple[str, ...]] = {}
-    candidate_by_event: dict[str, set[str]] = {}
-    for compact_id in (presentable if not _debt_only or coverage.keys() - presentable.keys() else ()):
-        leaves = _refresh_graph_leaves(compact_id, presentable, presentable_leaves)
-        for event_id in set(leaves):
-            candidate_by_event.setdefault(event_id, set()).add(compact_id)
 
     stale = set(coverage) - set(presentable)
     roots = _refresh_roots(coverage, stale)
+    # Only stale roots can request logical targets from the global index.
     current_ids = (set(str(x) for x in (evidence.get("current_event_ids") or ()))
                    if roots or not _debt_only else set())
     current_by_logical = _refresh_current_targets(events, current_ids, chat) if roots else {}
@@ -3375,7 +3933,7 @@ def refresh_debt(chat_id: str | int, *, evidence: dict | None = None) -> dict:
     rows = []
     for compact_id in stale[:_REFRESH_SAMPLE]:
         group = snapshot["groups"][snapshot["artifact_group"][compact_id]]
-        leaves = snapshot["coverage_leaves"].get(compact_id) or ()
+        leaves = _refresh_graph_leaves(compact_id, snapshot["coverage"], snapshot["coverage_leaves"])
         superseded = [event_id for event_id in leaves
                       if event_id not in snapshot["current_ids"]]
         replacements = list(group["replacement_compact_ids"])

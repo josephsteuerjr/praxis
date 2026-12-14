@@ -139,6 +139,84 @@ def _occurrence_age(row: dict, now: float) -> float | None:
     return now - at.timestamp()
 
 
+_RECEIPT_CACHE = None
+_RECEIPT_LIMIT = 48 * 1024 * 1024
+
+
+def _read_for_prepare(chat_id):
+    global _RECEIPT_CACHE
+    path = path_for(chat_id)
+    hit = _RECEIPT_CACHE
+    if hit is None or hit[0] != path:
+        return load(chat_id) or {}, None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        _RECEIPT_CACHE = None
+        return load(chat_id) or {}, None
+    if hashlib.sha256(raw).digest() != hit[1]:
+        _RECEIPT_CACHE = None
+        return load(chat_id) or {}, None
+    record = json.loads(hit[2])
+    # prepare only appends to this list. Item dictionaries are private, read-only
+    # inputs. They never escape to a wake (the return value is deep-copied).
+    record["tape"]["residuals"] = list(hit[3])
+    return record, hit
+
+
+def _save_prepared(path, record, hit):
+    global _RECEIPT_CACHE
+    tape = record["tape"]
+    rows = tape["residuals"]
+    if len(rows) < 1024:
+        _write_atomic(path, json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+        if _RECEIPT_CACHE is not None and _RECEIPT_CACHE[0] == path:
+            _RECEIPT_CACHE = None
+        return
+
+    def encode(data):
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    # A boundary change may replace or drop receipts. Only an unchanged array
+    # prefix by object identity can be copied verbatim from the previous write.
+    prefix = ()
+    body = b""
+    if (hit is not None and len(rows) >= len(hit[3])
+            and all(a is b for a, b in zip(rows, hit[3]))):
+        prefix, body = hit[3], hit[4]
+    tail = encode(rows[len(prefix):])
+    if len(tail) > 2:
+        body = body + (b"," if body else b"") + tail[1:-1]
+    # Replace exactly one self-generated JSON string, never a user field.
+    marker = uuid.uuid4().hex
+    header = encode(dict(record, tape=dict(tape, residuals=marker)))
+    token = encode(marker)
+    if header.count(token) != 1:
+        _write_atomic(path, encode(record))
+        _RECEIPT_CACHE = None
+        return
+    before, after = header.split(token)
+    payload = b"".join((before, b"[", body, b"]", after))
+    next_hit = None
+    if len(payload) <= _RECEIPT_LIMIT and len(rows) <= 50000:
+        # Finish even optional work BEFORE publishing the new cursor.
+        try:
+            next_hit = (path, hashlib.sha256(payload).digest(), header,
+                        prefix + tuple(json.loads(tail)), body)
+        except (ValueError, RecursionError, MemoryError):
+            pass
+    _write_atomic(path, payload)
+    _RECEIPT_CACHE = next_hit
+
+
+def _save_envelope(path, record, hit):
+    """Update an envelope under the same lock without rewriting JSON in pretty form."""
+    if isinstance((record.get("tape") or {}).get("residuals"), list):
+        _save_prepared(path, record, hit)
+    else:
+        _write_atomic(path, json.dumps(record, ensure_ascii=False, indent=1))
+
+
 @frame_language.pinned
 def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                  members=None, thread_word=None, summary_max_chars=7000):
@@ -170,7 +248,7 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
     with tape_store_guard(chat_id):
         bootstrap = group_context.archive_cursor(peer_id)
         initial = None
-        record = load(chat_id) or {}
+        record, hit = _read_for_prepare(chat_id)
         old = record.get("tape") or {}
         if old.get("v") != 4:
             # Only new producer-stamped live evidence can recover a failed life
@@ -328,7 +406,7 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
         tape["cursor"], tape["seen_hot"] = batch["cursor"], sorted(seen)
         tape["incomplete_tail_bytes"] = batch.get("incomplete_tail_bytes", 0)
         record["tape"] = tape
-        _write_atomic(path_for(chat_id), json.dumps(record, ensure_ascii=False, indent=1))
+        _save_prepared(path_for(chat_id), record, hit)
         chars = max(sum(len(row[k]) + 1 for row in tape["rows"])
                     for k in ("line", "role_line")) + len(tape["summary"])
         cap = max_chars()
@@ -471,10 +549,13 @@ def load(chat_id) -> dict | None:
     return raw if isinstance(raw, dict) else None
 
 
-def _write_atomic(target: Path, text: str) -> None:
+def _write_atomic(target: Path, text: str | bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    if isinstance(text, bytes):
+        tmp.write_bytes(text)
+    else:
+        tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, target)
 
 
@@ -492,7 +573,7 @@ def serve(chat_id, anchor: int, blocks: list[tuple[str, str, str]], *, admission
         if selected is None:
             return _serve_legacy(chat_id, anchor, blocks, admission_key=admission_key)
         require_servable(selected)
-        saved = load(chat_id) or {}
+        saved, hit = _read_for_prepare(chat_id)
         envelope = (selected.get("envelope") if selected.get("envelope_admission_key") == admission_key else None)
         key = [selected["n"], selected["boundary"], admission_key]
         if envelope is None and saved.get("envelope_key") == key:
@@ -508,7 +589,7 @@ def serve(chat_id, anchor: int, blocks: list[tuple[str, str, str]], *, admission
                 saved.update(envelope, envelope_key=key)
                 if saved.get("pending_id") == selected.get("flip_id"):
                     saved.pop("pending", None)
-                _write_atomic(path_for(chat_id), json.dumps(saved, ensure_ascii=False, indent=1))
+                _save_envelope(path_for(chat_id), saved, hit)
         selected["envelope"] = copy.deepcopy(envelope)
         selected["envelope_admission_key"] = copy.deepcopy(admission_key)
         frozen = [tuple(item) for item in envelope["blocks"]]

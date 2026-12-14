@@ -621,9 +621,11 @@ def _record_life_message(chat_id: str, line: str, *, actor: str, direction: str,
                          capture_live: bool = False,
                          logical_send: dict | None = None,
                          root_chat_id=None, principal_id=None,
-                         ordinary_root: bool = False) -> bool:
+                         ordinary_root: bool = False, _projection_out=None) -> bool:
     """Persist one Telegram life event, retrying only until one append/dedupe succeeds."""
 
+    if _projection_out is not None:
+        _projection_out.clear()
     key = _life_source_key(chat_id, source_id)
     if source_id is not None and key in _persisted_life_sources:
         return True
@@ -645,6 +647,7 @@ def _record_life_message(chat_id: str, line: str, *, actor: str, direction: str,
             source_id=source_id, is_dm=is_dm, ts=ts, dedupe_key=dedupe_key,
             revision_order=revision_order, keat_occurrence=occurrence,
             logical_send=logical_send,
+            **({"_projection_out": _projection_out} if _projection_out is not None else {}),
         )
     except Exception:
         log.exception("life event не записался [%s]", chat_id)
@@ -1540,10 +1543,9 @@ async def _backfill_group_context(peer_id: str, entity, *, limit: int) -> dict:
             "CHANNEL_FORUM_MISSING" in str(exc)
         try:
             await asyncio.to_thread(
-                lambda: telegram_routes.observe(
-                    peer,
-                    kind="channel_forum_missing" if missing else "rpc_unavailable",
-                    detail=type(exc).__name__))
+                telegram_routes.observe, peer,
+                kind="channel_forum_missing" if missing else "rpc_unavailable",
+                detail=type(exc).__name__)
         except Exception:
             log.debug("реестр маршрутов не принял свидетельство [%s]", peer, exc_info=True)
         # Non-forum groups legitimately reject GetForumTopics.  Their root history is
@@ -3101,10 +3103,9 @@ async def _catalog_flight(peer: str, entity=None):
             "CHANNEL_FORUM_MISSING" in str(exc)
         try:
             await asyncio.to_thread(
-                lambda: telegram_routes.observe(
-                    peer,
-                    kind="channel_forum_missing" if missing else "rpc_unavailable",
-                    detail=type(exc).__name__))
+                telegram_routes.observe, peer,
+                kind="channel_forum_missing" if missing else "rpc_unavailable",
+                detail=type(exc).__name__)
         except Exception:
             log.debug("реестр маршрутов не принял свидетельство [%s]", peer, exc_info=True)
         _topic_catalog_next_attempt[peer] = time.time() + _TOPIC_CATALOG_RETRY
@@ -5865,7 +5866,8 @@ async def _note_one_mind_defer(stage: str, goal: str) -> None:
 
 async def _task_window(goal: str, *, mailbox_index: str | None = None,
                        on_open=None, on_run=None,
-                       keep_transport: bool = False) -> bool | None:
+                       keep_transport: bool = False,
+                       hourly: social_pulse.HourlyWindow | None = None) -> bool | None:
     """Её долгий run над собой под единым замком. Два режима связи, и они разные по смыслу.
 
     ПО УМОЛЧАНИЮ (её ретрит: focus, rest, кодинг, намеченное окно) — старый канон,
@@ -5929,9 +5931,12 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
                 log.debug("не смог прочитать состояние транспорта", exc_info=True)
                 live = "unknown"
             try:
+                if hourly is not None:
+                    await asyncio.to_thread(social_pulse.bind_window, hourly)
                 await asyncio.to_thread(agent.task_window, goal,
                                         mailbox_index=mailbox_index,
-                                        transport=live, on_run=on_run)
+                                        transport=live, on_run=on_run,
+                                        **({"hourly": hourly} if hourly else {}))
                 ok = True
             except Exception:
                 log.exception("таск-окно (без разрыва) упало")
@@ -9225,6 +9230,8 @@ async def _media_cleanup_once() -> None:
         policy = await asyncio.to_thread(
             agent.run_delivery_media_retry_policy, item.run_id, item.queue_id,
         )
+        if policy == "hold":
+            continue
         if policy == "ack":
             try:
                 await asyncio.to_thread(
@@ -9513,7 +9520,6 @@ async def _followups_once() -> None:
 async def _run_social_pulse(pulse_id: str) -> None:
     ok = False
     outcome: bool | None = False
-    mailbox_hashes: list[str] = []
     try:
         followups = await asyncio.to_thread(telegram_followups.LEDGER.context)
         # One wake, one authored task window, one full bounded context.  Heartbeat still
@@ -9531,12 +9537,10 @@ async def _run_social_pulse(pulse_id: str) -> None:
         goal = social_pulse.goal(context)
         import mailroom
         seen = await asyncio.to_thread(social_pulse.mailbox_seen)
-        open_mail = await asyncio.to_thread(mailroom.list_open)
-        mailbox_hashes = [str(entry.get("hash")) for entry in open_mail
-                          if entry.get("hash") and entry.get("hash") not in seen][:12]
         mailbox_index = await asyncio.to_thread(
             mailroom.index_block, 12, exclude_hashes=seen,
         )
+        hourly = social_pulse.HourlyWindow(pulse_id, agent.run_context.new_run_id())
         with social_pulse.active(pulse_id):
             # 26.07: пульс идёт БЕЗ разрыва связи. Он — её единственное регулярное
             # автономное пробуждение, и по содержанию он социальный насквозь: открытые
@@ -9553,7 +9557,7 @@ async def _run_social_pulse(pulse_id: str) -> None:
             # Что меняется для человека: раньше его сообщение в час пульса не приходило
             # вовсе; теперь приходит сразу и отвечается следующим ходом.
             outcome = await _task_window(goal, mailbox_index=mailbox_index,
-                                         keep_transport=True)
+                                         keep_transport=True, hourly=hourly)
             if outcome is None:
                 await asyncio.to_thread(
                     social_pulse.defer, pulse_id,
@@ -9567,12 +9571,15 @@ async def _run_social_pulse(pulse_id: str) -> None:
                          max(0.0, retry_at - time.time()))
                 return
             ok = outcome
+    except asyncio.CancelledError:
+        # The worker may still be running. Preserve its claim for recovery.
+        outcome = None
+        raise
     finally:
         if outcome is not None:
             await asyncio.to_thread(
                 social_pulse.finish, pulse_id, ok=ok,
                 detail=frame_language.text('helper.mtproto_runner._run_social_pulse.9566') if ok else frame_language.text('helper.mtproto_runner._run_social_pulse.9566.2'),
-                mailbox_hashes=mailbox_hashes,
             )
 
 

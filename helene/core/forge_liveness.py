@@ -74,6 +74,15 @@ def observe(directory: Path, request: dict, write) -> dict:
     return row
 
 
+def has_terminal_result(directory: Path) -> bool:
+    try:
+        result = json.loads((directory / 'result.json').read_bytes())
+    except (OSError, ValueError):
+        return False
+    status = result.get('status') if isinstance(result, dict) else None
+    return isinstance(status, str) and status in {'done', 'error', 'stalled', 'stopped', 'failed', 'timed_out', 'cancelled'}
+
+
 def refresh(tasks_root: Path, write, current: dict, interval: float = 2.5) -> set:
     """Observe only unfinished identities from bounded admission discovery.
 
@@ -97,7 +106,7 @@ def refresh(tasks_root: Path, write, current: dict, interval: float = 2.5) -> se
             if not isinstance(request, dict):
                 incomplete = True
                 continue
-            terminal = (directory / 'result.json').is_file()
+            terminal = has_terminal_result(directory)
             prior_path = directory / 'liveness.json'
             prior = {}
             marker = directory / "liveness-error.json"

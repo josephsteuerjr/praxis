@@ -175,7 +175,23 @@ def _last_message(tree: Path, topic: Topic) -> None:
             continue
         if not isinstance(row, dict) or row.get("system") or row.get("deleted"):
             continue
-        text = " ".join(str(row.get("text") or "").split())
+        # Read the durable intent before exposing an old body from disk.
+        # Do not mark an event consumed or skipped simply by looking at it.
+        try:
+            from deskd import freeze, telegram_revisions
+            account = str(row.get("telegram_account") or "")
+            mid = str(row.get("source_message_id") or "")
+            if freeze.blocked(tree, topic.key, account=account):
+                return
+            if mid:
+                state = telegram_revisions.status(tree, account, topic.key, mid)
+                if state and (state[1] or state[0] < 0 or state[0] != int(row.get("revision") or 0)):
+                    continue
+        except Exception as exc:
+            topic.error = type(exc).__name__
+            return
+        from group_context import _one_line
+        text = _one_line(str(row.get("text") or "").replace("\x00", ""))
         if not text:
             continue
         stamp = str(row.get("timestamp") or "")
@@ -240,7 +256,8 @@ def bundle(tree, conversation, *, limit_topics: int = PREVIEW_TOPICS,
         for topic in live:
             text = topic.text
             if len(text) > text_chars:
-                text = text[:text_chars].rstrip() + frame_language.text('room.orientation.cut')
+                from group_context import _cluster_cut
+                text = text[:_cluster_cut(text, text_chars)].rstrip() + frame_language.text('room.orientation.cut')
             who = frame_language.text('room.orientation.me') if topic.mine else topic.who
             # `address`, not `key`: the catalog function's own first argument is called `key`.
             line = frame_language.text('room.orientation.row', topic=_name(topic), address=topic.key,

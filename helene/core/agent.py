@@ -1092,15 +1092,16 @@ def build_state_block(*, hide_identity_load: bool = False,
         # 12.09: проба через кэш (см. body_client.status_probe_cached) — прежняя
         # `status_probe(timeout=5)` стоила до 10 с КАЖДОМУ ходу при отключённом теле.
         with pre_model_timing.span("state.body_probe"):
-            probe = body_client.status_probe_cached() if configured else {}
-        rows.append(_state_record(
-            "windows_body", configured=configured,
-            online=bool(probe.get("ok")) if isinstance(probe, dict) else False,
-            interactive_ready=bool(body_client._context_available(probe, "interactive"))
-            if isinstance(probe, dict) else False,
-            system_ready=bool(body_client._context_available(probe, "system"))
-            if isinstance(probe, dict) else False,
-        ))
+            probe = body_client.status_probe_cached(background=True) if configured else {}
+        if probe is not None:
+            rows.append(_state_record(
+                "windows_body", configured=configured,
+                online=bool(probe.get("ok")) if isinstance(probe, dict) else False,
+                interactive_ready=bool(body_client._context_available(probe, "interactive"))
+                if isinstance(probe, dict) else False,
+                system_ready=bool(body_client._context_available(probe, "system"))
+                if isinstance(probe, dict) else False,
+            ))
     except Exception:
         pass
     try:
@@ -5614,9 +5615,31 @@ def tool_coding_swarm(task_id: str, action: str = "status", plan: str = "",
                       node_id: str = "", kind: str = "finding", message: str = "",
                       files: list[str] | None = None, max_parallel: int = 8,
                       result_sha256: str = "") -> str:
-    return forge.swarm(task_id, action=action, plan=plan, node_id=node_id, kind=kind,
+    selected = False
+    if str(action).strip().lower() == "checkpoint":
+        try:
+            requested = json.loads(plan or message or "{}")
+            selected = isinstance(requested, dict) and requested.get("next_hour") is True
+        except (ValueError, TypeError):
+            pass
+    if selected:
+        from run_context import current_run
+        active = current_run()
+        owner = _stable_numeric_principal(os.getenv("PRAXIS_OWNER_ID"))
+        if (not active or active.scope != "owner" or
+                not (active.principal_id == PRAXIS_SELF_PRINCIPAL or
+                     (owner and _stable_numeric_principal(active.principal_id) == owner))):
+            return "next_hour requires a private owner or self window"
+    result = forge.swarm(task_id, action=action, plan=plan, node_id=node_id, kind=kind,
                        message=message, files=files or [], max_parallel=max_parallel,
                        result_sha256=result_sha256)
+    if selected:
+        import hour_focus
+        try:
+            return hour_focus.remember(task_id, result)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return result + "\nNext-hour selection not confirmed. Inspect checkpoint before retry."
+    return result
 
 
 def tool_coding_learn(task_id: str, action: str = "recall", query: str = "",
@@ -14099,7 +14122,7 @@ def run_delivery_media_result(run_id: str, queue_id: str, *, ok: bool,
 
 
 def run_delivery_media_retry_policy(run_id: str, queue_id: str) -> str:
-    """Return retry|ack|drop from durable run evidence, never from RAM state."""
+    """Return retry|hold|ack|drop from durable run evidence, never from RAM state."""
     if not run_id:
         return "retry"
     call_id = f"delivery-media:{queue_id}"
@@ -14118,11 +14141,13 @@ def run_delivery_media_retry_policy(run_id: str, queue_id: str) -> str:
             return "ack"
         if status in {"failed", "cancelled"}:
             return "drop"
+        if _delivery_evidence(run_id).get("pending_text_chunks"):
+            return "hold"
         return "retry"
     except Exception:
         log.warning("media retry policy не прочиталась [%s/%s]", run_id, queue_id,
                     exc_info=True)
-        return "retry"
+        return "hold"
 
 
 def run_delivery_blocked(run_id: str, *, reason: str) -> bool:
@@ -14320,6 +14345,28 @@ def _delivery_evidence(run_id: str) -> dict:
     }
 
 
+def _may_have_text_intent(run_id: str) -> bool:
+    """Rule out a Telegram plan only when its required tool name is absent.
+
+    The WAL is UTF-8 JSONL. Every character in this name is ASCII and none
+    has a one-letter JSON escape. Any escaped spelling therefore contains
+    a backslash-u00 prefix. False positives go through the ordinary reducer. Keep no
+    verdict between polls, including for a previously incomplete last line.
+    """
+    needle = b"telegram.deliver"
+    tail = b""
+    try:
+        with (_runs().path(run_id) / "events.jsonl").open("rb") as stream:
+            while chunk := stream.read(256 * 1024):
+                block = tail + chunk
+                if needle in block or b"\\u00" in block:
+                    return True
+                tail = block[1 - len(needle):]
+    except OSError:
+        return True
+    return False
+
+
 def run_pending_text_deliveries(*, limit: int = 20) -> list[dict]:
     """Return only versioned text plans that can be replayed without an LLM."""
     pending: list[dict] = []
@@ -14329,6 +14376,8 @@ def run_pending_text_deliveries(*, limit: int = 20) -> list[dict]:
         try:
             manifest = _runs().manifest(run_id)
             if str(manifest.get("status") or "") in run_manager.TERMINAL_STATUSES:
+                continue
+            if not _may_have_text_intent(run_id):
                 continue
             evidence = _delivery_evidence(run_id)
             plan = evidence.get("text_plan")
@@ -15246,6 +15295,8 @@ def _tool_result_metadata(before: tuple[dict, ...], execution: dict | None = Non
     report = (execution or {}).get("report")
     if report is not None:
         metadata.update(tool_report.summary(report, error=error, expired=expired))
+    if (execution or {}).get('_pending_hand'):
+        metadata['pending_hand'] = list(execution['_pending_hand'])
     if (execution or {}).get('nested_images'):
         metadata['nested_images'] = copy.deepcopy(execution['nested_images'])
     return metadata
@@ -15261,6 +15312,44 @@ def _record_pointer_refusal(current: run_context.RunContext, call_id: str,
         current.run_id, refusal, call_id=call_id, name="call", idempotent=True,
         metadata={"schema": _TOOL_RESULT_METADATA_SCHEMA, "outcome": "refused", "outbound": []},
     )
+
+
+def _nested_transport_note(run_id: str, parent: str, ref: dict) -> str:
+    """Expose the matching child's verified result, never re-run either effect."""
+    manager = _runs()
+    rows = manager.events(run_id, strict=True)
+    parents = [r for r in rows if r.get('kind') == 'tool_result'
+               and r.get('result') == ref and r.get('call_id') == parent]
+    if len(parents) != 1:
+        raise DurableExecutionError('No unique script receipt')
+    pending = (parents[0].get('metadata') or {}).get('pending_hand')
+    if pending is None:
+        return ''
+    child, name, key = pending
+    linked = [r for r in rows if r.get('kind') == 'hand_requested' and r.get('call_id') == child]
+    results = [r for r in rows if r.get('kind') == 'tool_result' and r.get('call_id') == child]
+    starts = [r for r in rows if r.get('kind') == 'tool_started' and r.get('call_id') == child]
+    if (name not in ('send_file', 'send_media') or not re.fullmatch(r'hand-[0-9a-f]{64}', child)
+            or key != f'telegram-outbox:{run_id}:tool:{child}'
+            or len(linked) != 1 or linked[0].get('parent_call_id') != parent
+            or linked[0].get('tool') != name or len(starts) != 1
+            or starts[0].get('idempotency_key') != key or starts[0].get('tool') != name
+            or linked[0].get('intent_sha256') != hashlib.sha256(json.dumps(
+                starts[0].get('args'), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            or len(results) != 1 or results[0].get('name') != name):
+        raise DurableExecutionError('Missing or inconsistent nested transport receipt')
+    receipt = results[0]['result']
+    if receipt.get('run_id') != run_id or not 0 < receipt.get('size', 0) <= 8192:
+        raise DurableExecutionError('Invalid nested transport result reference')
+    body = manager.read_result(run_id, receipt['result_id'], byte_limit=8192)
+    if (body.get('sha256') != receipt.get('sha256') or body['size'] != receipt['size']
+            or hashlib.sha256(body['text'].encode()).hexdigest() != receipt['sha256']
+            or body['path'] != receipt['path']):
+        raise DurableExecutionError('Nested transport receipt integrity mismatch')
+    match = re.match(r'^Telegram accepted file -> (-?\d+(?::\d+)?) \(chat_id=\1, message_id=([1-9]\d*)\): ', body['text'])
+    fact = (f'Telegram accepted {name}, message_id={match[2]}' if match else
+            f'{name} has a recorded outcome, delivery not confirmed here')
+    return f"\n[{fact}. ResultRef run={run_id} id={receipt['result_id']}. Do not resend.]"
 
 
 def _resume_result_image(run_id: str, call_name: str, call_input: dict,
@@ -15558,6 +15647,14 @@ class _AgentResumeRuntime:
                 call_id=call_id, tool=name,
                 idempotency_key=pending.idempotency_key, reason=pending.reason,
             )
+        # A nested transport hold must not erase the actual return of its
+        # parent script. Only the exact bridge owner may drain that return.
+        if (isinstance(self, _AgentHandRuntime) and name in ('send_file', 'send_media')
+                and self.outer.get('tool') in ('python', 'shell', 'run_command', 'coding_run')
+                and self.outer.get('run_id') == current.run_id
+                and call_id.startswith('hand-')
+                and pending.idempotency_key == f'telegram-outbox:{current.run_id}:tool:{call_id}'):
+            self.outer['_pending_hand'] = (call_id, name, pending.idempotency_key)
         before = str(self.manager.manifest(current.run_id).get("status") or "")
         if before == "running":
             self.manager.transition(
@@ -15687,6 +15784,8 @@ class _AgentResumeRuntime:
                 inline_chars=4000, idempotent=True,
                 metadata=metadata,
             )
+            if execution.get('_pending_hand'):
+                _run_status_gate(phase='after resumed script receipt')
             images = tuple(dict(image) for image in getattr(output, 'images', ()))
             self.tool_trace.append(_tool_trace_line(name, call_input, output))
             model_text = _result_for_model(result_ref)
@@ -16194,6 +16293,8 @@ class _AgentResumeRuntime:
             if ref.get("run_id") != self.plan.run_id:
                 raise DurableExecutionError("completed ResultRef belongs to another run")
             content = _result_for_model(ref)
+            if planned.name in {'python', 'shell', 'coding_run', 'run_command'}:
+                content += _nested_transport_note(self.plan.run_id, planned.call_id, ref)
             images = _resume_result_image(
                 self.plan.run_id, planned.name, planned.input, ref,
             )
@@ -17455,14 +17556,33 @@ def _resume_stale_guard(manager, run_id: str) -> str:
         return ""
 
 
-def resume_durable_runs(*, limit: int = 20, exclude_run_ids=()) -> list[dict]:
+def _matching_transport_pause(manager, run_id: str, child: str, tool: str) -> bool:
+    """A receipt can only expedite the exact pause it satisfied."""
+    if not child or tool not in {'send_file', 'send_media'}:
+        return False
+    key = f'telegram-outbox:{run_id}:tool:{child}'
+    completed = False
+    for row in manager.iter_events(run_id, reverse=True, strict=True):
+        if row.get('kind') == 'status_changed':
+            return (completed and row.get('from_status') == 'running'
+                    and row.get('to_status') == 'paused'
+                    and row.get('reason') == f'durable {tool} intent awaits Telegram acceptance'
+                    and row.get('details') == {'call_id': child, 'idempotency_key': key}
+                    and not manager.outstanding_tools(run_id))
+        if (row.get('kind') == 'tool_result' and row.get('name') == tool
+                and row.get('call_id') == child):
+            completed = True
+    return False
+
+
+def resume_durable_runs(*, limit: int = 20, exclude_run_ids=(), transport_receipt=None) -> list[dict]:
     """Scan interrupted runs and attempt exact resumes; never infer evidence."""
 
     manager = _runs()
     reports: list[dict] = []
     candidates: list[tuple[str, int]] = []
     # Возобновлять терминальные нечего — отсеиваем их без замка (py-spy 31.07).
-    for run_id in manager.live_run_ids():
+    for run_id in ((transport_receipt[0],) if transport_receipt else manager.live_run_ids()):
         # A held activation may have unknown effects. Even a cancellation
         # or stale guard would change its ledger before the resume entrypoint.
         if run_id in exclude_run_ids:
@@ -17470,6 +17590,10 @@ def resume_durable_runs(*, limit: int = 20, exclude_run_ids=()) -> list[dict]:
         try:
             manifest = manager.manifest(run_id)
             status = str(manifest.get("status") or "")
+            if transport_receipt and (
+                    status != "paused" or (manifest.get("control") or {}).get("action")
+                    or not _matching_transport_pause(manager, *transport_receipt)):
+                continue
         except Exception:
             continue
         if status in {"paused", "in_doubt"}:
@@ -17773,12 +17897,17 @@ def _tool_trace_event(kind: str, *, context=None, manager=None, **data) -> None:
     execution = context if context is not None else _TOOL_EXECUTION.get()
     if not execution or not execution.get('run_id') or not execution.get('call_id'):
         return
+    # Do not attribute the harness's own journal/board projection to the
+    # hand it is about to invoke. The body of the hand remains fully audited.
+    trace_token = tool_report.attach(tool_report.new())
     try:
         (manager or _runs()).append_event(execution['run_id'], kind,
             call_id=execution['call_id'], tool=execution['tool'], **data)
     except Exception:
         # Never log payloads or credentials when a display receipt fails.
         log.warning('tool trace receipt unavailable: %s', kind)
+    finally:
+        tool_report.detach(trace_token)
 
 
 tool_report.set_sink(_tool_trace_event)
@@ -17890,6 +18019,44 @@ class _AgentHandRuntime(_AgentResumeRuntime):
         return {'status': 'completed', 'call_id': call_id, 'outcome': outcome, **result}
 
 
+def _bridge_return_gate(phase: str) -> str:
+    """Only collect an already executing script's result, never grant new work."""
+    try:
+        _run_status_gate(phase=phase)
+        return ''
+    except RunStopped as stopped:
+        execution = _TOOL_EXECUTION.get() or {}
+        pending = execution.get('_pending_hand')
+        if (not pending or stopped.status != 'paused'
+                or execution.get('run_id') != stopped.run_id):
+            raise
+        manager = _runs()
+        manifest = manager.manifest(stopped.run_id)
+        if manifest.get('status') != 'paused' or (manifest.get('control') or {}).get('action'):
+            raise
+        # Recheck controls every poll. Re-read the full journal only on
+        # revision changes and once unconditionally when the child exits.
+        revision = manifest.get('revision')
+        if (phase == 'waiting for tool' and type(revision) is int
+                and execution.get('_drain_checked') == (pending, revision)):
+            return ''
+        child, tool, key = pending
+        events = manager.events(stopped.run_id, strict=True)
+        last = next((r for r in reversed(events) if r['kind'] == 'status_changed'), {})
+        if (last.get('to_status') != 'paused' or last.get('from_status') != 'running'
+                or last.get('details') != {'call_id': child, 'idempotency_key': key}
+                or last.get('reason') != f'durable {tool} intent awaits Telegram acceptance'):
+            raise
+        links = [r for r in events if r.get('kind') == 'hand_requested'
+                 and r.get('call_id') == child]
+        if (len(links) != 1 or links[0].get('parent_call_id') != execution.get('call_id')
+                or links[0].get('tool') != tool):
+            raise
+        execution['_drain_checked'] = (pending, revision)
+        return (f"\n[Telegram {tool} {child} was queued during this script. "
+                "Check its run receipt before reporting delivery. Do not send it again.]")
+
+
 def _with_live_hands(name: str, impl, call_input: dict):
     execution = _TOOL_EXECUTION.get() or {}
     current = run_context.current_run()
@@ -17915,8 +18082,8 @@ def _with_live_hands(name: str, impl, call_input: dict):
         if pending:
             runtime.pending_on_close(pending)
             raise RunStopped(current.run_id, 'in_doubt', 'Nested hand still executing after outer command ended')
-    _run_status_gate(phase='after nested hands')
-    note = _late_hand_note(late)
+    notice = _bridge_return_gate('after nested hands')
+    note = _late_hand_note(late) + notice
     if bridge.images or note:
         own = output.images if isinstance(output, ToolObservation) else ()
         images = tuple(own) + tuple(bridge.images)
@@ -18068,7 +18235,7 @@ def _call_tool_with_ceiling_inner(name: str, impl, call_input: dict):
                 except _futures.TimeoutError:
                     if future.done():
                         raise
-                    _run_status_gate(phase='waiting for tool')
+                    _bridge_return_gate('waiting for tool')
         except _futures.TimeoutError:
             import process_scope
             process_scope.cancel(process_scope.current_scope())
@@ -18694,6 +18861,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
     #: Последнее НЕПУСТОЕ её слово в этом ходе. Продолжение не имеет права его стереть —
     #: разбор у самого шва возврата ниже.
     spoken = ""
+    loop_start = time.monotonic()
     iteration = max(0, int(start_iteration))
     repeats: dict[str, int] = {}
     offered_names = _offered_function_names(tools)
@@ -18723,6 +18891,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
         # каждая следующая итерация обязана попадать в кэш сильнее предыдущей; провал на
         # k-й — то самое редкое событие, которое ломает префикс посреди хода.
         llm.note_iteration(iteration)
+        log.info("turn iteration=%d model_at_ms=%.2f", iteration, (time.monotonic()-loop_start)*1000)
         try:
             resp = (_model_call(system, messages, tools) if next_max_tokens is None else
                     _model_call(system, messages, tools, max_tokens=next_max_tokens))
@@ -18854,6 +19023,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             # their defaults, so nulls are removed on every provider path.
             # Review dispatch normalizes known optional nulls after rejecting
             # malformed required fields and unknown keywords.
+            dispatch_start = time.monotonic()
             call_input = tool_offerings.dispatch_input(b["name"], b["input"])
             current = run_context.current_run()
             _run_status_gate(phase=f"before tool {b['name']}")
@@ -18890,7 +19060,11 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             report_token = tool_report.attach(execution["report"])
             tool_error: BaseException | None = None
             try:
+                dispatch_at = time.monotonic()
+                log.info("turn iteration=%d dispatch_at_ms=%.2f intent_ms=%.2f", iteration,
+                         (dispatch_at-loop_start)*1000, (dispatch_at-dispatch_start)*1000)
                 out = _call_tool_with_ceiling(b["name"], impl, call_input)
+                log.info("turn iteration=%d tool_return_ms=%.2f", iteration, (time.monotonic()-dispatch_at)*1000)
             except Exception as exc:
                 if (b["name"] == "telegram_account"
                         and _critical_telegram_tool_input(call_input)):
@@ -18987,6 +19161,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                         uncertain_effect=bool(side_effect and not idempotency_key),
                         error=exc,
                     )
+            if execution.get('_pending_hand'):
+                _run_status_gate(phase='after script receipt')
             tool_results.append({"type": "tool_result", "tool_use_id": b["id"],
                                  "content": model_text})
             _tool_trace_event("tool_model_response", context=execution, text=model_text,
@@ -21244,6 +21420,12 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
     continuity = hourly_continuity.context(_runs(), hourly) if hourly is not None else ""
     if hourly is not None and continuity:
         ctx = replace(ctx, prior_hour_id=social_pulse.prior_window(hourly).get("window_run_id", ""))
+    focus_receipt = None
+    if hourly is not None:
+        import hour_focus
+        focus, focus_receipt = hour_focus.context(hourly.run_id)
+        if focus:
+            continuity = "\n\n".join(filter(None, (continuity, focus)))
     if work_id:
         import work_focus
         row = work_store.card(work_id)
@@ -21267,6 +21449,11 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
         work_store.attach_run(work_id, durable.run_id)
     if hourly is not None and not hourly_continuity.matches(durable, hourly):
         raise DurableExecutionError("hourly window did not receive its assigned durable run")
+    if focus_receipt and durable and durable.run_id == hourly.run_id:
+        try:
+            hour_focus.delivered(focus_receipt)
+        except OSError:
+            log.warning("Selection receipt unavailable. No action was scheduled.")
     if hourly is not None:
         turn["run_id"] = hourly.run_id
     if on_run is not None and durable is not None:

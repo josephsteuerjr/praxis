@@ -2527,6 +2527,7 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
     ot = tools_to_openai(tools)
     if ot:
         kw["tools"] = ot
+    wire_start = _time.monotonic()
     resp = cli.chat.completions.create(**kw)
     # единый объект с .choices[0].message — не-стрим (фейк-клиент/обычный сервер): прежний разбор
     choices = getattr(resp, "choices", None)
@@ -2541,7 +2542,10 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
             result.continuation = {"scope": scope, "format": "chat_completions", "payload": payload}
         return _guard_answer(result)
     # итератор чанков (relay/реальный OpenAI stream); здоровье канала проверяет тот же сторож
-    result = _openai_from_stream(resp, model)
+    marks = [wire_start, None, None]
+    result = _openai_from_stream(resp, model, marks=marks)
+    result._stream_ms = [round((v-wire_start)*1000, 3) if v is not None else None for v in marks[1:]]
+    log.info("stream first_packet_ms=%s first_output_ms=%s", *result._stream_ms)
     if result.continuation:
         result.continuation["scope"] = scope
     return _guard_answer(result)
@@ -2692,7 +2696,7 @@ def _stream_transport_error(exc: Exception) -> bool:
 _SPEED_RELAY_FAILURES = frozenset({"upstream_error", "speed_request_rejected", "upstream_torn"})
 
 
-def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLMResponse:
+def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=None) -> LLMResponse:
     """Собрать ответ из SSE-чанков openai-протокола (delta.content + delta.tool_calls)."""
     parts: list[str] = []
     tools_acc: dict[int, dict] = {}
@@ -2717,6 +2721,8 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
 
     try:
         for chunk in stream:
+            if marks is not None and marks[1] is None:
+                marks[1] = _time.monotonic()
             if _service_tier_present(chunk):
                 actual_tier = _observed_service_tier(chunk)
             import model_progress
@@ -2769,6 +2775,8 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
                 if isinstance(details, list):
                     reasoning_details.extend(_wire_value(details))
                 c = getattr(d, "content", None)
+                if marks is not None and marks[2] is None and (c or getattr(d, "tool_calls", None)):
+                    marks[2] = _time.monotonic()
                 if c:
                     parts.append(c)
                     model_preview.feed("text", c)
@@ -3818,6 +3826,8 @@ def ping(role: str) -> tuple[bool, str]:
     GLM-5.3 на Anthropic-compatible API отклоняет запросы с выключенным thinking,
     поэтому только её рукопожатие получает минимальный разрешённый бюджет. Остальные
     модели сохраняют прежний одностокенный ping; общий guard ответа не обходится.
+    Kimi k3.1-pro может ответить пустотой на такой ping, хотя обычный короткий запрос
+    проходит: только для неё делаем один повтор с нормальным prompt и запасом токенов.
     """
     try:
         rc = _config()["roles"][role]
@@ -3827,8 +3837,15 @@ def ping(role: str) -> tuple[bool, str]:
         framework = str(rc["framework"])
         model = str(rc["model"])
         thinking = 1024 if _protocol(framework) == "anthropic" and model.strip().lower() == "glm-5.3" else None
-        resp = _call(framework, model, system="", messages=[{"role": "user", "content": "ping"}],
-                     tools=None, max_tokens=1, thinking=thinking)
+        try:
+            resp = _call(framework, model, system="", messages=[{"role": "user", "content": "ping"}],
+                         tools=None, max_tokens=1, thinking=thinking)
+        except EmptyResponseError:
+            if _protocol(framework) != "anthropic" or model.strip().lower() != "k3.1-pro":
+                raise
+            resp = _call(framework, model, system="",
+                         messages=[{"role": "user", "content": "Ответь ровно: OK"}],
+                         tools=None, max_tokens=16, thinking=None)
         _usage_add(role, resp.usage, model=model)  # 18.5: пинг — тоже расход, не мимо счётчика
         return (True, "")
     except Exception as e:

@@ -620,6 +620,7 @@ def _batch_files(paths: list[str], *, run_id: str) -> list[str]:
 def _drain_owner_inputs(current, messages):
     """Room inputs plus the owner's direct window/DM inputs enter at a safe boundary."""
     import turn_inbox
+    drain_start = time.monotonic()
     acknowledgements = []
     additions, ack = turn_inbox.collect(sys.modules[__name__], current, messages)
     acknowledgements.append(ack)
@@ -649,6 +650,9 @@ def _drain_owner_inputs(current, messages):
             lines = _batch_files(initial["paths"], run_id=current.run_id)
             if lines:
                 additions.insert(0, {"role": "user", "content": prefix + "\n".join(lines)})
+
+    if additions:
+        log.info("turn late_inputs=%d collect_ms=%.2f", len(additions), (time.monotonic()-drain_start)*1000)
 
     def acknowledge():
         for call in acknowledgements:
@@ -769,6 +773,7 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
     """
     # КЕАТ (1.0.0): расписки захвата ленты — только личному потоку владельца и только
     # когда захват поднят; остальным ходам сайдкар не нужен, дерево его не ждёт.
+    turn_start = time.monotonic()
     keat_stream = (os.environ.get("PRAXIS_KEAT_CAPTURE") == "on"
                    and bool(getattr(ctx, "is_dm", False)) and bool(getattr(ctx, "owner", False)))
     sidecar: dict | None = {} if keat_stream else None
@@ -846,6 +851,7 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
             observations = getattr(_agent, 'addressed_replies', None)
             if observations is not None and _tree is not None:
                 admission.enter_context(observations.bind(_tree, chat_id))
+            log.info("turn prepare_ms=%.2f", (time.monotonic()-turn_start)*1000)
             envelope = _agent.voice_turn_envelope(
                 chat_id, convo, speaker, ctx=ctx, history=history, current_text=current,
                 orient=turn_orient, **extra)
@@ -855,6 +861,7 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
         return None
     finally:
         _owner_words[0] = False
+        log.info("turn envelope_ms=%.2f", (time.monotonic()-turn_start)*1000)
         _ext_hook("after_turn", chat_id, envelope)
 
 
@@ -1110,7 +1117,9 @@ def _deliver_outbound(envelope, chat_id: str, *, intent_prepared=False) -> int:
             try:
                 policy = _agent.run_delivery_media_retry_policy(run_id, queue_id)
             except Exception:
-                policy = ""
+                policy = "hold"
+            if policy == "hold":
+                continue
             if policy in {"ack", "drop"}:
                 if spool is not None:
                     try:
@@ -1129,7 +1138,9 @@ def _deliver_outbound(envelope, chat_id: str, *, intent_prepared=False) -> int:
         try:
             if run_id and queue_id:
                 _agent.run_delivery_media_started(run_id,queue_id)
+            upload_start = time.monotonic()
             receipt = deliver_one_media(item, chat_id)
+            log.info("turn media_return_ms=%.2f", (time.monotonic()-upload_start)*1000)
         except Exception as exc:
             # Канал не принял файл: долг живёт. Прогон не терминализуется —
             # `resume_due` вернётся к предмету, владелец видит честный статус
@@ -1225,6 +1236,7 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     source_id = str(ingress_id or "").strip() or f"{room}-{int(now.timestamp() * 1000)}"
     desk = _room(room)
     display_text = message
+    write_start = time.monotonic()
     _archive_inputs(attachments,room,source_id,now)
     heard, remaining = _hear_attachments(list(attachments or ()))
     pictures = [path for path in remaining if Path(path).suffix.lower() in _IMAGE_EXT]
@@ -1238,6 +1250,7 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     if display_text.strip() or not attachments:
         desk.archive(display_text, outgoing=False, now=now, source_id=source_id)
     desk.life(message, direction="in", actor=_speaker, source_id=source_id, now=now)
+    log.info("turn window_ingest_ms=%.2f", (time.monotonic()-write_start)*1000)
     token = _INITIAL_FILES.set({"room": room, "source_id": source_id, "paths": files} if files else None)
     try:
         _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
@@ -1658,6 +1671,9 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
         if not pending_batch:
             return
         origin = pending_batch[0]["record"]
+        queued_at = origin.get("created_at")
+        if isinstance(queued_at, (int,float)):
+            log.info("turn input_age_ms=%.2f", max(0, time.time()-queued_at)*1000)
         meta = {"is_dm": origin["is_dm"], "title": origin["title"]}
         sender_name = str(origin["row"].get("sender_name") or "?")
         sender_id = origin["sender_id"]
@@ -4112,6 +4128,13 @@ def main() -> None:
         memory_life, cooldown=float(os.getenv("PRAXIS_REFRESH_COOLDOWN_SEC", "600") or 600)).start()
     atexit.register(_refresh_care.stop)
     runner_startup.phase(tree, 'ready')
+    def warm_local_history():
+        try:
+            import memory_life
+            memory_life.warm_ingress()
+        except Exception:
+            log.warning("History prefetch unavailable. Falling back to regular reads.", exc_info=True)
+    threading.Thread(target=warm_local_history, name="history-prefetch", daemon=True).start()
     _start_supervisor(tree)
     if not updates.on_server():
         try:
@@ -4134,6 +4157,9 @@ def main() -> None:
     from localharness.inbox_wake import InboxWake
     inbox_wake = InboxWake(inbox, notes_only=True)
     atexit.register(inbox_wake.close)
+    if _bot is not None:
+        inbox_wake.enable_push()
+        _bot._wake_consumer = inbox_wake.notify
     while True:
         if owner_stop.stopped():
             process_scope.cancel_all()

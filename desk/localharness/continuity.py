@@ -327,6 +327,8 @@ class Continuity:
                     # Политику спрашиваем ДО попытки: прогон мог уже получить расписку в
                     # прошлый заход, и повтор был бы вторым файлом человеку.
                     policy = self.agent.run_delivery_media_retry_policy(run_id, item.queue_id)
+                    if policy == "hold":
+                        continue
                     if policy in {"ack", "drop"}:
                         spool.discard(item.queue_id, receipt={"policy": policy})
                         continue

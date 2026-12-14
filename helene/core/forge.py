@@ -1146,6 +1146,13 @@ def _backfill_sec() -> float:
 
 
 @frame_language.pinned
+def _unpublished_agent(directory: Path, request: dict) -> bool:
+    return (request.get("status") == "starting" and request.get("supervisor_publication_required")
+            and not request.get("supervisor_pid") and not request.get("process_identity")
+            and not request.get("wait_launch_id")
+            and not any((directory / name).exists() for name in ("checkpoint.json", "events.jsonl", "result.json")))
+
+
 def reconcile_subagent_events(force: bool = False) -> int:
     """Сфабриковать события, которые некому было записать. -> сколько записано.
 
@@ -1177,20 +1184,24 @@ def reconcile_subagent_events(force: bool = False) -> int:
                 unit_dir = req_path.parent
                 task_id = unit_dir.parent.parent.name
                 unit_id = unit_dir.name
-                request, result = core_subagents.load_unit(unit_dir)
-                request = request or {}
-                task = _read_json(_task_dir(task_id) / "task.json", {}) or {}
-                if (_dedicated_adapter(task) or _dedicated_adapter(request)
-                        or request.get("status") == "queued"):
+                task = get(task_id)
+                if _dedicated_adapter(task):
                     continue
+                request = _read_json(req_path, {}) or {}
+                if (not isinstance(request, dict) or not request or _dedicated_adapter(request)
+                        or request.get("status") == "queued" or _unpublished_agent(unit_dir, request)):
+                    continue
+                base_key = core_subagents.event_key(task_id, unit_id)
+                shown = base_key in known or f"{task_id}:{unit_id}" in shown_by_old_path
+                created = _wake_parse_iso(request.get("created") or "")
+                age = (now - created) if created else float("inf")
+                if shown and (not overdue_sec or age <= overdue_sec or age > backfill):
+                    continue
+                result = _read_json(unit_dir / "result.json")
                 if not isinstance(result, dict) and _bound_child_wait(unit_dir, request):
                     continue
-                # 23.07: роль не фильтруем — упавший/зависший РЕВЬЮЕР тоже обязан
-                # родить событие (его молчание стоило 4ч простоя 23.07 02:09).
-                base_key = core_subagents.event_key(task_id, unit_id)
-                created = _wake_parse_iso(request.get("created") or "")
                 if isinstance(result, dict):
-                    if base_key in known or f"{task_id}:{unit_id}" in shown_by_old_path:
+                    if shown or result.get("status") in _LIVE_UNIT_STATES:
                         continue
                     fin = _wake_parse_iso(result.get("finished") or "") or created
                     if not fin or now - fin > backfill:

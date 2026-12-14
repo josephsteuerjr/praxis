@@ -2308,6 +2308,39 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
         if checkpoint_covers_batch and outstanding:
             raise ResumeEvidenceError("post-response checkpoint has outstanding tools")
         hourly_words = ()
+        if hourly_closing and checkpoint_covers_batch and not consumed_wait_row:
+            # Hélène writes a new checkpoint before the next provider request.
+            # A crash in that gap can leave an already consumed wait behind it.
+            # Validate the original closure against the WAL and carry forward
+            # only the exact, already woken transcript, never another landing.
+            waits = [row for row in events if output_seq < row["seq"] < checkpoint_seq
+                     and row.get("kind") == "status_changed" and row.get("from_status") == "running"
+                     and row.get("to_status") == "paused" and _her_word_wait(row) is not None]
+            if waits:
+                if len(waits) != 1:
+                    raise ResumeEvidenceError("ambiguous hourly wait history")
+                wait = waits[0]
+                before = [row for row in checkpoints if output_seq < row["seq"] < wait["seq"]]
+                if not before:
+                    raise ResumeEvidenceError("missing hourly checkpoint before wait")
+                original = _checkpoint_value(manager, run_id, before[-1],
+                                             max_result_bytes=max_result_bytes, budget=budget)
+                word = _checkpoint_control(original)
+                woken = _checkpoint_after_her_word(original, _her_word_wait(wait), wait["at"], hourly=True)
+                note = work_loop.woken_note(woken["work_loop"])
+                prefix = original["messages"] + [{"role": "user", "content": [{"type": "text", "text": note}]}]
+                state = checkpoint.get("work_loop") or {}
+                if (not word or word.get("action") != "wait"
+                        or word != wait.get("details", {}).get("task_control")
+                        or not note or checkpoint["messages"][:len(prefix)] != prefix
+                        or state.get("control") is not None or state.get("finished") is not False
+                        or state.get("finish_note")
+                        or any(checkpoint.get(k) != original.get(k) for k in ("iteration", "tools", "system"))
+                        or any(row["seq"] > before[-1]["seq"] and row["kind"] in
+                               {"tool_started", "tool_result", "hand_requested"} for row in events)):
+                    raise ResumeEvidenceError("hourly wait does not match the pre-call checkpoint")
+                checkpoint_for_proof = original
+                consumed_wait_row = wait
         if hourly_closing:
             hourly_words = _hourly_batch_closing_words(
                 manager, run_id, output_seq,

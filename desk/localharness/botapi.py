@@ -921,6 +921,11 @@ class BotTransport:
             if chat_id not in self._pending_set:
                 self._pending_set.add(chat_id)
                 (self._pending.appendleft if urgent else self._pending.append)(chat_id)
+            else:
+                return
+        wake = getattr(self, "_wake_consumer", None)
+        if wake is not None:
+            wake()
 
     # ------------------------------------------------------------- приём
     def _load_offset(self) -> int:
@@ -1554,6 +1559,11 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
     desk_hooks = dict(hooks)            # то, что положил transport.install
     desk = desks.default
 
+    def _tool_key():
+        context = getattr(agent_mod, "_TOOL_EXECUTION", None)
+        current = context.get() if context is not None else None
+        return str((current or {}).get("idempotency_key") or "")
+
     def _is_desk(ref) -> bool:
         ref = str(ref or "").strip()
         return ref in ("", desk.speaker) or desks.find(ref) is not None
@@ -1561,7 +1571,8 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
     def _reply(chat_id, text, reply_to="") -> str:
         if _is_desk(chat_id):
             return desk_hooks["reply"](chat_id, text, reply_to)
-        return bot.deliver_text(str(chat_id), str(text), str(reply_to or ""), reply_evidence=True)
+        return bot.deliver_text(str(chat_id), str(text), str(reply_to or ""), reply_evidence=True,
+                                **({"delivery_key": key} if (key := _tool_key()) else {}))
 
     def _send_message(to, text) -> str:
         # ⚠ Владелец окна и человек в Telegram — ОДИН И ТОТ ЖЕ человек с двумя
@@ -1576,7 +1587,7 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
             return desk_hooks["send_message"](to, text)
         target = ref if is_telegram_key(ref) else bot.contacts.resolve(ref)
         if target:
-            return bot.deliver_text(target, str(text))
+            return bot.deliver_text(target, str(text), **({"delivery_key": key} if (key := _tool_key()) else {}))
         if _is_desk(ref):
             return desk_hooks["send_message"](to, text)
         return agent_mod.DirectSendRefusal(
@@ -1605,7 +1616,8 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
             return f"Нет файла {path}."
         return bot.deliver_file(src, chat_id=target, caption=str(caption or ""),
                                 media_kind=str(media_kind or "document"),
-                                voice_note=bool(voice_note))
+                                voice_note=bool(voice_note),
+                                **({"delivery_key": key} if (key := _tool_key()) else {}))
 
     def _fetch_context(chat_id, limit: int = 50) -> str:
         if _is_desk(chat_id):
