@@ -264,12 +264,12 @@ def build(source, work, output, version, target, inputs, fetch):
             raise ValueError("Wrong input platform for " + target)
         if (meta.get("distribution") == "fedora") != target.startswith("fedora-"):
             raise ValueError("Wrong desktop distribution for " + target)
-        if is_server:
-            commit, filename, wanted = relay["source_commit"], "praxis-relay-headless", relay["sha256"]
-        else:
-            if relay["native_platform"] != expected:
-                raise ValueError("Relay architecture differs from target")
-            commit, filename, wanted = relay["base_commit"], relay["binary"]["name"], relay["binary"]["sha256"]
+        if relay["native_platform"] != expected or relay["source_commit"] != inputs["source_commit"]:
+            raise ValueError("Relay architecture or input release differs from target")
+        commit, filename, wanted = relay["base_commit"], relay["binary"]["name"], relay["binary"]["sha256"]
+        if is_server and (relay.get("format") != "helene-server-relay.v1" or relay.get("target") != expected
+                          or filename != "praxis-relay-headless" or relay.get("sha256") != wanted):
+            raise ValueError("Inconsistent server relay passport")
         if commit != pin["source_commit"] or "/" in path_name(filename):
             raise ValueError("Qualify an input with the selected relay first")
         with z.open("Helene/relay-product/" + filename) as stream:
