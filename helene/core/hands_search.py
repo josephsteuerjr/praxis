@@ -182,5 +182,6 @@ def walk(request):
 
 
 if __name__ == "__main__":
-    query = json.load(sys.stdin)
-    json.dump(walk(query) if query.get("mode") == "walk" else search(query), sys.stdout)
+    query = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+    result = walk(query) if query.get("mode") == "walk" else search(query)
+    sys.stdout.buffer.write(json.dumps(result).encode("utf-8"))

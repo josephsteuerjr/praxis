@@ -63,8 +63,8 @@ class TelegramControl(unittest.TestCase):
     def send(self,text,sender=17,date=None,**update):
         msg={'message_id':4,'date':time.time() if date is None else date,'text':text,'from':{'id':sender,'first_name':'Fixture'},'chat':{'id':17,'type':'private'}}
         self.bot._ingest({'message':msg,**update})
-    def test_fresh_owner_command_bypasses_pause_without_model_wake(self):
-        self.send('/resume@fixturebot');self.bot.autonomy_control.assert_called_once_with('resume');self.bot.client.call.assert_called_once();self.bot.on_incoming.assert_not_called();self.assertFalse(self.bot._pending)
+    def test_retired_owner_command_cannot_resume_or_wake(self):
+        self.send('/resume@fixturebot');self.send('/pause');self.bot.autonomy_control.assert_not_called();self.bot.client.call.assert_not_called();self.bot.on_incoming.assert_not_called();self.assertFalse(self.bot._pending)
     def test_nonowner_wrongbot_history_catchup_or_old_control_is_inert(self):
         for text,sender,flags,date in [('/pause',8,{},None),('/pause@anotherbot',17,{},None),('/resume',17,{'_history':True},None),('/resume',17,{'_catchup':True},None),('/resume',17,{},time.time()-121)]:self.send(text,sender,date,**flags)
         self.bot.autonomy_control.assert_not_called();self.bot.client.call.assert_not_called()
@@ -73,6 +73,6 @@ class TelegramControl(unittest.TestCase):
     def test_discard_keeps_archive_and_removes_pre_pause_wakes(self):
         self.bot._enqueue('17');self.bot.discard_pending();self.assertFalse(self.bot._pending);self.bot.rooms.record.assert_not_called()
     def test_duplicate_control_after_poll_replay_cannot_clear_newer_pause(self):
-        self.send('/resume');self.send('/resume');self.bot.autonomy_control.assert_called_once_with('resume');self.bot.client.call.assert_called_once()
+        self.send('/resume');self.send('/resume');self.bot.autonomy_control.assert_not_called();self.bot.client.call.assert_not_called()
 
 if __name__=='__main__':unittest.main()

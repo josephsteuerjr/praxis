@@ -234,7 +234,22 @@ def live_workers(tree: Path) -> dict:
                             "role": request.get("role"), "model": progress.get("model") or request.get("model")})
         except (ReadError, OSError, KeyError, TypeError, ValueError):
             incomplete = True
-    return {"workers": workers, "incomplete": incomplete, "valid_ms": valid_ms}
+    result = {"workers": workers, "incomplete": incomplete, "valid_ms": valid_ms}
+    if "history" in index:
+        history = index["history"]
+        result["history"] = []
+        if not isinstance(history, list):
+            result["incomplete"] = True
+            return result
+        for pair in history[:100]:
+            try:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError("Invalid history pair")
+                result["history"].append([identity(pair[0]),identity(pair[1])])
+            except ValueError:
+                # The historical index is advisory. Preserve verified neighbors.
+                result["incomplete"] = True
+    return result
 
 
 def _unit(folder: Path, task_id: str) -> dict:

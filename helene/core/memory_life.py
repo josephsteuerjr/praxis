@@ -700,13 +700,22 @@ def _append_record(record: dict) -> None:
             before = path.stat()
         except FileNotFoundError:
             before = None
+        # Leave an incomplete final line intact, but never concatenate a new
+        # edit/delete to it. Keep the separator and record in one O_APPEND write.
+        if before is not None and before.st_size:
+            with path.open("rb") as prior:
+                prior.seek(-1, os.SEEK_END)
+                if prior.read(1) != b"\n":
+                    payload = b"\n" + payload
         fd = os.open(str(path), flags, 0o600)
         try:
             written = os.write(fd, payload)
         finally:
             os.close(fd)
         after = path.stat()
-    if written == len(payload):
+    if written != len(payload):
+        raise OSError("short canonical event append")
+    if not payload.startswith(b"\n"):
         _note_indexed_append(path, json.loads(payload), before, after, written)
 
 
@@ -1046,12 +1055,12 @@ def record_message(chat_id: str | int, line: str, *, actor: str = "", direction:
                    source: str = "telegram", source_id: str | int | None = None,
                    is_dm: bool | None = None, salience: int = 2, ts: float | None = None,
                    time_quality: str = "observed", dedupe_key: str = "",
-                   revision_order: int | None = None,
+                   revision_order: int | None = None, telegram_account: str = "",
                    keat_occurrence: dict | None = None,
                    logical_send: dict | None = None) -> dict:
     # Write-ahead invalidation also covers direct canonical revision writers and
     # duplicate replay, before JSONL/hot-state revision effects.
-    if source == "telegram" and source_id is not None:
+    if source in ("telegram", "botapi") and source_id is not None:
         native, sep, revision = str(source_id).partition(":")
         if native.isdecimal() and sep and (revision == "delete" or revision.startswith("edit:")):
             import keat_live
@@ -1070,6 +1079,7 @@ def record_message(chat_id: str | int, line: str, *, actor: str = "", direction:
             salience=salience, ts=ts, dedupe_key=dedupe_key,
             meta={
                 "is_dm": is_dm, "time_quality": time_quality,
+                **({"telegram_account": telegram_account} if telegram_account else {}),
                 "observed_at": _utc_iso(),
                 **({"keat_occurrence": dict(keat_occurrence)} if keat_occurrence else {}),
                 **({"logical_send": dict(logical_send)} if logical_send else {}),
@@ -2571,7 +2581,11 @@ def _filter_compact_graph(parsed: dict[str, tuple[dict, str]], evidence: dict, *
         and resolve(compact_id, evidence).get("valid") is True
     }
     events = evidence.get("events") or {}
-    current_event_ids = set(evidence.get("current_event_ids") or ())
+    if not parsed:
+        return {}
+    current_event_ids = evidence.get("current_event_ids") or ()
+    if not isinstance(current_event_ids, (set, frozenset)):
+        current_event_ids = set(current_event_ids)
     resolved: dict[str, bool] = {}
 
     def valid(compact_id: str, stack: frozenset[str] = frozenset()) -> bool:
@@ -3130,25 +3144,41 @@ def _refresh_validate_receipt(row: dict, group: dict, snapshot: dict) -> dict | 
     }
 
 
-def _refresh_snapshot(chat_id: str, *, evidence: dict | None = None) -> dict:
-    """One near-linear exact view of stale logical groups and append-only receipts."""
+def _filter_both_graphs(parsed, evidence):
+    return (_filter_compact_graph(parsed, evidence, presentable=True),
+            _filter_compact_graph(parsed, evidence, presentable=False))
+
+def _refresh_snapshot(chat_id: str, *, evidence: dict | None = None,
+                      _debt_only: bool = False) -> dict:
+    """Full view by default. A debt poll only needs global IDs for stale roots."""
     chat = str(place_key(chat_id))
-    evidence = evidence or memory_provenance.claim_evidence_index(MEM_DIR)
-    presentable, coverage, _legacy = _both_graphs(chat, evidence=evidence)
+    if _debt_only and evidence is None:
+        # Exactly the same member/legacy rules as _both_graphs. Without a local
+        # candidate neither proof graph can contain a node. Never cache absence.
+        parsed, _ = _parse_place_compacts(chat)
+        if parsed:
+            evidence = memory_provenance.claim_evidence_index(MEM_DIR)
+            presentable, coverage = _filter_both_graphs(parsed, evidence)
+        else:
+            evidence, presentable, coverage = {}, {}, {}
+    else:
+        evidence = evidence or memory_provenance.claim_evidence_index(MEM_DIR)
+        presentable, coverage, _legacy = _both_graphs(chat, evidence=evidence)
     events = evidence.get("events") or {}
-    current_ids = set(str(x) for x in (evidence.get("current_event_ids") or ()))
-    current_by_logical = _refresh_current_targets(events, current_ids, chat)
 
     presentable_leaves: dict[str, tuple[str, ...]] = {}
     coverage_leaves: dict[str, tuple[str, ...]] = {}
     candidate_by_event: dict[str, set[str]] = {}
-    for compact_id in presentable:
+    for compact_id in (presentable if not _debt_only or coverage.keys() - presentable.keys() else ()):
         leaves = _refresh_graph_leaves(compact_id, presentable, presentable_leaves)
         for event_id in set(leaves):
             candidate_by_event.setdefault(event_id, set()).add(compact_id)
 
     stale = set(coverage) - set(presentable)
     roots = _refresh_roots(coverage, stale)
+    current_ids = (set(str(x) for x in (evidence.get("current_event_ids") or ()))
+                   if roots or not _debt_only else set())
+    current_by_logical = _refresh_current_targets(events, current_ids, chat) if roots else {}
     infos: list[dict] = []
     identity_owner: dict[str, int] = {}
     parent = list(range(len(roots)))
@@ -3239,7 +3269,7 @@ def _refresh_snapshot(chat_id: str, *, evidence: dict | None = None) -> dict:
         "artifact_group": artifact_group,
     }
     receipts_by_group: dict[str, list[dict]] = {}
-    for row in events.values():
+    for row in (events.values() if groups else ()):
         if isinstance(row, dict) and row.get("kind") == "memory_compact_refresh":
             receipts_by_group.setdefault(str(row.get("source_id") or ""), []).append(row)
     resolved_stale: set[str] = set()
@@ -3340,7 +3370,7 @@ def refresh_compacts(chat_id: str | int, compact_id: str | None = None, *,
 
 def refresh_debt(chat_id: str | int, *, evidence: dict | None = None) -> dict:
     """Exact unresolved stale artifacts, grouped by their current logical target."""
-    snapshot = _refresh_snapshot(str(place_key(chat_id)), evidence=evidence)
+    snapshot = _refresh_snapshot(str(place_key(chat_id)), evidence=evidence, _debt_only=True)
     stale = sorted(snapshot["unresolved_artifacts"], reverse=True)
     rows = []
     for compact_id in stale[:_REFRESH_SAMPLE]:

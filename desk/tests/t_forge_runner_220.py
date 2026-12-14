@@ -351,8 +351,10 @@ class EventTests(unittest.TestCase):
         claim = read(self.consumer.path)
         claim["owner_stamp"] = "someone-else"
         write(self.consumer.path, claim)
-        with self.assertRaisesRegex(ValueError, "different local owner"):
-            self.consumer.suppress_dedicated_handoff()
+        self.assertFalse(self.consumer.suppress_dedicated_handoff())
+        self.assertEqual(self.consumer.excluded_runs(), {"run-old"})
+        self.assertEqual(self.events.undelivered(), claim["events"])
+        self.assertFalse(self.consumer.path.exists())
         self.manager.request_cancel.assert_not_called()
 
     def test_non_forge_receipt_path_is_not_opened_for_classification(self):

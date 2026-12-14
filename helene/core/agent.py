@@ -1030,7 +1030,7 @@ def build_state_block(*, hide_identity_load: bool = False,
         pass
     try:
         with pre_model_timing.span("state.capabilities"):
-            snap = capabilities.snapshot()
+            snap = capabilities.state_snapshot()
         tools = snap.get("tools") if isinstance(snap, dict) else {}
         tools = tools if isinstance(tools, dict) else {}
         gates = tools.get("gates") if isinstance(tools.get("gates"), dict) else {}
@@ -1048,7 +1048,8 @@ def build_state_block(*, hide_identity_load: bool = False,
     except Exception:
         pass
     try:
-        rows.append(_state_record("forge", active=bool(forge.state_line())))
+        with pre_model_timing.span("state.forge"):
+            rows.append(_state_record("forge", active=bool(forge.has_activity())))
     except Exception:
         pass
     try:
@@ -1107,7 +1108,8 @@ def build_state_block(*, hide_identity_load: bool = False,
     except Exception:
         pass
     try:
-        stats = people.loops_stats()
+        with pre_model_timing.span("state.loops"):
+            stats = people.loops_stats()
         rows.append(_state_record(
             "loops", open=_bounded_state_int(stats.get("open")) or 0,
             parked=_bounded_state_int(stats.get("parked")) or 0,
@@ -1124,7 +1126,8 @@ def build_state_block(*, hide_identity_load: bool = False,
         pass
     try:
         import perception
-        panel = perception.panel_state()
+        with pre_model_timing.span("state.perception"):
+            panel = perception.panel_state()
         skips = panel.get("skips_today") if isinstance(panel, dict) else {}
         skips = skips if isinstance(skips, dict) else {}
         skip_count = sum(
@@ -1191,7 +1194,8 @@ def build_state_block(*, hide_identity_load: bool = False,
     except Exception:
         pass
     try:
-        rows.append(_state_record("selfdev", pending_review_count=len(selfdev.pending_review())))
+        with pre_model_timing.span("state.selfdev"):
+            rows.append(_state_record("selfdev", pending_review_count=len(selfdev.pending_review())))
     except Exception:
         pass
     try:
@@ -1491,7 +1495,7 @@ def _fold_offer_places(offers: dict) -> list[dict]:
 
 
 @frame_language.pinned
-def build_state_evidence_block(*, hide_identity_load: bool = False,
+def build_state_evidence_block(*, hide_identity_load: bool = False, prior_hour_id: str = "",
                                self_only: bool = False,
                                include_deployment_notice: bool = False) -> str:
     """Mutable state continuity at lower prompt priority, never SYSTEM authority.
@@ -1585,7 +1589,7 @@ def build_state_evidence_block(*, hide_identity_load: bool = False,
             include_load=not hide_identity_load,
         )),
         ("recent_durable_artifact_evidence", computer_memory.recent_artifact_evidence),
-        ("latest_lived_turn", lambda: turns.state_line(boot_ts=_BOOT_TS.timestamp())),
+        ("latest_lived_turn", lambda: turns.state_line(boot_ts=_BOOT_TS.timestamp(), prior_hour_id=prior_hour_id)),
         # Файл, который маршрут отверг навсегда. Висит в кадре, пока она сама не решит,
         # что с ним делать: у неё есть руки переслать его иначе или сказать вслух.
         ("undelivered_media", undelivered_media_state_line),
@@ -9928,6 +9932,7 @@ class ChannelContext:
     # speak, summon the turn, or delegate authority. Setting it grants no private
     # visibility; that still derives only from the actual Praxis/owner audience.
     scheduled_target_id: str | int | None = None
+    prior_hour_id: str = ""
 
     @property
     def scope(self) -> str:
@@ -11191,7 +11196,7 @@ def _build_prompt_parts(
     # Знание о себе — в любой комнате; о ДРУГИХ людях молчит (см. NOT_HERS_LABELS).
     with pre_model_timing.span("old_context.state_evidence"):
         state_evidence = build_state_evidence_block(
-            hide_identity_load=ctx.hide_identity_load,
+            prior_hour_id=ctx.prior_hour_id, hide_identity_load=ctx.hide_identity_load,
             self_only=not owner_context,
             include_deployment_notice=include_deployment_notice,
         )
@@ -12424,7 +12429,7 @@ def _tool_has_side_effect(name: str, call_input: dict) -> bool:
             args = forge_review.validate_call(call_input)
         except (TypeError, ValueError):
             return True  # Invalid calls are refused before dispatch, not read/replayed.
-        return args.get("action", "status") not in ("", "status")
+        return args.get("action", "status") not in ("", "status", "list")
     action = call_input.get("action")
     if name == "proposal":
         return not (action in {"list", "diff"} or
@@ -17450,7 +17455,7 @@ def _resume_stale_guard(manager, run_id: str) -> str:
         return ""
 
 
-def resume_durable_runs(*, limit: int = 20) -> list[dict]:
+def resume_durable_runs(*, limit: int = 20, exclude_run_ids=()) -> list[dict]:
     """Scan interrupted runs and attempt exact resumes; never infer evidence."""
 
     manager = _runs()
@@ -17458,6 +17463,10 @@ def resume_durable_runs(*, limit: int = 20) -> list[dict]:
     candidates: list[tuple[str, int]] = []
     # Возобновлять терминальные нечего — отсеиваем их без замка (py-spy 31.07).
     for run_id in manager.live_run_ids():
+        # A held activation may have unknown effects. Even a cancellation
+        # or stale guard would change its ledger before the resume entrypoint.
+        if run_id in exclude_run_ids:
+            continue
         try:
             manifest = manager.manifest(run_id)
             status = str(manifest.get("status") or "")
@@ -21233,6 +21242,8 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
     if work_id and (hourly is not None or _is_rest_goal(goal)):
         raise ValueError("a focused work run is not an independent hour or retreat")
     continuity = hourly_continuity.context(_runs(), hourly) if hourly is not None else ""
+    if hourly is not None and continuity:
+        ctx = replace(ctx, prior_hour_id=social_pulse.prior_window(hourly).get("window_run_id", ""))
     if work_id:
         import work_focus
         row = work_store.card(work_id)
@@ -21256,6 +21267,8 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
         work_store.attach_run(work_id, durable.run_id)
     if hourly is not None and not hourly_continuity.matches(durable, hourly):
         raise DurableExecutionError("hourly window did not receive its assigned durable run")
+    if hourly is not None:
+        turn["run_id"] = hourly.run_id
     if on_run is not None and durable is not None:
         # ⚠ Тот же миг, что и у пробуждения: владение намерением передаётся, когда ран
         # СУЩЕСТВУЕТ, а не когда взят замок. Между взятием замка и этой строкой лежат

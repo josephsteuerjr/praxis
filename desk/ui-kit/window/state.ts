@@ -4,6 +4,7 @@ import contract from "../contract.json";
 import { RecentMap } from "../recent-map";
 
 export interface AgentState {
+  autonomy?: {previous?:boolean; paused?:boolean; available?:boolean; stopped?:boolean};
   agent: string;
   owner: string;
   level: "ok" | "live" | "warn" | "error" | "off";
@@ -82,7 +83,7 @@ export interface Run {
 export interface Room {
   key: string;
   name: string;
-  kind: "window" | "telegram";
+  kind: "window" | "telegram" | "matrix";
   live: boolean;
   count: number;
   /** Свежесть архива (нс), для сортировки; 0 — неизвестно. */

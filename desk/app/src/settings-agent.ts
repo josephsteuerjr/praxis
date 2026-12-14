@@ -1,3 +1,4 @@
+import { matrixPreview, type MatrixStatus } from "../../ui-kit/matrix-preview";
 import { t as uiText } from "../../lang/lang";
 // Карточки МЕСТНОГО агента: модель, Telegram, ограда рук со службой, песочница,
 // монтирование, управление компьютером, папка данных.
@@ -645,6 +646,8 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
   syncTg();
   if (tgMode === "account" && draft.telegram.api_id) void accCall("status");
   cards.push(inGroup(card("Telegram", tgBox), GROUP.connections));
+  const matrix = matrixPreview(() => api<MatrixStatus>("/api/matrix/status"));
+  cards.push(inGroup(card("Matrix", matrix), GROUP.connections));
   // 2.8.12 (owner, 20.11): «where the proxy comes from» and «who goes
   // through it» are separate. Hélène bridges are sources (the frame mounts
   // them into networkSources); Telegram and the relay each choose a route.

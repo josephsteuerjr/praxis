@@ -30,13 +30,28 @@ def is_paused(tree):
         return True
     return generation is not None and generation['paused']
 
+def preserve_previous_pause(tree):
+    """Run after exclusive tree claim. A stale resume request cannot release a pause."""
+    from localharness import owner_stop
+    ctl=Path(tree)/'memory/.control'
+    pending=[_read(ctl/name) for name in ('autonomy-request.json','autonomy.processing.json')]
+    hold=ctl/'previous-pause.json'
+    if any(v.get('action')=='pause' for v in pending) and not is_paused(tree):
+        owner_stop.change_pause(tree,True,reason='pending pause at upgrade',via='previous-owner')
+    if is_paused(tree):
+        pause=_read(ctl/'autonomy-paused.json')
+        if pause.get('via','owner') in ('owner','window','phone','previous-owner') and not hold.exists():
+            _write(hold,{'paused':True,'previous':pause,'at':time.time()})
+
 def state(tree):
     ctl=Path(tree)/'memory/.control';reader=_read(ctl/'desk_inbox/.reader.json');worker=reader.get('autonomy')
     try:fresh=type(reader.get('pid')) is int and reader['pid']>0 and 0<=time.time()-float(reader.get('at'))<15
     except (TypeError,ValueError,OverflowError):fresh=False
     supported=isinstance(worker,dict) and worker.get('protocol')==1 and bool(reader.get('started'))
     paused=is_paused(tree)
-    return {'supported':supported,'available':fresh and supported,'paused':paused,
+    previous=paused and ((ctl/'previous-pause.json').exists() or
+                         _read(ctl/'autonomy-paused.json').get('via')=='first-start')
+    return {'supported':supported,'available':fresh and supported,'paused':paused,'previous':previous,
             'stopped':bool(worker.get('stopped')) if supported and fresh else None,
             'pid':reader.get('pid') if fresh else None,'started':reader.get('started') if fresh else None,
             'pending':_read(ctl/'autonomy-request.json') or _read(ctl/'autonomy.processing.json') or None,
@@ -94,6 +109,8 @@ def consume(tree,manager,statuses,started,before_resume=None):
             if receipt['failed']:receipt['note']+=' Остановка некоторых текущих действий не подтверждена; подробности в расписке управления.'
         elif asked['action']=='resume':
             with owner_stop.LOCK:
+                if (ctl/'previous-pause.json').exists() and asked.get('by')!='local-upgrade':
+                    raise RuntimeError('Explicit local start required')
                 if owner_stop.stopped():raise RuntimeError('Аварийный стоп снимается отдельно владельцем.')
                 newer=_read(ctl/'autonomy-request.json')
                 pause=_read(ctl/'autonomy-paused.json')
@@ -105,6 +122,8 @@ def consume(tree,manager,statuses,started,before_resume=None):
                     if before_resume:before_resume()
                     _write(ctl/'autonomy-receipt.json',{**receipt,'phase':'resume_prepared'})
                 owner_stop.resume()
+                if (ctl/'previous-pause.json').exists():
+                    os.replace(ctl/'previous-pause.json',ctl/'previous-pause.resolved.json')
             receipt.update(done=True,note='Агент продолжает работу. Накопившиеся обращения Telegram сохранены без отдельных ответов.')
         else:raise ValueError('Неизвестная команда автономии.')
     except Exception as exc:receipt.update(note=str(exc)[:240],error=type(exc).__name__)

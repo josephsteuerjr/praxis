@@ -4570,11 +4570,16 @@ def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = 
             return json.dumps(_unit_state(directory), ensure_ascii=False)
     remote = _remote_client(task)
     if action == "list":
+        import forge_activity
         rows = _units(task_id, "verifications")
-        return "\n".join(
+        own = [
             f"{row['id']} [{row.get('status')}] passed={row.get('passed', 0)} failed={row.get('failed', 0)}"
+            f" task={task_id} created={row.get('created') or '?'} finished={row.get('finished') or '?'}"
+            f" tree={row.get('tree_sha') or '?'}"
             for row in rows[:30]
-        ) or frame_language.text('forge.execution.91')
+        ]
+        stands = forge_activity.linked_stands(task_id)
+        return "\n".join((own[:1] or [frame_language.text('forge.execution.91')]) + stands + own[1:])
     if action in {"plan", "start"}:
         if remote is not None:
             with _remote_observations(task):
@@ -6246,6 +6251,66 @@ def _finish_survey(task_id: str, beat=None) -> dict:
                                  if git_before else "")
     return survey
 
+
+def _reviewer_receipt(task_id: str, review_id: str = "") -> tuple[str, str]:
+    """Return display text and the exact frozen review receipt owned by this task."""
+    selected = str(review_id or "").strip()
+    try:
+        import forge_review
+        if not selected:
+            rows = forge_review.reviews(task_id).get("reviews", [])
+            selected = next((str(row.get("id") or "") for row in rows
+                             if row.get("kind") == "review"), "")
+        if not selected:
+            return "", ""
+        value = forge_review.status(task_id, selected)
+        verdict = str(value.get("verdict") or "insufficient").upper()
+        note = (f"Forge review {selected}: VERDICT: {verdict}; "
+                f"subject={value.get('subject_sha256')}; "
+                f"eligibility={value.get('current_eligibility')}")
+        return note, selected
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return "", selected
+
+_activity_hint: tuple[Path, str] | None = None
+
+def _task_has_activity(directory: str, task_id: str) -> bool:
+    # A full miss can touch thousands of cards. Check both file types and read
+    # each regular file directly, without creating a Path or text stream per card.
+    try:
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
+            return False
+        path = os.path.join(directory, "task.json")
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        with open(path, "rb", buffering=0) as source:
+            task = json.loads(source.read().decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (isinstance(task, dict) and task.get("id") == task_id
+            and task.get("status") in ("active", "submitted", "lost"))
+
+def has_activity() -> bool:
+    """STATE needs a flag. Child counts only exist for already-active tasks."""
+    global _activity_hint
+    base, hint = TASKS_DIR, _activity_hint
+    tried = hint[1] if hint and hint[0] == base else None
+    if tried and _task_has_activity(os.path.join(base, tried), tried):
+        return True
+    if base.is_dir():
+        with os.scandir(base) as entries:
+            for entry in entries:
+                if entry.name != tried and _task_has_activity(entry.path, entry.name):
+                    _activity_hint = (base, entry.name)
+                    return True
+    return bool(_state_upstream_line())
+
+def _state_upstream_line() -> str:
+    try:
+        return upstream_line()
+    except Exception:
+        log.debug("upstream_line упал", exc_info=True)
+        return ""
 
 def _reviewer_evidence(task_id: str) -> str:
     """Optional adversarial critic evidence from this task, not submit authority.

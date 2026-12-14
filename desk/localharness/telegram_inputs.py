@@ -198,12 +198,27 @@ class PendingInputs:
             nonce = value["nonce"]
         return lambda: self.published(key, nonce)
 
+    def _retire_frozen(self,value):
+        if value.get("run_id"):
+            return False
+        from deskd import freeze
+        if not freeze.blocked(self.tree, value["room"], when=value["created_at"],
+                              account=value["row"].get("telegram_account")):
+            return False
+        with self.lock:
+            key = identity(value)
+            live = self.items.get(key)
+            if live and not live.get("run_id") and live["nonce"] == value["nonce"]:
+                self.path(key).unlink(missing_ok=True)
+                self.items.pop(key,None)
+        return True
+
     def recover_archive(self, rooms):
         """Finish capture->archive publication before accepting new ingress."""
         with self.lock:
             values = deepcopy(list(self.items.values()))
         for value in values:
-            if value["published"]:
+            if value["published"] or self._retire_frozen(value):
                 continue
             row = value["row"]
             rooms.describe(value["room"], title=value["title"], is_dm=value["is_dm"],
@@ -237,6 +252,7 @@ class PendingInputs:
                 self.cursor += min(LIMIT, len(values))
             result, size = [], 0
             for value in values:
+                if self._retire_frozen(value): continue
                 count = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
                 if result and size + count > BYTE_LIMIT:
                     break
@@ -248,6 +264,8 @@ class PendingInputs:
 
     def bind(self, prepared, current, *, late=False, owner_direct=False):
         old = prepared["record"]
+        if self._retire_frozen(old):
+            raise ValueError("Frozen before binding")
         with self.lock:
             value = self.items.get(identity(old))
             if value is None or value["nonce"] != old["nonce"]:

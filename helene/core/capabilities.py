@@ -540,11 +540,7 @@ def skill_navigation(index_path: Path) -> str:
 
 
 @frame_language.pinned
-def snapshot() -> dict:
-    """Полный снимок возможностей (owner-взгляд). Кэш по отпечатку; модель не зовётся."""
-    fp = _fingerprint()
-    if _CACHE["fp"] == fp and _CACHE["snap"] is not None:
-        return _CACHE["snap"]
+def _tool_summary(*, full: bool):
     import agent  # лениво: агент импортирует нас
     base_tools = [t["name"] for t in (agent.BASE_TOOLS + agent.SHARED_CONTEXT_TOOLS)
                   if isinstance(t, dict) and t.get("name")]
@@ -564,13 +560,14 @@ def snapshot() -> dict:
     # оба набора из тех же констант, что раздают руки, — иначе сюда снова заедет разница.
     self_tools = [t["name"] for t in agent.PRAXIS_SELF_TOOLS
                   if isinstance(t, dict) and t.get("name")]
-    gated = {"web_search": _web_search_on(),
-             "web_search_backend": llm.web_search_backend()}
-    try:  # PASS 15: клиентские веб-руки (web_read/web_find) — не зависят от фреймворка
-        import webtool
-        gated["web_hands"] = bool(webtool.enabled())
-    except Exception:
-        gated["web_hands"] = False
+    gated = {"web_search": _web_search_on()}
+    if full:
+        gated["web_search_backend"] = llm.web_search_backend()
+        try:
+            import webtool
+            gated["web_hands"] = bool(webtool.enabled())
+        except Exception:
+            gated["web_hands"] = False
     try:
         gated["mail"] = bool(mailer.configured())
     except Exception:
@@ -582,10 +579,24 @@ def snapshot() -> dict:
         mail_hands = ["send_email", "mail_read", "mail_draft_reply"]
         owner_tools = owner_tools + mail_hands
         self_tools = self_tools + mail_hands
+    return {"base": base_tools, "owner": sorted(set(owner_tools)),
+            "self": sorted(set(self_tools)), "gates": gated}
+
+def state_snapshot():
+    """Only fields rendered in STATE. No skill walk, host health checks or RPCs."""
+    return {"tools": _tool_summary(full=False),
+            "limits": {"max_tool_iters": llm.limits().max_tool_iters},
+            "autonomy": {"merge_mode": selfdev.merge_mode()}}
+
+def snapshot() -> dict:
+    """Полный снимок возможностей (owner-взгляд). Кэш по отпечатку; модель не зовётся."""
+    fp = _fingerprint()
+    if _CACHE["fp"] == fp and _CACHE["snap"] is not None:
+        return _CACHE["snap"]
+    import agent  # лениво: агент импортирует нас
     lim = llm.limits()
     snap = {
-        "tools": {"base": base_tools, "owner": sorted(set(owner_tools)),
-                  "self": sorted(set(self_tools)), "gates": gated},
+        "tools": _tool_summary(full=True),
         "brain": llm.snapshot(),
         "limits": {
             "max_tool_iters": lim.max_tool_iters,
@@ -789,7 +800,7 @@ def describe(scope: str = "owner", *, offered: list[str] | None = None) -> str:
 def state_line() -> str:
     """Одна строка-сводка для STATE (owner tier-0). Маркер фолбэка даёт llm.state_line."""
     try:
-        s = snapshot()
+        s = state_snapshot()
         g = s["tools"]["gates"]
         lim = s["limits"]
         # Счёт по СВОЕМУ набору: STATE едет каждым ходом (с 10.11 он равен полному).

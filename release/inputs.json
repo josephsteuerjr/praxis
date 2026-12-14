@@ -1,47 +1,47 @@
 {
-  "version": "3.3.0",
-  "source_commit": "9221969c6706c1ac113f1d8ad8a73ae67d524995",
+  "version": "3.4.0",
+  "source_commit": "0bc117809e39322ea2b61737b55d789857402c21",
   "targets": {
     "windows-x86_64": {
-      "asset": "Helene-3.3.0.zip",
-      "size": 574968559,
-      "sha256": "2a83f11b873dbe693fdcdbb1320f1b283a9110a00fe2b7500f873270730bd815",
-      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.3.0/Helene-3.3.0.zip",
+      "asset": "Helene-3.4.0.zip",
+      "size": 602553101,
+      "sha256": "29774f2efb7cb435e7b7fd6e74cdefc473602442c1f1fca0d1ea2e056ec577d6",
+      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.4.0/Helene-3.4.0.zip",
       "host": "windows-x86_64"
     },
     "debian-x86_64": {
-      "asset": "Helene-3.3.0-linux-x86_64.zip",
-      "size": 914150641,
-      "sha256": "63f124635e67466ebd6ac4b5b354edf7cab8c5437082383bdfae6d5301d3e54f",
-      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.3.0/Helene-3.3.0-linux-x86_64.zip",
+      "asset": "Helene-3.4.0-linux-x86_64.zip",
+      "size": 949672892,
+      "sha256": "eab1f3438e339c1535cf2957e97892959f0d02c257b167ccc8446d2b72dba485",
+      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.4.0/Helene-3.4.0-linux-x86_64.zip",
       "host": "linux-x86_64"
     },
     "fedora-x86_64": {
-      "asset": "Helene-3.3.0-fedora-x86_64.zip",
-      "size": 916380481,
-      "sha256": "b2c97ff17e18a371f1930b1056b2ca44d5f5d65111e32d04c1cf3e0c432c4bb9",
-      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.3.0/Helene-3.3.0-fedora-x86_64.zip",
+      "asset": "Helene-3.4.0-fedora-x86_64.zip",
+      "size": 952701558,
+      "sha256": "71eabdede2ef014d41e4d85028ba41797ba080ec4851de3b5f3507227e29c89f",
+      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.4.0/Helene-3.4.0-fedora-x86_64.zip",
       "host": "linux-x86_64"
     },
     "macos-arm64": {
-      "asset": "Helene-3.3.0-macos-arm64.zip",
-      "size": 327748258,
-      "sha256": "044afa396a14fae36b72a83f27f2769cb292f45534851a05978420830e4391d5",
-      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.3.0/Helene-3.3.0-macos-arm64.zip",
+      "asset": "Helene-3.4.0-macos-arm64.zip",
+      "size": 345884989,
+      "sha256": "3037e4d10e26e95b307f6f89e6064b048898c7d87344c175b73e2581188e2bcf",
+      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.4.0/Helene-3.4.0-macos-arm64.zip",
       "host": "macos-arm64"
     },
     "macos-x86_64": {
-      "asset": "Helene-3.3.0-macos-x86_64.zip",
-      "size": 324593397,
-      "sha256": "a3e4e03dfff58260d98ff5a19af04b881a74f7171d80b01b95c58208111b3119",
-      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.3.0/Helene-3.3.0-macos-x86_64.zip",
+      "asset": "Helene-3.4.0-macos-x86_64.zip",
+      "size": 347047339,
+      "sha256": "e108dde138d913b008aab9dfb9fb1d6efd2112f74d077fd00780bcb609bd2761",
+      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.4.0/Helene-3.4.0-macos-x86_64.zip",
       "host": "macos-x86_64"
     },
     "server-linux-arm64": {
-      "asset": "Helene-3.3.0-server-linux-arm64.zip",
-      "size": 19237676,
-      "sha256": "4331cecd3ca95275c23767daab001753253deee23413e5dbe67628c214c878b3",
-      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.3.0/Helene-3.3.0-server-linux-arm64.zip",
+      "asset": "Helene-3.4.0-server-linux-arm64.zip",
+      "size": 19611805,
+      "sha256": "5fc233ad629931b85c0091c6551343a8394ad0d1db86479ea7bc82e597fd777d",
+      "url": "https://github.com/josephsteuerjr/praxis/releases/download/v3.4.0/Helene-3.4.0-server-linux-arm64.zip",
       "host": "server-linux-arm64"
     }
   }

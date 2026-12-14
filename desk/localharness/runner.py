@@ -2346,7 +2346,9 @@ def _recall_care_once() -> str:
         mem = Path(memory_index.MEM_DIR)
         database = mem / ".state" / "recall.sqlite3"
         if database.exists() and not memory_fts.refresh_requested(memory_dir=mem):
-            return "idle"
+            if memory_fts._meta(database).get("edition_projection") == "group.v2-flat.v1":
+                return "idle"
+            memory_fts.request_refresh(memory_dir=mem, reason="edition-projection-upgrade")
         started = time.monotonic()
         built = memory_index.build()
         fts = built.get("fts") or {}
@@ -2841,6 +2843,10 @@ def _reflection_tick() -> None:
     def invoke(pulse_id, goal, *, mailbox_index):
         if owner_stop.paused() or owner_stop.stopped() or _busy.get('busy'):
             return 'deferred'
+        import run_context
+        import social_pulse
+        hourly = social_pulse.HourlyWindow(pulse_id, run_context.new_run_id())
+        social_pulse.bind_window(hourly)
         # Exact Praxis self-run: no fabricated user message, no report in the
         # main chat. Its durable run retains reasoning, work and explicit sends.
         run_ids = []
@@ -2848,13 +2854,26 @@ def _reflection_tick() -> None:
             run_ids.append(run_id)
             _set_busy(True, run_id)
         try:
-            _agent.task_window(goal, mailbox_index=mailbox_index,
+            _agent.task_window(goal, hourly=hourly, mailbox_index=mailbox_index,
                                transport='connected' if _bot is not None and _bot.connected() else 'disconnected',
                                on_run=opened)
-            if not run_ids:
+            if run_ids != [hourly.run_id]:
                 return 'failed'
-            status = _agent._runs().manifest(run_ids[0]).get('status')
-            return 'silent' if status == 'done' else 'failed'
+            manager = _agent._runs()
+            status = manager.manifest(hourly.run_id).get('status')
+            if status == 'done':
+                return 'silent'
+            # A deliberate wait/block closes the pulse, not the underlying work.
+            # Technical pauses must not consume the mailbox.
+            if status in ('paused', 'blocked'):
+                import hourly_continuity
+                for event in manager.iter_events(hourly.run_id, reverse=True, strict=True):
+                    if event.get('kind') == 'status_changed':
+                        if (event.get('run_id') == hourly.run_id and event.get('from_status') == 'running'
+                                and event.get('to_status') == status and hourly_continuity._closure(event)):
+                            return 'silent'
+                        break
+            return 'failed'
         finally:
             _set_busy(False, run_ids[0] if run_ids else '')
     _reflection.tick(invoke)
@@ -3413,6 +3432,10 @@ def _handle_note(path: Path, message: str, processed: Path) -> None:
             return
         _mark_done(processed, path.name, "autonomy resume requested explicitly")
         return
+    from deskd import freeze
+    if freeze.blocked(_tree,_inbox_target(path.stem),when=path.stat().st_mtime if path.exists() else 0):
+        _mark_done(processed,path.name,"room frozen")
+        return
     if _continue_failed_command(_inbox_target(path.stem), message):
         _mark_done(processed, path.name, "failed run continued as a new run")
         return
@@ -3570,6 +3593,10 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         # Попытка засчитывается, когда ход действительно начинается (ревью 26.09, W3 S3).
         _note_tries_bump(processed, path.name, tries + 1, at=moment)
         target = _inbox_target(path.stem)
+        from deskd import freeze
+        if freeze.blocked(_tree,target,when=path.stat().st_mtime):
+            _mark_done(processed,path.name,"room frozen")
+            continue
         message, attached = _split_attachments(message)
         log.warning("replay записки без хода: %s [%s]", path.name, target)
         try:
@@ -3725,6 +3752,8 @@ def main() -> None:
 
     # Birth and proposal writes belong to the ONE runner holding this tree.
     from localharness import runner_startup
+    from deskd import autonomy as previous_autonomy
+    previous_autonomy.preserve_previous_pause(tree)
     runner_startup.phase(tree, 'layout')
     # Formerly layout ran above claim_tree: the losing runner could still seed
     # soul or publish a proposal/decision pointer before it learned it lost.
@@ -4040,7 +4069,8 @@ def main() -> None:
         # Здесь только структурное восстановление WAL. Модель и доставка
         # продолжаются ниже, отдельным шагом того же последовательного цикла.
         runner_startup.phase(tree, 'recovery')
-        recovered = agent.recover_durable_state(run_ids=startup_run_ids)
+        held = _forge_events.excluded_runs()
+        recovered = agent.recover_durable_state(run_ids=tuple(rid for rid in startup_run_ids if rid not in held))
         if recovered:
             log.warning("восстановлено прерванных ходов: %d", len(recovered))
     except Exception:

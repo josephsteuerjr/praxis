@@ -128,5 +128,5 @@ def execute(request, *, runner=None):
 
 
 if __name__ == '__main__':
-    request = json.load(sys.stdin)
-    sys.stdout.write(json.dumps(execute(request), ensure_ascii=False))
+    request = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+    sys.stdout.buffer.write(json.dumps(execute(request), ensure_ascii=False).encode('utf-8'))

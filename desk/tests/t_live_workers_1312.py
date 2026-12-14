@@ -51,6 +51,33 @@ class ActiveWorkers(unittest.TestCase):
     def ids(self):
         return sorted(w['id'] for w in forge_reader.live_workers(self.tree)['workers'])
 
+    def test_damaged_history_and_real_neighbor(self):
+        for i,size in enumerate((345,344,344,346)):
+            unit = self.work/'agents'/f'agent-{i}'
+            data = dict(id=unit.name,task_id=self.work.name,status='cancelled')
+            self.put(unit/'request.json',data)
+            (unit/'liveness.json').write_bytes(bytes(size))
+            self.units[unit]=data
+        self.worker('agent-live')
+        for _ in range(2):
+            self.assertEqual(self.observe(), ['agent-live'])
+            result = forge_reader.live_workers(self.tree)
+            self.assertFalse(result['incomplete'])
+            self.assertEqual(len(result['history']),4)
+        self.assertEqual(sorted(len(file.read_bytes()) for file in self.work.glob('agents/*/*.invalid')), [344,344,345,346])
+
+    def test_broken_history_index_does_not_hide_verified_live_neighbor(self):
+        self.worker("agent-live")
+        self.assertEqual(self.observe(),["agent-live"])
+        index = self.root.parent/"live-workers.json"
+        snapshot = json.loads(index.read_bytes())
+        for broken in (None, {}, "xy", [1], ["..","invalid"]):
+            self.put(index,dict(snapshot,history=[broken,["code-old","agent-old"]]))
+            result = forge_reader.live_workers(self.tree)
+            self.assertEqual([w["id"] for w in result["workers"]],["agent-live"])
+            self.assertEqual(result["history"],[["code-old","agent-old"]])
+            self.assertTrue(result["incomplete"])
+
     def test_exact_workers_reused_pid_stale_and_terminal(self):
         a, pa = self.worker('agent-a')
         b, pb = self.worker('agent-b')

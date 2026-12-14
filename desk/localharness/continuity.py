@@ -30,6 +30,7 @@ class Continuity:
         # и тогда очередь честно не разбирается, а не разбирается наполовину.
         self.media_sender = media_sender
         self.telegram = telegram
+        self.forge_exclusions = frozenset
         self._activation = None
 
     def telegram_binding(self, room, principal):
@@ -157,6 +158,9 @@ class Continuity:
 
         @functools.wraps(original_resume)
         def resume(run_id):
+            if run_id in self.forge_exclusions():
+                return {"run_id": run_id, "status": "not_resumable", "reason": "forge_hold",
+                        "lease_acquired": False, "effects_started": False}
             owner_stop.require_admission()
             context = agent._runs().context(run_id)
             self.activity(run_id, str(context.delivery_chat_id or ""))
@@ -196,7 +200,10 @@ class Continuity:
 
     def deliver_pending_text(self) -> int:
         accepted = 0
-        for plan in self.agent.run_pending_text_deliveries(limit=20):
+        held = self.forge_exclusions()
+        for plan in self.agent.run_pending_text_deliveries(limit=20 + len(held)):
+            if plan["run_id"] in held:
+                continue
             room = str(plan.get("conversation_id") or "")
             if not transport.is_room(room):
                 if self.telegram is not None:
@@ -299,7 +306,10 @@ class Continuity:
         if self.media_sender is None:
             return 0
         sent = 0
-        for plan in self.agent.run_pending_media_deliveries(limit=20):
+        held = self.forge_exclusions()
+        for plan in self.agent.run_pending_media_deliveries(limit=20 + len(held)):
+            if plan["run_id"] in held:
+                continue
             run_id = plan["run_id"]
             room = str(plan.get("conversation_id") or "")
             try:
@@ -356,7 +366,8 @@ class Continuity:
 
     def resume_due(self) -> list[dict]:
         self.deliver_pending_text()
-        reports = self.agent.resume_durable_runs(limit=1)
+        held = self.forge_exclusions()
+        reports = self.agent.resume_durable_runs(limit=1, **({"exclude_run_ids": held} if held else {}))
         self.deliver_pending_text()
         # Медиа — ПОСЛЕ подъёма ходов: именно возобновлённый ход и кладёт файл в спул,
         # а до него разбирать нечего.

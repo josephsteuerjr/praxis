@@ -17,7 +17,7 @@ import "./styles/paper.css";
 import "./styles/turns.css";
 import { reviewActivity } from "./review-activity";
 import { ApiError, api, cfg, channelURL, connect, electron, inTauri, onConnection, onEvent, post, shell } from "../../ui-kit/window/api";
-import { mountAutonomy, type AutonomyState } from "../autonomy";
+import { mountRoomControl } from "../room-control";
 import * as scroll from "./scroll";
 import * as look from "./look";
 import { mountPanelWidths } from "./panel-widths";
@@ -170,15 +170,16 @@ export function start(opts: WindowOptions): void {
   engineControls.className = "engine-controls";
   engineControls.innerHTML = uiText("ui.ui.kit.window.main.afb0cc90ae");
   document.querySelector(".head-side")?.append(engineControls);
-  const autonomyControls = document.createElement("div");
-  autonomyControls.className = "engine-controls";
-  document.querySelector(".head-side")?.prepend(autonomyControls);
-  mountAutonomy(autonomyControls, {
-    compact: true,
-    onStateChange: () => void refreshState(),
-    read: () => api<AutonomyState>("/api/autonomy"),
-    write: action => post("/api/autonomy", { action }),
-    identity: () => cfg.base + "\n" + cfg.key,
+  let heldRoom = "";
+  const locked = () => !!heldRoom && heldRoom===JSON.stringify([cfg.base,cfg.key,cfg.agent,S.room]);
+  const syncRoom = mountRoomControl(document.querySelector("#head")!, {
+    identity: () => JSON.stringify([cfg.base,cfg.key,cfg.agent]), agent: () => S.agent || cfg.agent || "",
+    room: () => S.rooms.find(r=>r.key===S.room)?.stub ? "" : S.room, name: () => S.roomName || S.room,
+    read:path=>api(path),write:(path,value)=>post(path,value),panic:()=>post("/api/panic",{}),toast,
+    onFreeze: (room,held) => {
+      heldRoom=held ? JSON.stringify([cfg.base,cfg.key,cfg.agent,room]) : "";
+      if (room===S.room) syncComposer();
+    },
   });
   if (opts.claudeLayout) {
     pulseBox.hidden = true;
@@ -402,7 +403,7 @@ export function start(opts: WindowOptions): void {
   // Shared recording owner: release sends in the window and globally; Shift pauses.
   const micBtn = document.querySelector<HTMLButtonElement>("#mic");
   const voiceComposer = micBtn ? mountVoiceComposer({mic: micBtn, composer: composerBox,
-    target: () => ownerState?.stopped || engineOperation || S.rooms.find(r=>r.key===S.room)?.stub ? null
+    target: () => locked() || S.room.startsWith("mx-") || ownerState?.stopped || engineOperation || S.rooms.find(r=>r.key===S.room)?.stub ? null
       : {agent:S.agent,room:S.room,name:S.roomName || S.agent,route:channelURL('/api/say')},
     send: async (blob,target) => {
       if(S.agent!==target.agent || ownerState?.stopped || engineOperation) throw Error(uiText("ui.ui.kit.window.main.839575fb26"));
@@ -1149,6 +1150,7 @@ export function start(opts: WindowOptions): void {
     talk.leaveRoom();
     S.room = room.key;
     S.roomName = room.name;
+    void syncRoom(true);
     renderRooms();
     // ⚠ Единственное место, где сохранённый узел соврал бы: комната сменилась, а в «Чате»
     // на кадр осталась бы чужая переписка. Узел и прокрутку выбрасываем.
@@ -1201,11 +1203,11 @@ export function start(opts: WindowOptions): void {
     const nodes: HTMLElement[] = [];
     let group = "";
     for (const room of S.rooms) {
-      if (room.kind === "telegram" && group !== "telegram") {
-        group = "telegram";
+      if (room.kind !== "window" && group !== room.kind) {
+        group = room.kind;
         const label = document.createElement("div");
         label.className = "rooms-group";
-        label.textContent = "Telegram";
+        label.textContent = room.kind==="matrix" ? "Matrix" : "Telegram";
         nodes.push(label);
       }
       nodes.push(roomButton(room));
@@ -1442,7 +1444,26 @@ export function start(opts: WindowOptions): void {
     return { level: "warn", phrase: uiText("ui.ui.kit.window.main.66661d74a2", {p0: String(age)}) };
   }
 
+  const previous = document.createElement("button");
+  previous.type = "button";
+  previous.className = "chip";
+  previous.hidden = true;
+  previous.textContent = uiText("room.previous");
+  previous.title = uiText("room.previousHint");
+  document.querySelector("#head .head-copy")?.after(previous);
+  previous.onclick = async () => {
+    const identity=JSON.stringify([cfg.base,cfg.key,cfg.agent]);
+    if (!LOCAL_AGENT || foreignHarness() || previous.hidden || previous.disabled) return;
+    previous.disabled=true;
+    try {
+      const row = await post<{ok:boolean;note?:string}>("/api/previous-start",{});
+      if(identity===JSON.stringify([cfg.base,cfg.key,cfg.agent])) toast(row.note || uiText("room.changed"));
+    } catch { toast(uiText("room.unavailable")); }
+    finally { previous.disabled=false; void refreshState(); }
+  };
   function renderState(s: AgentState | null, connected: boolean) {
+    previous.hidden = !(connected && LOCAL_AGENT && !foreignHarness() && s?.autonomy?.previous &&
+      s.autonomy.paused && s.autonomy.available && s.autonomy.stopped===false);
     paintPulse(connected);
     const words = engineWords(ownerState, engineOperation);
     if (words) {
@@ -1638,8 +1659,15 @@ export function start(opts: WindowOptions): void {
     const room = S.rooms.find((r) => r.key === S.room);
     composerTarget.textContent = isWindowRoom(S.room) ? "" : uiText("ui.ui.kit.window.main.5a6cd515aa", {p0: String(S.roomName)});
     say.placeholder = room?.stub ? uiText("ui.ui.kit.window.main.577c3d895b") : isWindowRoom(S.room) ? uiText("ui.ui.kit.window.main.2834f2a6ac") : uiText("ui.ui.kit.window.main.15b5779ec1", {p0: String(S.roomName)});
-    say.disabled = !!room?.stub;
-    const blocked = !!ownerState?.stopped || !!engineOperation;
+    const readOnly = S.room.startsWith("mx-");
+    if (readOnly) { composerTarget.textContent="Matrix"; say.placeholder=uiText("matrix.read"); }
+    if (locked()) {
+      composerTarget.textContent=uiText("room.frozen");
+      say.placeholder=uiText("room.thaw")+" · ❄";
+    }
+    say.readOnly=locked();
+    say.disabled = !!room?.stub || readOnly;
+    const blocked = locked() || readOnly || !!ownerState?.stopped || !!engineOperation;
     send.disabled = !!room?.stub || sending || blocked;
     attachBtn.disabled = !!room?.stub || blocked;
     syncMicButton();
@@ -1710,7 +1738,8 @@ export function start(opts: WindowOptions): void {
   }
 
   async function doSend() {
-    if (sending || ownerState?.stopped || engineOperation) return;
+    if (locked()) { toast(uiText("room.thaw")+" · ❄"); return; }
+    if (S.room.startsWith("mx-") || sending || ownerState?.stopped || engineOperation) return;
     if(voiceComposer && voiceComposer.session.state!=="idle" && !say.value.trim() && !attachments.length){await voiceComposer.session.send();return String(voiceComposer.session.state)==="idle";}
     const typedText = say.value.trim();
     const files = attachments.slice();

@@ -19,12 +19,18 @@ class Channel(unittest.IsolatedAsyncioTestCase):
             reader.write_text(json.dumps({'pid':os.getpid(),'at':time.time(),'started':'test-boot','autonomy':{'protocol':1,'stopped':False}}))
             with mock.patch.object(deskapp.readers,'tree',return_value=root):
                 for role in ('owner','device'):
-                    state=await deskapp._tunnel_dispatch('GET','/api/autonomy',None,role=role)
-                    self.assertEqual(state['status'],200);self.assertTrue(state['body']['available'])
-                    queued=await deskapp._tunnel_dispatch('POST','/api/autonomy',{'action':'pause'},role=role)
-                    self.assertEqual(queued['status'],200);self.assertTrue(queued['body']['ok']);self.assertFalse(autonomy.state(root)['paused'])
-                invalid=await deskapp._tunnel_dispatch('POST','/api/autonomy',[],role='device');self.assertEqual(invalid['status'],400)
-                refused=await deskapp._tunnel_dispatch('POST','/api/autonomy',{'action':'panic'},role='owner');self.assertFalse(refused['body']['ok'])
+                    state=await deskapp._tunnel_dispatch('GET','/api/rooms/freeze?room=window',None,role=role)
+                    self.assertEqual(state['status'],200)
+                    command=dict(state['body'],room='window',frozen=role=='owner',id='test-command-'+role)
+                    result=await deskapp._tunnel_dispatch('POST','/api/rooms/freeze',command,role=role)
+                    self.assertEqual(result['status'],200)
+                    self.assertEqual(result['body']['frozen'],role=='owner')
+                    for action in ('pause','resume'):
+                        retired=await deskapp._tunnel_dispatch('POST','/api/autonomy',{'action':action},role=role)
+                        self.assertNotEqual(retired['status'],200)
+                    denied=await deskapp._tunnel_dispatch('POST','/api/previous-start',{},role=role)
+                    self.assertIn(denied['status'],(403,404))
+                self.assertFalse((reader.parents[1]/'autonomy-request.json').exists())
                 forbidden=await deskapp._tunnel_dispatch('GET','/api/anatomy',None,role='device');self.assertEqual(forbidden['status'],403)
                 (root/'memory/.control/autonomy-paused.json').write_text('{}')
                 with mock.patch.object(deskapp.readers,'state',return_value={'level':'ok','phrase':'ready','runner':{'alive':True}}):

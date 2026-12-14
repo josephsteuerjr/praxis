@@ -107,7 +107,9 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
   error.hidden = group.hidden = true;
   error.setAttribute("role", "status");
   group.append(title, choices, detail);
-  host.prepend(error, group);
+  const history = element("p", "activity-json-note");
+  history.hidden = true;
+  host.prepend(error, history, group);
   let selected = "", reading: ReturnType<typeof calls> | undefined;
   let generation = 0, timer = 0, expiry = 0, watching = "";
   const buttons = new Map<string, HTMLButtonElement>();
@@ -121,6 +123,7 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
     void reading?.();
   }
   function paint(workers: Worker[], failed: boolean) {
+    history.hidden = true;
     error.hidden = !failed;
     const keys = new Set(workers.map(workerKey));
     for (const [key, button] of buttons) {
@@ -148,12 +151,16 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
     const valid = () => ticket === generation && watching === channel();
     const started = performance.now();
     try {
-      const data = await api<{workers:Worker[]; incomplete?:boolean; valid_ms?:number}>("/api/forge/live");
+      const data = await api<{workers:Worker[]; history?:string[][]; incomplete?:boolean; valid_ms?:number}>("/api/forge/live");
       if (!valid()) return;
       const ttl = Math.min(6000, data.valid_ms ?? 6000) - (performance.now() - started);
       if (!Array.isArray(data.workers) || !(ttl > 0)) throw Error();
       clearTimeout(expiry);
       paint(data.workers, !!data.incomplete);
+      if (data.history?.length) {
+        history.textContent = t("turn_activity.archive_error", { ids: data.history.map(pair => pair.join("/")).join(", ") });
+        history.hidden = false;
+      }
       void reading?.();
       if (data.workers.length) expiry = window.setTimeout(() => paint([], true), ttl);
     } catch { if (valid()) paint([], true); }

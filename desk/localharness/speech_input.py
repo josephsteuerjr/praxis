@@ -25,7 +25,7 @@ def recognize(source, local, *, settings, owner_dm, unavailable, signature):
         previous = voice_admission.state(source)
         if previous.get("sha256") == digest and previous.get("status") == "ready":
             return "[Транскрипт голосового]: " + previous["transcript"]
-        key = f"{signature}:{mode}:{enabled}:{owner_dm}"
+        key = f"{signature}:{mode}:{enabled}:{owner_dm}:{settings.get('long_audio') is True}"
         if (previous.get("sha256") == digest and previous.get("signature") == key
                 and previous.get("notice") and not previous.get("retry_requested")):
             return previous["notice"]
@@ -36,7 +36,7 @@ def recognize(source, local, *, settings, owner_dm, unavailable, signature):
             if allowed:
                 try:
                     import video_read
-                    part = video_read.short_audio(path)
+                    part = video_read.short_audio(path, allow_long=settings.get("long_audio") is True)
                     # Atomic single-use admission belongs to the original recording,
                     # independent of retry, a later configuration or a new process.
                     claim = path_for(path, digest + "-astra")

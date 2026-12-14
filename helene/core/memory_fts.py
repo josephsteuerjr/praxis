@@ -17,6 +17,8 @@ import json
 import os
 import re
 import sqlite3
+import struct
+from collections import OrderedDict
 import threading
 import time
 import uuid
@@ -390,6 +392,7 @@ def clear_path_cache() -> None:
     global _POSIX_GEN
     _POSIX_GEN += 1
     _POSIX.clear()
+    _GROUP_LENGTHS.clear()
 
 
 def _posix(path: Path) -> str:
@@ -1133,7 +1136,7 @@ def _group_row_rank(item: dict, index: int) -> tuple[int, float, int]:
             epoch, index)
 
 
-def _current_group_rows(path: Path) -> tuple[list[dict], int]:
+def _current_group_rows(path: Path, *, cooperative: bool = False) -> tuple[list[dict], int]:
     """Materialise current Telegram message states from an append-only group archive.
 
     Edits and deletion tombstones remain in the canonical JSONL for audit, but the
@@ -1150,6 +1153,8 @@ def _current_group_rows(path: Path) -> tuple[list[dict], int]:
         return [], corrupt
     with stream:
         for index, line in enumerate(stream):
+            if cooperative and index and index % 128 == 0:
+                time.sleep(0.0005)
             if not line.strip():
                 continue
             try:
@@ -1213,7 +1218,13 @@ def _current_group_rows(path: Path) -> tuple[list[dict], int]:
                 latest[key] = (rank, item)
             if unknown is not None:
                 unknown_deletions.pop(mid, None)
-    return [item for _rank, item in latest.values()], corrupt
+    # As in group_context._latest_message_states(suppress_deleted=True),
+    # a Telegram deletion is terminal across topics of this one peer. The
+    # unknown-topic marker can arrive after the archived original, too.
+    deleted = {mid for (_, mid), (_, item) in latest.items()
+               if item.get("kind") == "deletion"}
+    return [item for (_, mid), (_, item) in latest.items()
+            if mid not in deleted or item.get("kind") == "deletion"], corrupt
 
 
 def _source_chunks(source: Source) -> tuple[list[dict], int]:
@@ -1374,70 +1385,76 @@ def _source_chunks(source: Source) -> tuple[list[dict], int]:
             stream_ctx = source.path.open("r", encoding="utf-8", errors="replace")
         except OSError:
             return rows, corrupt
-    seen_keys: set[str] = set()
     with stream_ctx as stream:
-        for line_no, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except (TypeError, ValueError):
-                corrupt += 1
-                continue
-            if not isinstance(item, dict):
-                corrupt += 1
-                continue
-            text = _json_text(item)
-            automatic_text = text
-            if source.kind == "computer_event" and item.get("goal"):
-                automatic_item = dict(item)
-                automatic_item.pop("goal", None)
-                automatic_text = _json_text(automatic_item)
-            if len(text) < 3:
-                continue
-            event_id = str(item.get("id") or item.get("event_id") or "")
+        return _project_stream(source, enumerate(stream, 1), corrupt)
+
+
+def _project_stream(source: Source, numbered: Iterable[tuple[int, str]],
+                    corrupt: int = 0) -> tuple[list[dict], int]:
+    rows: list[dict] = []
+    seen_keys: set[str] = set()
+    for line_no, line in numbered:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except (TypeError, ValueError):
+            corrupt += 1
+            continue
+        if not isinstance(item, dict):
+            corrupt += 1
+            continue
+        text = _json_text(item)
+        automatic_text = text
+        if source.kind == "computer_event" and item.get("goal"):
+            automatic_item = dict(item)
+            automatic_item.pop("goal", None)
+            automatic_text = _json_text(automatic_item)
+        if len(text) < 3:
+            continue
+        event_id = str(item.get("id") or item.get("event_id") or "")
+        key = _stream_key(event_id, line_no, line)
+        if key in seen_keys:
             digest = hashlib.sha256(line.encode("utf-8", "replace")).hexdigest()[:16]
-            key = f"event:{event_id}" if event_id else f"line:{line_no}:{digest}"
-            if key in seen_keys:
-                key = f"{key}:duplicate:{line_no}:{digest}"
-            seen_keys.add(key)
-            refs = _list_strings(item.get("refs") or item.get("evidence_refs"))
-            supersedes = _list_strings(item.get("supersedes"))
-            run_id = str(item.get("run_id") or (item.get("meta") or {}).get("run_id") or "") \
-                if isinstance(item.get("meta") or {}, dict) else str(item.get("run_id") or "")
-            row = {
-                "chunk_key": key, "text": automatic_text,
-                "source_type": source.kind,
-                "automatic_eligible": (
-                    event_id in set((source.meta or {}).get("automatic_event_ids") or ())
-                    if source.kind == "life_event"
-                    else memory_provenance.self_event_automatic_recall_allowed(item)
-                    if source.kind == "self_event"
-                    # 02.08: её заметки НАМЕРЕННО не в автоматическом канале. Здесь
-                    # умолчание — True, поэтому новый вид иначе молча вошёл бы в её канон;
-                    # а что попадает в кадр на КАЖДОМ ходе — решение владельца и её, не моё
-                    # (граница из чеклиста: состав канона мы своей рукой не двигаем).
-                    # Явный recall их находит с этого коммита — этого хватает, чтобы
-                    # проверить гипотезу «урок возвращается», не меняя её канон.
-                    else False
-                    if source.kind == "authored_note"
-                    else True
-                ),
-                "source": str(item.get("actor") or item.get("device_id")
-                              or item.get("task_id") or source.kind),
-                "visibility": _chunk_visibility(automatic_text, source.visibility, item),
-                "at": str(item.get("ts") or item.get("at") or item.get("created_at") or ""),
-                "event_id": event_id, "run_id": run_id, "refs": refs,
-                "supersedes": supersedes, "entities": _json_entities(item),
-                "desire_id": str(item.get("desire_id") or ""),
-            }
-            if source.kind == "computer_event" and automatic_text != text:
-                rows.append({
-                    **row, "chunk_key": f"{key}:explicit", "text": text,
-                    "automatic_eligible": False,
-                    "visibility": _chunk_visibility(text, source.visibility, item),
-                })
-            rows.append(row)
+            key = f"{key}:duplicate:{line_no}:{digest}"
+        seen_keys.add(key)
+        refs = _list_strings(item.get("refs") or item.get("evidence_refs"))
+        supersedes = _list_strings(item.get("supersedes"))
+        run_id = str(item.get("run_id") or (item.get("meta") or {}).get("run_id") or "") \
+            if isinstance(item.get("meta") or {}, dict) else str(item.get("run_id") or "")
+        row = {
+            "chunk_key": key, "text": automatic_text,
+            "source_type": source.kind,
+            "automatic_eligible": (
+                event_id in set((source.meta or {}).get("automatic_event_ids") or ())
+                if source.kind == "life_event"
+                else memory_provenance.self_event_automatic_recall_allowed(item)
+                if source.kind == "self_event"
+                # 02.08: её заметки НАМЕРЕННО не в автоматическом канале. Здесь
+                # умолчание — True, поэтому новый вид иначе молча вошёл бы в её канон;
+                # а что попадает в кадр на КАЖДОМ ходе — решение владельца и её, не моё
+                # (граница из чеклиста: состав канона мы своей рукой не двигаем).
+                # Явный recall их находит с этого коммита — этого хватает, чтобы
+                # проверить гипотезу «урок возвращается», не меняя её канон.
+                else False
+                if source.kind == "authored_note"
+                else True
+            ),
+            "source": str(item.get("actor") or item.get("device_id")
+                          or item.get("task_id") or source.kind),
+            "visibility": _chunk_visibility(automatic_text, source.visibility, item),
+            "at": str(item.get("ts") or item.get("at") or item.get("created_at") or ""),
+            "event_id": event_id, "run_id": run_id, "refs": refs,
+            "supersedes": supersedes, "entities": _json_entities(item),
+            "desire_id": str(item.get("desire_id") or ""),
+        }
+        if source.kind == "computer_event" and automatic_text != text:
+            rows.append({
+                **row, "chunk_key": f"{key}:explicit", "text": text,
+                "automatic_eligible": False,
+                "visibility": _chunk_visibility(text, source.visibility, item),
+            })
+        rows.append(row)
     if whole_docs_enabled():
         return _stream_windows(rows), corrupt
     return rows, corrupt
@@ -1449,7 +1466,10 @@ def _source_snapshot(source: Source) -> str:
         stat = source.path.stat()
     except OSError:
         return ""
-    return f"{source.kind}\x00{stat.st_size}\x00{stat.st_mtime_ns}"
+    # Refresh old group projections on the next maintenance pass even if
+    # their archive bytes did not change. Other source snapshots stay valid.
+    kind = "group_message.v2" if source.kind == "group_message" else source.kind
+    return f"{kind}\x00{stat.st_size}\x00{stat.st_mtime_ns}"
 
 
 def _snapshots(sources: list[Source]) -> dict[str, str]:
@@ -1582,7 +1602,7 @@ def rebuild(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
         with _LOCK:
             return _rebuild_locked(base=base, path=path, tmp=tmp, sources=sources,
                                    snapshots=snapshots, fingerprint=fingerprint,
-                                   memory_dir=memory_dir)
+                                   memory_dir=memory_dir, skills_dir=skills_dir)
     finally:
         _REBUILDING.clear()
         _drain_deferred_upserts()
@@ -1679,7 +1699,7 @@ def _drain_deferred_upserts() -> None:
 
 
 def _rebuild_locked(*, base: Path, path: Path, tmp: Path, sources, snapshots,
-                    fingerprint: str, memory_dir: Path) -> dict:
+                    fingerprint: str, memory_dir: Path, skills_dir=None) -> dict:
     chunks = corrupt = 0
     try:
         with contextlib.closing(sqlite3.connect(tmp)) as db:
@@ -1691,7 +1711,7 @@ def _rebuild_locked(*, base: Path, path: Path, tmp: Path, sources, snapshots,
                 corrupt += broken
             db.executemany(
                 "INSERT INTO meta(key, value) VALUES (?, ?)",
-                (("schema", SCHEMA_VERSION), ("fingerprint", fingerprint),
+                (("schema", SCHEMA_VERSION), ("fingerprint", fingerprint), ("edition_projection", "group.v2-flat.v1"),
                  ("sources", str(len(sources))), ("chunks", str(chunks)),
                  ("corrupt_lines", str(corrupt))),
             )
@@ -1699,6 +1719,11 @@ def _rebuild_locked(*, base: Path, path: Path, tmp: Path, sources, snapshots,
             check = db.execute("PRAGMA integrity_check").fetchone()
             if not check or check[0] != "ok":
                 raise sqlite3.DatabaseError(f"integrity_check: {check}")
+        # Re-enumerate to catch a newly created day or topic as well as a changed file.
+        inventory = iter_sources(base=base, memory_dir=memory_dir, skills_dir=skills_dir)
+        if _snapshots(inventory) != snapshots:
+            request_refresh(memory_dir=memory_dir, reason="source-changed-during-build")
+            raise RuntimeError("Archive changed during recall build")
         _replace_db(tmp, path)
         # A full rebuild establishes a new canonical generation. Automatic
         # recall's in-process projection must not be reused across a changed
@@ -1750,7 +1775,7 @@ def ensure(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
     current = _meta(path)
     snapshots = _snapshots(sources)
     fingerprint = _fingerprint_from(snapshots)
-    if current.get("schema") != SCHEMA_VERSION:
+    if current.get("schema") != SCHEMA_VERSION or current.get("edition_projection") != "group.v2-flat.v1":
         return rebuild(base=Path(base), memory_dir=Path(memory_dir), skills_dir=skills_dir,
                        db_path=path)
     if current.get("fingerprint") != fingerprint:
@@ -2010,13 +2035,124 @@ def _explicit_source(rel: str, *, base: Path, memory_dir: Path,
     return None
 
 
+# Explicit group search needs exact boundaries for every window, but only
+# candidate windows need the expensive full projection. Store no message text,
+# paths, permissions or query results. One packed uint16 per canonical line.
+_GROUP_BLOCK = 512
+_GROUP_CACHE_BYTES = 512 * 1024
+_GROUP_TTL = 300.0
+
+
+class _GroupLengths:
+    """Bounded FIFO. Expire on access. Hits never extend the original lifetime."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.blocks: OrderedDict[bytes, tuple[float, bytes]] = OrderedDict()
+        self.used = 0
+
+    def clear(self) -> None:
+        with self.lock:
+            self.blocks.clear()
+            self.used = 0
+
+    def _discard_first(self) -> None:
+        key, (_, payload) = self.blocks.popitem(last=False)
+        self.used -= len(key) + len(payload)
+
+    def lengths(self, lines: list[str]) -> tuple[int, ...]:
+        # Each line is a sorted JSON record with a final newline. The format is
+        # unambiguous. Neither mtime nor SQLite metadata proves identical bytes.
+        key = hashlib.sha256("".join(lines).encode("utf-8", "surrogatepass")).digest()
+        fmt = f"!{len(lines)}H"
+        with self.lock:
+            now = time.monotonic()
+            while self.blocks and next(iter(self.blocks.values()))[0] <= now:
+                self._discard_first()
+            cached = self.blocks.get(key)
+        if cached is not None:
+            return struct.unpack(fmt, cached[1])
+        # _json_text caps the rendered string at 16,000 characters.
+        lengths = tuple(len(_json_text(json.loads(line))) for line in lines)
+        payload = struct.pack(fmt, *lengths)
+        cost = len(key) + len(payload)
+        if cost <= _GROUP_CACHE_BYTES:
+            with self.lock:
+                if key not in self.blocks:
+                    while (self.used + cost > _GROUP_CACHE_BYTES or len(self.blocks) >= 512):
+                        self._discard_first()
+                    self.blocks[key] = (time.monotonic() + _GROUP_TTL, payload)
+                    self.used += cost
+        return lengths
+
+
+_GROUP_LENGTHS = _GroupLengths()
+
+
+def _group_stamp(source: Source, base: Path) -> tuple | None:
+    try:
+        # Re-resolve the locator, including its parents, after all candidates.
+        if (base / source.rel).resolve(strict=True) != source.path:
+            return None
+        st = source.path.stat()
+    except (OSError, RuntimeError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _group_candidates(source: Source, wanted: set[str]) -> list[dict]:
+    """Resolve revisions first. Block boundaries must not split stream windows."""
+    current, broken = _current_group_rows(source.path, cooperative=True)
+    # Event IDs have cross-window duplicate semantics. Keep the general reader
+    # for them, legacy rows and damaged archives.
+    if broken or any(row.get("id") or row.get("event_id") for row in current):
+        return _source_chunks(source)[0]
+
+    result: list[dict] = []
+    chosen: list[tuple[int, str]] = []
+    size = 0
+    for start in range(0, len(current), _GROUP_BLOCK):
+        lines = [json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+                 for row in current[start:start + _GROUP_BLOCK]]
+        time.sleep(0.0005)
+        lengths = _GROUP_LENGTHS.lengths(lines)
+        time.sleep(0.0005)
+        for number, (line, length) in enumerate(zip(lines, lengths), start + 1):
+            if length < 3:
+                continue
+            if size and size + length > STREAM_WINDOW_CHARS:
+                if chosen:
+                    result.extend(_project_stream(source, chosen)[0])
+                    chosen.clear()
+                size = 0
+            if not size:
+                key = "win:" + _stream_key("", number, line)
+                if key in wanted:
+                    chosen.append((number, line))
+            elif chosen:
+                chosen.append((number, line))
+            size += length
+    if chosen:
+        result.extend(_project_stream(source, chosen)[0])
+    return result
+
+
+def _stream_key(event_id: str, line_no: int, line: str) -> str:
+    if event_id:
+        return f"event:{event_id}"
+    digest = hashlib.sha256(line.encode("utf-8", "replace")).hexdigest()[:16]
+    return f"line:{line_no}:{digest}"
+
+
 def _select_explicit_lazily(*, base: Path, memory_dir: Path, skills_dir: Path | None,
-                            rows: list[dict], cap: int, scope: str) -> tuple[list[dict], bool]:
+                            rows: list[dict], cap: int, scope: str,
+                            group_windows: bool = False) -> tuple[list[dict], bool]:
     """Canonical final-row check for the interactive path, without a corpus walk."""
     selected: list[dict] = []
     rejected = False
     parsed: dict[str, dict[str, tuple[Source, dict]]] = {}
     seen_desires: set[str] = set()
+    checks: dict[str, tuple[Source, tuple]] = {}
     for row in rows:
         rel = str(row.get("path") or "")
         if _is_transport_snapshot(rel):
@@ -2028,10 +2164,20 @@ def _select_explicit_lazily(*, base: Path, memory_dir: Path, skills_dir: Path | 
         if known is None:
             source = _explicit_source(rel, base=base, memory_dir=memory_dir,
                                       skills_dir=skills_dir)
-            known = {} if source is None else {
-                str(chunk.get("chunk_key") or ""): (source, chunk)
-                for chunk in _source_chunks(source)[0]
-            }
+            if source is None:
+                chunks = []
+            elif group_windows and source.kind == "group_message":
+                stamp = _group_stamp(source, base)
+                if stamp is None:
+                    chunks = []
+                else:
+                    checks[rel] = (source, stamp)
+                    wanted = {str(r.get("chunk_key") or "") for r in rows if r.get("path") == rel}
+                    chunks = _group_candidates(source, wanted)
+            else:
+                chunks = _source_chunks(source)[0]
+            known = {str(chunk.get("chunk_key") or ""): (source, chunk)
+                     for chunk in chunks}
             parsed[rel] = known
         canonical = known.get(str(row.get("chunk_key") or ""))
         if canonical is None or not _canonical_row_ok(
@@ -2047,6 +2193,12 @@ def _select_explicit_lazily(*, base: Path, memory_dir: Path, skills_dir: Path | 
         selected.append(row)
         if len(selected) >= cap:
             break
+    for rel, (source, stamp) in checks.items():
+        if _group_stamp(source, base) != stamp:
+            # A writer or retargeted path invalidates the entire source, including
+            # windows selected before the edit. Never publish the old projection.
+            selected = [r for r in selected if r.get("path") != rel]
+            rejected = True
     return selected, rejected
 
 
@@ -2506,7 +2658,7 @@ def search(query: str, *, base: Path, memory_dir: Path, skills_dir: Path | None 
     if cached:
         selected, stale_rows = _select_explicit_lazily(
             base=base, memory_dir=memory_dir, skills_dir=skills_dir, rows=cached, cap=cap,
-            scope=scope,
+            scope=scope, group_windows=(purpose == "explicit" and whole_docs_enabled()),
         )
         if stale_rows:
             request_refresh(memory_dir=memory_dir, reason="stale-cached-row")
@@ -2595,7 +2747,7 @@ def upsert(path: str | Path, *, base: Path, memory_dir: Path,
     base, memory_dir = Path(base), Path(memory_dir)
     database = Path(db_path) if db_path is not None else _db_path(memory_dir)
     current = _meta(database)
-    if current.get("schema") != SCHEMA_VERSION:
+    if current.get("schema") != SCHEMA_VERSION or current.get("edition_projection") != "group.v2-flat.v1":
         return rebuild(base=base, memory_dir=memory_dir, skills_dir=skills_dir, db_path=database)
     deferral = {"base": base, "memory_dir": memory_dir, "skills_dir": skills_dir,
                 "db_path": db_path}

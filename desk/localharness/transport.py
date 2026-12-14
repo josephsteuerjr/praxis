@@ -438,6 +438,9 @@ class Desk:
                 message_id = existing["message_id"]
                 now = dt.datetime.fromisoformat(existing["timestamp"])
             else:
+                from deskd import freeze
+                if freeze.blocked(self.tree,self.stream):
+                    raise ValueError("Room frozen")
                 row = {"timestamp": now.isoformat(timespec="seconds"), "outgoing": True,
                        "text": body, "sender_name": self.agent_name,
                        "delivery_key": key, "message_id": message_id,
@@ -480,6 +483,9 @@ class Desk:
         """
         now = dt.datetime.now(dt.timezone.utc)
         body = str(text or "")
+        from deskd import freeze
+        if not system and media_path and freeze.blocked(self.tree,self.stream):
+            raise ValueError("Room frozen")
         if display_notice is not None and not system:
             raise ValueError('Product notice requires a system row')
         if not system and not media_path:

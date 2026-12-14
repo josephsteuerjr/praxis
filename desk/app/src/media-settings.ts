@@ -15,7 +15,9 @@ export function perception(voice: Voice, enabled: () => boolean) {
   const warning=el('p','field-hint',t('media.warning'));
   const check=()=>{select.disabled=!enabled();warning.hidden=!enabled()||select.value==='whisper'};
   select.onchange=()=>{voice.recognition=select.value;check()};
-  label.append(select);box.append(label,warning);check();
+  label.append(select);
+  box.append(label,warning,toggle(t('media.long_audio'),voice.long_audio===true,v=>{voice.long_audio=v}));
+  check();
   const clip=el('div','media-options');
   const frames=document.createElement('select'); frames.className='field-input';frames.dataset.frames='true';
   for(let i=1;i<=12;i++)frames.append(new Option(String(i),String(i)));

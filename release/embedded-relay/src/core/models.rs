@@ -291,9 +291,9 @@ pub struct InputAudioContent {
 impl InputAudioContent {
     /// Canonical PCM only. No external URL, playlist, metadata or extra chunks.
     fn validate(&self) -> Result<(), &'static str> {
-        const LIMIT: usize = 44 + 30 * 16000 * 2;
+        const LIMIT: usize = 44 + 600 * 16000 * 2;
         if self.format != "wav" || self.data.len() > LIMIT.div_ceil(3) * 4 {
-            return Err("expected at most 30 seconds of mono PCM16 16 kHz wav");
+            return Err("expected at most 600 seconds of mono PCM16 16 kHz wav");
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&self.data)
@@ -801,8 +801,8 @@ mod tests {
     #[test]
     fn wav_bounds_and_consistency() {
         let valid = |b: &[u8]| request_with("x", "user", json!([audio_part(b)])).validate_content().is_ok();
-        assert!(valid(&wav(960000)));
-        for size in [0, 1, 3, 960002] {
+        assert!(valid(&wav(19200000)));
+        for size in [0, 1, 3, 19200002] {
             assert!(!valid(&wav(size)));
         }
         for i in 0..44 {

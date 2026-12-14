@@ -11,6 +11,16 @@ import wave
 MODEL = "gpt-6.3-astra"
 
 
+MAX_SECONDS = 600
+MAX_PCM_BYTES = MAX_SECONDS * 16000 * 2
+MAX_REQUEST_BYTES = 32 * 1024**2
+
+
+def _check_size(request):
+    if len(request.content) > MAX_REQUEST_BYTES:
+        raise ValueError("media_request_exceeds_32_mib")
+
+
 def _open(source, *, video=False):
     import av
     head = source.read(12)
@@ -58,23 +68,26 @@ def _append(out, frame, interval):
         end = min(end, interval[1] - now)
     if start < end:
         out.extend(memoryview(frame.planes[0]).cast("B")[start * 2:end * 2])
-    if len(out) > 960000:
+    if len(out) > MAX_PCM_BYTES:
         raise ValueError("audio_too_long")
     return bool(interval and end < frame.samples)
 
 
-def short_audio(path):
+def short_audio(path, *, allow_long=True):
     with Path(path).open("rb") as src:
-        if not 0 < os.fstat(src.fileno()).st_size <= 8 * 1024**2:
+        if not 0 < os.fstat(src.fileno()).st_size <= 64 * 1024**2:
             raise ValueError("audio_size")
         with _open(src) as clip:
-            if clip.streams.video or not clip.streams.audio or (clip.duration or 0) > 30_000_000:
+            if clip.streams.video or not clip.streams.audio:
                 raise ValueError("not_short_speech")
-            return _sound(_pcm(clip))
+            samples = _pcm(clip)
+            if not allow_long and len(samples) > 30 * 32000:
+                raise ValueError("long_audio_not_enabled")
+            return _sound(samples)
 
 
 def _sound(samples):
-    if not samples or len(samples) > 960000 or len(samples) % 2:
+    if not samples or len(samples) > MAX_PCM_BYTES or len(samples) % 2:
         raise ValueError("bad_pcm")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -85,7 +98,7 @@ def _sound(samples):
 
 def prepare(path, question, *, start=0, seconds=12, frames=6, mute=False):
     if (type(start) not in (int, float) or not 0 <= start <= 86400
-            or type(seconds) not in (int, float) or not .25 <= seconds <= 30
+            or type(seconds) not in (int, float) or not .25 <= seconds <= MAX_SECONDS
             or type(frames) is not int or not 1 <= frames <= 12 or type(mute) is not bool
             or not isinstance(question, str) or not 0 < len(question.strip()) <= 4000):
         raise ValueError("invalid_clip_options")
@@ -99,7 +112,10 @@ def prepare(path, question, *, start=0, seconds=12, frames=6, mute=False):
                     or stream.width * stream.height > 34000000):
                 raise ValueError("clip_dimensions")
             offset = (clip.start_time or 0) / 1e6
-            end = min(start + seconds, (clip.duration or 0) / 1e6)
+            duration = (clip.duration or 0) / 1e6
+            if duration + .04 < start + seconds and seconds != 12:
+                raise ValueError("clip_interval_unavailable")
+            end = min(start + seconds, duration)
             if end - start < .04:
                 raise ValueError("clip_out_of_range")
             if start:
@@ -149,8 +165,8 @@ def _ask(parts, *, speech=False):
     import frame_language
     messages = [{"role": "system", "content": frame_language.text("media.asr" if speech else "media.clip")},
                 {"role": "user", "content": parts}]
-    timeout = 20 if speech else 90
-    with httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout) as transport:
+    timeout = 180
+    with httpx.Client(event_hooks={"request": [_check_size]}, trust_env=False, follow_redirects=False, timeout=timeout) as transport:
         client = OpenAI(base_url=f"http://127.0.0.1:{address.port}/v1", api_key=cfg["api_key"],
                         max_retries=0, timeout=timeout, http_client=transport)
         with client.chat.completions.create(model=MODEL, messages=messages, stream=True,

@@ -1,7 +1,9 @@
 """Deliver canonical Forge completion events in Hélène's single runner loop."""
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import logging
 import os
 import time
@@ -19,6 +21,103 @@ class ForgeEvents:
         self.forge, self.perception = forge, perception
         self.path = continuity.desks.tree / "memory" / ".state" / "helene-forge-handoff.json"
         self.last = 0.0
+        # Install before structural recovery and the first generic resume scan.
+        continuity.forge_exclusions = self.excluded_runs
+
+    @staticmethod
+    def _identities(claim):
+        run = claim.get("run_id")
+        rows = claim.get("events")
+        stamp = claim.get("owner_stamp")
+        if (claim.get("schema", "helene.forge-handoff.v1") != "helene.forge-handoff.v1"
+                or not isinstance(run, str) or not re.fullmatch(r"run-[A-Za-z0-9._-]+", run)
+                or not isinstance(stamp, str) or not stamp.strip()
+                or not isinstance(rows, list) or not rows):
+            raise ValueError("Invalid Forge handoff identity")
+        keys = set()
+        for row in rows:
+            if (not isinstance(row, dict) or row.get("kind") != "subagent_result"
+                    or not isinstance(row.get("dedup_key") or row.get("id"), str)
+                    or not key(row).strip()):
+                raise ValueError("Invalid held Forge event")
+            keys.add(key(row))
+        return run, keys
+
+    def _held(self):
+        runs, keys = set(), set()
+        try:
+            files = list(self.path.parent.iterdir())
+        except FileNotFoundError:
+            return runs, keys
+        for path in files:
+            if not path.name.startswith("helene-forge-held-"):
+                continue
+            raw = path.read_bytes()
+            if path.name != "helene-forge-held-" + hashlib.sha256(raw).hexdigest() + ".json":
+                raise ValueError("Damaged Forge hold, inspection required")
+            run, blocked = self._identities(json.loads(raw))
+            runs.add(run)
+            keys.update(blocked)
+        return runs, keys
+
+    def _current(self):
+        """One runner owns this slot. A disputed claim is never a delivery receipt."""
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        claim = json.loads(raw)
+        if claim == {}:
+            return {}
+        run, keys = self._identities(claim)
+        held_runs, held_keys = self._held()
+        if claim["owner_stamp"] != self.continuity.owner_stamp():
+            reason = "owner_stamp mismatch"
+        elif run in held_runs or keys & held_keys:
+            reason = "overlaps held activation"
+        elif self._uncertain(run):
+            reason = "unresolved tool effect"
+        else:
+            return claim
+        self._hold(raw, run, keys, reason)
+        return {}
+
+    def _uncertain(self, run):
+        manager = self.continuity.agent._runs()
+        if run not in manager.run_ids():
+            return False
+        status = manager.manifest(run)["status"]
+        if status == "in_doubt":
+            return True
+        if status != "paused" or not hasattr(manager, "outstanding_tools"):
+            return False
+        # A known read or an idempotent retry still belongs to normal recovery.
+        return any(row.get("side_effect") is not False and not row.get("idempotent")
+                   for row in manager.outstanding_tools(run).values())
+
+    def _hold(self, raw, run, keys, reason):
+        digest = hashlib.sha256(raw).hexdigest()
+        dest = self.path.with_name("helene-forge-held-" + digest + ".json")
+        if dest.exists() and dest.read_bytes() != raw:
+            raise ValueError("Conflicting Forge hold, inspection required")
+        if self.path.read_bytes() != raw:
+            raise ValueError("Forge handoff changed during inspection")
+        age = max(0, int(time.time() - self.path.stat().st_mtime))
+        # Same-directory rename preserves the original, including unrecognised
+        # fields, across a crash between freeing the slot and the next tick.
+        self.path.replace(dest)
+        if os.name == "posix":
+            fd = os.open(dest.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        log.warning("Forge hold %s (%s), %d events, age %ds, file %s",
+                    run, reason, len(keys), age, dest.name)
+
+    def excluded_runs(self):
+        self._current()
+        return self._held()[0]
 
     def _save(self, claim):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,13 +174,9 @@ class ForgeEvents:
         activation, acknowledge only dedicated events, and leave ordinary ones
         pending for their normal consumer. Unknown tool effects retain the claim.
         """
-        if not self.path.exists():
-            return False
-        claim = json.loads(self.path.read_text(encoding="utf-8"))
+        claim = self._current()
         if not claim:
             return False
-        if claim.get("owner_stamp") != self.continuity.owner_stamp():
-            raise ValueError("Forge event handoff belongs to a different local owner")
         dedicated = [event for event in claim["events"] if self._dedicated(event)]
         if not dedicated:
             return False
@@ -108,13 +203,9 @@ class ForgeEvents:
     def _reconcile(self):
         if self.suppress_dedicated_handoff():
             return True
-        if not self.path.exists():
-            return False
-        claim = json.loads(self.path.read_text(encoding="utf-8"))
+        claim = self._current()
         if not claim:
             return False
-        if claim.get("owner_stamp") != self.continuity.owner_stamp():
-            raise ValueError("Forge event handoff belongs to a different local owner")
         run_id = claim["run_id"]
         manager = self.continuity.agent._runs()
         if run_id not in manager.run_ids():
@@ -150,7 +241,9 @@ class ForgeEvents:
         gap = float(self.perception.value("forge_event_gap_sec"))
         if time.time() - self.last < gap:
             return
-        pending = self.events.undelivered({"subagent_result"})
+        # Exclude BEFORE the journal's page limit and before any ACK or bump.
+        _, blocked = self._held()
+        pending = self.events.undelivered({"subagent_result"}, exclude_keys=blocked)
         dedicated = [event for event in pending if self._dedicated(event)]
         self._accepted(dedicated)
         pending = [event for event in pending if event not in dedicated]

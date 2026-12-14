@@ -268,6 +268,26 @@ def read_model_result(directory: Path, reference: dict) -> dict:
     return answer
 
 
+def response_matches_route(state, answer):
+    binding = state.get("provider_binding") or {}
+    if binding:
+        if binding.get("schema") == 2:
+            protocol = binding.get("protocol")
+            if (not binding.get("slot") or protocol not in ("openai", "anthropic")
+                    or not binding.get("route_identity")
+                    or binding["route_identity"] != state.get("route_identity")):
+                return False
+        elif "schema" not in binding:
+            # No reconstruction of legacy aliases from today's settings.
+            protocol = binding.get("framework")
+        else:
+            return False
+        if answer.get("framework") != protocol or answer.get("model") != binding.get("model"):
+            return False
+    observed = answer.get("provider_observation") or {}
+    return "served_model" not in observed or observed["served_model"] == answer["model"]
+
+
 def _recover_model_result(directory: Path, state: dict, *, allow_torn_tail: bool) -> dict:
     import forge_usage
 
@@ -330,11 +350,7 @@ def _recover_model_result(directory: Path, state: dict, *, allow_torn_tail: bool
             or (result and (result.get("output_ref") != reference or result.get("model") != answer["model"]
                 or result.get("usage_event_id", usage["event_id"]) != usage["event_id"]))):
         return state
-    binding = state.get("provider_binding") or {}
-    observation = answer.get("provider_observation") or {}
-    if ((binding and any(answer.get(key) != binding.get(key) for key in ("model", "framework")))
-            or ("served_model" in observation
-                and observation["served_model"] != binding.get("model", answer["model"]))):
+    if not response_matches_route(state, answer):
         raise ContinuationRefused("recorded model response differs from the admitted route")
     messages = list(state["messages"])
     if hint := (state.get("model_recovery") or {}).get("hint"):

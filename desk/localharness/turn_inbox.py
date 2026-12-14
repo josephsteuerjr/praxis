@@ -75,6 +75,9 @@ def collect(runner, current, messages, *, source_room=None, owner_direct=False):
         binding = Path(str(target) + '.batch.json')
         if path.parent == processed and not binding.exists():
             continue  # ordinary idle ingress remains owned by its original flow
+        from deskd import freeze
+        if not binding.exists() and freeze.blocked(runner._tree,room,when=path.stat().st_mtime):
+            continue
         if binding.exists():
             record = json.loads(binding.read_text(encoding='utf-8'))
             if record['run_id'] != current.run_id:

@@ -1,4 +1,4 @@
-//! Content-free argument-stream evidence. All optional ceilings default to zero (off).
+//! Content-free argument-stream evidence. Embedded relay defaults to 128 consecutive whitespace characters outside strings.
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -20,7 +20,8 @@ impl Limits {
         }
         Self {
             argument_bytes: number("RELAY_ARGUMENT_BYTES_LIMIT"),
-            whitespace_run: number("RELAY_ARGUMENT_WHITESPACE_RUN_LIMIT"),
+            whitespace_run: std::env::var("RELAY_ARGUMENT_WHITESPACE_RUN_LIMIT")
+                .ok().and_then(|s| s.parse().ok()).unwrap_or(128),
             attempt_ms: number("RELAY_MODEL_ATTEMPT_MS_LIMIT"),
         }
     }
@@ -230,6 +231,25 @@ mod tests {
         assert!(a.bytes > 300_000);
         assert_eq!(a.exceeded(), None);
         assert!(!a.snapshot().to_string().contains('π'));
+    }
+
+    #[test]
+    fn edition_boundary_crosses_stream_chunks_and_keeps_strings() {
+        let limits = Limits { whitespace_run: 128, ..Limits::default() };
+        let mut a = Attempt::new(limits);
+        delta(&mut a, "a", &" ".repeat(64));
+        delta(&mut a, "b", "{\"q\":\"\\");
+        delta(&mut a, "b", "\"");
+        delta(&mut a, "b", &" ".repeat(257));
+        delta(&mut a, "a", &" ".repeat(64));
+        assert_eq!(a.longest, 128);
+        assert_eq!(a.whitespace, 128);
+        assert_eq!(a.exceeded(), None);
+        delta(&mut a, "a", "\t");
+        assert_eq!(a.exceeded(), Some("whitespace_run"));
+        let mut good = Attempt::new(Limits { whitespace_run: 128, ..Limits::default() });
+        delta(&mut good, "a", "{}");
+        assert_eq!(good.exceeded(), None);
     }
 
     #[test]

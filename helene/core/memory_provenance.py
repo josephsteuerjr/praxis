@@ -273,8 +273,17 @@ def telegram_message_key(row: dict[str, Any]) -> tuple[str, int] | None:
     have no such identity.
     """
 
-    if (str(row.get("kind") or "") != "conversation_message"
-            or str(row.get("source") or "").casefold() != "telegram"):
+    if row.get("kind") != "conversation_message":
+        return None
+    source = str(row.get("source") or "").casefold()
+    if source == "botapi":
+        # Old edition writers used a numeric source ID plus this exact dedupe key.
+        native = str(row.get("source_id") or "").partition(":")[0]
+        expected = f"botapi:{row.get('chat_id')}:{native}:{row.get('direction')}"
+        key = str(row.get("dedupe_key") or "")
+        if key != expected and not key.startswith(expected + ":"):
+            return None
+    elif source != "telegram":
         return None
     match = _TELEGRAM_MESSAGE_SOURCE_RE.fullmatch(str(row.get("source_id") or ""))
     if not match:
@@ -292,6 +301,9 @@ def telegram_message_key(row: dict[str, Any]) -> tuple[str, int] | None:
     if not chat_id:
         return None
     peer_id = chat_id.split("__topic__", 1)[0]
+    if source == "botapi":
+        account = str(meta.get("telegram_account") or "legacy")
+        peer_id = f"botapi:{account}:{peer_id}"
     return peer_id, int(match.group("message_id"))
 
 
@@ -856,6 +868,7 @@ def claim_evidence_index(memory_dir: str | Path) -> dict[str, Any]:
         # значит его изменение обязано сбрасывать кэш. Иначе привязка, записанная
         # секунду назад, не действовала бы до первого нового компакта.
         root / "life" / "places.json",
+        *(root / "groups").glob("*.jsonl"),
     ]
     signatures: dict[str, tuple[str, int, int, int, str]] = {}
     for path in sorted(paths):
@@ -873,6 +886,8 @@ def claim_evidence_index(memory_dir: str | Path) -> dict[str, Any]:
         events, duplicate_events = _event_index(
             root, file_cache=file_cache, signatures=signatures, per_file=per_file)
         current_event_ids = _current_event_ids_incremental(key, per_file, duplicate_events)
+        from edition_archive import verified_ids
+        current_event_ids = verified_ids(root, events, current_event_ids)
         compacts, duplicate_compacts = _compact_index(
             root, file_cache=file_cache, signatures=signatures)
         for stale in set(file_cache) - set(signatures):

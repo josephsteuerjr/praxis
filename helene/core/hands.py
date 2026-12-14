@@ -315,9 +315,8 @@ def _ask_search_process(request: dict, seconds: float) -> dict | None:
             import search_execution
             return search_execution.call([sys.executable, '-I', '-S', '-B', script], request, timeout=wait)
         proc = subprocess.run([sys.executable, "-I", "-S", "-B", script],
-                              input=json.dumps(request), capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=wait)
-        return json.loads(proc.stdout) if proc.returncode == 0 else None
+                              input=json.dumps(request).encode("utf-8"), capture_output=True, timeout=wait)
+        return json.loads(proc.stdout.decode("utf-8")) if proc.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         log.warning("поиск не ответил", exc_info=True)
         return None

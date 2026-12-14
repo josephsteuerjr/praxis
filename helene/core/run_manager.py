@@ -23,6 +23,9 @@ import io
 import contextlib
 import datetime as dt
 import hashlib
+import hmac
+import marshal
+import sys
 import itertools
 import json
 import os
@@ -544,6 +547,97 @@ def _relative(path: Path, base: Path) -> str:
         return path.as_posix()
 
 
+# Reuse only the answer to "does this exact byte stream have a contiguous
+# cursor ending at N?". Never persist terminality, replay plans or run IDs.
+# The HMAC binds the path, cursor, full WAL, loaded validator and Python build.
+try:
+    _WAL_ABI = hashlib.sha256(sys.version.encode() + marshal.dumps(sys._getframe().f_code)).digest()
+except Exception:
+    _WAL_ABI = None
+
+_WAL_SNAPSHOT_MAX = 24 * 1024 * 1024
+_WAL_TAG_LIMIT = 100_000
+
+
+class _WalProofs:
+    def __init__(self, base: Path, key: bytes, previous: set[bytes]):
+        self.path = base / "tags"
+        self.key = key
+        self.previous = previous
+        self.checked: set[bytes] = set()
+        self.hits = 0
+
+    @classmethod
+    def load(cls):
+        if _WAL_ABI is None or os.name != "posix" or os.getenv("PRAXIS_VERIFIED_WAL", "1") != "1":
+            return None
+        try:
+            from memory_provenance import _private_bytes, _write_private
+            home = Path.home()
+            base = home / ".praxis-verified-wals"
+            for directory in (home, base):
+                if directory == base:
+                    base.mkdir(mode=0o700, exist_ok=True)
+                info = directory.lstat()
+                if (not directory.is_absolute() or not stat.S_ISDIR(info.st_mode)
+                        or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+                    return None
+            try:
+                key = _private_bytes(base / "key")
+            except FileNotFoundError:
+                _write_private(base / "key", os.urandom(32), create=True)
+                key = _private_bytes(base / "key")
+            try:
+                fd = os.open(base / "tags", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                return cls(base, key, set())
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or info.st_mode & 0o077 or info.st_nlink != 1):
+                    return None
+                data = stream.read(32 * _WAL_TAG_LIMIT + 1)
+            if len(data) % 32:
+                data = b""
+            return cls(base, key, {data[i:i+32] for i in range(0, len(data), 32)})
+        except (OSError, ValueError, RuntimeError, ImportError):
+            return None
+
+    def cursor(self, manager, path: Path, expected: int) -> tuple[int, bytes | None]:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise RunError("not a regular WAL")
+            if info.st_size > _WAL_SNAPSHOT_MAX or expected <= 0:
+                return manager._last_event_seq(path.parent, strict=True), None
+            data = stream.read(info.st_size + 1)
+        if len(data) != info.st_size:
+            raise RunError("WAL changed during inspection")
+        if not data.endswith(b"\n"):
+            return manager._last_event_seq(path.parent, strict=True), None
+        digits = getattr(sys, "get_int_max_str_digits", lambda: -1)()
+        message = (_WAL_ABI + hashlib.sha256(os.fsencode(path)).digest()
+                   + hashlib.sha256(data).digest() + f"{digits}/{expected}".encode())
+        tag = hmac.digest(self.key, message, "sha256")
+        if tag in self.previous:
+            return expected, tag
+        # Hash and validate one immutable read. Authenticating one version
+        # while parsing another would certify arbitrary bytes on a write race.
+        return manager._last_event_seq(path.parent, strict=True, snapshot=data), tag
+
+    def remember(self, tag: bytes) -> None:
+        if len(self.checked) < _WAL_TAG_LIMIT:
+            self.checked.add(tag)
+        if tag in self.previous:
+            self.hits += 1
+
+    def save(self):
+        if self.checked != self.previous:
+            from memory_provenance import _write_private
+            _write_private(self.path, b"".join(self.checked))
+
+
 class RunManager:
     """Create, journal, recover and close durable runs."""
 
@@ -564,21 +658,24 @@ class RunManager:
         # процесс может явно reopen-нуть его, поэтому рядом держим подпись файла.
         self._settled: set[str] = set()
         self._settled_signatures: dict[
-            str, tuple[tuple[int, int, int], tuple[int, int, int]]
+            str, tuple[tuple[int, int, int, int, int], tuple[int, int, int, int, int]]
         ] = {}
         # Derived discovery paths and verdicts are never process-exit evidence.
         self._reversible_settled: set[str] = set()
         self._discovery_rows: dict[str, tuple[str, Path, Path]] = {}
         self._settled_wal_paths: dict[Path, Path] = {}
         self._settled_ready = False
+        self.use_verified_wals = False
+        self.verified_wal_hits = 0
 
     @staticmethod
-    def _file_signature(path: Path) -> tuple[int, int, int]:
+    def _file_signature(path: Path) -> tuple[int, int, int, int, int]:
         stat = path.stat()
-        return (int(stat.st_mtime_ns), int(stat.st_size), int(stat.st_ino))
+        return (int(stat.st_mtime_ns), int(stat.st_size), int(stat.st_ino),
+                int(stat.st_dev), int(stat.st_ctime_ns))
 
     def _settled_signature(
-            self, manifest_path: Path) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+            self, manifest_path: Path) -> tuple[tuple[int, int, int, int, int], tuple[int, int, int, int, int]]:
         # Manifest publication is atomic, but a crashed reversible reopen can exist
         # only in the append-only event stream. Both files are therefore part of
         # the cache-coherence boundary.
@@ -590,7 +687,7 @@ class RunManager:
 
     def _cache_settled(
             self, run_id: str, manifest_path: Path, *,
-            signature: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
+            signature: tuple[tuple[int, int, int, int, int], tuple[int, int, int, int, int]] | None = None,
             reversible: bool = False,
     ) -> None:
         self._settled.add(run_id)
@@ -945,6 +1042,7 @@ class RunManager:
         result: list[str] = []
         if not self.root.exists():
             return result
+        proofs = (_WalProofs.load() if self.use_verified_wals and not self._settled_ready else None)
         settled = self._settled
         for run_id, run_dir, manifest_path in self._manifest_rows():
             try:
@@ -982,9 +1080,13 @@ class RunManager:
                 continue
             if status in TERMINAL_STATUSES:
                 try:
-                    wal_seq = self._last_event_seq(manifest_path.parent, strict=True)
-                    after_signature = self._settled_signature(manifest_path)
                     manifest_seq = int(raw_manifest.get("event_seq") or 0)
+                    if proofs is None:
+                        wal_seq, tag = self._last_event_seq(manifest_path.parent, strict=True), None
+                    else:
+                        wal_seq, tag = proofs.cursor(
+                            self, manifest_path.with_name("events.jsonl"), manifest_seq)
+                    after_signature = self._settled_signature(manifest_path)
                 except (OSError, RunError, TypeError, ValueError):
                     # This is an unlocked cache optimization. Missing/unreadable or
                     # structurally corrupt WAL evidence must fail open: expose the
@@ -998,6 +1100,8 @@ class RunManager:
                     # run so the normal locked reader can replay exact evidence.
                     result.append(run_id)
                     continue
+                if proofs is not None and tag is not None:
+                    proofs.remember(tag)
                 self._cache_settled(run_id, manifest_path,
                                     signature=after_signature,
                                     reversible=(status == "cancelled" and
@@ -1005,6 +1109,9 @@ class RunManager:
                                                 .get("phase") == "closed"))
                 continue
             result.append(run_id)
+        if proofs is not None:
+            self.verified_wal_hits = proofs.hits
+            proofs.save()
         self._settled_ready = True
         return result
 
@@ -1347,17 +1454,18 @@ class RunManager:
             return False
         return str((raw or {}).get("status") or "") in TERMINAL_STATUSES
 
-    def _iter_events_reverse(self, run_dir: Path, *, strict: bool = False) -> Iterator[dict]:
+    def _iter_events_reverse(self, run_dir: Path, *, strict: bool = False,
+                             snapshot: bytes | None = None) -> Iterator[dict]:
         """Yield JSONL records newest-first using bounded reverse chunks."""
         path = run_dir / "events.jsonl"
-        if not path.exists():
+        if snapshot is None and not path.exists():
             if self._events_may_be_absent(run_dir):
                 return                              # 13.09: см. _iter_events — пусто, не отказ
             raise RunError(f"cannot read event stream for {run_dir.name}: events.jsonl is missing")
         try:
-            with path.open("rb") as stream:
+            with (path.open("rb") if snapshot is None else io.BytesIO(snapshot)) as stream:
                 stream.seek(0, os.SEEK_END)
-                cursor = stream.tell()
+                initial_size = cursor = stream.tell()
                 drop_unterminated_tail = False
                 if cursor:
                     stream.seek(-1, os.SEEK_END)
@@ -1397,7 +1505,7 @@ class RunManager:
                         yield row
                 if not drop_unterminated_tail:
                     if not remainder:
-                        if cursor == 0 and strict and path.stat().st_size:
+                        if cursor == 0 and strict and initial_size:
                             raise RunError(f"empty event row in {path}")
                     else:
                         try:
@@ -1577,10 +1685,11 @@ class RunManager:
             self._uncache_settled(run_dir.name)
         return manifest
 
-    def _last_event_seq(self, run_dir: Path, *, strict: bool = False) -> int:
+    def _last_event_seq(self, run_dir: Path, *, strict: bool = False,
+                        snapshot: bytes | None = None) -> int:
         last_seq: int | None = None
         expected_seq: int | None = None
-        for row in self._iter_events_reverse(run_dir, strict=strict):
+        for row in self._iter_events_reverse(run_dir, strict=strict, snapshot=snapshot):
             raw_seq = row.get("seq")
             if strict:
                 # Replay relies on a contiguous, one-based integer cursor. Do

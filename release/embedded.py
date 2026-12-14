@@ -32,11 +32,11 @@ def probe(command):
         if allowed:
             if result.returncode or json.loads(result.stdout) != {
                     "parts": ["input_image", "input_audio", "input_text"], "completion": True}:
-                raise RuntimeError("Packaged relay rejected a complete 30-second clip")
+                raise RuntimeError("Packaged relay rejected a complete 600-second clip")
         elif result.returncode == 0 or b"invalid media" not in result.stderr:
             raise RuntimeError("Missing audio duration fence")
-    check(480000, True)
-    check(480001, False)
+    check(9600000, True)
+    check(9600001, False)
 
 
 def compile_relay(source, work, target, server):
@@ -71,12 +71,12 @@ def compile_relay(source, work, target, server):
     shutil.copy2(build / "release" / name, out / name)
     probe([*launcher, str(out / name)])
     commit = json.loads((source / "RELEASE-ORIGIN.json").read_bytes())["commit"]
-    passport = dict(product="praxis-relay", version="1.2.0", edition="helene-3.4.0",
+    passport = dict(product="praxis-relay", version="1.2.0", edition="helene-3.5.0",
                     base_commit="9dcbd61ff9006a4bef300510b061444498fabd95",
                     upstream_commit="0b6addc959490e5c68c4d07fe0be1691faaf90b1",
                     source_commit=commit, source_archive_sha256=digest(out / "source.zip"),
                     native_platform=target, binary=dict(name=name, sha256=digest(out / name)),
-                    qualification=dict(scope="cargo test --locked --lib, check-media", audio_limit=30,
+                    qualification=dict(scope="cargo test --locked --lib, check-media", audio_limit=600,
                                        tests_sha256=hashlib.sha256(log).hexdigest()))
     if server:
         passport.update(format="helene-server-relay.v1", target=target, sha256=digest(out / name))

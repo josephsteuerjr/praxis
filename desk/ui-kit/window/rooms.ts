@@ -13,7 +13,9 @@ import { LEGACY_WINDOW_KEY, S, WINDOW_PREFIX, WINDOW_ROOM, isWindowRoom, runIsLi
 export interface ChatRow {
   peer_id: string;
   title?: string;
-  kind?: "window" | "telegram";
+  kind?: "window" | "telegram" | "matrix";
+  membership?: string;
+  needs_keys?: boolean;
   messages?: number;
   mtime_ns?: number | string;
   size?: number;
@@ -64,11 +66,11 @@ export function buildRooms(runs: Run[], chats?: ChatRow[]): Room[] {
       primary.archiveStamp = archiveStamp;
       continue;
     }
-    const kind: Room["kind"] = c.kind === "window" || (c.kind !== "telegram" && isWindowRoom(key)) ? "window" : "telegram";
+    const kind: Room["kind"] = c.kind === "matrix" ? "matrix" : c.kind === "window" || (c.kind !== "telegram" && isWindowRoom(key)) ? "window" : "telegram";
     if (!byKey.has(key)) {
       byKey.set(key, {
         key,
-        name: c.title || (kind === "window" ? uiText("ui.ui.kit.window.rooms.c44ad59fc3") : uiText("ui.ui.kit.window.rooms.f5db3a12b7")),
+        name: (c.needs_keys ? uiText("matrix.keys")+" · " : c.membership==="invite" ? uiText("matrix.invite")+" · " : "") + (c.title || (kind === "window" ? uiText("ui.ui.kit.window.rooms.c44ad59fc3") : uiText("ui.ui.kit.window.rooms.f5db3a12b7"))),
         kind,
         live: false,
         count: c.messages || 0,
@@ -90,7 +92,7 @@ export function buildRooms(runs: Run[], chats?: ChatRow[]): Room[] {
     const room = byKey.get(key) ?? {
       key,
       name: r.chat_title || (isWindowRoom(key) ? uiText("ui.ui.kit.window.rooms.c44ad59fc3") : uiText("ui.ui.kit.window.rooms.f5db3a12b7")),
-      kind: isWindowRoom(key) ? "window" : "telegram",
+      kind: key.startsWith("mx-") ? "matrix" : isWindowRoom(key) ? "window" : "telegram",
       live: false,
       count: 0,
       mtime: 0,
@@ -101,7 +103,7 @@ export function buildRooms(runs: Run[], chats?: ChatRow[]): Room[] {
     if (!byKey.has(key)) byKey.set(key, room);
   }
   return [...byKey.values()].sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === "window" ? -1 : 1;
+    if (a.kind !== b.kind) return ["window","telegram","matrix"].indexOf(a.kind)-["window","telegram","matrix"].indexOf(b.kind);
     return b.mtime - a.mtime;
   });
 }

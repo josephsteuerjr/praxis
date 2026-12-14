@@ -186,11 +186,19 @@ function inRoom(key: string | number | undefined | null): boolean {
   return key != null && (String(key) === S.room || (key === LEGACY_WINDOW_KEY && S.room === WINDOW_ROOM));
 }
 
+function ownWindow(id: string): boolean {
+  const a = S.agentState?.activity;
+  return !!a && a.run_id === id && S.room === WINDOW_ROOM && a.chat_id === ""
+    && !a.origin_ids?.length && ["task_window", "coding_window", "wake"].includes(a.kind)
+    && !S.runs.some(run => run.id === id && run.chat_id);
+}
+
 function activeRun(): string {
   const { activity, runner } = S.agentState || {};
   if (foreignHarness()) return S.runs.find(r => inRoom(r.chat_id) && r.status === "running" && runIsRecent(r))?.id || "";
   if (!runner?.alive || !runner.busy || !runner.run || runner.run === "sleep") return "";
   if (S.agentState && "activity" in S.agentState && (!activity || activity.run_id !== runner.run)) return "";
+  if (ownWindow(runner.run)) return runner.run;
   const run = S.runs.find(r => r.id === runner.run);
   const key = activity?.run_id === runner.run && activity.chat_id ? activity.chat_id : run?.chat_id;
   return inRoom(key) ? runner.run : "";
@@ -256,13 +264,19 @@ function historyCaption(id: string, value: Receipt) {
 function place(id: string, value: Receipt): void {
   if (!chat) return;
   const live = active === id;
-  const label = live ? activityCaption(id, value.detail) : historyCaption(id, value);
+  const own = live && ownWindow(id);
+  const caption = live ? activityCaption(id, value.detail) : historyCaption(id, value);
+  const label = own ? t("ui.ui.kit.window.views.frame.2558660870", { p0: caption }) : caption;
   if (value.label.textContent !== label) value.label.textContent = label;
   value.node.dataset.live = String(live);
   value.node.hidden = !live && !!value.detail && !value.rows.length && !terminal(value.status);
   if (value.node.hidden && selected === id) selected = "";
   value.paint(id, value.rows);
-  if (live && value.anchor?.dataset.replyRun !== id) {
+  if (own) {
+    // This is a live status, never a reply to a previous owner message.
+    value.anchor = undefined;
+    value.source = undefined;
+  } else if (live && value.anchor?.dataset.replyRun !== id) {
     const runner = S.agentState?.runner;
     const activity = S.agentState?.activity;
     if (runner?.run === id && runner.source_id) value.source = runner.source_id;

@@ -890,8 +890,21 @@ def _client_for(framework: str):
     if cached and cached[0] == fp:
         return _custody_client(cached[1])
     if _protocol(framework) == "anthropic":
-        from anthropic import Anthropic
-        cli = Anthropic(api_key=key, base_url=base_url)
+        import anthropic
+        from urllib.parse import urlsplit
+        # The Messages SDK appends /v1. Match the exact base accepted by
+        # the model-list probe, without changing the saved key scope.
+        address = urlsplit(base_url)
+        if address.username or address.password or address.query or address.fragment:
+            raise ValueError("Invalid Anthropic endpoint")
+        base = base_url.rstrip("/")
+        if address.hostname in {"api.kimi.com","api.kimi.ai"} and address.path.rstrip("/") == "/coding/v1":
+            base = base[:-3]
+        # Never forward a custom API key on redirects. The desktop probe also
+        # requires the configured address to respond without redirection.
+        factory = getattr(anthropic, "DefaultHttpxClient", None)
+        options = {"http_client": factory(follow_redirects=False)} if factory else {}
+        cli = anthropic.Anthropic(api_key=key, base_url=base, **options)
     else:
         from openai import OpenAI
         cli = OpenAI(api_key=key, base_url=base_url)
@@ -1381,8 +1394,12 @@ _OPENAI_COMPLETION_TOKENS_RE = re.compile(r"^(o\d|gpt-5)")
 # Preserve it even before the first visible block: server-side work may already have
 # happened. The caller must persist its evidence and stop without success or replay.
 # Other empty responses retain the existing narrow transport-retry contract.
-def _guard_answer(out: LLMResponse) -> LLMResponse:
+def _guard_answer(out: LLMResponse, *, provider_error: str | None = None) -> LLMResponse:
     """Единственная проверка «это вообще ответ?». Возвращает ответ или поднимает свой класс."""
+    # An explicit SDK error frame is distinct from an empty physical read.
+    # Preserve the original partial evidence even if it has no visible text.
+    if provider_error is not None:
+        raise TornStreamError(provider_error, partial=out)
     # An explicit budget stop is not transport emptiness, even if all tokens went
     # into hidden reasoning/server work. Retrying could repeat that work. Return
     # the incomplete response for the caller to persist and terminalize honestly.
@@ -4134,9 +4151,9 @@ def _call_responses(cli, model: str, *, system, messages, tools, max_tokens, thi
             elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
                 model_preview.feed("thinking", getattr(event, "delta", None))
             elif kind == "error":
-                partial = _responses_result({"status": "failed", "output": list(items.values())}, model, scope)
+                partial = _responses_result({"status": "failed", "output": [items[i] for i in sorted(items)]}, model, scope)
                 partial.service_tier = actual_tier
-                raise TornStreamError(str(getattr(event, "message", "Responses stream failed")), partial=partial)
+                return _guard_answer(partial, provider_error=str(getattr(event, "message", "Responses stream failed")))
     except Exception as exc:
         if not _stream_transport_error(exc):
             raise

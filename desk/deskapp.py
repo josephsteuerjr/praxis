@@ -191,7 +191,7 @@ _DEVICE_PATHS = {"/api/state", "/api/chats", "/api/say", "/api/health", "/api/me
                  "/api/phone/forge/payload",
                  "/api/rooms", "/api/runs", "/api/pulse", "/api/usage", "/api/allowances", "/tunnel", "/events",
                  "/api/containers", "/api/containers/restart", "/api/brain", "/api/brain-models",
-                 "/api/interrupt", "/api/interrupt-step", "/api/panic", "/api/autonomy", "/api/voice/attachment"}
+                 "/api/interrupt", "/api/interrupt-step", "/api/panic", "/api/rooms/freeze", "/api/voice/attachment"}
 _DEVICE_PREFIXES = ("/api/chat/", "/api/rooms/", "/api/chat-turns/", "/api/run/",
                     "/api/container-log/")
 
@@ -1149,11 +1149,27 @@ async def _r_shadow_metrics(c: Call):
     return await asyncio.to_thread(readers.shadow_metrics, 120, stream)
 
 
+async def _r_matrix_status(c: Call):
+    if c.role != 'owner':
+        return Fail(403, 'Owner only')
+    from deskd import matrix_store
+    return await asyncio.to_thread(matrix_store.status,readers.tree())
+
 async def _r_chats(c: Call):
-    return await asyncio.to_thread(readers.chats)
+    from deskd import matrix_store
+    rows=await asyncio.to_thread(readers.chats)
+    if c.role in ('owner','device'):
+        rows=[*rows,*await asyncio.to_thread(matrix_store.chats,readers.tree())]
+    return rows
 
 
 async def _r_chat(c: Call):
+    from deskd import matrix_store
+    if matrix_store.KEY.fullmatch(c.match["peer"]):
+        if c.role not in ('owner','device'):
+            return Fail(403, 'Owner only')
+        return await asyncio.to_thread(matrix_store.history, readers.tree(),c.match["peer"],
+                                       _int_arg(c.query, "n", 200, 1, 600))
     return await asyncio.to_thread(readers.chat_tail, c.match["peer"],
                                    _int_arg(c.query, "n", 200, 1, 600))
 
@@ -1466,6 +1482,24 @@ async def _r_phone_retry(c: Call):
     return await _r_phone_state(c)
 
 
+async def _room_policy(c, write):
+    from deskd import freeze
+    if c.role not in ('owner', 'device'):
+        return Fail(403, 'Owner only')
+    data = c.body if write else c.query
+    if not hasattr(data, 'get') or not data.get("room"):
+        return Fail(400, 'Room required')
+    try:
+        return await asyncio.to_thread(freeze.state, readers.tree(), data.get('room'), data if write else None)
+    except ValueError:
+        return Fail(409, 'Room or account unavailable')
+
+async def _r_freeze(c: Call):
+    return await _room_policy(c, False)
+
+async def _r_freeze_set(c: Call):
+    return await _room_policy(c, True)
+
 async def _r_panic(c: Call):
     # Stop-only authority for already paired owner devices; no remote resume.
     config = readers.config_path()
@@ -1505,10 +1539,15 @@ async def _r_autonomy(c: Call):
     return await asyncio.to_thread(autonomy.state, readers.tree())
 
 
-async def _r_autonomy_set(c: Call):
+async def _r_previous_start(c: Call):
     from deskd import autonomy
-    if not isinstance(c.body, dict): return Fail(400, 'Нужна команда pause или resume.')
-    return await asyncio.to_thread(autonomy.request, readers.tree(), (c.body or {}).get('action'), c.role)
+    if not c.local or c.role!='owner':
+        return Fail(403, 'Local owner required')
+    tree=readers.tree()
+    actual=autonomy.state(tree)
+    if not (actual['previous'] and actual['available'] and actual['stopped'] is False):
+        return Fail(409, 'Local start unavailable')
+    return await asyncio.to_thread(autonomy.request_and_wait,tree,'resume','local-upgrade')
 
 
 async def _r_supervisor_restart(c: Call):
@@ -1796,6 +1835,7 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/api/shadow/{stream}/diff", _r_shadow_diff),
     Route("GET", "/api/shadow/{stream}/metrics", _r_shadow_metrics),
     Route("GET", "/api/shadow-metrics", _r_shadow_metrics),
+    Route("GET", "/api/matrix/status", _r_matrix_status),
     Route("GET", "/api/chats", _r_chats),
     Route("GET", "/api/chat/{peer}", _r_chat),
     Route("GET", "/api/chat-turns/{peer}", _r_chat_turns),
@@ -1839,7 +1879,9 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/api/brain", _r_brain_set),
     Route("POST", "/api/interrupt", _r_interrupt),
     Route("GET", "/api/autonomy", _r_autonomy),
-    Route("POST", "/api/autonomy", _r_autonomy_set),
+    Route("POST", "/api/previous-start", _r_previous_start, local_only=True),
+    Route("GET", "/api/rooms/freeze", _r_freeze),
+    Route("POST", "/api/rooms/freeze", _r_freeze_set),
     Route("POST", "/api/panic", _r_panic),
     Route("GET", "/api/panic", _r_panic_state),
     Route("POST", "/api/interrupt-step", _r_interrupt_step),
@@ -2072,6 +2114,9 @@ async def _say(text: str, chat: str = "", attachments=None, via: str = "owner") 
     if chat and chat not in (rooms.ROOM_DEFAULT, rooms.ROOM_LEGACY) and not _CHAT_KEY_RE.match(chat) \
             and not rooms.is_room(chat):
         raise web.HTTPBadRequest(text=f"не похоже на адрес комнаты: {chat!r}")
+    from deskd import freeze
+    if await asyncio.to_thread(freeze.blocked, readers.tree(), chat):
+        raise web.HTTPConflict(text="Room frozen or unavailable")
     # A Telegram-room note is a private owner instruction to the agent. Files
     # follow that same route; the instruction itself is not posted by the bot.
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")

@@ -136,7 +136,14 @@ def _chat_with_transport_retry(request: dict, *, request_path: Path, system: str
             _control(request_path)
 
         def admit(framework, model):
-            binding = {"framework": framework, "model": model}
+            # Admission names a configured slot. The SDK returns its protocol.
+            # Resolve under bind_provider_config, never from a later live config.
+            recheck()
+            protocol = llm._protocol(framework)
+            if protocol not in ("openai", "anthropic"):
+                raise WorkerRouteChanged("unknown provider protocol")
+            binding = {"schema": 2, "slot": framework, "protocol": protocol, "model": model,
+                       "route_identity": state.get("route_identity")}
             requested = str(request.get("model") or "").strip()
             if requested and model != requested:
                 raise WorkerRouteChanged("provider did not resolve the explicitly requested model")
@@ -718,13 +725,8 @@ def _loop(journal, request_path, request, adapter):
                 response_ref=response_ref, model=answer["model"], framework=answer["framework"])
             journal.event("model_result", output_ref=response_ref, summary=summarizing, model=answer["model"],
                           attempt=attempt, usage_event_id=usage["event_id"])
-        binding = state.get("provider_binding")
-        if binding and any(answer.get(key) != binding[key] for key in ("model", "framework")):
+        if not forge_runtime.response_matches_route(state, answer):
             raise WorkerRouteChanged("model response identity differs from the admitted route")
-        observed = answer.get("provider_observation") or {}
-        bound_model = (binding or {}).get("model", answer["model"])
-        if "served_model" in observed and observed["served_model"] != bound_model:
-            raise WorkerRouteChanged("provider response did not confirm the admitted model")
         state["model_recovery"] = {}
         state["model"] = answer["model"]
         stop = state["model_stop_reason"] = str(answer["stop_reason"] or "")

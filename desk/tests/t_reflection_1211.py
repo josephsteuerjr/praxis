@@ -179,21 +179,25 @@ class RunnerReflection(unittest.TestCase):
         for status in ('done','failed','cancelled','running',''):
             with self.subTest(status=status):
                 outcomes=[]
-                window=Mock(side_effect=lambda goal,**kw:kw['on_run']('own-run'))
+                window=Mock(side_effect=lambda goal,**kw:kw['on_run'](kw['hourly'].run_id))
                 agent=types.SimpleNamespace(task_window=window,_runs=lambda:types.SimpleNamespace(manifest=lambda _: {'status':status}))
-                reflection=types.SimpleNamespace(tick=lambda invoke:outcomes.append(invoke('pulse','own goal',mailbox_index='mail')))
+                reflection=types.SimpleNamespace(tick=lambda invoke:outcomes.append(invoke('pulse_0123456789ab','own goal',mailbox_index='mail')))
                 with patch.object(runner,'_reflection',reflection),patch.object(runner,'_agent',agent), \
                      patch.object(runner,'_desk',object()),patch.object(runner,'_brain_ready',return_value=True), \
                      patch.object(runner,'_busy',{'busy':False}),patch.object(runner.owner_stop,'paused',return_value=False), \
                      patch.object(runner.owner_stop,'stopped',return_value=False),patch.object(runner,'_set_busy') as busy, \
                      patch.object(runner,'_bot',types.SimpleNamespace(connected=lambda:True)), \
                      patch.object(runner,'_turn_in_window',side_effect=AssertionError('no synthetic chat turn')) as chat:
-                    runner._reflection_tick()
+                    with patch.object(social_pulse,'bind_window') as bind:
+                        runner._reflection_tick()
+                    hour=window.call_args.kwargs['hourly']
+                    bind.assert_called_once_with(hour)
+                    self.assertEqual(hour.pulse_id,'pulse_0123456789ab')
                     chat.assert_not_called()
                     self.assertEqual(window.call_args.args,('own goal',))
                     self.assertEqual(window.call_args.kwargs['transport'],'connected')
                     self.assertEqual(window.call_args.kwargs['mailbox_index'],'mail')
-                    busy.assert_any_call(True,'own-run');busy.assert_called_with(False,'own-run')
+                    busy.assert_any_call(True,hour.run_id);busy.assert_called_with(False,hour.run_id)
                 self.assertEqual(outcomes,['silent' if status=='done' else 'failed'])
 
     def test_pause_stop_and_busy_prevent_claiming_an_hour(self):
