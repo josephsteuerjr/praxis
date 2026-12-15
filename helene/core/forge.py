@@ -5857,18 +5857,40 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
         log = _tail(d / "supervisor.log", max(500, min(int(tail or 10000), 30000)))
         result = _read_json(d / "result.json")
         import forge_runtime
-        body = json.dumps({**(result or {k: v for k, v in state.items() if k != "goal"}),
-                           "progress": forge_runtime.read_progress(d),
-                           "continuation": forge_runtime.continuation_info(d),
-                           "current_disposition": _agent_snapshot(task_id, agent_id)["current_disposition"],
-                           "status": state.get("status"), "liveness": state.get("liveness"),
-                           "custody_recovered": bool(state.get('custody_recovered')),
-                           "agent_id": agent_id, "parent_unit_id": _parent_of(task_id, agent_id),
-                           "result_sha256": _result_identity(d / "result.json"),
-                           "dispositions": [r.get("dispositions") for r in _worker_tree(task_id)
-                                            if r["id"] == agent_id][0]},
-                          ensure_ascii=False, indent=2)
-        return _cap(body + "\n--- worker log ---\n" + (log or frame_language.text('forge.workers.92')), 40000)
+        # Only the checkpoint inspection is observational. A refusal here says
+        # nothing about the outcome of an effect in the parent or the worker.
+        try:
+            continuation = forge_runtime.continuation_info(d)
+        except forge_runtime.ContinuationRefused as exc:
+            continuation = {"safe": False, "code": "continuation_refused", "reason": str(exc)}
+        unit = _agent_snapshot(task_id, agent_id, state)
+        snapshot = {
+            **(result or {k: v for k, v in state.items() if k != "goal"}),
+            "progress": forge_runtime.read_progress(d),
+            "continuation": continuation,
+            "current_disposition": unit["current_disposition"],
+            "status": state.get("status"), "liveness": state.get("liveness"),
+            "custody_recovered": bool(state.get("custody_recovered")),
+            "agent_id": agent_id, "parent_unit_id": _parent_of(task_id, agent_id),
+            "result_sha256": unit["result_sha256"], "dispositions": unit["dispositions"],
+        }
+        refused = continuation.get("code") == "continuation_refused"
+        if refused:
+            snapshot["continuation_available"] = False
+        body = json.dumps(snapshot, ensure_ascii=False, indent=2)
+        separator = "\n--- worker log ---\n"
+        log = log or frame_language.text('forge.workers.92')
+        if refused:
+            # Keep the refusal parseable even if a large trace would split the
+            # JSON. The exact result is still available via payload + its SHA.
+            if len(body) > 36000:
+                keys = ("status", "agent_id", "parent_unit_id", "result_sha256", "stop_reason",
+                        "complete", "continuation", "continuation_available")
+                summary = {k: snapshot[k] for k in keys if k in snapshot}
+                summary.update(result_truncated=True, error=str(snapshot.get("error") or "")[:2000])
+                body = json.dumps(summary, ensure_ascii=False, indent=2)
+            return body + separator + log[-max(1, 40000 - len(body) - len(separator)):]
+        return _cap(body + separator + log, 40000)
     if action == "disposition":
         if parent_id and _parent_of(task_id, agent_id) != parent_id:
             return frame_language.text('forge.workers.93')
