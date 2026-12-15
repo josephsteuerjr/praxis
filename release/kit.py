@@ -47,7 +47,9 @@ def prepare(root, new):
         replace(f"desk/{project}/package-lock.json", '"version": "{v}"', 2)
     for crate in ("setup", "shell", "svc"):
         replace(f"desk/{crate}/Cargo.toml", 'version = "{v}"', 1)
-        replace(f"desk/{crate}/Cargo.lock", 'version = "{v}"', 1)
+        # A dependency may have the same version as the app (proc-macro-crate 3.5.0).
+        package = {"shell": "helene", "setup": "helene-setup", "svc": "helene-svc"}[crate]
+        replace(f"desk/{crate}/Cargo.lock", f'name = "{package}"\n' + 'version = "{v}"', 1)
     for crate in ("setup", "shell"):
         replace(f"desk/{crate}/tauri.conf.json", '"version": "{v}"', 1)
     replace("desk/installer/install.sh", 'HELENE_TAG_DEFAULT="v{v}"', 1)

@@ -231,38 +231,8 @@ def _download(url, target, expected='', progress=None):
     expected=expected.removeprefix('sha256:').lower()
     if expected and not re.fullmatch('[a-f0-9]{64}',expected):raise ValueError('Invalid SHA256')
     target=Path(target)
-    if target.exists():
-        with target.open('rb') as stream:actual=hashlib.file_digest(stream,'sha256').hexdigest()
-        if expected and actual==expected:
-            size=target.stat().st_size
-            if progress:progress({'stage':'downloading','asset':target.name,'bytes':size,'total_bytes':size,'reused':True})
-            return {'path':str(target),'bytes':size,'sha256':actual,'sha_ok':True,'reused':True}
-        raise FileExistsError('Existing download differs or has no published hash; retained: '+str(target))
-    stage=target.parent/('.'+uuid.uuid4().hex+'.part')
-    digest=hashlib.sha256();count=0
-    try:
-        http=download_http();reported=0.0
-        with http.open(url,timeout=120) as source,stage.open('xb') as output:
-            length=source.headers.get('Content-Length')
-            total=int(length) if length and length.isdecimal() else None
-            while chunk:=source.read(262144):
-                from .update_io import count as count_read
-                count_read(progress, 'download', len(chunk))
-                count+=len(chunk)
-                if count>8_000_000_000:raise ValueError('Update archive exceeds 8 GB')
-                digest.update(chunk);output.write(chunk)
-                if progress and time.monotonic()-reported>=.2:
-                    progress({'stage':'downloading','asset':target.name,'bytes':count,'total_bytes':total});reported=time.monotonic()
-        if progress:progress({'stage':'downloading','asset':target.name,'bytes':count,'total_bytes':total})
-        actual=digest.hexdigest()
-        if expected and expected!=actual:raise ValueError('Update SHA256 differs')
-        # A hard link publishes without replacing a racing existing download.
-        try:os.link(stage,target)
-        except FileExistsError:
-            with target.open('rb') as published:
-                if not expected or hashlib.file_digest(published,'sha256').hexdigest()!=expected:raise
-        return {'path':str(target),'bytes':count,'sha256':actual,'sha_ok':True if expected else None}
-    finally:stage.unlink(missing_ok=True)
+    from .update_transfer import download
+    return download(download_http, url, target, expected, progress)
 
 
 def update_download(owner,url,sha256=None,extensions=None):

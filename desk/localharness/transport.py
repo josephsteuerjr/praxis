@@ -646,6 +646,8 @@ def install(agent_mod, desks: Desks) -> None:
         current = agent_mod.run_context.current_run() if hasattr(agent_mod, 'run_context') else None
         if reply_evidence and observation is not None and current is not None:
             observation.safe_accepted(desks.tree, current.run_id, desk.stream, message_id, delivery_key=key)
+        if reply_evidence:
+            result = f"{result} [chat_id={desk.stream}]"
         return result
 
     def _refusal(target: str):

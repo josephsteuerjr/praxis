@@ -1463,7 +1463,8 @@ class BotTransport:
         label = str(self.rooms.meta(chat_id).get("title") or "") \
             or self.contacts.label(peer)
         extra = (f", частей {len(parts)}" if len(parts) > 1 else "") + (", после ожидания Telegram" if cooldown_retries else "")
-        return f"Отправлено → {label} (Telegram, id {first_id}{extra})"
+        destination = f" [chat_id={chat_id}]" if reply_evidence else ""
+        return f"Отправлено → {label} (Telegram, id {first_id}{extra}){destination}"
 
     def deliver_file(self, path: Path, *, chat_id: str, caption: str = "",
                      media_kind: str = "document", voice_note: bool = False, delivery_key='') -> str:

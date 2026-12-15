@@ -168,6 +168,7 @@ EN: dict[str, dict] = {
               "Edit and call again, or keep authored text: spelling_confirm_text must equal text exactly. "
               "Never retry delivery with an unknown transport outcome."),
         "p": {"text": "what to say to the interlocutor",
+              "reply_route": "When a private message arrives from another channel, set this for every reply. Use turn for the original room or the exact owner:… code from the owner’s message. reply_to only selects a message within that room.",
               "reply_to": "id of the message you are answering, optional",
               "spelling_confirm_text": "Keep authored text: exact copy of text, not a flag."},
     },

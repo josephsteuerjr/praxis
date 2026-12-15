@@ -62,6 +62,7 @@ import context_envelope
 import desires
 import frame_epoch
 import frame_language
+import reply_routes
 import tool_language
 
 # Owned templates use generic owner roles and literal data substitutions. Legacy
@@ -4164,7 +4165,8 @@ def _direct_send_outcome(label: str, exc: BaseException) -> str:
 
 
 @frame_language.pinned
-def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None = None) -> str:
+def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None = None,
+               reply_route: str = "") -> str:
     """Ответить собеседнику ЭТОГО хода. Моя реплика уходит только так.
 
     ⚑ ЭТА РУКА — И ЕСТЬ МОЯ РЕЧЬ В РАЗГОВОРЕ, а не дополнение к ней.
@@ -4193,12 +4195,17 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
     ctx, _outbound = _TURN_CHANNEL.get(), _TURN_OUTBOUND.get()
     if ctx is None or ctx.chat_id is None:
         return _noted("refused", frame_language.text('outbound.result.reply_context'))
-    owner_route = _OWNER_REPLY_ROUTE.get()
-    if owner_route and owner_route.get("chat_id"):
-        ctx = replace(
-            ctx, chat_id=str(owner_route["chat_id"]), room_id=str(owner_route["chat_id"]),
-            is_dm=True, known=True, _scope_override="owner", reply_targets=())
-        reply_to = str(reply_to or owner_route.get("message_id") or "")
+    routes = _OWNER_REPLY_ROUTE.get() or {}
+    selected = reply_routes.resolve(routes, reply_route, reply_to)
+    if selected is None:
+        choices = ", ".join(["turn", *sorted(key for key in routes if key)])
+        return _noted("refused", frame_language.text("outbound.result.reply_address", choices=choices))
+    direct, reply_to = selected
+    if direct is not None:
+        ctx = replace(ctx, chat_id=direct, room_id=direct, is_dm=True, known=True,
+                      _scope_override="owner", reply_targets=(), origin_message_id=None,
+                      origin_text="", address_message_id=None, telegram_root_group=False,
+                      title=None)
     # ⚠ МОЁ СОБСТВЕННОЕ РЕШЕНИЕ МОЛЧАТЬ ОБЯЗАНО ДЕРЖАТЬ, ИНАЧЕ ЕГО РАСПИСКА ВРЁТ.
     # `stay_silent` отвечает мне «текст этого хода не уйдёт». Пока рука ответа не читала
     # держатель, я могла позвать её следом — и ответ уходил вопреки только что принятому
@@ -7171,6 +7178,7 @@ BASE_TOOLS = list(windows_mcp_tools.TOOLS) + [
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "что сказать собеседнику"},
+                "reply_route": {"type": "string", "description": "Если в ход вошло личное сообщение из другого канала, укажи для каждой реплики turn для исходной комнаты или точный код owner:… из сообщения владельца. reply_to выбирает только сообщение внутри комнаты."},
                 "reply_to": {"type": "string",
                              "description": "id сообщения, на которое отвечаешь (необязательно)"},
                 "spelling_confirm_text": {"type": "string", "description": outgoing_spelling.CONFIRM_RU},
@@ -15460,6 +15468,8 @@ class _AgentResumeRuntime:
         )
         state = (plan.checkpoint if plan.kind in {"continue_checkpoint", "checkpoint_control"}
                  else plan.model_input) or {}
+        self.reply_routes = reply_routes.collect(
+            state.get("keat_economy_legacy_messages", state.get("messages", [])))
         self.offering_plan = (tool_offerings.OfferingPlan.from_evidence(state)
                               if "tool_profile" in state else None)
         self.pointer_catalog = None
@@ -15561,6 +15571,7 @@ class _AgentResumeRuntime:
         if current_data != planned_data:
             raise DurableExecutionError("RunContext changed after resume planning")
         channel_token = _TURN_CHANNEL.set(self.channel)
+        routes_token = _OWNER_REPLY_ROUTE.set(self.reply_routes)
         history_token = _TURN_HISTORY.set(list(self.snapshot.get("history") or ()))
         outbound_token = _TURN_OUTBOUND.set(self.outbound)
         guard_token = _TURN_MEDIA_GUARD.set(self.guard_notes)
@@ -15575,6 +15586,7 @@ class _AgentResumeRuntime:
             _TURN_MEDIA_GUARD.reset(guard_token)
             _TURN_OUTBOUND.reset(outbound_token)
             _TURN_HISTORY.reset(history_token)
+            _OWNER_REPLY_ROUTE.reset(routes_token)
             _TURN_CHANNEL.reset(channel_token)
 
     def acquire_lease(self, lease: run_executor.ResumeLease) -> run_executor.LeaseGrant:
@@ -18376,9 +18388,7 @@ def _tool_idempotency_key(current: run_context.RunContext | None, call_id: str,
 
 
 def _sync_owner_reply_route(messages) -> None:
-    direct = next((message.get("owner_direct") for message in reversed(messages)
-                   if isinstance(message, dict) and isinstance(message.get("owner_direct"), dict)), None)
-    _OWNER_REPLY_ROUTE.set(direct)
+    _OWNER_REPLY_ROUTE.set(reply_routes.collect(messages))
 
 
 def _drain_owner_input(system, messages, tools, iteration, prior=None, checkpoint_state=None):
@@ -19583,6 +19593,7 @@ def _voice(
                                    if extra_evidence else "")),
         )
     channel_token = _TURN_CHANNEL.set(ctx)
+    routes_token = _OWNER_REPLY_ROUTE.set(None)
     history_token = _TURN_HISTORY.set(history)
     history_persistent_token = _TURN_HISTORY_PERSISTENT.set(bool(history_persistent))
     # След кадра живёт ровно в том скоупе, где кадр и собирается. Прямые вызовы
@@ -19618,6 +19629,7 @@ def _voice(
         frame_trace.finish(trace_token)
         _TURN_HISTORY_PERSISTENT.reset(history_persistent_token)
         _TURN_HISTORY.reset(history_token)
+        _OWNER_REPLY_ROUTE.reset(routes_token)
         _TURN_CHANNEL.reset(channel_token)
 
 
@@ -20507,6 +20519,7 @@ def voice_turn_envelope(chat_id: str | int | None, convo_text: str, speaker: str
     # иначе решение, принятое внутри хода, не пережило бы сброс контекста.
     silence: dict[str, str] = {}
     channel_token = _TURN_CHANNEL.set(ctx)
+    routes_token = _OWNER_REPLY_ROUTE.set(None)
     silence_token = _TURN_SILENCE.set(silence)
     outbound_token = _TURN_OUTBOUND.set(outbound)
     media_guard_token = _TURN_MEDIA_GUARD.set(guard_notes)
@@ -20576,6 +20589,7 @@ def voice_turn_envelope(chat_id: str | int | None, convo_text: str, speaker: str
         _TURN_CONVO.reset(convo_token)
         _TURN_OUTBOUND.reset(outbound_token)
         _TURN_SILENCE.reset(silence_token)
+        _OWNER_REPLY_ROUTE.reset(routes_token)
         _TURN_CHANNEL.reset(channel_token)
     turn["tools"] = tool_trace
     # A non-owner destination checker may need tier-0 facts solely to establish whether

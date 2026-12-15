@@ -71,7 +71,7 @@ def compile_relay(source, work, target, server):
     shutil.copy2(build / "release" / name, out / name)
     probe([*launcher, str(out / name)])
     commit = json.loads((source / "RELEASE-ORIGIN.json").read_bytes())["commit"]
-    passport = dict(product="praxis-relay", version="1.2.0", edition="helene-3.5.0",
+    passport = dict(product="praxis-relay", version="1.2.0", edition="helene-3.5.1",
                     base_commit="9dcbd61ff9006a4bef300510b061444498fabd95",
                     upstream_commit="0b6addc959490e5c68c4d07fe0be1691faaf90b1",
                     source_commit=commit, source_archive_sha256=digest(out / "source.zip"),

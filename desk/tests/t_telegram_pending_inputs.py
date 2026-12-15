@@ -305,7 +305,9 @@ class TelegramInputs(unittest.TestCase):
         try:
             with patch.dict(agent._TELETHON, {"reply": send}), \
                     patch.object(agent, "guard_outbound_reply", side_effect=lambda text, *_a, **_k: text):
-                agent.tool_reply("answer to owner")
+                agent.tool_reply("ambiguous")
+                send.assert_not_called()
+                agent.tool_reply("answer to owner", reply_route="owner:telegram:11:1")
         finally:
             agent._TURN_CHANNEL.reset(token)
             agent._OWNER_REPLY_ROUTE.set(None)

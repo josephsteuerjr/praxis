@@ -1514,7 +1514,7 @@
     "purpose": "schema.tool.purpose.manage_perception"
   },
   "reply": {
-    "sha256": "c453fe9604484fea098884de4281989590e26316323e815b50a382378991bc9a",
+    "sha256": "135571c3d09ea12a13c4f22feba791ee30f1c64a370b5cd928b72991afe1dacf",
     "descriptions": [
       {
         "path": [
@@ -1534,6 +1534,17 @@
         "key": "schema.tool.f61468eebae4eda0",
         "present": true,
         "source": "что сказать собеседнику"
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "reply_route",
+          "description"
+        ],
+        "key": "schema.tool.reply.route",
+        "present": true,
+        "source": "Если в ход вошло личное сообщение из другого канала, укажи для каждой реплики turn для исходной комнаты или точный код owner:… из сообщения владельца. reply_to выбирает только сообщение внутри комнаты."
       },
       {
         "path": [

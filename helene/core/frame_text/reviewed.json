@@ -3622,7 +3622,7 @@
   "helper.run_patience.max_tokens_exhausted": "35f32240577e55d1",
   "helper.run_resume.max_tokens_continue": "69ff9b153463bf72",
   "helper.run_resume.max_tokens_no_checkpoint": "1160f7f269aceafe",
-  "native.owner_input.direct": "b347944153f15625",
+  "native.owner_input.direct": "72eb5490c9e51d1a",
   "schema.browser.description": "1435dd98f885fedd",
   "schema.browser.action": "251e1fe96ff9d58e",
   "schema.browser.url": "e906b1cd4a6035c2",
@@ -3657,5 +3657,7 @@
   "media.clip": "c0170626eb9ebf40",
   "media.how": "0d58442b80bc8109",
   "media.disabled": "ba40b610547b6947",
-  "media.unavailable": "451d9e44739cf256"
+  "media.unavailable": "451d9e44739cf256",
+  "schema.tool.reply.route": "236cb480d1df7ce2",
+  "outbound.result.reply_address": "746e523a74a41993"
 }
