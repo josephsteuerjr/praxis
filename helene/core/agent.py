@@ -5303,9 +5303,14 @@ def tool_fs_read(path: str = "", start: int = 0, end: int = 0, task_id: str = ""
         target = workshop._resolve_read(path)
         if target is None or not target.is_file():
             return workshop.fs_read(path, start, end)
+        # The desktop stores code separately from data. Only a data file has a
+        # home-relative address. Keep the already validated caller's address
+        # for kit resources and code so that the next page resolves it again.
+        display = path.strip() if (path.strip().startswith("kit://")
+                                   or not target.is_relative_to(workshop.BASE)) else ""
         return forge.noted(forge._read_page(target, workshop.BASE, target.read_bytes(), start=start, end=end,
                                             start_char=start_char, expected_sha256=expected_sha256,
-                                            **({'display_path': path} if path.startswith('kit://') else {})), "ok")
+                                            display_path=display), "ok")
     return _home_fs_read(path, start, end)
 
 

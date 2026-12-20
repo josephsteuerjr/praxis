@@ -54,6 +54,31 @@ class Edition(unittest.TestCase):
         self.assertEqual(agent.reply_routes.resolve(
             agent._OWNER_REPLY_ROUTE.get(), "owner:window", None), ("window", ""))
 
+    def test_resume_read_in_separate_code_and_data_trees(self):
+        home, repo = self.root / "data", self.root / "code"
+        home.mkdir()
+        repo.mkdir()
+        self.enterContext(patch.object(agent.workshop, "BASE", home))
+        self.enterContext(patch.object(agent.workshop, "REPO", repo))
+        raw = "alphaβ\nsecond\n".encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        for target, address in ((repo / "code.py", str(repo / "code.py")), (home / "local", "local")):
+            target.write_bytes(raw)
+            page = json.loads(agent.tool_fs_read(address, start=1, start_char=5, expected_sha256=digest))
+            self.assertEqual(page["text"], "β\nsecond\n")
+            self.assertEqual(page["sha256"], digest)
+            self.assertEqual(agent.workshop._resolve_read(page["path"]), target)
+            target.write_bytes(raw + b"x")
+            self.assertEqual(agent.tool_fs_read(address, expected_sha256=digest).outcome, "refused")
+        binary = repo / "binary"
+        binary.write_bytes(bytes([0, 255]))
+        self.assertEqual(agent.tool_fs_read(str(binary),
+                         expected_sha256=hashlib.sha256(binary.read_bytes()).hexdigest()).outcome, "refused")
+        outside = self.root / "outside"
+        outside.write_bytes(b"private-data-must-not-appear")
+        self.assertIsNone(agent.workshop._resolve_read(str(outside)))
+        self.assertNotIn("private-data-must-not-appear", str(agent.tool_fs_read(str(outside), start_char=1)))
+
     def test_task_window_road_wait_stays_paused(self):
         ids = []
 
