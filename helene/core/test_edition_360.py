@@ -36,6 +36,24 @@ class Edition(unittest.TestCase):
             (self.root / "stop.json").write_text(json.dumps({"state": "settled"}))
             self.assertTrue(forge._writer_ended(self.root))
 
+    def test_owner_route_opens_exactly_one_reply_during_a_roomless_turn(self):
+        ctx = agent.ChannelContext(owner=True, known=True, is_dm=True, chat_id=None)
+        self.addCleanup(agent._TURN_CHANNEL.reset, agent._TURN_CHANNEL.set(ctx))
+        self.addCleanup(agent._OWNER_REPLY_ROUTE.reset, agent._OWNER_REPLY_ROUTE.set({}))
+        self.enterContext(patch.object(agent.work_loop, "reply_hand_enabled", return_value=True))
+        tools = []
+        owner = {"role": "user", "owner_direct": {"source": "window", "chat_id": "window"}}
+        for invalid in ([], [dict(owner, role="assistant")], [{"role": "user", "owner_direct": {}}]):
+            agent._sync_owner_reply_route(invalid)
+            agent._offer_reply_for_owner_route(tools)
+            self.assertEqual(tools, [])
+        agent._sync_owner_reply_route([owner])
+        for _ in range(2):
+            agent._offer_reply_for_owner_route(tools)
+        self.assertEqual([tool["name"] for tool in tools], ["reply"])
+        self.assertEqual(agent.reply_routes.resolve(
+            agent._OWNER_REPLY_ROUTE.get(), "owner:window", None), ("window", ""))
+
     def test_task_window_road_wait_stays_paused(self):
         ids = []
 

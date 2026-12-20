@@ -444,8 +444,7 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
         # Current life revisions per Telegram message (peer-wide lineage). An archive
         # occurrence that joins exactly to a SUPERSEDED revision (an original later edited
         # or deleted) is never covered by itself: folds cover the current revision only, so
-        # it used to stay a residual forever. AbstractDL 15.11.2026: 1948 such originals,
-        # packed into 32 maintenance recaps, were ~345K of a ~385K epoch at its 400K cap.
+        # it could previously remain a residual forever.
 
         def emit(row, *, joined=False, proof=None):
             identity = hot_key(row)
@@ -545,25 +544,16 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
             current = lineage.get(int(raw.get("message_id") or 0), [])
             represented = bool(current) and all(eid in covered or eid in hot for eid in current)
             if ids and all(eid in covered or (eid not in current_ids and represented) for eid in ids):
-                # Covered, or an exact superseded revision of a represented lineage. Per id:
-                # Ouroboros topic 898, 15.11.2026 — 26 tombstones had two identical life
-                # events (one current and folded, one not current) and stayed raw forever.
+                # Check representation per event, including duplicate revisions.
                 continue
             own_send = raw["kind"] == "message" and raw.get("outgoing") is True
             if not ids and initial is None and not own_send:
                 age = _occurrence_age(raw, now)
                 if age is not None and -grace < age < grace:
-                    # AbstractDL #126472, 15.11.2026: her moderation deletion reached the
-                    # archive while its life write waited 11 s on a lock; the frozen tape
-                    # rendered the raw deletion record beside the deleted text for the rest
-                    # of the epoch. Wait for the life write instead of rendering raw now.
-                    # Her own sends never wait: she must see what she already said even
-                    # before its life write lands, or a racing turn could say it again.
+                    # The archive may precede the life write. Own sends must be visible immediately.
                     tape["held"].append(occurrence)
                     continue
-            # Ouroboros topic 898, 15.11.2026: a whole-room topic tape rendered 16 of her
-            # replies from other topics as her turns in this topic (the life read covers this
-            # place only, so they never join). Her words stay as evidence, not as her turn.
+            # Own sends from other topics remain evidence, never local dialogue.
             elsewhere = (topic_id is not None and raw.get("topic_id") is not None
                          and raw.get("topic_id") != topic_id
                          and not (members is not None and raw.get("topic_id") in members)
@@ -608,9 +598,10 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
         selected = dict(tape, chat=str(chat_id), complete=not tape["gaps"]
                         and not tape["incomplete_tail_bytes"],
                         capacity=dict(chars=chars, cap=cap, within=cap <= 0 or chars <= cap))
-        if record.get("envelope_key") == [tape["n"], tape["boundary"]]:
+        if (record.get("envelope_key") or [])[:2] == [tape["n"], tape["boundary"]]:
             selected["envelope"] = {k: record[k] for k in
                                     ("blocks", "n", "anchor", "frozen_at", "reason", "chars")}
+            selected["envelope_admission_key"] = copy.deepcopy(record["envelope_key"][2]) if len(record["envelope_key"]) > 2 else None
         selected["dossier_accumulator"] = copy.deepcopy(record.get("dossier_accumulator") or {})
         selected["hot_scope"] = hot_scope
         if not whole_room:
@@ -776,20 +767,21 @@ def _sha8(text: str) -> str:
     return hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:8]
 
 
-def serve(chat_id, anchor: int, blocks: list[tuple[str, str, str]]) -> tuple[list[tuple[str, str, str]], dict]:
+def serve(chat_id, anchor: int, blocks: list[tuple[str, str, str]], *, admission_key=None) -> tuple[list[tuple[str, str, str]], dict]:
     selected = bound_tape(chat_id)
-    if selected is not None and selected.get("envelope") is not None:
+    if (selected is not None and selected.get("envelope") is not None
+            and selected.get("envelope_admission_key") == admission_key):
         # bind() has already detached this wake. No mutable room state can
         # contribute to its receipt, even if a newer epoch has been stored.
         require_servable(selected)
         return _served_envelope(selected, blocks, selected["envelope"])
     with tape_store_guard(chat_id):
         if selected is None:
-            return _serve_legacy(chat_id, anchor, blocks)
+            return _serve_legacy(chat_id, anchor, blocks, admission_key=admission_key)
         require_servable(selected)
         saved, hit = _read_for_prepare(chat_id)
-        envelope = selected.get("envelope")
-        key = [selected["n"], selected["boundary"]]
+        envelope = (selected.get("envelope") if selected.get("envelope_admission_key") == admission_key else None)
+        key = [selected["n"], selected["boundary"], admission_key]
         if envelope is None and saved.get("envelope_key") == key:
             envelope = {k: copy.deepcopy(saved[k]) for k in
                         ("blocks", "n", "anchor", "frozen_at", "reason", "chars")}
@@ -799,12 +791,13 @@ def serve(chat_id, anchor: int, blocks: list[tuple[str, str, str]]) -> tuple[lis
                             reason=selected["reason"], chars=sum(len(b) for _t, _k, b in blocks))
             # A delayed older wake may serve itself, never roll room storage back.
             current = saved.get("tape") or {}
-            if [current.get("n"), current.get("boundary")] == key:
+            if [current.get("n"), current.get("boundary")] == key[:2]:
                 saved.update(envelope, envelope_key=key)
                 if saved.get("pending_id") == selected.get("flip_id"):
                     saved.pop("pending", None)
                 _save_envelope(path_for(chat_id), saved, hit)
         selected["envelope"] = copy.deepcopy(envelope)
+        selected["envelope_admission_key"] = copy.deepcopy(admission_key)
         return _served_envelope(selected, blocks, envelope)
 
 
@@ -822,7 +815,7 @@ def _served_envelope(selected, blocks, envelope):
     return frozen, receipt
 
 
-def _serve_legacy(chat_id, anchor: int, blocks: list[tuple[str, str, str]]) -> tuple[list[tuple[str, str, str]], dict]:
+def _serve_legacy(chat_id, anchor: int, blocks: list[tuple[str, str, str]], *, admission_key=None) -> tuple[list[tuple[str, str, str]], dict]:
     """Замороженные блоки E для (комната, якорь) и расписка.
 
     `blocks` — (ярлык, kind, текст блока) такими, какими они собрались бы СЕЙЧАС. Если для
@@ -832,7 +825,8 @@ def _serve_legacy(chat_id, anchor: int, blocks: list[tuple[str, str, str]]) -> t
     saved = load(chat_id)
     now_sha = {title: _sha8(block) for title, _kind, block in blocks}
     now_chars = {title: len(block) for title, _kind, block in blocks}
-    if (saved and int(saved.get("anchor") or -1) == int(anchor) and not saved.get("pending")
+    if (saved and saved.get('admission_key') == admission_key
+            and int(saved.get("anchor") or -1) == int(anchor) and not saved.get("pending")
             and isinstance(saved.get("blocks"), list)):
         frozen = [(str(t), str(k), str(b)) for t, k, b in saved["blocks"]
                   if isinstance(b, str)]
@@ -851,6 +845,8 @@ def _serve_legacy(chat_id, anchor: int, blocks: list[tuple[str, str, str]]) -> t
     n = int((saved or {}).get("n") or 0) + 1
     if not saved:
         reason = "first"
+    elif saved.get('admission_key') != admission_key:
+        reason = 'admission_changed'
     elif saved.get("pending"):
         reason = "flip: " + str(saved.get("pending"))
     else:
@@ -858,6 +854,7 @@ def _serve_legacy(chat_id, anchor: int, blocks: list[tuple[str, str, str]]) -> t
     record = dict(saved or {})
     record.update({
         "v": SCHEMA, "chat": str(chat_id), "n": n, "anchor": int(anchor),
+        'admission_key': admission_key,
         "frozen_at": _stamp(), "reason": reason,
         "blocks": [[t, k, b] for t, k, b in blocks],
         "sha": {t: s for t, s in now_sha.items()},

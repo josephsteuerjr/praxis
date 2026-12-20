@@ -280,7 +280,8 @@ class ForgeEvents:
                 return
             pending = work_return.ordinary_page(base, blocked)
         else:
-            pending = self.events.undelivered({"subagent_result"}, exclude_keys=blocked)
+            pending = (self.events.undelivered({"subagent_result"}, exclude_keys=blocked)
+                       if blocked else self.events.undelivered({"subagent_result"}))
         dedicated = [event for event in pending if self._dedicated(event)]
         self._accepted(dedicated)
         pending = [event for event in pending if event not in dedicated]

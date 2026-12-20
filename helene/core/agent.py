@@ -19333,7 +19333,7 @@ def reply_hand_offered(ctx: "ChannelContext", *, no_tools: bool = False,
     # 20.12: a roomless turn that received an owner-direct message (window
     # note, DM) carries a direct route; the reply hand is needed to answer
     # there. No route, no hand: there is nobody to send to.
-    return bool(_OWNER_REPLY_ROUTE.get() or {})
+    return any(destination for destination in (_OWNER_REPLY_ROUTE.get() or {}).values())
 
 
 def _offered_function_names(tools: list) -> set[str]:
