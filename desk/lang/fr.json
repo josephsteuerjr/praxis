@@ -4513,5 +4513,6 @@
   "matrix.locked": "Les messages chiffrés nécessitent des clés.",
   "turn_activity.worker": "Agent",
   "turn_activity.critic": "Critique",
-  "turn_activity.incomplete": "Certaines données sont indisponibles. La liste peut être incomplète."
+  "turn_activity.incomplete": "Certaines données sont indisponibles. La liste peut être incomplète.",
+  "turn_activity.scout": "Éclaireur"
 }

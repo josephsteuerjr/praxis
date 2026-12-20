@@ -4513,5 +4513,6 @@
   "matrix.locked": "Encrypted messages require keys.",
   "turn_activity.worker": "Worker",
   "turn_activity.critic": "Critic",
-  "turn_activity.incomplete": "Some data is unavailable. This list may be incomplete."
+  "turn_activity.incomplete": "Some data is unavailable. This list may be incomplete.",
+  "turn_activity.scout": "Scout"
 }

@@ -144,6 +144,7 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
         choices.append(button);
       }
       const role = worker.role === "worker" ? t("turn_activity.worker")
+        : worker.role === "scout" ? t("turn_activity.scout")
         : (worker.role === "reviewer" || worker.role === "critic") ? t("turn_activity.critic") : worker.role;
       const label = [role, worker.model].filter(Boolean).join(" · ");
       if (button.dataset.label !== label) {

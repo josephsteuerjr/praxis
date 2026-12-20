@@ -4513,5 +4513,6 @@
   "matrix.locked": "Зашифрованные сообщения требуют ключей.",
   "turn_activity.worker": "Исполнитель",
   "turn_activity.critic": "Критик",
-  "turn_activity.incomplete": "Список может быть неполным. Часть данных недоступна."
+  "turn_activity.incomplete": "Список может быть неполным. Часть данных недоступна.",
+  "turn_activity.scout": "Разведчик"
 }
