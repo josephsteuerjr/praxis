@@ -1450,6 +1450,11 @@ class BotTransport:
             self._intent_channel = ctx
         return self._intent_scope_id
 
+    def _delivery_identity(self):
+        base = getattr(self.client,'_base','')
+        identity_source = [type(self.client).__name__,str(base),str((self.me or {}).get('id') or '')]
+        return hashlib.sha256(json.dumps(identity_source).encode()).hexdigest()
+
     def _once(self, key, method, identity, operation, *, preflight=None, intent=None):
         if not key:
             if preflight:
@@ -1457,9 +1462,7 @@ class BotTransport:
             return operation()
         import hashlib
         from telegram_receipts import in_turn, once
-        base = getattr(self.client,'_base','')
-        identity_source = [type(self.client).__name__,str(base),str((self.me or {}).get('id') or '')]
-        who = hashlib.sha256(json.dumps(identity_source).encode()).hexdigest()
+        who = self._delivery_identity()
         payload = {**identity, 'method':method, 'bot':who}
         return in_turn(self.tree, [who, method, intent] if intent else None,
                        lambda: once(self.tree, key, payload, operation, preflight=preflight))
@@ -1483,63 +1486,83 @@ class BotTransport:
         scope = self._intent_scope(run_id) if delivery_key else ''
         intent = [scope, str(peer), thread, target, hashlib.sha256(text.strip().encode()).hexdigest()] if scope else None
         parts = _chunks(text)
-        first_id = None
-        archive_note = ""
-        cooldown_retries = 0
-        for i, part in enumerate(parts):
-            params: dict = {"chat_id": peer, "text": part}
-            if thread is not None:
-                params["message_thread_id"] = thread
-            if i == 0 and target.isdigit():
-                params["reply_parameters"] = {"message_id": int(target),
-                                              "allow_sending_without_reply": False}
-            send = None
+        from telegram_receipts import PartialDelivery, in_turn
+        confirmed = []
 
-            def check():
-                nonlocal send
-                self._preflight(chat_id, generation)
-                prepare = getattr(type(self.client), "prepare_message", None)
-                if prepare is not None:
-                    try:
-                        send = prepare(self.client, dict(params))
-                    except ValueError as exc:
-                        raise _QuoteRejected(str(exc)) from exc
+        def send_parts():
+            archive_note = ""
+            cooldown_retries = 0
+            for i, part in enumerate(parts):
+                params: dict = {"chat_id": peer, "text": part}
+                if thread is not None:
+                    params["message_thread_id"] = thread
+                if i == 0 and target.isdigit():
+                    params["reply_parameters"] = {"message_id": int(target),
+                                                  "allow_sending_without_reply": False}
+                send = None
+
+                def check():
+                    nonlocal send
                     self._preflight(chat_id, generation)
-                else:
-                    send = lambda: self.client.call("sendMessage", **params)
+                    prepare = getattr(type(self.client), "prepare_message", None)
+                    if prepare is not None:
+                        try:
+                            send = prepare(self.client, dict(params))
+                        except ValueError as exc:
+                            raise _QuoteRejected(str(exc)) from exc
+                        self._preflight(chat_id, generation)
+                    else:
+                        send = lambda: self.client.call("sendMessage", **params)
 
+                try:
+                    sent, retries = self._retry_send(peer, 'sendMessage', lambda: self._once(
+                        f'{delivery_key}:part:{i}' if delivery_key else '', 'sendMessage',
+                        {'peer':str(peer),'thread':thread,'reply_to':target if i==0 else '',
+                         'sha256':hashlib.sha256(part.encode()).hexdigest()},
+                        lambda:send(), preflight=check), room=chat_id, generation=generation)
+                    cooldown_retries += retries
+                except _QuoteRejected:
+                    return self.agent.DirectSendRefusal("reply_deleted_or_in_another_topic")
+                except BotApiError as exc:
+                    if exc.permanent:
+                        if i:
+                            raise  # часть уже ушла — это не «не отправила», пусть видно
+                        return self.agent.DirectSendRefusal(
+                            f"не отправлено: Telegram отказал навсегда — {exc.description}. "
+                            f"Боту можно писать только тем, кто сам ему писал, и только "
+                            f"пока не заблокировал.")
+                    else:
+                        raise
+                confirmed.append(sent["message_id"])
+                try:
+                    self.rooms.record(chat_id, part, outgoing=True,
+                                      source_id=str((sent or {}).get("message_id") or ""),
+                                      ts=float((sent or {}).get("date") or 0) or None,
+                                      **({'reply': {'message_id': int(target)}} if i == 0 and target.isdigit() else {}))
+                except Exception:
+                    # The peer already accepted this part. A failed local mirror
+                    # must not turn its positive receipt into a request to resend.
+                    log.exception("Telegram accepted message but local archive failed")
+                    import frame_language
+                    archive_note = " " + frame_language.text("outbound.result.archive_failed")
+            return archive_note, cooldown_retries
+
+        def publish():
             try:
-                sent, retries = self._retry_send(peer, 'sendMessage', lambda: self._once(
-                    f'{delivery_key}:part:{i}' if delivery_key else '', 'sendMessage',
-                    {'peer':str(peer),'thread':thread,'reply_to':target if i==0 else '',
-                     'sha256':hashlib.sha256(part.encode()).hexdigest()},
-                    lambda:send(), preflight=check, intent=intent), room=chat_id, generation=generation)
-                cooldown_retries += retries
-            except _QuoteRejected:
-                return self.agent.DirectSendRefusal("reply_deleted_or_in_another_topic")
-            except BotApiError as exc:
-                if exc.permanent:
-                    if i:
-                        raise  # часть уже ушла — это не «не отправила», пусть видно
-                    return self.agent.DirectSendRefusal(
-                        f"не отправлено: Telegram отказал навсегда — {exc.description}. "
-                        f"Боту можно писать только тем, кто сам ему писал, и только "
-                        f"пока не заблокировал.")
-                else:
-                    raise
-            if first_id is None:
-                first_id = (sent or {}).get("message_id")
-            try:
-                self.rooms.record(chat_id, part, outgoing=True,
-                                  source_id=str((sent or {}).get("message_id") or ""),
-                                  ts=float((sent or {}).get("date") or 0) or None,
-                                  **({'reply': {'message_id': int(target)}} if i == 0 and target.isdigit() else {}))
-            except Exception:
-                # The peer already accepted this part. A failed local mirror
-                # must not turn its positive receipt into a request to resend.
-                log.exception("Telegram accepted message but local archive failed")
-                import frame_language
-                archive_note = " " + frame_language.text("outbound.result.archive_failed")
+                return send_parts()
+            except Exception as exc:
+                if 0 < len(confirmed) < len(parts):
+                    raise PartialDelivery(confirmed[0], len(confirmed), len(parts)) from exc
+                raise
+
+        # A single fence spans the gaps between parts, including an owner
+        # stop before the next reservation. Keep the per-part receipts too.
+        fence = [self._delivery_identity(), "sendMessage", intent] if intent else None
+        result = in_turn(self.tree, fence, publish) if fence else publish()
+        if isinstance(result, str):
+            return result  # definitive refusal before the first part
+        archive_note, cooldown_retries = result
+        first_id = confirmed[0]
         self.sent_now.append((str(chat_id), str(text)))
         observation = getattr(self.agent, 'addressed_replies', None)
         current = self.agent.run_context.current_run() if hasattr(self.agent, 'run_context') else None

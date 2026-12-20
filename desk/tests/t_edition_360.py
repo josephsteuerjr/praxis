@@ -140,12 +140,32 @@ class TelegramDelivery(unittest.TestCase):
         bot.client.call.assert_called_once()
         bot.client.upload.assert_called_once()
 
-    def test_ack_lost_for_second_part_does_not_replay_first_with_new_tool_key(self):
-        from telegram_receipts import UnknownDelivery
+    def test_partial_receipt_survives_stop_refusal_and_lost_second_part(self):
+        from telegram_receipts import PartialDelivery
         bot = self.transport
-        call = Mock(side_effect=[{"message_id": 90}, TimeoutError("part two")])
-        bot.client = SimpleNamespace(call=call)
-        for key in ("one", "two"):
-            with self.assertRaises(UnknownDelivery):
-                bot.deliver_text("101", "x" * 5200, run_id="turn", delivery_key=key)
-        self.assertEqual(call.call_count, 2)
+        for case in ("stop", "lost", "refused"):
+            with self.subTest(case=case):
+                sent = []
+
+                def send(method, **params):
+                    sent.append(params["text"][0])
+                    if case == "stop":
+                        bot._stop.set()
+                    if len(sent) == 2:
+                        if case == "refused":
+                            raise botapi.BotApiError(method, 400, "refused")
+                        raise TimeoutError("lost response")
+                    return {"message_id": 901}
+
+                bot.client = SimpleNamespace(call=send)
+                for key in ("one", "two"):
+                    bot._stop.clear()
+                    with self.assertRaises(PartialDelivery) as error:
+                        bot.deliver_text("101", "a" * botapi._MSG_LIMIT + "b" * 1000,
+                                         run_id=case, delivery_key=case + key)
+                    self.assertEqual(error.exception.confirmed_prefix, ("901", 1, 2))
+                    with patch.object(bot.agent.tool_report, "note") as note:
+                        result = bot.agent._direct_send_outcome("reply", error.exception)
+                        note.assert_called_once_with(outcome="in_doubt")
+                        self.assertIn("901", result)
+                self.assertEqual(sent, ["a"] if case == "stop" else ["a", "b"])

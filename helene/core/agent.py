@@ -4163,6 +4163,11 @@ def _direct_send_outcome(label: str, exc: BaseException) -> str:
     execution = current_tool_execution() or {}
     if getattr(exc, "delivery_unknown", False) is True:
         tool_report.note(outcome="in_doubt")
+        prefix = getattr(exc, "confirmed_prefix", None)
+        if isinstance(prefix, tuple) and len(prefix) == 3:
+            first, count, total = prefix
+            return frame_language.text("outbound.result.telegram_partial", label=label,
+                                       first=first, count=count, total=total)
         return frame_language.text('outbound.result.telegram_unknown', label=label)
     entry = _direct_outbox_state(str(execution.get("idempotency_key") or ""))
     state = str((entry or {}).get("state") or "")

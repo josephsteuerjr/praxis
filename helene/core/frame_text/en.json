@@ -2004,6 +2004,7 @@
   "outbound.result.direct_pending": "{label} remains in the durable queue (state {state}, attempts {attempts}); Telegram acceptance is unconfirmed. Internal error: {reason}. The queue may retry when possible; closure as undeliverable is recorded in its receipt. Do not repeat manually: a retry may create a duplicate message.",
   "outbound.result.archive_failed": "Telegram confirmed delivery. The local history could not be saved. Do not resend.",
   "outbound.result.label_file": "File",
+  "outbound.result.telegram_partial": "{label}. Telegram confirmed {count} of {total} parts. First message ID {first}. Check the chat and do not resend the entire message.",
   "outbound.result.telegram_unknown": "{label}. Telegram did not confirm the result. The message may have been sent. Check the chat before retrying.",
   "outbound.result.direct_unknown": "{label}: outcome UNKNOWN. Internal run accounting failed ({reason}), and no queue entry was found for this call. Check the chat before retrying: a retry may create a duplicate message.",
   "outbound.result.direct_failed": "Sending failed: {reason}",

@@ -12,6 +12,13 @@ class UnknownDelivery(RuntimeError):
     delivery_unknown = True
 
 
+class PartialDelivery(UnknownDelivery):
+    """Only a confirmed prefix can be reported. Never repeat it under a new key."""
+    def __init__(self, first, count, total):
+        super().__init__(f"Telegram confirmed {count} of {total} parts, first ID {first}")
+        self.confirmed_prefix = (str(first), count, total)
+
+
 def in_turn(tree, intent, operation):
     """Fence the same content across different tool keys after a lost response.
 
@@ -31,9 +38,27 @@ def in_turn(tree, intent, operation):
             stream.flush()
             os.fsync(stream.fileno())
     except FileExistsError as exc:
+        try:
+            saved = json.loads(marker.read_bytes())
+            if isinstance(saved, dict):
+                first, count, total = saved["prefix"]
+                if (str(first).isdecimal() and type(count) is int and type(total) is int
+                        and 0 < count < total):
+                    raise PartialDelivery(first, count, total) from exc
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
         raise UnknownDelivery("Matching Telegram delivery pending in this turn") from exc
     try:
         result = operation()
+    except PartialDelivery as exc:
+        # Enrich an existing fence atomically. If storage fails, its original
+        # generic marker and the individual part receipts still prevent replay.
+        try:
+            from localharness.package_notice import write
+            write(marker, {"prefix": list(exc.confirmed_prefix)})
+        except Exception:
+            pass
+        raise
     except UnknownDelivery:
         raise
     except Exception:
