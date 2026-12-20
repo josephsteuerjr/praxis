@@ -125,3 +125,27 @@ class TelegramDelivery(unittest.TestCase):
         call.assert_called_once()
         self.assertEqual(deliver("edited", "edited"), "61")
         self.assertEqual(deliver("later", run="new"), "62")
+
+    def test_local_mirror_failure_does_not_invalidate_accepted_text_or_file(self):
+        bot = self.transport
+        bot.client = SimpleNamespace(call=Mock(return_value={"message_id": 81}),
+                                     upload=Mock(return_value={"message_id": 82}))
+        bot.rooms.record.side_effect = OSError("archive offline")
+        file = bot.tree / "report.txt"
+        file.write_text("fixture", encoding="utf8")
+        with self.assertLogs(botapi.log, level="ERROR"):
+            for _ in range(2):
+                self.assertIn("81", bot.deliver_text("101", "ok", run_id="run", delivery_key="text"))
+                self.assertIn("82", bot.deliver_file(file, chat_id="101", delivery_key="file"))
+        bot.client.call.assert_called_once()
+        bot.client.upload.assert_called_once()
+
+    def test_ack_lost_for_second_part_does_not_replay_first_with_new_tool_key(self):
+        from telegram_receipts import UnknownDelivery
+        bot = self.transport
+        call = Mock(side_effect=[{"message_id": 90}, TimeoutError("part two")])
+        bot.client = SimpleNamespace(call=call)
+        for key in ("one", "two"):
+            with self.assertRaises(UnknownDelivery):
+                bot.deliver_text("101", "x" * 5200, run_id="turn", delivery_key=key)
+        self.assertEqual(call.call_count, 2)

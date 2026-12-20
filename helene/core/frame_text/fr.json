@@ -2002,6 +2002,8 @@
   "outbound.result.direct_accepted": "{label} : Telegram a ACCEPTÉ le message, message_id={id}. Le suivi interne du tour a échoué ({reason}) ; l’acceptation est confirmée, ne renvoie PAS.",
   "outbound.result.direct_dead": "{label} NON envoyé : la file a fermé l’entrée comme non distribuable{detail}. Erreur interne : {reason}.",
   "outbound.result.direct_pending": "{label} reste dans la file persistante (état {state}, tentatives {attempts}) ; Telegram n’a pas confirmé l’acceptation. Erreur interne : {reason}. La file peut réessayer si possible ; une clôture non distribuable est inscrite au reçu. Ne répète pas manuellement : un nouvel envoi peut créer un doublon.",
+  "outbound.result.archive_failed": "Telegram a confirmé la livraison. L’enregistrement dans l’historique local a échoué. Ne renvoie pas le message.",
+  "outbound.result.label_file": "Fichier",
   "outbound.result.telegram_unknown": "{label}. Telegram n’a pas confirmé le résultat. Le message est peut-être parti. Vérifie la conversation avant de réessayer.",
   "outbound.result.direct_unknown": "{label} : résultat INCONNU. Le suivi interne du tour a échoué ({reason}) et aucune entrée de file n’a été trouvée pour cet appel. Vérifie le chat avant de réessayer : un nouvel envoi peut créer un doublon.",
   "outbound.result.direct_failed": "Échec d’envoi : {reason}",

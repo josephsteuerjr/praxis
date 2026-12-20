@@ -84,7 +84,10 @@ class PerReply(unittest.TestCase):
         bot.agent = SimpleNamespace()
         bot.rooms.meta.return_value = {'title': 'Same display name'}
         bot._retry_send.side_effect = lambda peer, method, fn, **kw: (fn(), 0)
-        bot._once.side_effect = lambda key, method, params, fn, **kw: fn()
+        def once(key, method, params, fn, *, preflight, **kw):
+            preflight()
+            return fn()
+        bot._once.side_effect = once
         bot.client.call.side_effect = [{'message_id': 901}, {'message_id': 902}]
         agent._TELETHON['reply'] = lambda *args: botapi.BotTransport.deliver_text(bot, *args, reply_evidence=True)
         tape = [direct('222', '41'), direct('222', '42'), direct('window')]

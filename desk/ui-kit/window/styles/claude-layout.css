@@ -168,6 +168,39 @@
   background: var(--paper);
 }
 #app.claude-layout .head-copy { flex: 1; min-width: 0; }
+#app.claude-layout #head > button.chip:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  color: var(--accent);
+  background: var(--accent-soft);
+  font: 500 12px/1.4 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+#app.claude-layout #head > button.chip::before {
+  content: "";
+  width: 9px;
+  height: 11px;
+  background: currentColor;
+  clip-path: polygon(5% 0, 100% 50%, 5% 100%);
+}
+#app.claude-layout #head > button.chip:hover:enabled { border-color: currentColor; }
+#app.claude-layout #head > button.chip:disabled { opacity: .55; cursor: wait; }
+@media (max-width: 1180px) {
+  #app.claude-layout #head > button.chip:not([hidden]) {
+    width: 32px;
+    flex-shrink: 0;
+    gap: 0;
+    font-size: 0;
+    padding: 0;
+  }
+}
 #app.claude-layout #head .head-side { display: none !important; }
 #app.claude-layout .head-kicker { display: none; }
 #app.claude-layout .head-title,

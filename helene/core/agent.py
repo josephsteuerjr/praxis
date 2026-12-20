@@ -6526,6 +6526,8 @@ def tool_send_media(path: str, kind: str, caption: str = "", voice_note: bool = 
         except DurableSideEffectPending:
             raise
         except Exception as e:
+            if getattr(e, "delivery_unknown", False) is True:
+                return _direct_send_outcome(frame_language.text('outbound.result.label_file'), e)
             return frame_language.text('outbound.result.media_error', error=type(e).__name__, reason=_clip_reason(e,150))
     return _stage_turn_media(p, kind=kind, caption=caption, voice_note=voice)
 

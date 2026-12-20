@@ -1346,6 +1346,8 @@
   "outbound.result.direct_dead": "16551015e78c8a38",
   "outbound.result.direct_failed": "be49544b956043dc",
   "outbound.result.direct_pending": "892385300cefeaa7",
+  "outbound.result.archive_failed": "3d5a77d8baf68cd1",
+  "outbound.result.label_file": "24ef5bc0d4c6f799",
   "outbound.result.telegram_unknown": "9fdd4fe4a7a15048",
   "outbound.result.direct_unknown": "bfd02b9870d94644",
   "outbound.result.hint_chat": "1e916749eef4d0dd",

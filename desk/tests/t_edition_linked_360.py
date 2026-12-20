@@ -179,3 +179,27 @@ def test_linked_window_respects_original_owner_after_restart(pump, runner):
     cfg.write_text("{}", encoding="utf8")
     runner.tick()
     assert len(pump) == 1 and fact["key"] in pump[0][2] and not _pending()
+
+
+@pytest.mark.parametrize("boundary", ["preview", "ack"])
+def test_disabling_queue_retains_silent_and_loud_rows(pump, runner, monkeypatch, boundary):
+    loud, _ = _publish(OTHER, 31)
+    silent, _ = _publish(OTHER, 32, quiet=True)
+    preview, commit = events.next_attempts_if, events.mark_delivered_if
+
+    def disable_after_preview(*args):
+        result = preview(*args)
+        monkeypatch.setenv("PRAXIS_FORGE_EVENTS", "off")
+        return result
+
+    def disable_before_ack(*args):
+        monkeypatch.setenv("PRAXIS_FORGE_EVENTS", "off")
+        return commit(*args)
+
+    if boundary == "preview":
+        monkeypatch.setattr(events, "next_attempts_if", disable_after_preview)
+    else:
+        monkeypatch.setattr(events, "mark_delivered_if", disable_before_ack)
+    runner.tick()
+    assert not pump and not events._load_delivered()
+    assert _pending() == {loud["dedup_key"], silent["dedup_key"]}

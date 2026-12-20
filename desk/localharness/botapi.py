@@ -1484,6 +1484,7 @@ class BotTransport:
         intent = [scope, str(peer), thread, target, hashlib.sha256(text.strip().encode()).hexdigest()] if scope else None
         parts = _chunks(text)
         first_id = None
+        archive_note = ""
         cooldown_retries = 0
         for i, part in enumerate(parts):
             params: dict = {"chat_id": peer, "text": part}
@@ -1528,10 +1529,17 @@ class BotTransport:
                     raise
             if first_id is None:
                 first_id = (sent or {}).get("message_id")
-            self.rooms.record(chat_id, part, outgoing=True,
-                              source_id=str((sent or {}).get("message_id") or ""),
-                              ts=float((sent or {}).get("date") or 0) or None,
-                              **({'reply': {'message_id': int(target)}} if i == 0 and target.isdigit() else {}))
+            try:
+                self.rooms.record(chat_id, part, outgoing=True,
+                                  source_id=str((sent or {}).get("message_id") or ""),
+                                  ts=float((sent or {}).get("date") or 0) or None,
+                                  **({'reply': {'message_id': int(target)}} if i == 0 and target.isdigit() else {}))
+            except Exception:
+                # The peer already accepted this part. A failed local mirror
+                # must not turn its positive receipt into a request to resend.
+                log.exception("Telegram accepted message but local archive failed")
+                import frame_language
+                archive_note = " " + frame_language.text("outbound.result.archive_failed")
         self.sent_now.append((str(chat_id), str(text)))
         observation = getattr(self.agent, 'addressed_replies', None)
         current = self.agent.run_context.current_run() if hasattr(self.agent, 'run_context') else None
@@ -1545,7 +1553,7 @@ class BotTransport:
             or self.contacts.label(peer)
         extra = (f", частей {len(parts)}" if len(parts) > 1 else "") + (", после ожидания Telegram" if cooldown_retries else "")
         destination = f" [chat_id={chat_id}]" if reply_evidence else ""
-        return f"Отправлено → {label} (Telegram, id {first_id}{extra}){destination}"
+        return f"Отправлено → {label} (Telegram, id {first_id}{extra}){destination}{archive_note}"
 
     def deliver_file(self, path: Path, *, chat_id: str, caption: str = "",
                      media_kind: str = "document", voice_note: bool = False, delivery_key='') -> str:
@@ -1585,10 +1593,16 @@ class BotTransport:
         except Exception:
             log.exception('Отправленный файл не сохранён для просмотра в чате')
             visual = {'media_error': 'Telegram принял файл; локальная копия для просмотра недоступна.'}
-        self.rooms.record(chat_id, note, outgoing=True,
-                          source_id=str((sent or {}).get("message_id") or ""), media=visual)
+        archive_note = ""
+        try:
+            self.rooms.record(chat_id, note, outgoing=True,
+                              source_id=str((sent or {}).get("message_id") or ""), media=visual)
+        except Exception:
+            log.exception("Telegram accepted file but local archive failed")
+            import frame_language
+            archive_note = " " + frame_language.text("outbound.result.archive_failed")
         return (f"Отправлен файл → {self.contacts.label(chat_id)} "
-                f"(id {(sent or {}).get('message_id')})" + (" — после ожидания Telegram" if retries else ""))
+                f"(id {(sent or {}).get('message_id')})" + (" — после ожидания Telegram" if retries else "") + archive_note)
 
     def typing(self, chat_id: str) -> None:
         peer, thread = peer_thread(chat_id)

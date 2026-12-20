@@ -999,6 +999,8 @@ def send_file(path: str, caption: str = "", to: str = "") -> str:
     except Exception as e:
         if isinstance(e, agent.DurableSideEffectPending):
             raise
+        if getattr(e, "delivery_unknown", False) is True:
+            return agent._direct_send_outcome(frame_language.text('outbound.result.label_file'), e)
         return frame_language.text('workshop.project.112', v1=f'{type(e).__name__}', v3=f'{str(e)[:150]}')
 
 

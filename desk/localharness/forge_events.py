@@ -133,8 +133,18 @@ class ForgeEvents:
             os.fsync(sink.fileno())
         temp.replace(self.path)
 
-    def _accepted(self, events):
-        self.events.mark_delivered([key(event) for event in events])
+    def _accepted(self, events, *, silent=False):
+        if not events:
+            return
+        keys = [key(event) for event in events]
+        guarded = getattr(self.events, "mark_delivered_if", None)
+        if silent and guarded is not None:
+            # A silent decision needs an active queue at the locked write.
+            # A completed turn already owns its receipt, even after Stop.
+            if not guarded(keys, self.events.enabled):
+                return
+        else:
+            self.events.mark_delivered(keys)
         bridge = []
         for event in events:
             payload = event.get("payload") or {}
@@ -283,7 +293,7 @@ class ForgeEvents:
             pending = (self.events.undelivered({"subagent_result"}, exclude_keys=blocked)
                        if blocked else self.events.undelivered({"subagent_result"}))
         dedicated = [event for event in pending if self._dedicated(event)]
-        self._accepted(dedicated)
+        self._accepted(dedicated, silent=True)
         pending = [event for event in pending if event not in dedicated]
         if not pending:
             return
@@ -305,11 +315,13 @@ class ForgeEvents:
                 quiet.append(event)
             else:
                 loud.append(event)
+        if not self.events.enabled():
+            return
         if exhausted:
             log.error("Forge: исчерпаны попытки ядра (%s); события: %s",
                       self.events.MAX_DELIVERY_ATTEMPTS, [key(e) for e in exhausted])
-        self._accepted(quiet + exhausted)
-        if loud:
+        self._accepted(quiet + exhausted, silent=True)
+        if loud and self.events.enabled():
             def before(context):
                 self._save({"schema": "helene.forge-handoff.v1", "run_id": context.run_id,
                             "owner_stamp": self.continuity.owner_stamp(), "events": loud})
