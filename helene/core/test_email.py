@@ -108,7 +108,7 @@ class TestFetch(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "data.log"
-            f.write_text("line1\nline2\n", encoding="utf-8")
+            f.write_bytes(b"line1\nline2\n")  # Assert the exact MIME byte count on Windows too.
             with mock.patch.dict(os.environ, {"PRAXIS_EMAIL_ADDR": "s@e.invalid", "PRAXIS_EMAIL_PASS": "pw"}), \
                     mock.patch.object(mailer, "SMTP_SSL", FakeSMTP):
                 status = mailer.send("x@y.zz", "тема", "тело", attachments=[str(f)])

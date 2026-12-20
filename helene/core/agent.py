@@ -370,6 +370,7 @@ _TURN_MEDIA_GUARD: ContextVar[dict[str, str] | None] = ContextVar(
 _TOOL_EXECUTION: ContextVar[dict[str, object] | None] = ContextVar(
     "praxis_tool_execution", default=None)
 _RESUME_MAX_TOKENS: ContextVar[int | None] = ContextVar("helene_resume_max_tokens", default=None)
+_CONTINUING_RUN: ContextVar[str | None] = ContextVar("helene_continuing_run", default=None)
 # Её решение промолчать на ЭТОТ ход. Держатель — изменяемый dict, который заводит
 # voice_turn_envelope: сам ContextVar нужен только чтобы до него дотянулся `stay_silent`
 # из середины хода, а читает решение исходящая граница — по явно переданной ссылке, уже
@@ -15976,10 +15977,12 @@ class _AgentResumeRuntime:
         guard_token = _TURN_MEDIA_GUARD.set(self.guard_notes)
         catalog_token = _TOOL_CATALOG.set(self.pointer_catalog)
         offering_token = _TOOL_OFFERING.set(self.offering_plan)
+        continuation_token = _CONTINUING_RUN.set(current.run_id)
         try:
             with run_context.bind_run(current):
                 yield current
         finally:
+            _CONTINUING_RUN.reset(continuation_token)
             _TOOL_OFFERING.reset(offering_token)
             _TOOL_CATALOG.reset(catalog_token)
             _TURN_MEDIA_GUARD.reset(guard_token)
@@ -19014,9 +19017,9 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
     payload = json.dumps(checkpoint, ensure_ascii=False, indent=2, default=str)
     try:
         initial = iteration == 0 and "tool_profile" in offering_evidence
-        if initial:
-            # A resumed first attempt can already own a durable initial receipt.
-            # Keep that binding intact even if the new work frame has changed.
+        if initial and _CONTINUING_RUN.get() == current.run_id:
+            # Only a validated resume owns the previous profile. A fresh call
+            # must still match the idempotent initial receipt before dispatch.
             initial = not any(ev.get("kind") == "run_checkpoint" and
                               ev.get("call_id") == "checkpoint-initial"
                               for ev in _runs().iter_events(current.run_id, strict=True))
