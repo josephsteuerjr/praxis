@@ -112,8 +112,9 @@ class Pilot(TestCase):
 
     def test_return_after_midnight_dates_the_original_pause(self):
         import work_overview
-        choice = dict(action="defer", at="2026-12-15T19:57:04Z", condition="met")
-        moment = datetime(2026, 12, 16, 0, 2, tzinfo=work_overview.SAMARA)
+        paused = datetime(2026, 12, 15, 23, 57, 4).astimezone()
+        choice = dict(action="defer", at=paused.astimezone(timezone.utc).isoformat(), condition="met")
+        moment = datetime(2026, 12, 16, 0, 2).astimezone()
         self.assertEqual("Пауза снята: условие возврата выполнено. Ты отложила дело 15.12.2026 в 23:57.",
                          work_overview._decision_line(choice, moment))
 

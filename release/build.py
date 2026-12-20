@@ -322,6 +322,10 @@ def build(source, work, output, version, target, inputs, fetch):
         for file in native_relay.iterdir():
             if z.read("Helene/relay-product/" + file.name) != file.read_bytes():
                 raise ValueError("Embedded relay drift in package: " + file.name)
+        if not is_server:
+            metadata = json.loads(z.read("Helene/python-app.json"))
+            if metadata.get("bundled_relay_source_commit") != passport["upstream_commit"]:
+                raise ValueError("Final desktop archive points to different relay sources")
         guide = z.read("Helene/START-HERE.md").decode()
         if (origin["version"] != version or origin["source_commit"] != json.loads((source/"RELEASE-ORIGIN.json").read_bytes())["commit"]
                 or origin["source_archive"] not in guide or origin["map"] not in guide

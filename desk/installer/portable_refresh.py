@@ -429,6 +429,12 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
                     or digest(relay_dir / binary) != native["binary"]["sha256"]
                     or digest(relay_dir / "source.zip") != native["source_archive_sha256"]):
                 raise ValueError("Embedded relay differs from its native passport")
+            upstream = native.get("upstream_commit")
+            if not isinstance(upstream, str) or not re.fullmatch(r"[0-9a-f]{40}", upstream):
+                raise ValueError("Embedded relay upstream commit is missing or invalid")
+            app_meta = p.value("python-app.json")
+            app_meta["bundled_relay_source_commit"] = upstream
+            p.put_value("python-app.json", app_meta)
             for name in (binary, "source.zip", "BUILD-PASSPORT.json", "LICENSE", "LICENSE-APACHE", "NOTICE", "README.md"):
                 p.put(PREFIX + 'relay-product/' + name,
                       Entry((relay_dir / name).read_bytes(), "100755" if name == binary else "100644"))
