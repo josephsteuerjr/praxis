@@ -1,11 +1,12 @@
 """Правдивость предмета саморевью; без LLM, процессов и живой памяти."""
 import _sandbox  # noqa: F401
+import contextlib
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import immune
 import selfdev
@@ -92,17 +93,46 @@ class ReviewIntegrity(unittest.TestCase):
                     selfdev.diff_text("p", cap=None)
 
     def _apply_full_diff(self):
-        proposal = {"status": "proposed", "branch": "proposal", "title": "проверка"}
         text = "x" * 13000 + "TAIL"
-        # Мёрж намеренно не исполняется: проверяем реальную границу потребителя.
+        destination = ("refs/heads/main", "main-sha")
+        proposal = {"status": "proposed", "branch": "proposal", "title": "проверка",
+                    "target_ref": destination[0], "target_old": destination[1],
+                    "review": "Полное собственное ревью проверенного изменения, включая его конец.",
+                    "reviewer_raw": "VERDICT: APPROVED", "fingerprint": selfdev._fingerprint(text),
+                    "tests": {"status": "passed", "ok": True, "exit": 0, "count": 1,
+                              "skips": 0, "incomplete": False, "discovery_errors": 0,
+                              "whole_case_skips": 0, "executed_cases": 1}}
+        subject = {"commit": "proposal-sha", "tree_sha": "tree-sha", "proposal_tree_sha": "proposal-tree",
+                   "inputs_sha256": "inputs", "target_ref": destination[0], "target_old": destination[1]}
+        # The staged proposal is the seam here; the exact git diff it produces is what is checked.
+        stage = SimpleNamespace(
+            observed=subject,
+            diff=Mock(return_value=git_result(text=text)),
+            merge_tree=Mock(return_value="tree-sha"),
+            is_ancestor=Mock(return_value=128),  # not decidable: no merge commit is prepared
+        )
+
+        @contextlib.contextmanager
+        def staged(*_):
+            yield stage
+
+        # Deliberately stop before integration.
         with patch.object(selfdev, "get", return_value=proposal), \
-                patch.object(selfdev, "diff_text", return_value=text) as diff, \
+                patch.object(selfdev, "_read_test_verification", return_value=proposal["tests"]), \
+                patch.object(selfdev, "_merge_stage", staged), \
+                patch.object(selfdev, "_integration_head", return_value=destination), \
+                patch.object(selfdev, "_integration_clean", return_value=True), \
+                patch.object(selfdev, "reviewer_gate", return_value={
+                    "status": "ok", "verdict": "approved", "reviewer_tree": "proposal-tree"}), \
                 patch.object(immune, "review", return_value=("warn", "проверка")) as review, \
-                patch.object(selfdev, "_update"), patch.object(selfdev, "_journal"), \
-                patch.object(selfdev, "_git", return_value=git_result(1)):
-            self.assertFalse(selfdev.apply("p", by="auto")["ok"])
-            diff.assert_called_once_with("p", cap=None)
-            self.assertEqual(review.call_args.args[0], text)
+                patch.object(selfdev, "_update"), patch.object(selfdev, "_journal"):
+            result = selfdev.apply("p", by="auto")
+        self.assertFalse(result["ok"])
+        self.assertIn("не удалось подготовить точный merge commit", result["msg"])
+        stage.merge_tree.assert_called_once_with("main-sha", "proposal-sha")
+        stage.diff.assert_called_once_with("--binary", "main-sha...proposal-sha")
+        review.assert_called_once()
+        self.assertEqual(review.call_args.args[0], text)
 
 
 if __name__ == "__main__":

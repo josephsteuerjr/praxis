@@ -32,12 +32,16 @@ from typing import Any, Callable, Iterable, Iterator
 EVENT_SCHEMA = "praxis.telegram.outbox.event.v1"
 DEFAULT_MAX_FILE_BYTES = 250 * 1024 * 1024
 DEFAULT_MAX_TEXT_BYTES = 4 * 1024 * 1024
-ATTACHMENT_ZEN_PAUSE_SECONDS = 30.0
 DEFAULT_MAX_ATTEMPTS = 12
 DEFAULT_BASE_BACKOFF_SECONDS = 5.0
 DEFAULT_MAX_BACKOFF_SECONDS = 3600.0
+STARTUP_RECOVERY_REASON = "runner stopped during a Telegram request; transport outcome is unknown"
+INTERRUPTED_TRANSPORT_REASON = "Telegram transport interrupted; transport outcome is unknown"
+_RECOVERY_DEAD_LETTER_REASONS = {STARTUP_RECOVERY_REASON, INTERRUPTED_TRANSPORT_REASON}
 
-_EVENT_KINDS = frozenset({"intent", "retry", "accepted", "dead_letter", "requeue"})
+_EVENT_KINDS = frozenset({
+    "intent", "attempt", "retry", "released", "accepted", "dead_letter", "requeue",
+})
 _ENTRY_RE = re.compile(r"^outbox-[0-9a-f]{64}$")
 _EVENT_ID_RE = re.compile(r"^outbox-event-[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -65,7 +69,15 @@ class TelegramOutboxConflict(TelegramOutboxError):
 
 
 class TelegramOutboxIntegrityError(TelegramOutboxError):
-    """A staged payload no longer matches its durable size/SHA-256 receipt."""
+    """A staged payload or journal could not be verified or repaired."""
+
+
+class TelegramOutboxAttemptWriteError(TelegramOutboxError):
+    """The attempt row may be complete although its directory durability failed."""
+
+    def __init__(self, attempt_event_id: str):
+        super().__init__("Telegram outbox attempt durability is uncertain")
+        self.attempt_event_id = attempt_event_id
 
 
 def _iso_utc(epoch: float) -> str:
@@ -179,7 +191,7 @@ def _key(value: object) -> str:
 
 
 def _turn_duplicate_key(run_id: object, peer_id: object, topic_id: object,
-                        text: str) -> str:
+                        text: str, call_id: object = None) -> str:
     """Same-turn text dedupe: same run -> same destination -> same text.
 
     The primary outbox key is per call_id, so two reply calls inside one turn
@@ -188,10 +200,18 @@ def _turn_duplicate_key(run_id: object, peer_id: object, topic_id: object,
     an identical text to the same peer/topic within the same run is the same
     speech act, whatever call id produced it.  Byte-exact by design; a
     deliberately repeated text should differ by at least a character.
+
+    Scheduled occurrences deliberately share ``schedule:<task_id>`` across due
+    times.  Their occurrence-owned call id is therefore part of the derived
+    identity: a new occurrence must not replay an older accepted notice, while
+    a retry of the same occurrence still returns its original primary intent.
     """
+    run = _strict_text(run_id, 'run_id', maximum=256)
+    if run.startswith("schedule:"):
+        run = f"{run}:{_strict_text(call_id, 'call_id', maximum=256)}"
     digest = hashlib.sha256(str(text).encode("utf-8")).hexdigest()
     return ("turn-dedupe:"
-            f"{_strict_text(run_id, 'run_id', maximum=256)}:"
+            f"{run}:"
             f"{_telegram_id(peer_id, 'peer_id', positive=False)}:"
             f"{_optional_message_id(topic_id, 'topic_id')}:{digest}")
 
@@ -225,14 +245,12 @@ def _fsync_directory(path: Path) -> None:
     if os.name == "nt":
         return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(path), flags)
     try:
-        fd = os.open(str(path), flags)
-    except OSError:
-        return
-    try:
+        # An attempt row is not proven durable until its directory entry is too.
+        # In particular begin_attempt relies on this error becoming an uncertain
+        # attempt write, never a licence to issue a network request.
         os.fsync(fd)
-    except OSError:
-        pass
     finally:
         os.close(fd)
 
@@ -244,6 +262,31 @@ def _write_all(fd: int, payload: bytes) -> None:
         if written <= 0:
             raise OSError("short Telegram outbox write")
         view = view[written:]
+
+
+def _mkdir_durable(path: Path, *, full_chain: bool = False) -> None:
+    """Create directories and persist new names; root retries confirm all ancestors."""
+    missing: list[Path] = []
+    cursor = path
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    path.mkdir(parents=True, exist_ok=True)
+    if full_chain:
+        # A previous attempt may have created the directories and then failed an
+        # ancestor fsync. Confirm the whole chain on every root opening, not only
+        # when this particular attempt happened to create the names.
+        cursor = path.parent
+        while True:
+            _fsync_directory(cursor)
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+    else:
+        for created in reversed(missing):
+            _fsync_directory(created.parent)
 
 
 def _atomic_bytes(path: Path, payload: bytes, *, mode: int = 0o600) -> None:
@@ -368,7 +411,7 @@ class TelegramOutbox:
         raw_root = Path(root).expanduser()
         if raw_root.exists() and raw_root.is_symlink():
             raise TelegramOutboxSecurityError("outbox root must not be a symlink")
-        raw_root.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(raw_root, full_chain=True)
         self.root = raw_root.resolve()
         try:
             os.chmod(self.root, 0o700)
@@ -377,6 +420,7 @@ class TelegramOutbox:
         self.entries_dir = self._directory("entries")
         self.files_dir = self._directory("files")
         self.quarantine_dir = self._directory("quarantine")
+        self.settlements_dir = self._directory("settlements")
         self.lock_path = self.root / ".lock"
         # 25.09: кэш состояний по подписи файла (mtime_ns, size, ino). Тик outbox каждые
         # 15 с звал pending()/accepted() — и те читали и разбирали ВСЕ 3934 журнала
@@ -402,13 +446,19 @@ class TelegramOutbox:
             )
         self.clock = clock
         self.lock_timeout = max(0.1, _finite_number(lock_timeout, "lock_timeout"))
+        # Only exact attempts that failed structural recovery, never attempts
+        # opened by a live transport after this store has started.
+        self._held_recovery_attempts: dict[str, str] = {}
+        self._unsettled_dead_letters: dict[str, str] = {}
+        self._unreadable_at_recovery: set[Path] = set()
         self.recover()
 
     def _directory(self, name: str) -> Path:
         path = self.root / name
         if path.exists() and path.is_symlink():
             raise TelegramOutboxSecurityError(f"outbox {name} must not be a symlink")
-        path.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(path)
+        _fsync_directory(self.root)
         try:
             os.chmod(path, 0o700)
         except OSError:
@@ -613,9 +663,9 @@ class TelegramOutbox:
             "payload": canonical_payload,
             "attempts": 0,
             "next_attempt_at": float(row["at_epoch"]),
-            # The immutable decision event is durable across retries/restarts.
-            "not_before": (float(row["at_epoch"]) + ATTACHMENT_ZEN_PAUSE_SECONDS
-                           if kind == "file" else 0.0),
+            # Eligible as soon as the intent is durable. Failed attempts still
+            # respect next_attempt_at, including after journal recovery.
+            "not_before": float(row["at_epoch"]) if kind == "file" else 0.0,
             "last_error": "",
             "receipt": None,
             "created_at": row["at"],
@@ -634,7 +684,17 @@ class TelegramOutbox:
         result = dict(state)
         if kind == "intent":
             raise ValueError("duplicate intent")
-        if kind == "accepted":
+        if kind == "attempt":
+            if state["state"] not in {"pending", "retry"}:
+                raise ValueError("attempt after terminal or active state")
+            if set(data) != {"attempt"}:
+                raise ValueError("invalid attempt fields")
+            attempt = _positive_int(data.get("attempt"), "attempt")
+            if attempt != state["attempts"] + 1:
+                raise ValueError("non-sequential attempt")
+            result["state"] = "in_flight"
+            result["attempt_event_id"] = row["event_id"]
+        elif kind == "accepted":
             # ⚠ У файла расписка шире: она обязана называть АДРЕС и ВИД вложения, иначе
             # «что-то ушло» неотличимо от «ушла картинка кому надо» — 13.08.2026 именно
             # на этой неразличимости она отчиталась о неотправленном фото. Поля доказа-
@@ -663,8 +723,20 @@ class TelegramOutbox:
             result["receipt"] = receipt
             result["next_attempt_at"] = None
             result["last_error"] = ""
+        elif kind == "released":
+            # A final-door hold happened before the mutating RPC. Release that exact
+            # attempt without charging the failure budget or risking a dead-letter.
+            if state["state"] != "in_flight":
+                raise ValueError("attempt release outside in_flight state")
+            if set(data) != {"reason", "next_attempt_at"}:
+                raise ValueError("invalid release fields")
+            reason = _optional_body_text(data.get("reason"), "release reason", maximum=4000)
+            next_at = _finite_number(data.get("next_attempt_at"), "next attempt")
+            result["state"] = "pending"
+            result["last_error"] = reason
+            result["next_attempt_at"] = next_at
         elif kind == "retry":
-            if state["state"] not in {"pending", "retry"}:
+            if state["state"] not in {"pending", "retry", "in_flight"}:
                 raise ValueError("retry after terminal state")
             if set(data) != {"attempt", "error", "delay_seconds", "next_attempt_at"}:
                 raise ValueError("invalid retry fields")
@@ -699,6 +771,7 @@ class TelegramOutbox:
             result["attempts"] = attempts
             result["last_error"] = reason
             result["next_attempt_at"] = None
+            result["dead_letter_event_id"] = row["event_id"]
         elif kind == "requeue":
             if state["state"] != "dead_letter":
                 raise ValueError("only a dead-letter can be requeued")
@@ -709,10 +782,58 @@ class TelegramOutbox:
             result["attempts"] = 0
             result["last_error"] = ""
             result["next_attempt_at"] = float(row["at_epoch"])
+            result.pop("dead_letter_event_id", None)
         result["updated_at"] = row["at"]
         return result
 
     def _load_state_locked(self, path: Path) -> dict[str, Any] | None:
+        try:
+            return self._read_repair_journal_locked(path)
+        except OSError as exc:
+            # A journal is unavailable until both the damage evidence and the
+            # repaired prefix are durable. Do not expose that prefix as state on
+            # repair failure; the scanner can isolate this one journal instead.
+            raise TelegramOutboxIntegrityError(f"cannot read or repair outbox journal: {exc}") from exc
+
+    def _repair_guard_path(self, path: Path) -> Path:
+        return self.quarantine_dir / f".{path.name}.repair"
+
+    def _read_repair_guard_locked(self, path: Path, guard: Path) -> dict[str, Any]:
+        try:
+            row = _unique_json(guard.read_bytes())
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise TelegramOutboxIntegrityError("invalid outbox repair guard") from exc
+        fields = {"schema", "entry_id", "original_sha256", "repaired_sha256"}
+        entry_id = path.name[:-6]
+        if (set(row) != fields
+                or row.get("schema") != "praxis.telegram.outbox.repair.v1"
+                or row.get("entry_id") != entry_id
+                or not isinstance(row.get("original_sha256"), str)
+                or not _SHA256_RE.fullmatch(row["original_sha256"])
+                or not isinstance(row.get("repaired_sha256"), str)
+                or not _SHA256_RE.fullmatch(row["repaired_sha256"])
+                or row["original_sha256"] == row["repaired_sha256"]):
+            raise TelegramOutboxIntegrityError("invalid outbox repair guard")
+        return row
+
+    @staticmethod
+    def _confirm_repaired_journal_locked(path: Path, guard: Path) -> None:
+        # A post-replace directory error leaves the repaired bytes visible, but their
+        # name is not known durable. Keep the guard until both file data and the entries
+        # directory are confirmed; failed confirmation must not expose any state.
+        flags = os.O_RDONLY
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(str(path), flags)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_directory(path.parent)
+        guard.unlink()
+        _fsync_directory(guard.parent)
+
+    def _read_repair_journal_locked(self, path: Path) -> dict[str, Any] | None:
         if path.is_symlink():
             self._quarantine_path_locked(path, "journal is a symlink")
             return None
@@ -720,10 +841,20 @@ class TelegramOutbox:
         if not _ENTRY_RE.fullmatch(entry_id) or path.parent.resolve() != self.entries_dir:
             self._quarantine_path_locked(path, "invalid journal path")
             return None
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise TelegramOutboxIntegrityError(f"cannot read outbox journal: {exc}") from exc
+        original = path.read_bytes()
+        guard = self._repair_guard_path(path)
+        if guard.is_symlink():
+            raise TelegramOutboxIntegrityError("outbox repair guard is a symlink")
+        if guard.exists():
+            repair = self._read_repair_guard_locked(path, guard)
+            digest = hashlib.sha256(original).hexdigest()
+            if digest == repair["repaired_sha256"]:
+                self._confirm_repaired_journal_locked(path, guard)
+            elif digest != repair["original_sha256"]:
+                # Neither the damaged source nor the exact prefix whose repair was in
+                # progress. Never reconcile, roll back, or release unknown bytes.
+                raise TelegramOutboxIntegrityError("journal changed during uncertain repair")
+        raw = original
         dirty = False
         if raw and not raw.endswith(b"\n"):
             boundary = raw.rfind(b"\n") + 1
@@ -749,7 +880,25 @@ class TelegramOutbox:
             good.append(line)
         if dirty:
             if good:
-                _atomic_bytes(path, b"".join(good))
+                repaired = b"".join(good)
+                metadata = {
+                    "schema": "praxis.telegram.outbox.repair.v1",
+                    "entry_id": entry_id,
+                    "original_sha256": hashlib.sha256(original).hexdigest(),
+                    "repaired_sha256": hashlib.sha256(repaired).hexdigest(),
+                }
+                # Persist the uncertainty before replacing the source. If replacement
+                # succeeds but its directory fsync fails, every later reader still has
+                # a durable reason to hold the otherwise valid-looking prefix.
+                _atomic_bytes(
+                    guard,
+                    (json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n").encode(
+                        "utf-8"
+                    ),
+                )
+                _atomic_bytes(path, repaired)
+                guard.unlink(missing_ok=True)
+                _fsync_directory(guard.parent)
             else:
                 path.unlink(missing_ok=True)
                 _fsync_directory(path.parent)
@@ -774,7 +923,7 @@ class TelegramOutbox:
     def _remember_turn_key_locked(self, turn_key: str, entry_id: str) -> None:
         try:
             path = self._turn_key_path(turn_key)
-            path.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_durable(path.parent)
             _atomic_bytes(path, json.dumps(
                 {"turn_key": turn_key, "entry_id": entry_id,
                  "at": _iso_utc(self.clock())},
@@ -787,7 +936,12 @@ class TelegramOutbox:
         try:
             row = json.loads(
                 self._turn_key_path(turn_key).read_text(encoding="utf-8"))
-            return str(row.get("entry_id") or "") or None
+            value = row.get("entry_id")
+            # The sidecar is only a cache. A syntactically invalid target can never
+            # become a journal path or block an otherwise valid independent send.
+            if row.get("turn_key") == turn_key and isinstance(value, str) and _ENTRY_RE.fullmatch(value):
+                return value
+            return None
         except Exception:
             return None
 
@@ -883,12 +1037,29 @@ class TelegramOutbox:
 
     def _public(self, state: dict[str, Any], *, verify_file: bool = False) -> dict[str, Any]:
         result = json.loads(json.dumps(state, ensure_ascii=False))
+        terminal_id = result.pop("dead_letter_event_id", None)
+        if terminal_id and self._unsettled_dead_letters.get(result["key"]) == terminal_id:
+            result["pending_settlement_id"] = terminal_id
         if result["kind"] == "file":
             path = self._blob_path(result["id"])
             result["payload"]["staged_path"] = str(path)
             if verify_file:
                 self._verify_staged_state(result)
         return result
+
+    @staticmethod
+    def _turn_intent_identity(data: dict[str, Any]) -> tuple:
+        # Different calls in one turn may own the same speech act. Ignore only
+        # their call-owned identifiers (key, random_id, and usually call_id).
+        # Scheduled calls identify distinct occurrences and never share a send.
+        intent = dict(data["intent"])
+        if not intent["run_id"].startswith("schedule:"):
+            intent.pop("call_id")
+            # A duplicate of the same speech preserves the first call's
+            # immutable view of which addressed messages it had observed.
+            intent.pop("addressed_observed_message_id", None)
+            intent.pop("addressed_observed_message_ids", None)
+        return data["kind"], intent, data["delivery"], data["payload"]
 
     def prepare_text(
         self,
@@ -920,7 +1091,7 @@ class TelegramOutbox:
         if addressed_observed_message_ids is not None:
             data["intent"]["addressed_observed_message_ids"] = _positive_int_list(
                 addressed_observed_message_ids, "addressed_observed_message_ids")
-        turn_key = _turn_duplicate_key(run_id, peer_id, topic_id, body)
+        turn_key = _turn_duplicate_key(run_id, peer_id, topic_id, body, call_id=call_id)
         with self._guard():
             state = self._state_for_key_locked(key)
             if state is not None:
@@ -933,8 +1104,20 @@ class TelegramOutbox:
             # the caller's receipt stays honest (same message id, same state).
             twin_id = self._turn_entry_id(turn_key)
             if twin_id is not None:
-                twin = self._load_state_locked(self._event_path(twin_id))
-                if twin is not None and twin.get("state") in {"pending", "retry", "accepted"}:
+                try:
+                    twin = self._load_state_locked(self._event_path(twin_id))
+                except TelegramOutboxIntegrityError as exc:
+                    # A valid sidecar can outlive its journal after external cleanup.
+                    # It is advisory: a missing target is a dedupe miss, not a permanent
+                    # send blocker. Other journal damage remains fail-closed against a
+                    # possible duplicate network send.
+                    if (not isinstance(exc.__cause__, FileNotFoundError)
+                            or self._event_path(twin_id).exists()):
+                        raise
+                    twin = None
+                if (twin is not None and twin["state"] in {"pending", "retry", "accepted"}
+                        and self._turn_intent_identity(self._immutable_view(twin))
+                        == self._turn_intent_identity(data)):
                     return self._public(twin)
             entry_id = _entry_id(key)
             row = self._new_event(entry_id, "intent", data)
@@ -1091,20 +1274,27 @@ class TelegramOutbox:
         if state["kind"] != "file":
             return
         path = self._blob_path(state["id"])
-        if path.is_symlink() or not path.is_file():
-            raise TelegramOutboxIntegrityError(f"staged file is missing: {state['id']}")
         payload = state["payload"]
         try:
+            if path.is_symlink() or not path.is_file():
+                raise TelegramOutboxIntegrityError(f"staged file is missing: {state['id']}")
             size = path.stat().st_size
+            digest = _sha256_path(path)
         except OSError as exc:
-            raise TelegramOutboxIntegrityError(f"cannot stat staged file: {exc}") from exc
-        if size != payload["size"] or _sha256_path(path) != payload["sha256"]:
+            raise TelegramOutboxIntegrityError(f"cannot read staged file: {exc}") from exc
+        if size != payload["size"] or digest != payload["sha256"]:
             raise TelegramOutboxIntegrityError(f"staged file integrity mismatch: {state['id']}")
 
-    def get(self, idempotency_key: str, *, verify_file: bool = True) -> dict[str, Any] | None:
+    def get(self, idempotency_key: str, *, verify_file: bool = True,
+            confirm_intent: bool = False) -> dict[str, Any] | None:
         key = _key(idempotency_key)
         with self._guard():
             state = self._state_for_key_locked(key)
+            if state is not None and confirm_intent:
+                journal = self._event_path(state["id"])
+                with journal.open("rb") as stream:
+                    os.fsync(stream.fileno())
+                _fsync_directory(journal.parent)
             return self._public(state, verify_file=verify_file) if state else None
 
     def _state_cached_locked(self, path: Path) -> dict[str, Any] | None:
@@ -1134,7 +1324,7 @@ class TelegramOutbox:
         return state
 
     def ready(self, idempotency_key: str, *, now: float | None = None) -> bool:
-        """Check authoritative state and both the decision pause and retry deadline."""
+        """Check authoritative state and the retry deadline."""
         current = _finite_number(self.clock() if now is None else now, "ready time")
         with self._guard():
             state = self._state_for_key_locked(_key(idempotency_key))
@@ -1154,31 +1344,40 @@ class TelegramOutbox:
 
     def pending(
         self, *, due_only: bool = False, now: float | None = None,
-        verify_files: bool = True,
+        verify_files: bool = True, skip_unreadable: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         current = _finite_number(self.clock() if now is None else now, "pending time")
         with self._guard():
             states: list[dict[str, Any]] = []
             for path in self._entry_paths():
-                state = self._state_cached_locked(path)
-                if state is None or state["state"] not in {"pending", "retry"}:
-                    continue
-                if due_only and max(float(state["next_attempt_at"]), state["not_before"]) > current:
-                    continue
-                states.append(self._public(state, verify_file=verify_files))
+                try:
+                    state = self._state_cached_locked(path)
+                    if state is None or state["state"] not in {"pending", "retry"}:
+                        continue
+                    if due_only and max(float(state["next_attempt_at"]), state["not_before"]) > current:
+                        continue
+                    states.append(self._public(state, verify_file=verify_files))
+                except TelegramOutboxIntegrityError:
+                    if not skip_unreadable:
+                        raise
         return tuple(sorted(states, key=lambda row: (row["created_at"], row["id"])))
 
-    def dead_letters(self, *, verify_files: bool = False) -> tuple[dict[str, Any], ...]:
+    def dead_letters(self, *, verify_files: bool = False,
+                     skip_unreadable: bool = False) -> tuple[dict[str, Any], ...]:
         with self._guard():
             states = []
             for path in self._entry_paths():
-                state = self._state_cached_locked(path)
-                if state is not None and state["state"] == "dead_letter":
-                    states.append(self._public(state, verify_file=verify_files))
+                try:
+                    state = self._state_cached_locked(path)
+                    if state is not None and state["state"] == "dead_letter":
+                        states.append(self._public(state, verify_file=verify_files))
+                except TelegramOutboxIntegrityError:
+                    if not skip_unreadable:
+                        raise
         return tuple(sorted(states, key=lambda row: (row["updated_at"], row["id"])))
 
     def accepted(self, *, verify_files: bool = False,
-                 exclude_keys: Iterable[str] = ()) -> tuple[dict[str, Any], ...]:
+                 exclude_keys: Iterable[str] = (), skip_unreadable: bool = False) -> tuple[dict[str, Any], ...]:
         """Enumerate durable network receipts for cross-ledger reconciliation.
 
         `exclude_keys` — записи, которые вызывающий уже сверил: им не нужна публичная
@@ -1189,11 +1388,39 @@ class TelegramOutbox:
         with self._guard():
             states = []
             for path in self._entry_paths():
-                state = self._state_cached_locked(path)
-                if (state is not None and state["state"] == "accepted"
-                        and not (skip and str(state.get("key") or "") in skip)):
-                    states.append(self._public(state, verify_file=verify_files))
+                try:
+                    state = self._state_cached_locked(path)
+                    if (state is not None and state["state"] == "accepted"
+                            and not (skip and str(state.get("key") or "") in skip)):
+                        states.append(self._public(state, verify_file=verify_files))
+                except TelegramOutboxIntegrityError:
+                    if not skip_unreadable:
+                        raise
         return tuple(sorted(states, key=lambda row: (row["updated_at"], row["id"])))
+
+    def begin_attempt(self, idempotency_key: str) -> dict[str, Any]:
+        key = _key(idempotency_key)
+        with self._guard():
+            if self._event_path(_entry_id(key)) in self._unreadable_at_recovery:
+                raise TelegramOutboxIntegrityError("startup recovery has not read this outbox journal")
+            state = self._state_for_key_locked(key)
+            if state is None:
+                raise KeyError(key)
+            if state["state"] in {"accepted", "dead_letter"}:
+                return self._public(state)
+            if state["state"] == "in_flight":
+                raise TelegramOutboxConflict("Telegram outbox attempt is already in flight")
+            current = _finite_number(self.clock(), "attempt time")
+            if current < max(state["not_before"], float(state["next_attempt_at"])):
+                return self._public(state)
+            row = self._new_event(state["id"], "attempt", {
+                "attempt": int(state["attempts"]) + 1,
+            })
+            try:
+                self._append_event_locked(self._event_path(state["id"]), row)
+            except OSError as exc:
+                raise TelegramOutboxAttemptWriteError(row["event_id"]) from exc
+            return self._public(self._apply_event(state, row))
 
     def mark_accepted(
         self, idempotency_key: str, *, message_id: int | str,
@@ -1227,9 +1454,39 @@ class TelegramOutbox:
             self._append_event_locked(self._event_path(state["id"]), row)
             return self._public(self._apply_event(state, row))
 
+    def _retry_row(
+        self, state: dict[str, Any], error_text: str, current: float,
+        retry_after_seconds: float | None,
+    ) -> dict[str, Any]:
+        attempt = int(state["attempts"]) + 1
+        if self.max_attempts is not None and attempt >= self.max_attempts:
+            return self._new_event(state["id"], "dead_letter", {
+                "reason": error_text, "attempts": attempt, "automatic": True,
+            })
+        if retry_after_seconds is None:
+            delay = min(
+                self.max_backoff_seconds,
+                self.base_backoff_seconds * (2 ** min(attempt - 1, 62)),
+            )
+        else:
+            delay = max(
+                0.0,
+                min(
+                    self.max_backoff_seconds,
+                    _finite_number(retry_after_seconds, "retry_after_seconds"),
+                ),
+            )
+        return self._new_event(state["id"], "retry", {
+            "attempt": attempt,
+            "error": error_text,
+            "delay_seconds": delay,
+            "next_attempt_at": current + delay,
+        })
+
     def record_retry(
         self, idempotency_key: str, error: object, *,
         retry_after_seconds: float | None = None, now: float | None = None,
+        expected_attempt: str | None = None,
     ) -> dict[str, Any]:
         key = _key(idempotency_key)
         error_text = str(error or "unknown Telegram send failure").replace("\x00", "")[:4000]
@@ -1242,35 +1499,58 @@ class TelegramOutbox:
                 raise KeyError(key)
             if state["state"] in {"accepted", "dead_letter"}:
                 return self._public(state)
-            attempt = int(state["attempts"]) + 1
-            if self.max_attempts is not None and attempt >= self.max_attempts:
-                row = self._new_event(state["id"], "dead_letter", {
-                    "reason": error_text, "attempts": attempt, "automatic": True,
+            if expected_attempt is not None and (
+                    (state.get("attempt_event_id") or "") if state["state"] == "in_flight" else ""
+                    ) != expected_attempt:
+                return self._public(state)
+            row = self._retry_row(state, error_text, current, retry_after_seconds)
+            state = self._publish_failure_locked(state, row)
+            return self._public(state)
+
+    def recover_attempt(
+        self, idempotency_key: str, attempt_event_id: str, error: object, *,
+        prewire: bool = False,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        key = _key(idempotency_key)
+        error_text = str(error or "Telegram attempt recovery")[:4000]
+        current = _finite_number(self.clock(), "recovery time")
+        with self._guard():
+            state = self._state_for_key_locked(key)
+            if state is None:
+                return None, False
+            if state.get("attempt_event_id") != attempt_event_id:
+                return self._public(state), False
+            if state["state"] == "dead_letter":
+                return self._public(state), True
+            if state["state"] != "in_flight":
+                return self._public(state), False
+            if prewire:
+                row = self._new_event(state["id"], "released", {
+                    "reason": error_text, "next_attempt_at": current,
                 })
             else:
-                if retry_after_seconds is None:
-                    delay = min(
-                        self.max_backoff_seconds,
-                        self.base_backoff_seconds * (2 ** min(attempt - 1, 62)),
-                    )
-                else:
-                    delay = max(
-                        0.0,
-                        min(
-                            self.max_backoff_seconds,
-                            _finite_number(retry_after_seconds, "retry_after_seconds"),
-                        ),
-                    )
-                row = self._new_event(state["id"], "retry", {
-                    "attempt": attempt,
-                    "error": error_text,
-                    "delay_seconds": delay,
-                    "next_attempt_at": current + delay,
-                })
-            self._append_event_locked(self._event_path(state["id"]), row)
-            return self._public(self._apply_event(state, row))
+                row = self._retry_row(state, error_text, current, None)
+            state = self._publish_failure_locked(state, row)
+            return self._public(state), True
 
-    def dead_letter(self, idempotency_key: str, reason: str) -> dict[str, Any]:
+    def cancel(self, idempotency_key: str, reason: str) -> dict[str, Any]:
+        key = _key(idempotency_key)
+        reason_value = _optional_body_text(reason, "dead-letter reason", maximum=4000)
+        if not reason_value:
+            raise TelegramOutboxValidationError("dead-letter reason must not be empty")
+        with self._guard():
+            state = self._state_for_key_locked(key)
+            if state is None:
+                raise KeyError(key)
+            if state["state"] in {"accepted", "dead_letter", "in_flight"}:
+                return self._public(state)
+            row = self._new_event(state["id"], "dead_letter", {
+                "reason": reason_value, "attempts": state["attempts"], "automatic": False,
+            })
+            return self._public(self._publish_failure_locked(state, row))
+
+    def dead_letter(self, idempotency_key: str, reason: str, *,
+                    expected_attempt: str | None = None, settle: bool = False) -> dict[str, Any]:
         key = _key(idempotency_key)
         reason_value = _optional_body_text(reason, "dead-letter reason", maximum=4000)
         if not reason_value:
@@ -1281,11 +1561,76 @@ class TelegramOutbox:
                 raise KeyError(key)
             if state["state"] in {"accepted", "dead_letter"}:
                 return self._public(state)
+            if expected_attempt and state.get("attempt_event_id") != expected_attempt:
+                return self._public(state)
+            if expected_attempt == "" and state["state"] == "in_flight":
+                return self._public(state)
             row = self._new_event(state["id"], "dead_letter", {
                 "reason": reason_value, "attempts": state["attempts"], "automatic": False,
             })
-            self._append_event_locked(self._event_path(state["id"]), row)
-            return self._public(self._apply_event(state, row))
+            state = self._publish_failure_locked(state, row, settle=settle)
+            return self._public(state)
+
+    def _settlement_path(self, entry_id: str) -> Path:
+        return self.settlements_dir / (entry_id + ".json")
+
+    def _publish_failure_locked(self, state: dict[str, Any], row: dict[str, Any],
+                                *, settle: bool = True) -> dict[str, Any]:
+        if settle and row["kind"] == "dead_letter":
+            # Prepare before the state transition. A marker without the exact
+            # journal event remains inert, including after a rollback.
+            identity = row["event_id"]
+            path = self._settlement_path(state["id"])
+            _atomic_bytes(path, json.dumps({"event_id": identity, "settled": False}).encode())
+            self._unsettled_dead_letters[state["key"]] = identity
+        self._append_event_locked(self._event_path(state["id"]), row)
+        return self._apply_event(state, row)
+
+    def _track_dead_letter_locked(self, state: dict[str, Any]) -> bool:
+        identity = state.get("dead_letter_event_id")
+        if identity:
+            try:
+                path = self._settlement_path(state["id"])
+                if path.is_symlink():
+                    raise ValueError("settlement marker must be an ordinary file")
+                marker = _unique_json(path.read_bytes())
+            except FileNotFoundError:
+                return False
+            except (OSError, ValueError, UnicodeError):
+                # The canonical terminal outcome still stands. Its idempotent
+                # sinks can repair this one marker without blocking other rows.
+                self._unsettled_dead_letters[state["key"]] = identity
+                return False
+            if marker.get("event_id") == identity:
+                if marker.get("settled") is not True:
+                    self._unsettled_dead_letters[state["key"]] = identity
+                return marker.get("settled") is True
+        return False
+
+    def unsettled_dead_letters(self) -> tuple[dict[str, Any], ...]:
+        with self._guard():
+            pending = []
+            for key, identity in tuple(self._unsettled_dead_letters.items()):
+                try:
+                    state = self._state_for_key_locked(key)
+                except TelegramOutboxIntegrityError:
+                    continue
+                if state and state.get("dead_letter_event_id") == identity:
+                    pending.append(self._public(state))
+                else:
+                    self._unsettled_dead_letters.pop(key, None)
+            return tuple(pending)
+
+    def settle_dead_letter(self, idempotency_key: str, identity: str) -> None:
+        key = _key(idempotency_key)
+        with self._guard():
+            state = self._state_for_key_locked(key)
+            if (not state or state.get("dead_letter_event_id") != identity
+                    or self._unsettled_dead_letters.get(key) != identity):
+                return
+            _atomic_bytes(self._settlement_path(state["id"]),
+                          json.dumps({"event_id": identity, "settled": True}).encode())
+            self._unsettled_dead_letters.pop(key, None)
 
     def requeue(self, idempotency_key: str, *, reason: str) -> dict[str, Any]:
         key = _key(idempotency_key)
@@ -1300,11 +1645,39 @@ class TelegramOutbox:
             self._append_event_locked(self._event_path(state["id"]), row)
             return self._public(self._apply_event(state, row), verify_file=True)
 
+    def held_recovery_attempts(self) -> dict[str, str]:
+        """Retry startup reads and return exact attempts still needing settlement."""
+        with _LOCAL_LOCK:
+            if not self._unreadable_at_recovery:
+                return self._held_recovery_attempts.copy()
+        with self._guard():
+            for path in tuple(self._unreadable_at_recovery):
+                if path.is_symlink():
+                    continue
+                try:
+                    state = self._load_state_locked(path)
+                except TelegramOutboxIntegrityError:
+                    continue
+                settled = state is not None and self._track_dead_letter_locked(state)
+                if state is not None and state.get('attempt_event_id') and (
+                        state['state'] == 'in_flight' or
+                        (state['state'] == 'dead_letter' and state['last_error'] in _RECOVERY_DEAD_LETTER_REASONS
+                         and not settled)):
+                    self._held_recovery_attempts[state['key']] = state['attempt_event_id']
+                self._unreadable_at_recovery.discard(path)
+            return self._held_recovery_attempts.copy()
+
+    def clear_held_recovery_attempt(self, key: str, attempt_event_id: str) -> None:
+        with _LOCAL_LOCK:
+            if self._held_recovery_attempts.get(key) == attempt_event_id:
+                del self._held_recovery_attempts[key]
+
     def recover(self) -> dict[str, int]:
         """Repair journals and quarantine orphan/torn artifacts without deleting evidence."""
 
         with self._guard():
             states: list[dict[str, Any]] = []
+            held_blobs: set[str] = set()
             quarantined_before = len(list(self.quarantine_dir.glob("*.json")))
             for path in list(self.entries_dir.iterdir()):
                 if path.is_symlink() or not path.is_file() or not re.fullmatch(
@@ -1312,12 +1685,44 @@ class TelegramOutbox:
                 ):
                     self._quarantine_path_locked(path, "unexpected journal artifact")
                     continue
-                state = self._load_state_locked(path)
+                try:
+                    state = self._load_state_locked(path)
+                except TelegramOutboxIntegrityError:
+                    # The unrepaired journal stays fail-closed and unreadable; it must
+                    # not hide healthy neighbours or prevent their receipt recovery.
+                    # Its staged payload is held evidence too, not an orphan: a later
+                    # successful durability confirmation must be able to resume it.
+                    held_blobs.add(f"{path.name[:-6]}.blob")
+                    self._unreadable_at_recovery.add(path)
+                    continue
+                self._unreadable_at_recovery.discard(path)
                 if state is not None:
+                    if state["state"] == "in_flight":
+                        row = self._retry_row(
+                            state,
+                            STARTUP_RECOVERY_REASON,
+                            _finite_number(self.clock(), "recovery time"),
+                            None,
+                        )
+                        try:
+                            state = self._publish_failure_locked(state, row)
+                        except OSError:
+                            # Recovery of one interrupted attempt may be unwritable while
+                            # its healthy neighbours remain usable. Keep this journal (and
+                            # any staged payload) held for a later recovery pass instead of
+                            # aborting the whole outbox opening or receipt reconciliation.
+                            held_blobs.add(f"{state['id']}.blob")
+                            self._held_recovery_attempts[state["key"]] = state["attempt_event_id"]
+                            continue
+                    settled = self._track_dead_letter_locked(state)
+                    if (state['state'] == 'dead_letter' and state['last_error'] in _RECOVERY_DEAD_LETTER_REASONS
+                            and not settled
+                            and state.get('attempt_event_id')):
+                        self._held_recovery_attempts[state['key']] = state['attempt_event_id']
                     states.append(state)
             referenced = {
                 f"{state['id']}.blob" for state in states if state["kind"] == "file"
-            }
+            } | held_blobs
             for path in list(self.files_dir.iterdir()):
                 if path.name not in referenced or path.is_symlink() or not path.is_file():
                     self._quarantine_path_locked(path, "orphan or invalid staged artifact")
@@ -1351,6 +1756,7 @@ __all__ = [
     "DEFAULT_MAX_TEXT_BYTES",
     "EVENT_SCHEMA",
     "TelegramOutbox",
+    "TelegramOutboxAttemptWriteError",
     "TelegramOutboxConflict",
     "TelegramOutboxError",
     "TelegramOutboxIntegrityError",

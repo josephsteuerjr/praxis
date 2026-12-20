@@ -300,6 +300,42 @@ class ObservationContractTests(unittest.TestCase):
         self.assertIn("доход", goal.lower())
         self.assertEqual(order[1][1], [event["dedup_key"]])
 
+    def test_moderation_wake_does_not_call_a_sender_without_measures_a_newcomer(self):
+        """`prior_measures` — её прежние меры в этом месте, а не история человека в комнате."""
+        event = {
+            "id": "evt-prior", "dedup_key": f"moderation:{TARGET_PEER_ID}:79",
+            "kind": "moderation_review",
+            "payload": {"peer_id": TARGET_PEER_ID, "message_id": 79,
+                        "sender_id": 80, "verdict": "review",
+                        "matched_features": ["money", "call_to_action"]},
+        }
+        with mock.patch.object(mtproto_runner.agent.llm, "configured", return_value=True), \
+             mock.patch("core.events.undelivered", return_value=[event]), \
+             mock.patch("core.events.bump_attempts", return_value={event["dedup_key"]: 1}), \
+             mock.patch.object(mtproto_runner.group_context, "latest_message", return_value={
+                 "text": "Могу дать задачу с хорошей выплатой", "sender_name": "Synthetic",
+                 "topic_id": 0, "topic_title": "", "timestamp": "2026-11-04T00:00:00Z",
+                 "kind": "message",
+             }), \
+             mock.patch.object(mtproto_runner.telegram_moderation, "history_for_sender",
+                               return_value=[]) as history, \
+             mock.patch.object(mtproto_runner.agent, "wake_turn", return_value="") as wake, \
+             mock.patch("core.events.mark_delivered"), \
+             mock.patch("core.events.compact"):
+            import asyncio
+            asyncio.run(mtproto_runner._run_moderation_event_pass())
+        wake.assert_called_once()
+        history.assert_called_once_with(int(TARGET_PEER_ID), 80)
+        goal = wake.call_args.args[0]
+        self.assertIn("Пустой `prior_measures` значит лишь отсутствие показанных прежних "
+                      "мер модерации, а не первое появление человека в комнате", goal)
+        self.assertNotIn("человек здесь впервые", goal)
+        self.assertIn('"prior_measures":[]', goal)
+        # The owner's default of 27.08 is not touched by the corrected fact.
+        self.assertIn("Умолчание задано Егором 27.08", goal)
+        self.assertIn("удаляй и баншь сразу, не дожидаясь повтора", goal)
+        self.assertIn("уже снято и бить по нему второй раз не надо", goal)
+
     def test_missing_message_evidence_is_consumed_without_waking_moderator(self):
         event = {
             "id": "evt-missing", "dedup_key": f"moderation:{TARGET_PEER_ID}:91",

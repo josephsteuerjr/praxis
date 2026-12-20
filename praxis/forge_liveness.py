@@ -6,6 +6,7 @@ failure. These are presentation facts only, NEVER custody or Stop authority.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -29,6 +30,41 @@ def capture(pid: int) -> dict:
         # psutil's platform errors are not all OSError subclasses. They mean
         # missing evidence, never a synthetic birth or an inference of death.
         return {'pid': int(pid), 'adapter': 'unknown', 'error_class': type(exc).__name__}
+
+
+@contextlib.contextmanager
+def pin_windows_process(pid: int, expected: dict | None):
+    """Keep the original process object referenced until the Stop call finishes."""
+    if not expected or expected.get("pid") != pid or not expected.get("birth"):
+        yield False
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    try:
+        yield bool(handle) and capture(pid) == expected
+    finally:
+        if handle:
+            kernel.CloseHandle(handle)
+
+
+def windows_process_exited(expected: dict | None) -> bool:
+    if not expected or expected.get("adapter") != "psutil-v1" or not expected.get("birth"):
+        return False
+    pid = expected.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return False
+    observed = capture(pid)
+    if observed.get("error_class") == "NoSuchProcess":
+        return True
+    return (observed.get("adapter") == expected["adapter"] and bool(observed.get("birth"))
+            and observed["birth"] != expected["birth"])
 
 
 def observe(directory: Path, request: dict, write) -> dict:
@@ -73,6 +109,15 @@ def observe(directory: Path, request: dict, write) -> dict:
     return row
 
 
+def has_terminal_result(directory: Path) -> bool:
+    try:
+        result = json.loads((directory / 'result.json').read_bytes())
+    except (OSError, ValueError):
+        return False
+    status = result.get('status') if isinstance(result, dict) else None
+    return status in {'done', 'error', 'stalled', 'stopped', 'failed', 'timed_out', 'cancelled'}
+
+
 def refresh(tasks_root: Path, write, current: dict, interval: float = 2.5) -> set:
     """Observe only unfinished identities from bounded admission discovery.
 
@@ -92,14 +137,24 @@ def refresh(tasks_root: Path, write, current: dict, interval: float = 2.5) -> se
             request = json.loads((directory / 'request.json').read_bytes())
             if not isinstance(request, dict):
                 continue
-            terminal = (directory / 'result.json').is_file()
+            terminal = has_terminal_result(directory)
             prior_path = directory / 'liveness.json'
             prior = json.loads(prior_path.read_bytes()) if prior_path.is_file() else {}
-            if (terminal and prior.get('state') in {'exited', 'not_started'}
+            if (isinstance(prior, dict)
+                    and prior.get('schema') == 1
+                    and prior.get('unit_id') == (request.get('id') or directory.name)
+                    and prior.get('task_id') == (request.get('task_id') or directory.parent.parent.name)
                     and prior.get('supervisor_pid') == request.get('supervisor_pid')
                     and prior.get('process_identity') == request.get('process_identity')):
-                retired.add(directory)
-                continue
+                if prior.get('state') == 'exited':
+                    # Preserve the dated exit, even if the worker never wrote a result.
+                    # Keep unfinished entries available to the queue's handoff scan.
+                    if terminal:
+                        retired.add(directory)
+                    continue
+                if terminal and prior.get('state') == 'not_started':
+                    retired.add(directory)
+                    continue
             row = observe(directory, request, write)
             identity = request.get('process_identity')
             if terminal and (row['state'] in {'exited', 'not_started'} or

@@ -7,10 +7,13 @@
 и получала «корень задачи пропал» — про то, чего не существовало ни секунды.
 """
 import json
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import forge
 
@@ -80,6 +83,62 @@ class WorktreeRootTest(unittest.TestCase):
         self.assertTrue((Path(task["root"]) / "a.py").is_file(),
                         "в чекауте должен лежать отслеживаемый файл")
         self.assertFalse(task["isolation_note"], "подмены не было — и оговорки быть не должно")
+
+    def test_exact_search_scope_and_typed_worker_outcome(self):
+        import forge_worker
+        import tool_report
+
+        (self.repo / "src" / "b.py").write_text("only_sibling\n", encoding="utf-8")
+        _git(self.repo, "add", "src/b.py")
+        _git(self.repo, "commit", "-qm", "sibling")
+        task_id = forge.start("search scope", target=str(self.repo / "src"), isolation="worktree").split()[1].rstrip(":")
+        root = Path(forge.get(task_id)["root"])
+        (self.tmp / "outside.txt").write_text("only_sibling\n", encoding="utf-8")
+        (root / "alias.txt").symlink_to(self.tmp / "outside.txt")
+        rg = shutil.which("rg")
+        self.assertIsNotNone(rg)
+        for binary in (rg, None):
+            with self.subTest(binary=binary), mock.patch.object(forge.shutil, "which", return_value=binary):
+                reply = forge.inspect(task_id, "search", path="a.py", query="only_sibling")
+                self.assertEqual((reply.outcome, str(reply)), ("ok", "Ничего не найдено."))
+                self.assertIn("x = 1", forge.inspect(task_id, "search", path="a.py", query="x = 1"))
+                directory_reply = forge.inspect(task_id, "search", path=".", query="only_sibling")
+                self.assertIn("b.py", directory_reply)
+                self.assertNotIn("alias.txt", directory_reply)
+                self.assertEqual(forge.inspect(task_id, "search", str(self.tmp / "outside.txt"), "only_sibling").outcome, "refused")
+                for path, outcome in (("a.py", "ok"), ("missing.py", "refused"), ("alias.txt", "refused")):
+                    report = tool_report.new()
+                    token = tool_report.attach(report)
+                    try:
+                        result = forge_worker._dispatch({"task_id": task_id, "role": "worker"}, "inspect",
+                                                        {"action": "search", "path": path, "query": "x"})
+                    finally:
+                        tool_report.detach(token)
+                    self.assertEqual((result.outcome, tool_report.summary(report)["outcome"]), (outcome, outcome))
+
+    def test_command_receipt_uses_worktree_cwd_and_execution_space(self):
+        import tool_report
+
+        task_id = forge.start("worktree cwd", target=str(self.repo / "src"), isolation="worktree").split()[1].rstrip(":")
+        root = Path(forge.get(task_id)["root"])
+        cwd = root / "detail"
+        cwd.mkdir()
+        report = tool_report.new()
+        token = tool_report.attach(report)
+        try:
+            result = forge.run_command(task_id, [sys.executable, "-c", "import os; print(os.getcwd())"],
+                                       cwd="detail", timeout=10)
+            self.assertIn(str(cwd), result)
+            self.assertEqual(len(report["executions"]), 1)
+            receipt = report["executions"][0]
+            self.assertEqual(receipt["cwd"], str(cwd))
+            self.assertEqual(receipt["cwd_space"], "praxis_container" if Path("/.dockerenv").is_file() else "praxis_runtime")
+            for path in ("missing", str(self.tmp)):
+                forge.run_command(task_id, [sys.executable, "-V"], cwd=path, timeout=10)
+                self.assertEqual(tool_report.summary(report)["outcome"], "refused")
+            self.assertEqual(len(report["executions"]), 1)
+        finally:
+            tool_report.detach(token)
 
     # ── дефект 2: сообщение обязано знать причину, о которой сообщает ─────────
     def test_d_a_root_that_never_existed_is_not_called_a_disappearance(self):

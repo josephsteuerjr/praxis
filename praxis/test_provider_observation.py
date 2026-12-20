@@ -10,12 +10,13 @@ def event(status='completed',**extra):
 def real_stream_adapter():
     tree=ast.parse((BASE/'llm.py').read_text(encoding='utf8'))
     names={'LLMResponse','_openai_from_stream','_openai_stream_result','_relay_terminal_of',
-           '_openai_cached_tokens','_stream_transport_error'}
+           '_openai_cached_tokens','_stream_transport_error','_openai_stop_reason'}
     keep=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in names]
     ns={'dataclass':dataclasses.dataclass,'field':dataclasses.field,'provider_observation':po,
         'json':json,'USAGE_SCHEMA':2,'MALFORMED_JSON_KEY':'_bad_json','MALFORMED_JSON_KEEP':1000,
         '_OPENAI_STOP':{'stop':'end_turn','tool_calls':'tool_use','length':'max_tokens'},
-        '_terminal_error':lambda term:None,'_guard_answer':lambda response:response}
+        '_terminal_error':lambda term:None,'_guard_answer':lambda response:response,
+        '_PROVIDER_ADMISSION':types.SimpleNamespace(get=lambda:None)}
     exec(compile(ast.Module(body=keep,type_ignores=[]),'llm.py','exec'),ns)
     return ns['_openai_from_stream']
 
@@ -94,6 +95,7 @@ class ObservationTests(unittest.TestCase):
             'work_loop':types.SimpleNamespace(decide=lambda **kw:(True,'continue'),spend=lambda:1,taken=lambda:None),
             'run_context':types.SimpleNamespace(current_run=lambda:None),
             'work_store':types.SimpleNamespace(for_run=lambda run:None),
+            '_TURN_CHANNEL':types.SimpleNamespace(get=lambda:None),
             '_append_captured_messages':lambda messages,additions:messages.extend(additions)}
         exec(compile(ast.Module(body=nodes,type_ignores=[]),'agent.py','exec'),ns)
         resp=types.SimpleNamespace(blocks=[{'type':'text','text':'searched'}],
@@ -104,5 +106,19 @@ class ObservationTests(unittest.TestCase):
         evidence=messages[-1]['content'][-1]['text']
         self.assertIn('ws_1',evidence)
         self.assertIn('runtime evidence',evidence)
+
+    def test_unattended_mail_text_is_terminal_without_continuation(self):
+        tree=ast.parse((BASE/'agent.py').read_text(encoding='utf8'))
+        nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef)
+               and n.name in {'_provider_action_feedback','_work_loop_continue'}]
+        ns={'os':os,'provider_observation':po,
+            '_TURN_CHANNEL':types.SimpleNamespace(
+                get=lambda:types.SimpleNamespace(unattended_mail=True))}
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),'agent.py','exec'),ns)
+        resp=types.SimpleNamespace(blocks=[{'type':'text','text':'new mail observed'}],
+                                  provider_observation=packet())
+        messages=[]
+        self.assertFalse(ns['_work_loop_continue']('new mail observed',resp,messages,None))
+        self.assertEqual(messages,[])
 
 if __name__=='__main__':unittest.main()

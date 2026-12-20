@@ -1020,7 +1020,10 @@ class TheWholeWayDownToTheQueue(unittest.TestCase):
         self.wire: list[dict] = []
         entity = types.SimpleNamespace(id=101, first_name="Егор", username="yegor")
 
-        async def _send(_entity, message, *, delivery_key, reply_to=None, random_id=None):
+        async def _send(_entity, message, *, delivery_key, reply_to=None, random_id=None,
+                        before_send=None):
+            if before_send is not None:
+                await before_send()
             self.wire.append({"text": message, "reply_to": reply_to,
                               "random_id": random_id, "key": delivery_key})
             return types.SimpleNamespace(id=900 + len(self.wire)), random_id

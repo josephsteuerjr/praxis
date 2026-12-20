@@ -120,6 +120,25 @@ class ObservationContract(unittest.TestCase):
         self.put(child / 'handoff.json', {'state': 'waiting', 'child_unit_id': 'agent-grandchild'})
         self.assertIn('yielded', forge._admission_reason(self.task_id, request))
 
+    def test_command_launch_failure_records_requested_argv_without_an_exit_code(self):
+        import command_execution
+        import tool_report
+
+        report = tool_report.new()
+        token = tool_report.attach(report)
+        try:
+            with mock.patch.object(command_execution, "launch", side_effect=OSError("fixture spawn failed")):
+                reply = forge.run_command(self.task_id, ["python3", "one argument"])
+        finally:
+            tool_report.detach(token)
+        self.assertIn("fixture spawn failed", reply)
+        receipt, = report["executions"]
+        self.assertEqual(receipt["status"], "launch_failed")
+        self.assertEqual(receipt["requested_argv"], ["python3", "one argument"])
+        self.assertEqual(receipt["requested_cwd"], str(self.root))
+        self.assertNotIn("exit_code", receipt)
+        self.assertNotIn("cwd", receipt)
+
 
 class WorkerResultContract(unittest.TestCase):
     setUp = ObservationContract.setUp
@@ -134,7 +153,27 @@ class WorkerResultContract(unittest.TestCase):
         self.put(request_path, {**request, 'brief': 'observe', 'max_iters': 2})
         return request_path
 
-    def test_native_llm_length_contract_is_stalled_with_exact_partial_and_no_replay(self):
+    def test_retry_rejects_a_catalog_rotation_before_the_next_provider_call(self):
+        import llm
+        import forge_runtime
+
+        path = self.worker()
+        cfg = llm._from_env()
+        cfg["roles"]["voice"].update(framework="openai", model="gpt-5.6", fallback_model="")
+        with (mock.patch.object(forge_worker, "_system", return_value="offline"),
+              mock.patch.object(llm, "_config", return_value=cfg),
+              mock.patch.object(llm, "_available_models", side_effect=[["gpt-5.6-sol"], ["gpt-5.6-terra"]]),
+              mock.patch.object(llm, "_call", side_effect=llm.EmptyResponseError("fixture")) as call,
+              mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "0"}),
+              mock.patch.object(forge, "emit_unit_event")):
+            self.assertEqual(forge_worker.run(path), 2)
+        call.assert_called_once()
+        self.assertEqual(call.call_args.args[:2], ("openai", "gpt-5.6-sol"))
+        result = forge._read_json(path.parent / "result.json")
+        self.assertEqual(result["stop_reason"], "provider_route_changed")
+        self.assertTrue(forge_runtime.continuation_info(path.parent)["safe"])
+
+    def test_native_llm_length_contract_stalls_with_exact_partial_when_retries_disabled(self):
         import forge_runtime
         import llm
         for text in ('  partial\n', ''):
@@ -147,6 +186,7 @@ class WorkerResultContract(unittest.TestCase):
                 answer.text = text  # raw provider payload can contain trailing whitespace
                 with mock.patch.object(forge_worker, '_system', return_value='offline'), \
                      mock.patch.object(llm, 'chat', return_value=answer) as chat, \
+                     mock.patch.dict('os.environ', {'PRAXIS_FORGE_TRANSPORT_RETRIES': '0'}), \
                      mock.patch.object(forge_worker, '_dispatch') as dispatch, \
                      mock.patch.object(forge, 'inspect', return_value=''), \
                      mock.patch.object(forge, '_event'), mock.patch.object(forge, 'emit_unit_event'):
@@ -158,8 +198,10 @@ class WorkerResultContract(unittest.TestCase):
                 self.assertEqual((result['status'], result['complete'], result['stop_reason']),
                                  ('stalled', False, 'max_tokens'))
                 self.assertIn('max_tokens', result['stop'])
+                self.assertEqual(result['result'], text.strip())
+                self.assertTrue(result['continuation_available'])
                 event = next(e for e in forge_runtime.read_events(path.parent)['events']
-                             if e['kind'] == 'model_result')
+                             if e['kind'] == 'model_response_truncated')
                 raw = json.loads(forge_runtime.read_payload_full(path.parent, event['output_ref']))
                 self.assertEqual(raw['text'], text)
                 self.assertEqual(raw['blocks'], answer.blocks)

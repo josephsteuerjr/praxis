@@ -37,6 +37,17 @@ class ReviewCorrections(unittest.TestCase):
                 self.assertEqual(forge._read_json(directory/'stop.json')['state'],'settled')
                 self.assertEqual((check/'result.json').read_bytes(),raw)
 
+    def test_finish_passes_exact_frozen_review_receipt_and_skip_tests(self):
+        task=forge.get(self.tid);task['proposal_id']='proposal-fixture';forge._save_task(task)
+        with mock.patch.object(forge,'_reviewer_receipt',return_value=('Forge CLEAR','review-0123456789abcdef')), \
+             mock.patch.object(forge.selfdev,'submit',return_value='Не отправляю: fixture stop') as submit:
+            out=forge._finish_unlocked(self.tid,review='Прочитала весь собственный дифф и сохраняю решение.',
+                                       survey={},skip_tests=True)
+        self.assertIn('fixture stop',out)
+        self.assertEqual(submit.call_args.kwargs['review_task_id'],self.tid)
+        self.assertEqual(submit.call_args.kwargs['review_id'],'review-0123456789abcdef')
+        self.assertIs(submit.call_args.kwargs['skip_tests'],True)
+
     def test_finish_respects_owner_wide_pause_before_survey(self):
         directory=self.base/'memory/.control';directory.mkdir(parents=True)
         (directory/'autonomy-paused.json').write_text('{}')

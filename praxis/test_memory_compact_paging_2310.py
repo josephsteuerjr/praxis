@@ -166,10 +166,16 @@ class CompactReadPages(PageAssertions, unittest.TestCase):
             rewrite.assert_not_called()
         with mock.patch.object(ml, "prepare_authored_fold", return_value={"ok": True}) as prepare:
             self.assertEqual(json.loads(agent.tool_memory_compact("prepare", ROOM)), {"ok": True})
-            prepare.assert_called_once_with(ROOM, limit=50, compact_id="", source_kind="auto", budget_chars=48000)
+            prepare.assert_called_once_with(ROOM, limit=50, compact_id="", source_kind="auto", budget_chars=48000,
+                                            view_chars=agent.context_policy.inline_chars())
             prepare.reset_mock()
             agent.tool_memory_compact("prepare", ROOM, source_kind="hot", budget_chars=96000, limit=500)
-            prepare.assert_called_once_with(ROOM, limit=500, compact_id="", source_kind="hot", budget_chars=96000)
+            prepare.assert_called_once_with(ROOM, limit=500, compact_id="", source_kind="hot", budget_chars=96000,
+                                            view_chars=agent.context_policy.inline_chars())
+        with mock.patch.object(ml, "prepare_authored_fold", return_value={"ok": True}) as accept:
+            self.assertEqual(json.loads(agent.tool_memory_compact("accept", ROOM)), {"ok": True})
+            accept.assert_called_once_with(ROOM, limit=0, compact_id="", source_kind="offer", budget_chars=48000,
+                                           view_chars=agent.context_policy.inline_chars())
 
     def test_schema_and_english_description_explain_the_same_cursor(self):
         tool = agent.MEMORY_COMPACT_TOOL
@@ -178,7 +184,10 @@ class CompactReadPages(PageAssertions, unittest.TestCase):
         self.assertEqual(props["start_char"]["minimum"], 0)
         self.assertEqual(props["expected_sha256"]["type"], "string")
         self.assertEqual(tool["input_schema"]["required"], ["action"])
+        self.assertIn("accept", props["action"]["enum"])
         for language in (tool, tool_text_en.apply([tool])[0]):
+            self.assertIn("accept", language["description"])
+            self.assertIn("previous_compact", language["description"])
             for term in ("next_start_char", "expected_sha256", "eof", "version_conflict"):
                 self.assertIn(term, language["description"])
         coverage = tool_text_en.coverage([tool])
@@ -186,7 +195,68 @@ class CompactReadPages(PageAssertions, unittest.TestCase):
             self.assertEqual(coverage[field], [])
 
 
+class FoldOfferProjection(unittest.TestCase):
+    def test_pressure_reasons_reach_the_frame_and_legacy_offers_remain_readable(self):
+        offers = {
+            ROOM: {
+                'count': 12, 'tokens': 999, 'keep': 5, 'hi': 10, 'hard_hi': 20,
+                'hard': True, 'since': '2026-11-29T00:00:00Z', 'reason': 'token_cap',
+                'pressure': {'hard': True, 'hard_reasons': ['token_cap'], 'other_reasons': []},
+            },
+            'legacy': {
+                'count': 3, 'keep': 1, 'hi': 2, 'hard_hi': 4,
+                'hard': False, 'since': '2026-11-28T00:00:00Z',
+            },
+        }
+        rows = agent._fold_offer_places(offers)
+        current = next(row for row in rows if row['place'] == ROOM)
+        self.assertEqual(current['reason'], 'token_cap')
+        self.assertEqual(current['pressure']['hard_reasons'], ['token_cap'])
+        self.assertNotIn('count', current['pressure'])
+        self.assertNotIn('hard', current['pressure'])
+        self.assertEqual(current['tokens'], 999)
+        legacy = next(row for row in rows if row['place'] == 'legacy')
+        self.assertNotIn('reason', legacy)
+        self.assertNotIn('tokens', legacy)
+        self.assertNotIn('pressure', legacy)
+
+
 class CanonicalCompactRead(PageAssertions, Base):
+    def test_rolling_tool_fits_complete_json_or_refuses_before_selection(self):
+        recap = "Суть 🐺 " * 140
+        previous = self._compact([self._msg(1, "old")], summary=recap)
+        self.assertTrue(ml.rewrite_compact_text(previous["id"], recap, chat_id=ROOM,
+                                                open_threads=["Нить 🐺 " * 80])["ok"])
+        for i in range(2, 5):
+            self._msg(i, ('Новая строка "🐺"\\ ' * 60) + str(i))
+        with mock.patch.object(agent.context_policy, "inline_chars", return_value=1000):
+            refused = json.loads(agent.tool_memory_compact("prepare", place=ROOM, source_kind="hot"))
+        self.assertFalse(refused["ok"], refused)
+        self.assertEqual(refused["reason"], "previous_compact_exceeds_tool_view")
+        self.assertEqual(refused["previous_compact_id"], previous["id"])
+        self.assertNotIn("selection", refused)
+        self.assertFalse(list((ml.STATE_DIR / "authored").glob("*.json")))
+        exact_view = refused["required_view_chars"]
+        with mock.patch.object(agent.context_policy, "inline_chars", return_value=exact_view):
+            response = agent.tool_memory_compact("prepare", place=ROOM, source_kind="hot")
+        self.assertEqual(len(response), exact_view)
+        out = json.loads(response)
+        self.assertTrue(out["shown_complete"], out)
+        self.assertEqual(len(out["sources"]), 1)
+        self.assertEqual(out["remaining_unselected"], 1)
+        self.assertEqual(out["previous_compact"]["recap"], recap.strip())
+        self.assertTrue(out["previous_compact"]["open_threads"].startswith("- Нить"))
+
+        manager = RunManager(self.tmp / "runs")
+        context = manager.create(RunContext.create(kind="computer", goal="synthetic rolling view",
+                                 principal_id="telegram:1", scope="owner"), "# Synthetic rolling\n")
+        ref = manager.store_result(context.run_id, response, call_id="rolling", inline_chars=exact_view)
+        self.assertFalse(ref["inline"]["truncated"])
+        self.assertTrue(agent._result_for_model(ref).startswith(response + "\n[ResultRef "))
+        folded = ml.apply_authored_fold(ROOM, out["selection"], "Synthetic complete recap.")
+        self.assertTrue(folded["ok"], folded)
+        self.assertEqual(folded["source_ids"], [out["sources"][0]["id"]])
+
     def test_oversized_hot_prepare_survives_durable_result_byte_cursor(self):
         self._msg(1, 'canonical source')
         # Explicit hot must retain the newest event; only the first is eligible.

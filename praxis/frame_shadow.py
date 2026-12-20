@@ -78,7 +78,8 @@ from pathlib import Path
 import desires as desires_ledger
 import frame_trace
 import memory_provenance
-import resident_skills
+from contextlib import contextmanager
+from contextvars import ContextVar
 import self_wake_library
 import run_context
 import self_model
@@ -533,7 +534,26 @@ def identity_line(ident: dict) -> str:
 # ------------------------------------------------------------------------ зона K
 
 
-def _zone_k() -> str:
+_K_CAPTURE = ContextVar("frame_k_capture", default=None)
+
+
+@contextmanager
+def capture_k():
+    parts = []
+    token = _K_CAPTURE.set(parts)
+    try:
+        yield parts
+    finally:
+        _K_CAPTURE.reset(token)
+
+
+def note_k(text: str) -> None:
+    parts = _K_CAPTURE.get()
+    if parts is not None:
+        parts[:] = [text]
+
+
+def _zone_k(ctx=None) -> str:
     soul = _read(BASE / "soul" / "SOUL.md")
     voice = _read(BASE / "soul" / "VOICE.md")
     parts = [soul]
@@ -541,10 +561,10 @@ def _zone_k() -> str:
         parts.append("\n\n---\n" + voice)
     # 14.11: постоянные части навыков живут в персоне сразу после VOICE — значит, и в
     # конституции тени. Нет ни одной — байты K прежние.
-    resident, _rows = resident_skills.render(BASE / "soul" / "skills")
+    resident, library = self_wake_library.frame(BASE, BASE / "soul" / "skills", ctx)
     if resident:
         parts.append("\n\n---\n" + resident)
-    parts.append(self_wake_library.render(BASE, BASE / "soul" / "skills"))
+    parts.append(library)
     return "".join(parts)
 
 
@@ -1961,7 +1981,7 @@ def build(*, ctx, history, speaker, user_msg, tools, now: datetime,
     бывает одна и её копия, разошедшаяся молча."""
     stream = _stream_key(ctx)
     epoch_n, e_text = plan.epoch_n, plan.e_text
-    k = _zone_k()
+    k = _zone_k(ctx)
     # Сводка остаётся в A (стабильна между границами); маркер границы свёртки
     # уехал в T вместе с прочим подвижным.
     fold_head = ""

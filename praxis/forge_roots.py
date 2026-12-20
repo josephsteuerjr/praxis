@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
+import logging
 import os
+import subprocess
+import sys
 from pathlib import Path
 import time
 
@@ -62,18 +66,124 @@ def transaction(root, state_dir: Path, timeout: float = 60):
         for handle in reversed(handles):handle.close()
 
 
+_LOG = logging.getLogger("praxis-forge-roots")
+_SCAN_WAIT_SEC = 0.080
+_SCAN_TIMEOUT_SEC = 12
+
+
+def _should_isolate(wall, cpu):
+    # A long, mostly CPU-bound walk may be nearly complete. Only restart when
+    # waiting dominates, rather than accumulating small scheduling gaps.
+    waited = wall - cpu
+    return waited >= _SCAN_WAIT_SEC and waited > cpu
+
+
+def _scan_local(directory: Path, root: Path, *, adaptive: bool):
+    """List intersecting local task IDs. Never cache ownership or process state."""
+    started, cpu = time.monotonic(), time.thread_time()
+    count, matches = 0, []
+    try:
+        entries = os.scandir(directory)
+    except FileNotFoundError:
+        return 0, matches
+    with entries:
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            try:
+                raw = (Path(entry.path) / "task.json").read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue  # no published task in this directory
+            task = json.loads(raw)
+            if not isinstance(task, dict):
+                raise OSError("Unreadable Forge task metadata")
+            other = task.get("root")
+            if other and not _remote(task):
+                if not isinstance(other, str):
+                    raise OSError("Invalid Forge task root")
+                path = physical(other)
+                if root == path or root in path.parents or path in root.parents:
+                    matches.append(entry.name)
+            count += 1
+            if adaptive and count % 16 == 0:
+                if _should_isolate(time.monotonic() - started, time.thread_time() - cpu):
+                    # Drop this partial answer. The helper restarts the entire scan.
+                    return None
+    return count, matches
+
+
+def _isolated_scan(directory, root):
+    """Run only the directory walk outside the busy interpreter, under the parent lock."""
+    payload = json.dumps([str(directory), str(root)]).encode()
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", __file__, "--local-root-scan"],
+            input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=_SCAN_TIMEOUT_SEC, check=True)
+        result = json.loads(proc.stdout)
+        if not isinstance(result, list) or len(result) != 2:
+            raise ValueError
+        count, ids = result
+        if (type(count) is not int or count < 0 or not isinstance(ids, list)
+                or len(ids) > count or any(not isinstance(i, str) or not i
+                or i in {".", ".."} or Path(i).name != i for i in ids)):
+            raise ValueError
+        return count, ids
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        # Never treat a lost or partial scan as an empty list of writers.
+        raise OSError("Forge root scan unavailable") from exc
+
+
+def _workshop_ids(directory, root):
+    target = physical(root)
+    began = time.monotonic()
+    try:
+        result = _scan_local(directory, target, adaptive=sys.platform == "linux")
+    except (ValueError, RuntimeError, TypeError) as exc:
+        raise OSError("Unreadable Forge task metadata") from exc
+    direct_ms = (time.monotonic() - began) * 1000
+    isolated = result is None
+    if isolated:
+        result = _isolated_scan(directory, target)
+    if physical(root) != target:
+        raise OSError("Workshop root changed during admission")
+    return (*result, isolated, direct_ms)
+
+
 def foreign_writer_reason(forge, task_id: str, *, root=None) -> str:
     task=forge.get(task_id) or {}
     root=root or task.get('root')
     if not root:return ''
     # Workshop supplies a physical root without a Forge task identity.
     task={**task,'root':str(root)}
-    for meta in forge.TASKS_DIR.glob('*/task.json'):
-        other_id=meta.parent.name
-        if other_id==task_id:continue
-        other=forge._read_json(meta,{}) or {}
-        if not other.get('root') or not tasks_overlap(task,other):continue
+    if task_id:
+        def overlapping():
+            for meta in forge.TASKS_DIR.glob('*/task.json'):
+                if meta.parent.name == task_id:
+                    continue
+                other = forge._read_json(meta, {}) or {}
+                if other.get("root") and tasks_overlap(task, other):
+                    yield meta.parent.name
+        return _writer_reason(forge, overlapping())
+
+    start, cpu = time.monotonic(), time.thread_time()
+    cards, ids, isolated, direct_ms = _workshop_ids(forge.TASKS_DIR, root)
+    scanned = time.monotonic()
+    counts = [0]
+    reason = _writer_reason(forge, ids, counts)
+    _LOG.info("workshop_forge_scan cards=%d overlaps=%d units=%d isolated=%s "
+              "scan_ms=%.3f direct_ms=%.3f custody_ms=%.3f parent_cpu_ms=%.3f",
+              cards, len(ids), counts[0], isolated, (scanned-start)*1000, direct_ms,
+              (time.monotonic()-scanned)*1000, (time.thread_time()-cpu)*1000)
+    return reason
+
+
+def _writer_reason(forge, ids, counts=None):
+    # Custody, release evidence and liveness are always checked in this process.
+    for other_id in ids:
         for row in forge._units(other_id,'agents'):
+            if counts is not None:
+                counts[0] += 1
             if row.get('role')!='worker':continue
             if row.get('custody_recovered'):continue
             uid=str(row['id'])
@@ -86,6 +196,8 @@ def foreign_writer_reason(forge, task_id: str, *, root=None) -> str:
             if active:return f'overlapping root writer occupied: {other_id}/{uid}'
         for kind in ('processes','verifications'):
             for row in forge._units(other_id,kind):
+                if counts is not None:
+                    counts[0] += 1
                 if row.get('custody_recovered'):continue
                 if row.get('status') not in forge._TERMINAL_AGENT_STATES|{'passed','passed_with_skips','stale'}:
                     return f'overlapping root job occupied: {other_id}/{row["id"]}'
@@ -203,3 +315,7 @@ def adopt_host_binding(forge,task_id):
             receipt.update(state='committed',after_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),committed_at=forge._now())
             forge._atomic_json(receipt_path,receipt)
             return 'root binding adopted'
+
+if __name__ == "__main__" and sys.argv[1:] == ["--local-root-scan"]:
+    directory, root = json.load(sys.stdin)
+    print(json.dumps(_scan_local(Path(directory), Path(root), adaptive=False)))

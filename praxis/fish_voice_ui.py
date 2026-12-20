@@ -36,6 +36,17 @@ class FishVoiceUI:
         result=describe(store=self.settings,client=self.client_factory(None))
         result['ok']=True
         result['checked_at']=time.time()
+        result['saved_fish']=[]
+        profiles=self.settings.root/'profiles'
+        if profiles.is_dir() and not profiles.is_symlink():
+            for path in sorted(profiles.glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)[:30]:
+                try:
+                    profile=self.settings.profile(path.stem)
+                    result['saved_fish'].append(dict(profile.selection(),
+                        reference_id=profile.reference_id,model=profile.model,
+                        speed=profile.speed,language=profile.language))
+                except (OSError,XttsError,ValueError):
+                    continue
         return result
 
     @staticmethod
@@ -70,10 +81,16 @@ class FishVoiceUI:
         value=self.client_factory(None).voice(body.get('reference'))
         return {'ok':True,'voice':self._card(value,body.get('model','drama-3'))}
 
+    def _profile(self,body):
+        if 'profile_id' in body:
+            if 'voice_id' in body or 'model' in body:raise XttsError('invalid_profile')
+            return self.settings.profile(body['profile_id'])
+        return FishProfile(body.get('voice_id'),model=body.get('model','drama-3'))
+
     def submit(self,body,role):
         if self.closed:raise XttsError('unavailable')
         identity=body.get('request_id');self._id(identity)
-        profile=FishProfile(body.get('voice_id'),model=body.get('model','drama-3'))
+        profile=self._profile(body)
         text=body.get('text')
         delivery=body.get('delivery','')
         if not isinstance(text,str) or not 1<=len(text.strip())<=400:raise XttsError('invalid_text')
@@ -116,8 +133,8 @@ class FishVoiceUI:
 
     def selection(self,body,role):
         provider=body.get('provider')
-        profile=(FishProfile(body.get('voice_id'),model=body.get('model','drama-3'))
-                 if provider=='fish' and body.get('voice_id') else None)
+        profile=(self._profile(body)
+                 if provider=='fish' and ('profile_id' in body or body.get('voice_id')) else None)
         return self.settings.mutate(provider=provider,profile=profile,enabled=body.get('enabled',True),
             expected_revision=body.get('expected_revision'),request_id=body.get('request_id'),
             actor='owner:miniapp' if role=='owner' else 'owner-device:miniapp')

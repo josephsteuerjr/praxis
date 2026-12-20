@@ -33,6 +33,7 @@ import people
 import rails
 import turns
 import workshop
+import service_turns
 
 log = logging.getLogger("praxis-sleep2")
 
@@ -658,6 +659,7 @@ def run(depth: str | None = None) -> str:
                 _state_save(steps=steps)
 
         fold_out = _step("fold_offers", lambda: night_memory.resolve_fold_offers())
+        service_turns.checkpoint("night", "fold_offers")
         gnome_out = {}
         def _gnomes():
             gnome_out["compacts"] = night_memory.gnome_compact_audit(day)
@@ -667,6 +669,7 @@ def run(depth: str | None = None) -> str:
         _step("gnomes", _gnomes)
         verify_out = _step("verify", lambda: night_memory.verify_pass(
             (gnome_out.get("freshness") or [])))
+        service_turns.checkpoint("night", "verify")
         # 07.10 (oro/runs-nightly-0710): прогоны → ночная память. Дайджесты
         # Forge-задач из durable-материала; рычаг PRAXIS_RUNS_NIGHTLY = off|dry|on
         # (off — честный skip с причиной, dry — репетиция рядом с задачей, on —
@@ -696,13 +699,16 @@ def run(depth: str | None = None) -> str:
         log.exception("сон: блок ночного цикла честности упал целиком")
         night_lines.append("ночной цикл честности: сбой блока (сырьё сохранено)")
     # --- конец шагов C1 ---------------------------------------------------- #
+    service_turns.checkpoint("night", "night_memory")
     svs = consolidate.run()
+    service_turns.checkpoint("night", "index")
     try:  # PASS 19: после forward harvest — итеративное копание по fresh compact frontier
         formed = formation.run("light" if depth == "light" else "full", reason="сон")
         formation_line = formed.get("summary") or ("нет нового" if formed.get("noop") else "сбой")
     except Exception:
         log.exception("сон: активное формирование упало")
         formation_line = "сбой (сырьё сохранено, повторю)"
+    service_turns.checkpoint("night", "formation")
     try:  # PASS 20: ночная ревизия характера — по прожитому (self-claims формирования,
         # деформации, «всё ещё так?»); light пропускает, «кто я сейчас» держит СВС
         import identity
@@ -710,6 +716,7 @@ def run(depth: str | None = None) -> str:
     except Exception:
         log.exception("сон: ночная ревизия характера упала")
         identity_line = "сбой (основания сохранены)"
+    service_turns.checkpoint("night", "identity")
     try:
         # Candidate discovery may write an episodic proposal, but automatic
         # dossier merge would bypass formation claim/attack/provenance.
@@ -717,11 +724,13 @@ def run(depth: str | None = None) -> str:
     except Exception:
         log.exception("сон: фаза дублей досье упала")
         merged = proposed = 0
+    service_turns.checkpoint("night", "dossiers")
     try:
         # Тот же рисунок, что у дублей досье: НАЙТИ и ПРЕДЛОЖИТЬ, не сделать.
         crystallisation_pass()
     except Exception:
         log.exception("сон: фаза кристаллизации уроков упала")
+    service_turns.checkpoint("night", "lessons")
     # Direct graph rewrites are explicit maintenance only.  Formation owns all
     # scheduled durable graph changes and records their claim/patch receipts.
     pruned = 0
@@ -747,6 +756,7 @@ def run(depth: str | None = None) -> str:
         except Exception:
             log.exception("сон: РЕМ упал")
             hyps = 0
+    service_turns.checkpoint("night", "rem")
     try:
         swept = sweep_inbox()
     except Exception:
@@ -762,6 +772,7 @@ def run(depth: str | None = None) -> str:
         rails.sync_md()
     except Exception:
         log.exception("сон: rails.sync_md упал")
+    service_turns.checkpoint("night", "inbox_and_rails")
     try:  # deterministic nightly navigation/inventory; no model and no second memory authority
         import computer_inventory
         inventory = computer_inventory.refresh()
@@ -770,11 +781,13 @@ def run(depth: str | None = None) -> str:
     except Exception:
         log.exception("сон: инвентаризация компьютера упала")
         inventory_line = "сбой"
+    service_turns.checkpoint("night", "inventory")
     try:
         import memory_catalog
         memory_catalog.rebuild()
     except Exception:
         log.exception("сон: карта памяти не пересобралась")
+    service_turns.checkpoint("night", "catalog")
     try:  # 12.09: ретенция прогонов — снимки старше недели, события старше 60 дней
         import runs_prune
         runs_line = runs_prune.report_line(runs_prune.prune(agent.BASE, budget_seconds=600))
@@ -801,7 +814,9 @@ def run(depth: str | None = None) -> str:
         report += "; лёгкий сон — РЕМ и жвачку пропустила (мой план аппетита)"
     try:  # 18.4: фактический расход сна — честная цена ночи в отчёте
         if spent0 is not None:
-            report += f"; расход {appetite.usage_delta(spent0)}"
+            label = ("расход за интервал, включая переданные ходы"
+                     if service_turns.handed_over("night") else "расход")
+            report += f"; {label} {appetite.usage_delta(spent0)}"
     except Exception:
         pass
     _journal(report, salience=2)

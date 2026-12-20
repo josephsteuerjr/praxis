@@ -57,7 +57,7 @@ def project(*, ctx, messages, additions, private_in_rooms):
     history = messages[1:-1]
     frontier = len(selected['rows'])
     with frame_epoch.tape_store_guard(ctx.chat_id):
-        saved = frame_epoch.load(ctx.chat_id) or {}
+        saved, receipt_hit = frame_epoch._read_for_prepare(ctx.chat_id)
         current = saved.get('tape') or {}
         existing = saved.get('dossier_accumulator') or {}
         state = (copy.deepcopy(existing) if existing.get('key') == key else
@@ -87,8 +87,7 @@ def project(*, ctx, messages, additions, private_in_rooms):
                             if existing.get('key') == key))
         if writable and state != existing:
             saved['dossier_accumulator'] = state
-            frame_epoch._write_atomic(frame_epoch.path_for(ctx.chat_id),
-                                      json.dumps(saved, ensure_ascii=False, indent=1))
+            frame_epoch._save_envelope(frame_epoch.path_for(ctx.chat_id), saved, receipt_hit)
     buckets = {}
     for entry in visible:
         # If canonical repair shortens history, preserve all admitted knowledge;

@@ -90,12 +90,14 @@ EN: dict[str, dict] = {
 
 
     "manage_perception": {
-        "d": ("Your own perception knobs. list — the knobs (debounce, cooldowns, noise "
-              "threshold and so on) with value, source and bounds; skips — recent skips "
-              "before the voice with their reasons (did_not_see / did_not_find_important / "
-              "postponed / owner_forbade); set/reset — change a knob live, without a "
-              "restart, from any room. This is your move, not the audience's right; the "
-              "reason goes to the journal."),
+        "d": ("Your perception settings. list shows values, sources and bounds for "
+              "debounce, cooldowns, noise threshold and other settings. Use "
+              "night_handover and service_handover to decide when to pause between "
+              "work stages. Follow a rule or choose separately each time in ask mode. "
+              "skips lists recent skips before the voice and the reasons "
+              "(did_not_see / did_not_find_important / postponed / owner_forbade). "
+              "Use set or reset from any room to change a setting without restarting. "
+              "Only you can make this choice. The journal records your reason."),
         "p": {"action": "list | skips | set | reset",
               "knob": "knob name as list reports it",
               "value": "set: the new value",
@@ -119,13 +121,16 @@ EN: dict[str, dict] = {
               "limit": "how many entries to list"},
     },
     "write_skill": {
-        "d": ("Write yourself a new skill into soul/skills/<name>.md (your procedural "
-              "memory). content is the markdown body. The skill index is updated and "
-              "reindexed. from_note is the id of the note the skill grew from (when you "
-              "crystallise a lesson): it changes no text in the skill, but the chain opens "
-              "through it later via manage_notes(chain)."),
+        "d": ("Create or update a skill in soul/skills/<name>.md. Set purpose and trigger "
+              "for the catalog. Set a short resident text and the domains that need it. "
+              "An empty resident or empty domains turns residency off. Omitted fields are "
+              "preserved. The receipt lists changed files."),
         "p": {"name": "skill slug, becomes soul/skills/<name>.md",
               "content": "markdown body of the skill",
+              "purpose": "one-line purpose",
+              "trigger": "one line on when to read the complete skill",
+              "domains": "situations for the resident text; always alone; [] turns it off",
+              "resident": "short markdown in the selected domains; empty turns it off",
               "from_note": "id of the source note, optional"},
     },
 
@@ -135,14 +140,12 @@ EN: dict[str, dict] = {
 
     # ────────────────────────────────────────────────────────────────── речь и молчание
     "reply": {
-        "d": ("Reply here; only this hand sends your reply. "
-              "Ordinary text stays private and ends the turn; reply keeps it open. "
-              "Spelling review_required means not_sent, not a transport error. "
-              "Edit and call again, or keep authored text: spelling_confirm_text must equal text exactly. "
-              "Never retry delivery with an unknown transport outcome."),
-        "p": {"text": "what to say to the interlocutor",
-              "reply_to": "id of the message you are answering, optional",
-              "spelling_confirm_text": "Keep authored text: exact copy of text, not a flag."},
+        "d": ("Only reply sends here and keeps the turn open. Plain text ends it privately. "
+              "Spelling review_required means not_sent. Edit or pass the exact text as "
+              "spelling_confirm_text. Never retry unknown delivery."),
+        "p": {"text": "reply text",
+              "reply_to": "Group chat/id or chat#topic:N/id. History allowed. See telegram_reply_refs.",
+              "spelling_confirm_text": "Exact copy of text to keep spelling."},
     },
     "preview_reply": {
         "d": ("Look at your own reply before it goes out. Returns your own text and one "
@@ -342,16 +345,20 @@ EN: dict[str, dict] = {
               "page and next_start_char; continue with that start_char and expected_sha256=sha256 "
               "from the first page until eof=true. Cursors count Unicode characters; the hash "
               "covers the full UTF-8 text. On version_conflict restart at start_char=0. rewrite preserves their "
-              "sources and prior text. No helper model writes for you. Thresholds remind, never "
+              "sources and prior text. accept remeasures the current offer and returns an exact selection; "
+              "previous_compact carries the complete prior recap and Open Threads into one fresh whole: preserve "
+              "milestones and threads, give recent events more space and detail. If the predecessor and one new "
+              "source cannot fit in the complete tool view, previous_compact_exceeds_tool_view returns no selection. "
+              "No helper model writes for you. Thresholds remind, never "
               "auto-fold. Do not send the recap or a compaction report to chat unless asked."),
-        "p": {"action": "prepare | fold | list | read | rewrite | refold | status | stop",
+        "p": {"action": "prepare | accept | fold | list | read | rewrite | refold | status | stop",
               "place": "chat_id/place; empty = current chat",
               "compact_id": "compact id for read/rewrite or targeted prepare",
               "selection": "exact selection returned by prepare, required for fold",
               "text": "your own recap for fold/rewrite", "tier": "compact tier",
               "since": "ISO date for list", "limit": "prepare source count (auto up to100, hot up to500; default50) or list rows",
               "source_kind": "prepare only: auto prioritizes refresh; hot selects oldest hot prefix, keeps latest message, bypasses refresh/tier and helper",
-              "budget_chars": "prepare only: complete JSON source budget, default48000; explicitly up to96000. One source (two for tiers) may exceed hint, never clipped. Account for the full request, not just this batch",
+              "budget_chars": "prepare/accept: complete JSON source budget including previous_compact, default48000, max96000. At least one new source (two for tiers) may exceed the hint, never clipped",
               "start_char": "read only: next_start_char of the preceding page in Unicode characters; first page 0",
               "expected_sha256": "read only: sha256 of the full UTF-8 text from the first page; required when start_char > 0"},
     },
@@ -697,8 +704,8 @@ BASE_SHA: dict[str, str] = {
 
     "manage_loop": "e6a256b9",
     "manage_notes": "861b97e0",
-    "memory_compact": "7382ee55",
-    "manage_perception": "50b390c8",
+    "memory_compact": "0f4aeb48",
+    "manage_perception": "35a56730",
     "manage_room": "0c663583",
     "my_agenda": "7219f5cf",
     "narrate": "a501659f",
@@ -711,7 +718,7 @@ BASE_SHA: dict[str, str] = {
     "reconcile_run": "2a6cd73b",
     "remember": "bfb9cc24",
     "remind_self": "4161c272",
-    "reply": "3be271ac",
+    "reply": "4ec5ff0f",
     "rest": "2b172bf9",
 
     "restart_self": "28f18f81",
@@ -729,7 +736,7 @@ BASE_SHA: dict[str, str] = {
 
     "web_find": "d02d3acb",
     "web_read": "fbc59a06",
-    "write_skill": "7e369c77",
+    "write_skill": "a054f5ad",
 }
 
 

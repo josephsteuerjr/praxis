@@ -14,6 +14,7 @@ import os
 import types
 import unittest
 from collections import defaultdict, deque
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
@@ -878,29 +879,19 @@ class TestWakeCapture(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(runner.rooms.is_frozen(chat_id))
                 self.assertEqual(runner.rooms.effective_mode(chat_id), "normal")
 
-    async def test_background_cannot_mutate_wake_and_new_address_reanchors(self):
-        chat_id = "-800"
+    async def _intake(self, chat_id, wakes, arm):
+        """Patched intake of one ordinary room: returns an async `deliver`."""
         buf = defaultdict(lambda: deque(maxlen=runner.BUF_MAXLEN))
         meta = {}
-        wakes = {}
-        recent = defaultdict(lambda: deque(maxlen=12))
-        arm = Mock()
-
-        async def deliver(mid, text, name, sender_id, mentioned=False,
-                          reply_to=None, reply_sender_id=None, username=None, usernames=None):
-            await runner.on_new(_Event(
-                mid=mid, text=text, name=name, sender_id=sender_id, mentioned=mentioned,
-                reply_to=reply_to, reply_sender_id=reply_sender_id,
-                username=username, usernames=usernames))
-
-        with (
+        stack = contextlib.ExitStack()
+        for item in (
             patch.object(runner, "OWNER_ID", 101),
             patch.object(runner, "_buf", buf),
             patch.object(runner, "_buf_dirty", set()),
             patch.object(runner, "_meta", meta),
             patch.object(runner, "_group_wakes", wakes),
             patch.object(runner, "_pending_media", defaultdict(lambda: deque(maxlen=16))),
-            patch.object(runner, "_recent_msgs", recent),
+            patch.object(runner, "_recent_msgs", defaultdict(lambda: deque(maxlen=12))),
             patch.object(runner, "_recent_senders", defaultdict(lambda: deque(maxlen=40))),
             patch.object(runner, "_seen_ids", defaultdict(lambda: deque(maxlen=100))),
             patch.object(runner, "_capture_typed_media", AsyncMock(return_value=(None, None))),
@@ -914,6 +905,291 @@ class TestWakeCapture(unittest.IsolatedAsyncioTestCase):
             patch.object(runner.social, "category", return_value="known"),
             patch.object(runner.reflex, "triage", return_value="reply"),
         ):
+            stack.enter_context(item)
+
+        async def deliver(mid, text, name, sender_id, mentioned=False,
+                          reply_to=None, reply_sender_id=None, username=None, usernames=None):
+            await runner.on_new(_Event(
+                mid=mid, text=text, name=name, sender_id=sender_id, mentioned=mentioned,
+                reply_to=reply_to, reply_sender_id=reply_sender_id,
+                username=username, usernames=usernames))
+
+        return stack, deliver
+
+    async def test_failed_intake_snapshot_defers_instead_of_arming_a_ram_only_wake(self):
+        from core import notices as core_notices
+        chat_id = "-800"
+        wakes = {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        with tempfile.TemporaryDirectory(prefix="praxis-wake-notice-") as td:
+            notice_file = Path(td) / "notices.json"
+            with stack, \
+                    patch.object(core_notices, "STATE_FILE", notice_file), \
+                    patch.object(runner, "_persist_group_wake_state_offloop",
+                                 AsyncMock(return_value=False)), \
+                    patch.object(runner, "_defer_pass", Mock()) as defer:
+                event = _Event(mid=10, text="@praxis сохрани меня", name="Алиса",
+                               sender_id=303, mentioned=True)
+                event.message.date = datetime.datetime.now(datetime.timezone.utc)
+                await runner.on_new(event)
+                self.assertIn(chat_id, wakes, "RAM snapshot остаётся для немедленного retry")
+                arm.assert_not_called()
+                defer.assert_called_once_with(chat_id, 2.0)
+                rows = core_notices.pending()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["group_wake"]["message_id"], 10,
+                                 "до RAM-only retry замороженный wake уже сохранён в notice")
+                self.assertEqual(rows[0]["group_wake"]["sender_id"], 303)
+
+    async def test_failed_intake_snapshot_recreates_a_missing_notice_before_retry(self):
+        """Display notices may be off; crash recovery is still a durable obligation."""
+        from core import notices as core_notices
+        chat_id = "-800"
+        wakes = {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        with tempfile.TemporaryDirectory(prefix="praxis-wake-notice-") as td:
+            notice_file = Path(td) / "notices.json"
+            with stack, \
+                    patch.object(core_notices, "STATE_FILE", notice_file), \
+                    patch.object(core_notices, "note_incoming", return_value=None), \
+                    patch.object(runner, "_persist_group_wake_state_offloop",
+                                 AsyncMock(return_value=False)), \
+                    patch.object(runner, "_defer_pass", Mock()) as defer:
+                await deliver(10, "@praxis сохрани меня", "Алиса", 303, mentioned=True)
+                arm.assert_not_called()
+                defer.assert_called_once_with(chat_id, 2.0)
+                rows = core_notices.pending()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["group_wake"]["message_id"], 10)
+                self.assertEqual(rows[0]["group_wake"]["inbound_text"],
+                                 "@praxis сохрани меня")
+
+    async def test_failed_intake_without_any_durable_copy_is_retryable_without_volatile_retry(self):
+        from core import notices as core_notices
+        chat_id = "-800"
+        wakes = {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        with stack, \
+                patch.object(core_notices, "attach_group_wake_recovery", return_value=False), \
+                patch.object(runner, "_persist_group_wake_state_offloop",
+                             AsyncMock(return_value=False)), \
+                patch.object(runner, "_defer_pass", Mock()) as defer:
+            with self.assertRaises(OSError, msg="failed admission must not acknowledge the update"):
+                await deliver(10, "@praxis сохрани меня", "Алиса", 303, mentioned=True)
+            arm.assert_not_called()
+            defer.assert_not_called()
+            self.assertNotIn(10, runner._seen_ids[chat_id],
+                             "a failed durable admission remains eligible for redelivery")
+
+            # Telegram redelivery after storage recovers must finish admission, not
+            # hit the stale duplicate gate.  The original buffer line stays single.
+            with patch.object(runner, "_persist_group_wake_state_offloop",
+                              AsyncMock(return_value=True)):
+                await deliver(10, "@praxis сохрани меня", "Алиса", 303, mentioned=True)
+            arm.assert_called_once_with(chat_id)
+            defer.assert_not_called()
+            self.assertEqual(
+                sum("сохрани меня" in line for line in runner._buf[chat_id]), 1)
+            self.assertEqual(wakes[chat_id].message_id, 10)
+
+    async def test_total_fallback_failure_cannot_retry_through_an_existing_timer(self):
+        """A debounce armed by durable #10 must not retry RAM-only passenger #11."""
+        from core import notices as core_notices
+        chat_id = "-800"
+        wakes = {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        with tempfile.TemporaryDirectory(prefix="praxis-wake-notice-") as td:
+            with stack, \
+                    patch.object(core_notices, "STATE_FILE", Path(td) / "notices.json"), \
+                    patch.object(runner, "_group_wakes_waiting", {}), \
+                    patch.object(runner, "_active_addressed_inboxes", {}), \
+                    patch.object(runner, "_defer_pass", Mock()) as defer:
+                with patch.object(runner, "_persist_group_wake_state_offloop",
+                                  AsyncMock(return_value=True)):
+                    await deliver(10, "@praxis первый", "Алиса", 303, mentioned=True)
+                self.assertEqual(arm.call_count, 1, "первый durable адрес взвёл debounce")
+                with patch.object(runner, "_persist_group_wake_state_offloop",
+                                  AsyncMock(return_value=False)), \
+                        patch.object(core_notices, "attach_group_wake_recovery",
+                                     return_value=False):
+                    with self.assertRaises(OSError):
+                        await deliver(11, "@praxis второй", "Боб", 404, mentioned=True)
+                    # Детерминированно исполняем ровно то, что сделает уже живой таймер.
+                    await runner._run_pass(chat_id)
+                defer.assert_not_called()
+                self.assertEqual(arm.call_count, 1)
+
+    async def test_existing_timer_persists_a_missing_fallback_before_retry(self):
+        """The timer may retry only after every carried address gets durable recovery."""
+        from core import notices as core_notices
+        chat_id = "-800"
+        wakes = {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        with tempfile.TemporaryDirectory(prefix="praxis-wake-notice-") as td:
+            notice_file = Path(td) / "notices.json"
+            with stack, \
+                    patch.object(core_notices, "STATE_FILE", notice_file), \
+                    patch.object(runner, "_group_wakes_waiting", {}), \
+                    patch.object(runner, "_active_addressed_inboxes", {}), \
+                    patch.object(runner, "_persist_group_wake_state_offloop",
+                                 AsyncMock(return_value=False)), \
+                    patch.object(runner, "_defer_pass", Mock()) as defer:
+                with patch.object(runner, "_persist_group_wake_state_offloop",
+                                  AsyncMock(return_value=True)):
+                    await deliver(10, "@praxis первый", "Алиса", 303, mentioned=True)
+                with patch.object(core_notices, "attach_group_wake_recovery",
+                                  return_value=False):
+                    with self.assertRaises(OSError):
+                        await deliver(11, "@praxis второй", "Боб", 404, mentioned=True)
+                defer.assert_not_called()
+                await runner._run_pass(chat_id)
+                rows = core_notices.pending()
+                recovery = {row.get("message_id"): row.get("group_wake") for row in rows}
+                self.assertEqual(recovery["11"]["message_id"], 11)
+                self.assertEqual(recovery["11"]["inbound_text"], "@praxis второй")
+                defer.assert_called_once_with(chat_id, 2.0)
+
+    async def test_existing_timer_rechecks_addresses_admitted_during_fallback(self):
+        """An older fallback pass must not arm a retry without a concurrent address."""
+        from core import notices as core_notices
+        from threading import Event
+        chat_id = "-800"
+        wakes = {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        with tempfile.TemporaryDirectory(prefix="praxis-wake-notice-") as td:
+            with stack, \
+                    patch.object(core_notices, "STATE_FILE", Path(td) / "notices.json"), \
+                    patch.object(runner, "_group_wakes_waiting", {}), \
+                    patch.object(runner, "_active_addressed_inboxes", {}), \
+                    patch.object(runner, "_persist_group_wake_state_offloop",
+                                 AsyncMock(return_value=False)), \
+                    patch.object(runner, "_defer_pass", Mock()) as defer:
+                with patch.object(runner, "_persist_group_wake_state_offloop",
+                                  AsyncMock(return_value=True)):
+                    await deliver(10, "@praxis первый", "Алиса", 303, mentioned=True)
+
+                first_attach = Event()
+                release_first = Event()
+                calls = []
+
+                def attach(_chat_id, mid, _state):
+                    calls.append(mid)
+                    if mid == 10 and calls.count(10) == 1:
+                        first_attach.set()
+                        return release_first.wait(2.0)
+                    return mid != 11
+
+                with patch.object(core_notices, "attach_group_wake_recovery",
+                                  side_effect=attach):
+                    older_pass = asyncio.create_task(runner._run_pass(chat_id))
+                    self.assertTrue(await asyncio.to_thread(first_attach.wait, 2.0),
+                                    "старый проход остановился внутри fallback #10")
+                    with self.assertRaises(OSError):
+                        await deliver(11, "@praxis второй", "Боб", 404, mentioned=True)
+                    release_first.set()
+                    await asyncio.wait_for(older_pass, timeout=2.0)
+
+                self.assertEqual(calls.count(11), 2,
+                                 "старый проход обязан перечитать registry после await")
+                defer.assert_not_called()
+
+    async def test_overtaking_edit_source_reaches_notice_recovery_and_wins_restart(self):
+        from core import notices as core_notices
+
+        chat_id = "-800"
+        wakes, waiting = {}, {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        edited_text = "@praxis исправленный вопрос"
+        edit_source = "10:edit:2026-12-01T01:00:00Z:overtaking"
+        original = replace(
+            _wake(mid=10, ts=1010.0, context="Алиса: исходный вопрос"),
+            query="исходный вопрос", inbound_text="исходный вопрос",
+            revision_source_id="10",
+        )
+        revision = {
+            "text": edited_text, "body": edited_text, "media": "",
+            "source_id": edit_source,
+        }
+        with tempfile.TemporaryDirectory(prefix="praxis-overtaking-source-") as td:
+            state_dir = Path(td) / "memory/.state"
+            with stack, \
+                    patch.object(runner, "_group_wakes_waiting", waiting), \
+                    patch.object(runner.bufstore, "STATE_DIR", state_dir), \
+                    patch.object(core_notices, "STATE_FILE", state_dir / "notices.json"):
+                wakes[chat_id] = original
+                self.assertTrue(runner._persist_group_wake_state(force=True))
+                wakes.clear()
+
+                # The edited state overtakes the delayed original before freezing.
+                # Its primary write fails, leaving only the ordinary notice fallback.
+                with patch.object(runner, "_admitted_revision",
+                                  AsyncMock(return_value=revision)), \
+                        patch.object(runner, "_persist_group_wake_state_offloop",
+                                     AsyncMock(return_value=False)), \
+                        patch.object(runner, "_defer_pass", Mock()):
+                    await deliver(10, "@praxis исходный вопрос", "Алиса", 303,
+                                  mentioned=True)
+                self.assertEqual(wakes[chat_id].inbound_text, edited_text)
+                wakes.clear()
+                waiting.clear()
+
+                with patch.object(runner, "_route_from_state",
+                                  return_value=runner.telegram_topics.TopicRoute(chat_id, None)):
+                    chats = await runner._restore_group_wakes_after_restart()
+                self.assertEqual(chats, (chat_id,))
+                restored = wakes[chat_id]
+                self.assertEqual(restored.inbound_text, edited_text)
+                self.assertEqual(restored.revision_source_id, edit_source)
+
+    async def test_background_cannot_mutate_wake_and_new_address_rides_with_it(self):
+        chat_id = "-800"
+        wakes = {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        with stack:
+            await deliver(10, "@praxis первый вопрос", "Алиса", 303, mentioned=True,
+                          usernames=[types.SimpleNamespace(username="alice_live", active=True)])
+            first = wakes[chat_id]
+            self.assertFalse(first.owner)
+            self.assertEqual(first.message_id, 10)
+            self.assertIn("Алиса (@alice_live): @praxis первый вопрос", first.context_snapshot)
+
+            await deliver(11, "совсем другая тема", "Боб", 202)
+            self.assertIs(wakes[chat_id], first)
+            self.assertNotIn("другая тема", first.context_snapshot)
+            self.assertEqual(arm.call_count, 1, "фон не перевзводит адресный debounce")
+
+            await deliver(12, "@praxis второй вопрос", "Вера", 404, mentioned=True)
+            second = wakes[chat_id]
+            self.assertIsNot(second, first)
+            self.assertEqual(second.message_id, 12, "новое обращение держит проход")
+            self.assertIn("совсем другая тема", second.context_snapshot)
+            self.assertIn("Вера", second.context_snapshot)
+            self.assertIn("@praxis второй вопрос", second.context_snapshot)
+            self.assertEqual(tuple(mid for mid, _author, _gist in second.reply_targets_snapshot),
+                             (10, 11, 12))
+            self.assertEqual([event.message_id for event in second.also_addressed], [10],
+                             "первый вопрос едет с этим проходом, а не теряется")
+            self.assertIn("@praxis первый вопрос", second.also_addressed[0].inbound_text)
+
+            await deliver(13, "поздний фон", "Глеб", 505)
+            self.assertIs(wakes[chat_id], second)
+            self.assertNotIn("поздний фон", second.context_snapshot)
+            self.assertEqual(arm.call_count, 2)
+
+    async def test_the_owners_address_keeps_its_pass_and_the_other_one_waits_for_its_own(self):
+        chat_id = "-800"
+        wakes, waiting = {}, {}
+        arm = Mock()
+        stack, deliver = await self._intake(chat_id, wakes, arm)
+        with stack, patch.object(runner, "_group_wakes_waiting", waiting):
             await deliver(10, "@praxis первый вопрос", "Алиса", 101, mentioned=True,
                           usernames=[types.SimpleNamespace(username="alice_live", active=True)])
             first = wakes[chat_id]
@@ -927,17 +1203,21 @@ class TestWakeCapture(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(arm.call_count, 1, "фон не перевзводит адресный debounce")
 
             await deliver(12, "@praxis второй вопрос", "Вера", 303, mentioned=True)
-            second = wakes[chat_id]
-            self.assertIsNot(second, first)
+            self.assertIs(wakes[chat_id], first,
+                         "обращение Егора не вытесняется: его проход остаётся его")
+            second = waiting[chat_id]
+            self.assertFalse(second.owner)
             self.assertEqual(second.message_id, 12)
             self.assertIn("совсем другая тема", second.context_snapshot)
             self.assertIn("Вера", second.context_snapshot)
             self.assertIn("@praxis второй вопрос", second.context_snapshot)
             self.assertEqual(tuple(mid for mid, _author, _gist in second.reply_targets_snapshot),
                              (10, 11, 12))
+            self.assertEqual(arm.call_count, 2)
 
             await deliver(13, "поздний фон", "Глеб", 404)
-            self.assertIs(wakes[chat_id], second)
+            self.assertIs(wakes[chat_id], first)
+            self.assertIs(waiting[chat_id], second)
             self.assertNotIn("поздний фон", second.context_snapshot)
             self.assertEqual(arm.call_count, 2)
 

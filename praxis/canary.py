@@ -16,6 +16,9 @@
      Пробуждение на комнату одно; пока держится кулдаун, второе обращение
      перезаписывает первое. Само сообщение остаётся в контексте, но перестаёт быть
      обращением — вместе с ним уходят `speaker`, `kind` и `owner`.
+     С 30.11.2026 раннер обращений не вытесняет: более раннее едет внутри прохода
+     позднего либо ждёт своего за обращением владельца (`coalesced_addresses`), и
+     эта канарейка должна показывать ноль.
   3. `pass_rate` — сколько проходов в час она делает по комнате. Склейка ключей на
      чтении даёт ей больше контекста; если она начнёт от этого просыпаться чаще, это
      видно здесь, и видно в сравнении с тем, как было ДО.
@@ -132,20 +135,14 @@ def stuck_runs(base=None, *, older_than_min: float = 30.0, now: float | None = N
 
 
 # --------------------------------------------------------------------------- #
-#  2. вытесненные обращения
+#  2. вытесненные и склеенные обращения
 # --------------------------------------------------------------------------- #
-def dropped_addresses(base=None, *, hours: float = 24.0, now: float | None = None) -> dict:
-    """Обращения, вытесненные более новым обращением до прохода.
+def _group_wake_skips(base, hours: float, moment: float) -> tuple[list[dict], float]:
+    """Her skip-journal rows inside the window, and how far the journal really reaches.
 
-    Источник — её собственный журнал пропусков (кольцо на `SKIPS_KEEP` записей).
-    Если кольцо короче запрошенного окна, честно возвращаем реальный охват в
-    `span_hours`: «ноль за сутки» и «ноль за час, дальше не видно» — разные ответы.
-
-    ⚠ Третий вид нуля: записи появляются только с того момента, как раннер начал их
-    писать (`_note_address_overwritten`). Ноль за окно, которое старше этого момента,
-    означает «не измерялось», а не «не случалось».
+    «Ноль за сутки» и «ноль за час, дальше не видно» — разные ответы, поэтому охват
+    считается по всем строкам журнала, а не по отобранным.
     """
-    moment = float(now if now is not None else _dt.datetime.now(_dt.timezone.utc).timestamp())
     path = _base(base) / "memory" / ".state" / "perception_skips.jsonl"
     cut = moment - hours * 3600.0
     records: list[dict] = []
@@ -166,26 +163,81 @@ def dropped_addresses(base=None, *, hours: float = 24.0, now: float | None = Non
                 continue
             if str(rec.get("stage")) != "group_wake":
                 continue
-            if str((rec.get("meta") or {}).get("dropped")) != "addressed":
-                continue
             records.append(rec)
     except OSError:
         pass
-    drops = sum(perception.skip_record_count(r) for r in records)
-    owner_lost = sum(perception.skip_record_count(r) for r in records
-                     if (r.get("meta") or {}).get("owner_lost"))
+    span = round((moment - oldest) / 3600.0, 1) if oldest else 0.0
+    return records, span
+
+
+def _by_room(records: list[dict]) -> dict[str, int]:
     by_room: dict[str, int] = {}
     for record in records:
         room = telegram_routes.room_of(record.get("chat"))
         by_room[room] = by_room.get(room, 0) + perception.skip_record_count(record)
+    return dict(sorted(by_room.items(), key=lambda item: -item[1]))
+
+
+def dropped_addresses(base=None, *, hours: float = 24.0, now: float | None = None) -> dict:
+    """Обращения, вытесненные более новым обращением до прохода.
+
+    Источник — её собственный журнал пропусков (кольцо на `SKIPS_KEEP` записей).
+    Если кольцо короче запрошенного окна, честно возвращаем реальный охват в
+    `span_hours`: «ноль за сутки» и «ноль за час, дальше не видно» — разные ответы.
+
+    ⚠ Третий вид нуля: записи `dropped` писались, только пока раннер вытеснял обращения
+    (до 30.11.2026). Ноль за окно, которое старше того момента, означает «не
+    измерялось». После изменения раннера этот счётчик покрывает только исторические
+    записи о вытеснении. Исход каждого обращения сверяется по его ID.
+
+    С 30.11.2026 раннер обращения не вытесняет: более раннее едет внутри прохода
+    позднего либо ждёт отдельного прохода за обращением владельца. Такие записи
+    несут `carried`/`waiting` вместо `dropped` и считаются отдельно
+    (`coalesced_addresses`); эта канарейка остаётся на месте и должна показывать ноль.
+    """
+    moment = float(now if now is not None else _dt.datetime.now(_dt.timezone.utc).timestamp())
+    records, span = _group_wake_skips(base, hours, moment)
+    records = [rec for rec in records
+               if str((rec.get("meta") or {}).get("dropped")) == "addressed"]
+    drops = sum(perception.skip_record_count(r) for r in records)
+    owner_lost = sum(perception.skip_record_count(r) for r in records
+                     if (r.get("meta") or {}).get("owner_lost"))
     return {
         "window_hours": hours,
-        "span_hours": round((moment - oldest) / 3600.0, 1) if oldest else 0.0,
+        "span_hours": span,
         "drops": drops,
         "owner_lost": owner_lost,
-        "by_room": dict(sorted(by_room.items(), key=lambda item: -item[1])),
+        "by_room": _by_room(records),
         "rows": [{"ts": r.get("ts"), "chat": r.get("chat"), "detail": r.get("detail")}
                  for r in records[-10:]],
+    }
+
+
+def coalesced_addresses(base=None, *, hours: float = 24.0, now: float | None = None) -> dict:
+    """Постановка обращений в общий проход или отдельное ожидание.
+
+    `carried` — поехали внутри прохода более позднего обращения того же места (запись
+    пишется в момент склейки, до самого прохода); `waiting` — ждали отдельного прохода
+    за обращением владельца (один проход не носит двух властей). Считаются записи
+    журнала, а не разные сообщения: обращение могло сначала ехать с чужим проходом, а
+    с приходом обращения владельца — ждать своего, и тогда у него обе строки.
+    Источник и охват — как у `dropped_addresses`. Записи ведутся с 30.11.2026: ноль за
+    более старое окно ничего не доказывает.
+    """
+    moment = float(now if now is not None else _dt.datetime.now(_dt.timezone.utc).timestamp())
+    records, span = _group_wake_skips(base, hours, moment)
+    carried = [rec for rec in records
+               if str((rec.get("meta") or {}).get("carried")) == "addressed"]
+    waiting = [rec for rec in records
+               if str((rec.get("meta") or {}).get("waiting")) == "addressed"]
+    return {
+        "window_hours": hours,
+        "span_hours": span,
+        "carried": sum(perception.skip_record_count(r) for r in carried),
+        "waiting": sum(perception.skip_record_count(r) for r in waiting),
+        "by_room": _by_room(carried + waiting),
+        "rows": [{"ts": r.get("ts"), "chat": r.get("chat"), "detail": r.get("detail")}
+                 for r in (carried + waiting)[-10:]],
     }
 
 
@@ -309,6 +361,10 @@ def report(base=None, *, hours: float = 24.0, older_than_min: float = 30.0) -> s
     lines.append(f"2. Вытесненные обращения за {hours:g} ч: {drops['drops']}"
                  f" (из них с потерей полномочий Егора: {drops['owner_lost']});"
                  f" журнал охватывает {drops['span_hours']} ч")
+    joined = coalesced_addresses(base, hours=hours)
+    if joined["carried"] or joined["waiting"]:
+        lines.append(f"   склеены в общий проход — {joined['carried']};"
+                     f" ждали отдельного прохода за обращением владельца — {joined['waiting']}")
     for peer, n in list(drops["by_room"].items())[:5]:
         lines.append(f"   · {peer}: {n}")
 

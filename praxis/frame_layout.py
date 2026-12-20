@@ -1024,7 +1024,7 @@ def _address(ctx, snap: dict) -> tuple[Own, str]:
     if getattr(ctx, "chat_id", None) is None:
         # Тот же корень, что у `место`: без этой ветки её собственный ход читал «ответ уйдёт
         # в личку, видит один человек» — обещание адресата там, где адресата нет.
-        return own("адресата нет: этот проход ничего никуда не отправляет"), "branch"
+        return own("у этого хода нет адресата для reply"), "branch"
     bits: list[Own] = []
     if getattr(ctx, "is_dm", True):
         bits.append(own("ответ уйдёт в личку, видит один человек"))
@@ -1144,10 +1144,15 @@ def _feed(ctx, snap: dict) -> tuple[Own, str]:
     bits = dialogue + [own("повод этого хода: "
                            + _plural(len(targets), "сообщение", "сообщения", "сообщений")
                            + " от " + _plural(len(authors), "человека", "человек", "человек"))]
-    if ctx is not None and getattr(ctx, "addressed", False):
-        bits.append(own("мне адресовано"))
-    else:
-        bits.append(own("прямого обращения ко мне нет"))
+    # В личке адресат задан каналом. addressed отражает сигнал маршрутизации,
+    # а is_dm бывает True и у собственного пробуждения без собеседника.
+    if getattr(ctx, "chat_id", None) is not None:
+        if getattr(ctx, "is_dm", False):
+            bits.append(own("в личке пишут мне"))
+        elif getattr(ctx, "addressed", False):
+            bits.append(own("есть сигнал обращения ко мне"))
+        else:
+            bits.append(own("явный сигнал обращения ко мне не отмечен"))
     if ctx is not None and not getattr(ctx, "is_dm", True) and len(authors) > 1:
         bits.append(own("рядом идут чужие ветки"))
     return DOT.join(bits), ""
@@ -1171,7 +1176,7 @@ def _working(ctx, snap: dict) -> tuple[Own, str]:
         bits.append(_mixed("спрошено: ", inline(asked[:_ASKED_CAP] + "…" if cut else asked)))
     # ⚠ АКТИВНЫЙ КОНТЕКСТ — ТОЛЬКО АДРЕСНЫЙ. Её слова: «в зоне должны находиться только
     # нити, которые ПРЯМО относятся к текущему человеку, комнате или reply-chain, с
-    # источником. Если таких нет — `в работе: нет адресной активной нити`. Пустота здесь
+    # источником. Отсутствие выборки ничего не говорит о задачах Forge. Пустота здесь
     # лучше ассоциации».
     #
     threads = tuple(snap.get("addressed_threads") or ())
@@ -1181,7 +1186,7 @@ def _working(ctx, snap: dict) -> tuple[Own, str]:
     # перенос → ⟨CR⟩, «» → <>, SLOT_SEP недостижим, иначе реплика человека
     # расщепляла бы слот кадра (BLOCK-дефект ревью 6aa57124).
     bits.append(DOT.join([inline(item) for item in threads]) if threads
-                else own("нет адресной активной нити"))
+                else own("ожидающие ответа реплики не найдены в этой выборке · задачи Forge здесь не учитываются"))
     included, offered = snap.get("tiers_included"), snap.get("tiers_offered")
     if included is not None and offered is not None:
         # Про КАДР, а не про разговор: полнота ленты живёт строкой «лента» и только там.

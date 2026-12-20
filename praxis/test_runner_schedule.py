@@ -23,6 +23,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 # mtproto_runner конструирует TelegramClient на импорте — дать фиктивные креды и temp-сессию.
 os.environ.setdefault("TELEGRAM_API_ID", "1")
@@ -65,25 +66,38 @@ class TestFireDueOrder(unittest.TestCase):
                          "window: планировщик делегирует метку в _task_window.on_open, "
                          "а не метит до исполнения (отложенное окно не должно теряться)")
 
-    def test_nonwindow_kind_is_marked_before_fire(self):
-        # Не-window legacy-вид (автономный email) не использует single-flight-окно — граница
-        # at-most-once «пометить ДО исполнения» для него сохраняется.
+    def test_autonomous_email_is_not_marked_without_durable_terminal_outcome(self):
+        # The old mark-before-effect boundary silently lost mail.  The ledger now
+        # decides whether schedule ownership may advance.
         order: list[tuple] = []
 
         async def fake_fire_task(t):
             order.append(("fire", t["id"]))
+            return False  # explicit pre-wire refusal: still retryable
 
         def fake_mark_fired(tid):
             order.append(("mark", tid))
 
-        mtproto_runner._email_autonomous_enabled = lambda: True  # email -> не durable-telegram
+        mtproto_runner._email_autonomous_enabled = lambda: True
         tasks.due = lambda: [{"id": "e1", "kind": "email", "goal": "письмо", "target": "x@y"}]
         tasks.mark_fired = fake_mark_fired
         mtproto_runner._fire_task = fake_fire_task
 
         asyncio.run(mtproto_runner._fire_due_tasks())
-        self.assertEqual(order, [("mark", "e1"), ("fire", "e1")],
-                         "не-window: помечаем ДО исполнения, как и раньше")
+        self.assertEqual(order, [("fire", "e1")])
+
+    def test_note_is_not_consumed_by_a_generic_truthy_fire_result(self):
+        """A note belongs to on_open/on_run custody, never to the outbox door."""
+        task = {"id": "note-due", "kind": "note", "goal": "вернуться к заметке"}
+        tasks.due = lambda: [task]
+        mtproto_runner._fire_task = AsyncMock(return_value=True)
+        tasks.mark_fired = lambda tid: order.append(("mark", tid))
+        order = []
+
+        asyncio.run(mtproto_runner._fire_due_tasks())
+
+        mtproto_runner._fire_task.assert_awaited_once_with(task)
+        self.assertEqual(order, [], "без on_run durable run заметка остаётся due")
 
 
 class TestWakeKeepsTheLineOpen(unittest.TestCase):
@@ -159,6 +173,7 @@ class TestWakeKeepsTheLineOpen(unittest.TestCase):
     def test_a_window_still_does_break_it(self):
         """Контроль: ретрит остался ретритом, иначе проверка выше ничего не значит."""
         tasks.mark_fired = lambda tid: None
+        self._swap(tasks, "claim_open", lambda tid, kind="": True)
         asyncio.run(mtproto_runner._fire_task(
             {"id": "w2", "kind": "window", "goal": "разобрать память"}))
         self.assertEqual(self.transport, ["disconnect", "connect"])
@@ -174,6 +189,30 @@ class TestWakeKeepsTheLineOpen(unittest.TestCase):
 
         self.assertIsNone(asyncio.run(busy()))
         self.assertEqual((self.woke, marked, self.transport), ([], [], []))
+
+    def test_scheduled_kinds_never_run_when_the_durable_claim_is_lost(self):
+        marked = []
+        tasks.mark_fired = lambda tid: marked.append(tid)
+        self._swap(tasks, "claim_open", lambda tid, kind="": False)
+        for kind in ("wake", "note", "message", "window"):
+            with self.subTest(kind=kind):
+                result = asyncio.run(mtproto_runner._fire_task(
+                    {"id": f"unclaimed-{kind}", "kind": kind, "goal": "не исполнять"}))
+                self.assertFalse(result)
+        self.assertEqual((self.woke, self.windows, marked), ([], [], []))
+
+    def test_on_open_failure_is_fail_closed_for_both_cognitive_entries(self):
+        async def broken_claim():
+            raise OSError("synthetic claim store failure")
+
+        wake = asyncio.run(mtproto_runner._wake_pass(
+            "не исполнять", on_open=broken_claim))
+        window = asyncio.run(mtproto_runner._task_window(
+            "не исполнять", on_open=broken_claim, keep_transport=True))
+
+        self.assertFalse(wake)
+        self.assertFalse(window)
+        self.assertEqual((self.woke, self.windows, self.transport), ([], [], []))
 
     def test_the_hourly_pulse_keeps_the_line_up(self):
         """Пульс — её единственное регулярное автономное пробуждение, и он социальный
@@ -233,6 +272,7 @@ class TestWakeKeepsTheLineOpen(unittest.TestCase):
         """Разовое — текущее дело (возврат к обещанию, решение по придержке), как и окно."""
         import appetite
         tasks.mark_fired = lambda tid: None
+        self._swap(tasks, "claim_open", lambda tid, kind="": True)
         orig_hold = appetite.background_hold
         appetite.background_hold = lambda: "Егор попросил остановить фон"
         try:
@@ -400,6 +440,34 @@ class TestTheLockAnswersHonestly(unittest.TestCase):
             lock.release()
 
         asyncio.run(run())  # TimeoutError здесь означал бы вставшие часы
+
+    def test_all_scheduler_lock_gates_respect_release_to_waiter_handoff(self):
+        async def exercise(call):
+            lock = mtproto_runner._ONE_MIND
+            await lock.acquire()
+            rival = asyncio.create_task(lock.acquire())
+            await asyncio.sleep(0)
+            lock.release()
+            try:
+                return await asyncio.wait_for(call(), timeout=0.2)
+            finally:
+                await rival
+                lock.release()
+
+        async def run():
+            with (patch.object(mtproto_runner, "_note_one_mind_defer", new=AsyncMock()),
+                  patch.object(tasks, "after_run_holds", return_value=[]),
+                  patch.object(tasks, "due", return_value=[]),
+                  patch.object(mtproto_runner, "_release_focused_forge_waits")):
+                for call in (
+                    lambda: mtproto_runner._task_window("handoff window"),
+                    lambda: mtproto_runner._wake_pass("handoff wake"),
+                    mtproto_runner._fire_due_tasks,
+                ):
+                    with self.subTest(call=call):
+                        await exercise(call)
+
+        asyncio.run(run())
 
     def test_the_answer_survives_a_python_that_renames_its_internals(self):
         """Хрупкость, которую она и назвала: молча деградировать нельзя.

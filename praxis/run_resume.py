@@ -43,6 +43,7 @@ import work_loop
 
 PLAN_SCHEMA = "praxis.run.resume-plan.v1"
 CHECKPOINT_SCHEMA = "praxis.tool-loop-checkpoint.v1"
+CHECKPOINT_SCHEMA_V2 = "praxis.tool-loop-checkpoint.v2"
 RESULT_SCHEMA = "praxis.result-ref.v1"
 EVENT_SCHEMA = "praxis.run.event.v1"
 STATUS_SCHEMA = "praxis.run.status.v1"
@@ -784,6 +785,7 @@ def _validate_model_input(value: dict) -> dict:
         raise ResumeEvidenceError("model input lacks exact messages/tools lists")
     if "system" not in value:
         raise ResumeEvidenceError("model input lacks its exact system value")
+    _saved_pointer_catalog(value)
     return copy.deepcopy(value)
 
 
@@ -934,14 +936,25 @@ def _checkpoint_value(manager: RunManagerReader, run_id: str, row: dict, *,
         manager, run_id, row, expected_name="tool-loop-checkpoint",
         max_result_bytes=max_result_bytes, budget=budget,
     )
-    if value.get("schema") != CHECKPOINT_SCHEMA:
+    validate_checkpoint(value)
+    return copy.deepcopy(value)
+
+
+def validate_checkpoint(value: dict) -> None:
+    schema = value.get("schema")
+    if schema not in (CHECKPOINT_SCHEMA, CHECKPOINT_SCHEMA_V2):
         raise ResumeEvidenceError("tool-loop checkpoint has an invalid schema")
-    _integer(value.get("iteration"), "checkpoint.iteration", minimum=1)
+    _integer(value.get("iteration"), "checkpoint.iteration",
+             minimum=0 if schema == CHECKPOINT_SCHEMA_V2 else 1)
     if "system" not in value or not isinstance(value.get("messages"), list):
         raise ResumeEvidenceError("checkpoint lacks exact system/messages")
     if not isinstance(value.get("tools"), list) or not isinstance(value.get("outbound"), list):
         raise ResumeEvidenceError("checkpoint lacks exact tools/outbound lists")
-    return copy.deepcopy(value)
+    if schema == CHECKPOINT_SCHEMA_V2 and "tool_profile" not in value:
+        raise ResumeEvidenceError("v2 checkpoint lacks its saved tool profile")
+    if schema == CHECKPOINT_SCHEMA and ("tool_profile" in value or "catalog" in value):
+        raise ResumeEvidenceError("v1 checkpoint contains v2 tool profile fields")
+    _saved_pointer_catalog(value)
 
 
 def _result_outbound_descriptors(
@@ -1116,6 +1129,42 @@ def _checkpoint_after_her_word(checkpoint: dict, wake: dict | None = None,
     return {**checkpoint, "work_loop": state}
 
 
+def _with_interrupted_inbox(checkpoint: dict, model_input: dict) -> dict:
+    """Retain text received after a v2 checkpoint, before the provider was interrupted.
+
+    The group FIFO appends one user string per request. A non-tool reply
+    followed by another pending address appends an assistant/user pair.
+    Never substitute a served frame or a KEAT projection for the checkpoint.
+    Structured wake notes, control state and tool effects have their own replay.
+    """
+    if model_input.get("signed_thinking_omitted") is True:
+        raise ResumeEvidenceError("interrupted request omitted signed thinking")
+    tape = model_input.get("keat_economy_legacy_messages", model_input["messages"])
+    if not isinstance(tape, list):
+        raise ResumeEvidenceError("interrupted canonical messages are malformed")
+    original = checkpoint["messages"]
+    extra = tape[len(original):]
+    if not any(isinstance(row, dict) and row.get("role") == "user"
+               and isinstance(row.get("content"), str) for row in extra):
+        return checkpoint
+    if tape[:len(original)] != original:
+        raise ResumeEvidenceError("interrupted inbox differs from the checkpoint prefix")
+    # Chat continuation may add structured text turns after an address. Preserve
+    # their exact order, but never splice tool calls or results onto a checkpoint.
+    for row in extra:
+        if (not isinstance(row, dict) or set(row) != {"role", "content"}
+                or row["role"] not in ("user", "assistant")):
+            raise ResumeEvidenceError("interrupted inbox has an invalid message")
+        content = row["content"]
+        if not isinstance(content, str) and not (
+            isinstance(content, list) and all(
+                isinstance(block, dict) and block.get("type") == "text"
+                and isinstance(block.get("text"), str) for block in content)
+        ):
+            raise ResumeEvidenceError("interrupted inbox contains non-text history")
+    return dict(checkpoint, messages=original + copy.deepcopy(extra))
+
+
 def _checkpoint_for_media_ids(checkpoint: dict, queue_ids: Sequence[str]) -> dict:
     wanted = list(queue_ids)
     wanted_set = set(wanted)
@@ -1222,6 +1271,17 @@ def _her_word_wait(row: dict | None) -> dict | None:
     return dict(wake) if isinstance(wake, dict) else {}
 
 
+def _landed_wait(events: list[dict], checkpoint_seq: int) -> dict | None:
+    """A process recovery pause can follow an already consumed authored wait."""
+    for row in reversed(events):
+        if row["seq"] <= checkpoint_seq:
+            break
+        if (row["kind"] == "status_changed" and row.get("to_status") == "paused"
+                and _her_word_wait(row) is not None):
+            return row
+    return None
+
+
 def text_is_a_note(context: RunContext | None, tools: Any) -> bool:
     """Терминальный текст хода с ЭТИМ набором рук — заметка себе, а не сообщение?
 
@@ -1268,6 +1328,43 @@ def _authored_under_reply_hand(context: RunContext | None, model_input: dict) ->
     """
     tools = model_input.get("tools") if isinstance(model_input, dict) else None
     return text_is_a_note(context, tools)
+
+
+def _continued_note_checkpoint(checkpoint: dict, previous: dict | None,
+                               model_input: dict, model_output: dict) -> bool:
+    """Bind a post-text checkpoint to this exact new continuation, not an old tape."""
+    try:
+        state = checkpoint.get("work_loop") or {}
+        previous_state = (previous or {}).get("work_loop") or {}
+        used = state.get("used")
+        if (type(used) is not int or used != int(previous_state.get("used") or 0) + 1
+                or checkpoint["iteration"] <= int((previous or {}).get("iteration") or 0)):
+            return False
+        # Compare the canonical tape rather than a provider-only KEAT projection.
+        # Identical assistant texts can legitimately occur on consecutive calls.
+        tape = model_input.get("keat_economy_legacy_messages", model_input["messages"])
+        messages = checkpoint.get("messages")
+        if (not isinstance(messages, list) or not isinstance(tape, list)
+                or len(messages) != len(tape) + 2 or messages[:-2] != tape
+                or checkpoint["tools"] != model_input["tools"]
+                or checkpoint["system"] != model_input.get("frame_v6_live_system", model_input["system"])):
+            return False
+        assistant, user = messages[-2], messages[-1]
+        if (not isinstance(assistant, dict) or assistant.get("role") != "assistant"
+                or not isinstance(user, dict) or user.get("role") != "user"):
+            return False
+        note = user.get("content")
+        if (not isinstance(note, list) or not note
+                or any(not isinstance(block, dict) or block.get("type") != "text"
+                       or not isinstance(block.get("text"), str) for block in note)
+                or not note[0]["text"].strip()):
+            return False
+        blocks = [block for block in model_output.get("blocks") or ()
+                  if isinstance(block, dict) and block.get("type") == "text"]
+        expected = blocks or [{"type": "text", "text": str(model_output.get("text") or "")}]
+        return assistant.get("content") == expected
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def _is_recovery_pause(events: list[dict], status: str, control: dict) -> bool:
@@ -1367,8 +1464,70 @@ def _model_pair(manager: RunManagerReader, run_id: str, output_row: dict,
     return model_input, model_output
 
 
+def _saved_pointer_catalog(value: dict) -> list | None:
+    try:
+        return tool_offerings.saved_pointer_catalog(value)
+    except tool_offerings.ToolOfferingError as exc:
+        raise ResumeEvidenceError(str(exc)) from exc
+
+
+def validate_offering_pair(checkpoint: dict | None, model_input: dict) -> None:
+    if checkpoint is None:
+        if "tool_profile" in model_input:
+            raise ResumeEvidenceError("profiled model input lacks its run checkpoint")
+        return
+    if "tool_profile" in checkpoint or "tool_profile" in model_input:
+        if any(checkpoint.get(key) != model_input.get(key)
+               for key in ("tool_profile", "catalog", "tools")):
+            raise ResumeEvidenceError("checkpoint and model input disagree on the saved tool profile")
+    elif ("tool_catalog" in checkpoint and "tool_catalog" in model_input
+          and checkpoint["tool_catalog"] != model_input["tool_catalog"]):
+        raise ResumeEvidenceError("checkpoint and model input disagree on the saved pointer catalog")
+
+
+def resume_tool_intent(name: str, raw_input: dict, offered: frozenset[str],
+                       catalog: dict | None, *, state: ToolState,
+                       hourly_run: bool, recorded_refusal: bool = False,
+                       ) -> tuple[str, dict, bool]:
+    """Reconstruct the dispatch identity from the saved model block."""
+    if name != "call":
+        return name, tool_offerings.dispatch_input(name, raw_input), False
+    target = tool_offerings.pointer_target(raw_input)
+    if recorded_refusal and catalog is not None:
+        if state == "pending_start":
+            raise ResumeEvidenceError("pointer refusal lacks a durable dispatch record")
+        return name, tool_offerings.dispatch_input(name, raw_input), False
+    # Historical wrapped closing/review records have their own completion proof.
+    # Other legacy calls can use only hands evidenced by the offered list.
+    legacy_closing = (hourly_wrapped_closing_intent(name, raw_input)
+                      if catalog is None and hourly_run else None)
+    if legacy_closing is not None:
+        inner, args = legacy_closing
+    elif catalog is None and target == "coding_review":
+        try:
+            inner, args = target, tool_offerings.parse_call_args(raw_input.get("args_json"))
+        except (ValueError, RecursionError) as exc:
+            raise ResumeEvidenceError(f"wrapped {target} has malformed arguments") from exc
+    else:
+        if catalog is None and target and target != "call" and target not in offered:
+            raise ResumeEvidenceError(f"legacy pointer {target!r} lacks saved catalog evidence")
+        inner, args, refusal = tool_offerings.resolve_pointer_call(
+            raw_input, catalog if catalog is not None else sorted(offered),
+        )
+        if refusal:
+            return name, tool_offerings.dispatch_input(name, raw_input), False
+    hourly_closing = hourly_run and inner in _HOURLY_CLOSING_TOOLS
+    if inner == "coding_review" and state != "completed":
+        raise ResumeEvidenceError("unsettled wrapped coding_review requires explicit recovery")
+    if hourly_closing and state != "completed":
+        raise ResumeEvidenceError(
+            "wrapped hourly closing intent has no completed hand. Resume requires an accepted ResultRef"
+        )
+    return inner, tool_offerings.dispatch_input(inner, args), hourly_closing
+
+
 def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: dict,
-                           output: dict, events: list[dict], offered_tools: frozenset[str],
+                           output: dict, events: list[dict], model_input: dict,
                            outstanding: dict[str, dict], *,
                            max_result_bytes: int,
                            outbound_roots: Sequence[str | os.PathLike[str]],
@@ -1386,6 +1545,9 @@ def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: d
     result_outbound: list[OutboundDescriptor] = []
     result_queue_ids: set[str] = set()
     output_seq = int(output_row["seq"])
+    offered_tools = _offered_tool_names(model_input)
+    catalog_rows = _saved_pointer_catalog(model_input)
+    catalog = {row["name"]: row for row in catalog_rows} if catalog_rows is not None else None
     for index, block in enumerate(raw_calls, 1):
         if budget is not None and index % 128 == 1:
             budget.check_time("reconstructing model tool evidence")
@@ -1397,50 +1559,42 @@ def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: d
         if name not in offered_tools:
             raise ResumeEvidenceError(
                 f"model requested tool {name!r} that was not in its exact input")
-        # Match live dispatch: review validates public keywords before
-        # dropping optional nulls. Other tools drop nulls before admission.
-        normalized = {key: value for key, value in raw_input.items() if value is not None}
-        call_input = dict(raw_input) if name == "coding_review" else normalized
-        wrapped = hourly_wrapped_closing_intent(name, raw_input) if hourly_run else None
-        if wrapped is not None:
-            name, call_input = wrapped
         ids.add(call_id)
         starts = [row for row in events
                   if row.get("kind") == "tool_started" and row.get("call_id") == call_id]
-        if wrapped is not None and (not starts or call_id in outstanding):
-            raise ResumeEvidenceError("wrapped hourly closing intent has no completed hand")
-        target = raw_input.get("name")
-        if name == "call" and isinstance(target, str) and target.strip() == "coding_review":
-            # Decode only for matching completed evidence, never for dispatch.
-            if not starts or call_id in outstanding:
-                raise ResumeEvidenceError("unsettled wrapped coding_review requires explicit recovery")
-            try:
-                raw_input = tool_offerings.parse_call_args(raw_input.get("args_json"))
-            except (ValueError, RecursionError) as exc:
-                raise ResumeEvidenceError("completed wrapped coding_review has malformed arguments") from exc
-            name = "coding_review"
-            call_input = dict(raw_input)
-            normalized = {key: value for key, value in raw_input.items() if value is not None}
+        if starts and (len(starts) != 1 or int(starts[0]["seq"]) <= output_seq):
+            raise ResumeEvidenceError(f"tool {call_id} has invalid start ordering")
+        started = starts[0] if starts else {}
+        state = ("pending_start" if not starts else
+                 "outstanding" if call_id in outstanding else "completed")
+        recorded_refusal = (name == started.get("tool") == "call"
+                            and started.get("side_effect") is False
+                            and started.get("idempotent") is True
+                            and not started.get("idempotency_key"))
+        name, call_input, wrapped = resume_tool_intent(
+            name, raw_input, offered_tools, catalog, state=state,
+            hourly_run=hourly_run, recorded_refusal=recorded_refusal,
+        )
         if not starts:
             plans.append(ToolCallResume(
                 call_id=call_id, name=name, input=copy.deepcopy(call_input),
                 state="pending_start",
             ))
             continue
-        if len(starts) != 1 or int(starts[0]["seq"]) <= output_seq:
-            raise ResumeEvidenceError(f"tool {call_id} has invalid start ordering")
-        started = starts[0]
         # Older review calls may already have been admitted with nulls removed.
         # For an existing start, retain the exact recorded invocation.
-        if name == "coding_review" and wrapped is None and started.get("args") == normalized:
+        review_input = call_input
+        if (name == "coding_review"
+                and started.get("args") == (normalized := tool_offerings.without_nulls(call_input))):
             call_input = normalized
-        if started.get("tool") != name or started.get("args") != call_input:
+        if (started.get("tool") != name or started.get("args") != call_input
+                or (name == "call" and not recorded_refusal)):
             raise ResumeEvidenceError(f"tool {call_id} intent differs from model block")
         if call_id in outstanding:
             if name == "coding_review":
                 from forge_review import validate_call
                 try:
-                    validate_call(raw_input)
+                    validate_call(review_input)
                 except (TypeError, ValueError) as exc:
                     raise ResumeEvidenceError("outstanding coding_review has invalid public arguments") from exc
             read_only = started.get("side_effect") is False
@@ -1468,12 +1622,16 @@ def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: d
         if results[0].get("name") != name:
             raise ResumeEvidenceError(f"tool {call_id} result name differs from intent")
         metadata = results[0].get("metadata")
+        if recorded_refusal and metadata != {
+            "schema": TOOL_RESULT_METADATA_SCHEMA, "outcome": "refused", "outbound": [],
+        }:
+            raise ResumeEvidenceError("pointer refusal has no inert ResultRef")
         closing_word = (
             accepted_closing_word(name, call_input, metadata)
             if hourly_run else None
         )
         closing_refused = False
-        if wrapped is not None and closing_word is None:
+        if wrapped and closing_word is None:
             # First verify the inert refusal in isolation. Only a complete batch
             # with a proven acceptance may use it, regardless of its position.
             closing_refused = _inert_closing_refusal(metadata)
@@ -1671,7 +1829,7 @@ def prove_live_hourly_batch(
         run_id, max_events=DEFAULT_MAX_EVENTS, max_bytes=budget.max_bytes,
         deadline_monotonic=budget.deadline_monotonic)
     calls, outbound = _tool_calls_for_output(
-        manager, run_id, output_row, model_output, events, _offered_tool_names(model_input),
+        manager, run_id, output_row, model_output, events, model_input,
         outstanding, max_result_bytes=max_result_bytes, outbound_roots=outbound_roots,
         hourly_run=True, budget=budget)
     if outstanding or any(call.state != "completed" for call in calls):
@@ -1963,20 +2121,16 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 outbound=outbound,
             )
 
+        import work_closing
         consumed_wait_row = None
-        if hourly_closing and latest_checkpoint is not None:
-            # A second crash during a wake may expose the same checkpoint again.
-            # A later authored pause proves its word has already been landed.
-            for row in reversed(events):
-                if row["seq"] <= latest_checkpoint["seq"]:
-                    break
-                if row.get("kind") == "status_changed" and row.get("to_status") == "paused":
-                    wake = _her_word_wait(row)
-                    if wake is not None:
-                        consumed_wait_row = row
-                        checkpoint = _checkpoint_after_her_word(
-                            checkpoint, wake, row["at"], hourly=True)
-                        break
+        if latest_checkpoint is not None and (hourly_closing or work_closing.linked(context)):
+            consumed_wait_row = _landed_wait(events, latest_checkpoint["seq"])
+            if consumed_wait_row is not None:
+                if not hourly_closing and _checkpoint_control(checkpoint) != consumed_wait_row["details"].get("task_control"):
+                    raise ResumeEvidenceError("linked wait differs from its checkpoint")
+                checkpoint = _checkpoint_after_her_word(
+                    checkpoint, _her_word_wait(consumed_wait_row), consumed_wait_row["at"],
+                    hourly=hourly_closing)
 
         # A model_input/model_started/model_input_fallback newer than the latest
         # durable output is a crashed model request, not permission to fall back
@@ -2000,6 +2154,20 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 raise ResumeEvidenceError("checkpoint ordering crosses an unfinished model request")
             if outstanding:
                 raise ResumeEvidenceError("unfinished model request coexists with outstanding tools")
+            if checkpoint.get("schema") == CHECKPOINT_SCHEMA_V2:
+                latest_input = next(row for row in reversed(model_frontier)
+                                    if row.get("call_id") == newest_model_event["call_id"]
+                                    and row["kind"] in {"model_input", "model_input_fallback"})
+                interrupted_input = _validate_model_input(_event_result_json(
+                    manager, run_id, latest_input, expected_name=latest_input["kind"].replace("_", "-"),
+                    max_result_bytes=max_result_bytes, budget=budget,
+                ))
+                validate_offering_pair(checkpoint, interrupted_input)
+                if (latest_input["kind"] == "model_input_fallback"
+                        and interrupted_input.get("reason") != "keat_final_revocation"):
+                    raise ResumeEvidenceError("interrupted model input fallback has an invalid reason")
+                if context.kind == "chat_turn":
+                    checkpoint = _with_interrupted_inbox(checkpoint, interrupted_input)
             outbound = restore_outbound_descriptors(
                 checkpoint, run_id=run_id, allowed_roots=outbound_roots,
                 budget=budget,
@@ -2035,13 +2203,39 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
             manager, run_id, latest_output, events,
             max_result_bytes=max_result_bytes, budget=budget,
         )
+        validate_offering_pair(checkpoint, model_input)
         output_seq = int(latest_output["seq"])
         checkpoint_seq = int(latest_checkpoint["seq"]) if latest_checkpoint else 0
         stop_reason = str(model_output.get("stop_reason") or "")
 
         if stop_reason != "tool_use":
             if checkpoint_seq > output_seq:
-                raise ResumeEvidenceError("checkpoint appears after a terminal model output")
+                previous_checkpoint = None
+                if len(checkpoints) > 1:
+                    prev = checkpoints[-2]
+                    if prev["seq"] >= output_seq:
+                        raise ResumeEvidenceError("multiple checkpoints follow one text output")
+                    previous_checkpoint = _checkpoint_value(
+                        manager, run_id, prev, max_result_bytes=max_result_bytes, budget=budget)
+                    # Resuming an authored wait starts a fresh continuation budget.
+                    wait = _landed_wait(events[:output_seq - 1], prev["seq"])
+                    if wait is not None:
+                        previous_checkpoint = _checkpoint_after_her_word(
+                            previous_checkpoint, _her_word_wait(wait), wait["at"], hourly=hourly_closing)
+                continued = _continued_note_checkpoint(checkpoint, previous_checkpoint, model_input, model_output)
+                if not continued:
+                    raise ResumeEvidenceError("checkpoint appears after a terminal model output")
+                if outstanding:
+                    raise ResumeEvidenceError("continued model output coexists with outstanding tools")
+                outbound = restore_outbound_descriptors(
+                    checkpoint, run_id=run_id, allowed_roots=outbound_roots, budget=budget,
+                )
+                return _base_plan(
+                    run_id, "continue_checkpoint", status,
+                    "continue from the checkpoint of the authored work-loop note",
+                    manifest=manifest, context=context, auto_resume=True,
+                    checkpoint=checkpoint, outbound=outbound,
+                )
             if outstanding:
                 raise ResumeEvidenceError("terminal model output coexists with outstanding tools")
             if _authored_under_reply_hand(context, model_input):
@@ -2143,7 +2337,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
         ) if checkpoint is not None else ())
         tool_calls, result_outbound = _tool_calls_for_output(
             manager, run_id, latest_output, model_output, events,
-            _offered_tool_names(model_input), outstanding,
+            model_input, outstanding,
             max_result_bytes=max_result_bytes, outbound_roots=outbound_roots,
             hourly_run=hourly_closing,
             budget=budget,
@@ -2200,7 +2394,8 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
             checkpoint_includes_results=False,
         )
         unsafe = [item.call_id for item in tool_calls
-                  if item.state == "outstanding" and not item.replayable]
+                  if item.state == "outstanding" and (
+                      not item.replayable or (item.name == "end_turn" and work_closing.linked(context)))]
         if unsafe:
             return _base_plan(
                 run_id, "in_doubt", status,
@@ -2238,6 +2433,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
 __all__ = [
     "CHAT_NOTE_NOT_A_MESSAGE",
     "CHECKPOINT_SCHEMA",
+    "CHECKPOINT_SCHEMA_V2",
     "DEFAULT_MAX_EVIDENCE_BYTES",
     "DEFAULT_MAX_EVENTS",
     "DEFAULT_MAX_PLANNING_SECONDS",

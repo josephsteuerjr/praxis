@@ -10,13 +10,16 @@ from __future__ import annotations
 import shutil
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import agent
+import notification_text
 import run_context
 import run_manager
 import selfdev
+from core import events as core_events
 
 
 class RestartMarkerIsSatisfiedByAnyRestart(unittest.TestCase):
@@ -28,6 +31,11 @@ class RestartMarkerIsSatisfiedByAnyRestart(unittest.TestCase):
         state_patcher.start()
         self.addCleanup(state_patcher.stop)
         self.addCleanup(shutil.rmtree, state_dir, ignore_errors=True)
+        previous = (core_events.JOURNAL, core_events.DELIVERED)
+        core_events.JOURNAL = state_dir / "events.jsonl"
+        core_events.DELIVERED = state_dir / "delivered.json"
+        self.addCleanup(setattr, core_events, "JOURNAL", previous[0])
+        self.addCleanup(setattr, core_events, "DELIVERED", previous[1])
 
     def test_her_own_restart_clears_the_contour_request(self):
         selfdev.request_restart("proposal deadbeef merged")
@@ -50,6 +58,71 @@ class RestartMarkerIsSatisfiedByAnyRestart(unittest.TestCase):
         self.assertIn("restart_self", text)
 
 
+class RestartDeploymentNotice(unittest.TestCase):
+    def setUp(self):
+        state_dir = Path(tempfile.mkdtemp(prefix="praxis-restart-notice-"))
+        self.addCleanup(shutil.rmtree, state_dir, ignore_errors=True)
+        state_patcher = mock.patch.object(agent, "STATE_DIR", state_dir)
+        state_patcher.start()
+        self.addCleanup(state_patcher.stop)
+        previous = (core_events.JOURNAL, core_events.DELIVERED)
+        core_events.JOURNAL = state_dir / "events.jsonl"
+        core_events.DELIVERED = state_dir / "delivered.json"
+        self.addCleanup(setattr, core_events, "JOURNAL", previous[0])
+        self.addCleanup(setattr, core_events, "DELIVERED", previous[1])
+
+    def test_notice_is_durable_before_exit_and_names_merge_without_claiming_completion(self):
+        def assert_written_before_exit():
+            self.assertEqual(len(core_events.undelivered({"deployment_notice"})), 1)
+        with mock.patch.object(agent, "_schedule_exit", side_effect=assert_written_before_exit) as exit_process, \
+                mock.patch.object(agent, "tool_journal"), \
+                mock.patch.object(agent.selfgit, "snapshot"), \
+                mock.patch.object(agent.selfdev, "clear_restart_request"):
+            agent.tool_restart_self("proposal context-library merged")
+        exit_process.assert_called_once_with()
+        events = core_events.undelivered({"deployment_notice"})
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertTrue(event["dedup_key"].startswith("deployment:restart_requested:"))
+        body = event["payload"]
+        self.assertEqual(body["schema"], "praxis.deployment_notice.v1")
+        self.assertEqual(body["phase"], "restart_requested")
+        self.assertIn("context-library", body["reason"])
+        self.assertEqual(body["details_ref"], "memory/.state/restart_reason.txt")
+        self.assertNotIn("body", body)
+        # The word «merged» in the reason does not make a restart a merge: no rollback is
+        # attached to a restart whose HEAD the notice did not verify as a merge commit.
+        self.assertIs(body["merge"], False)
+        card = notification_text.deployment_card(body)
+        self.assertIn("Пракс · restart", card)
+        self.assertNotIn("git revert", card)
+
+    def test_merge_of_the_same_sha_stays_a_separate_undelivered_event(self):
+        sha = "e" * 40
+        core_events.emit(
+            "deployment_notice", "selfdev.apply",
+            notification_text.deployment_payload(
+                "proposal p merged", phase="merged", sha=sha, merge=True,
+                restart_request=True),
+            dedup_key=notification_text.deployment_key("merged", sha))
+        with mock.patch.object(agent, "_schedule_exit"), \
+                mock.patch.object(agent, "tool_journal"), \
+                mock.patch.object(agent.selfgit, "snapshot"), \
+                mock.patch.object(agent.selfgit, "_git",
+                                  return_value=SimpleNamespace(stdout=sha + "\n")), \
+                mock.patch.object(agent.selfdev, "clear_restart_request"):
+            agent.tool_restart_self("proposal p merged")
+        events = core_events.undelivered({"deployment_notice"})
+        self.assertEqual([event["payload"]["phase"] for event in events],
+                         ["merged", "restart_requested"])
+        self.assertEqual(len({event["dedup_key"] for event in events}), 2)
+        # Delivering the merge receipt does not consume the restart of the same SHA.
+        core_events.mark_delivered([notification_text.deployment_key("merged", sha)])
+        self.assertEqual([notification_text.deployment_card(event["payload"]).splitlines()[0]
+                          for event in core_events.undelivered({"deployment_notice"})],
+                         ["Пракс · restart"])
+
+
 class RestartReplayEffectIdempotence(unittest.TestCase):
     """A replayed owner DM may make a new run, but not a second restart exit."""
 
@@ -62,6 +135,11 @@ class RestartReplayEffectIdempotence(unittest.TestCase):
         state_patcher.start()
         self.addCleanup(state_patcher.stop)
         self.addCleanup(shutil.rmtree, state_dir, ignore_errors=True)
+        previous = (core_events.JOURNAL, core_events.DELIVERED)
+        core_events.JOURNAL = state_dir / "events.jsonl"
+        core_events.DELIVERED = state_dir / "delivered.json"
+        self.addCleanup(setattr, core_events, "JOURNAL", previous[0])
+        self.addCleanup(setattr, core_events, "DELIVERED", previous[1])
         self.previous_manager = agent._RUN_MANAGER
         agent._RUN_MANAGER = self.manager
         self.addCleanup(self._restore_manager)

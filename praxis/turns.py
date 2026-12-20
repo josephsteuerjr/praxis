@@ -258,7 +258,7 @@ def begin(kind: str = "chat", chat_id=None, scope: str = "owner",
     """Скелет записи хода. Поля дозаполняются по пути (tools/out/held/…), потом record()."""
     return {
         "ts": time.time(),
-        "kind": kind,                                     # chat | heartbeat | task_window | forge_event
+        "kind": kind,                                     # chat | heartbeat | task_window | forge_event | mail_event
         "chat_id": str(chat_id) if chat_id is not None else None,
         "scope": scope,
         "who": (who or "")[:TITLE_CHARS],
@@ -756,7 +756,8 @@ def _no_addressee(t: dict) -> bool:
 
     if t.get("held"):
         return False
-    return (str(t.get("kind") or "chat") in ("forge_event", "task_window", "heartbeat", "wake")
+    return (str(t.get("kind") or "chat") in (
+                "forge_event", "mail_event", "task_window", "heartbeat", "wake")
             and t.get("chat_id") is None)
 
 
@@ -797,6 +798,11 @@ def format_line(t: dict) -> str:
         where = ("разбужена событием своего субагента (Telegram жив)" if state == "connected"
                  else f"разбужена событием своего субагента (связи не было: {state})"
                  if state else "разбужена событием своего субагента")
+    elif kind == "mail_event":
+        state = str(t.get("telegram") or "")
+        where = ("разбужена событием почты (Telegram жив)" if state == "connected"
+                 else f"разбужена событием почты (связи не было: {state})"
+                 if state else "разбужена событием почты")
     elif kind == "wake":
         # Её собственный будильник. Разница с окном ровно в связи — и связь берётся ИЗ
         # ЗАПИСИ, снятой в момент подъёма. Утверждать её задним числом нельзя: ровно так
@@ -932,7 +938,11 @@ def recent_work_note(chat_id, scope: str, budget: int) -> dict | None:
         return None
     note = str(row['note'])
     clipped = len(note) > budget
-    return dict(authored_note=note[:budget], truncated=clipped,
+    marker = {}
+    if (scope == "owner" and row.get("held") == "unspoken" and not row.get("out")
+            and row.get("delivery") == "authored"):
+        marker["reply_status"] = "unspoken"
+    return dict(**marker, authored_note=note[:budget], truncated=clipped,
                 ts=row.get('ts'), run_id=row.get('run_id'),
                 delivery=row.get('delivery'), source='memory/.state/turns.jsonl',
                 read_more='recent_turns; full results via read_run_result(run_id, result_id)')

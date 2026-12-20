@@ -25,6 +25,7 @@ JSON остаётся источником правды через рестар�
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import os
@@ -33,6 +34,8 @@ import threading
 import time
 import uuid
 from pathlib import Path
+
+from core import file_state
 
 
 BASE = Path(os.environ.get("PRAXIS_BASE") or Path(__file__).resolve().parent)
@@ -158,9 +161,11 @@ def _load(path: Path = STATE_PATH) -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return _empty()
     pending = data.get("pending_revisions")
+    items = [x for x in data["items"] if isinstance(x, dict)]
+    _project_shared_replies(items)
     return {
         "version": _VERSION,
-        "items": [x for x in data["items"] if isinstance(x, dict)],
+        "items": items,
         "pending_revisions": ([x for x in pending if isinstance(x, dict)]
                               if isinstance(pending, list) else []),
     }
@@ -169,12 +174,13 @@ def _load(path: Path = STATE_PATH) -> dict:
 def _save(data: dict, path: Path = STATE_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    try:
+    with tmp.open("w", encoding="utf-8", newline="\n") as out:
         os.chmod(tmp, 0o600)
-    except OSError:
-        pass
+        out.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        out.flush()
+        os.fsync(out.fileno())
     tmp.replace(path)
+    file_state.sync_directory(path.parent)
 
 
 def _owes_owner_notice(item: dict) -> bool:
@@ -188,6 +194,7 @@ def _owes_owner_notice(item: dict) -> bool:
         item.get("status") == "answered"
         and item.get("notify_owner")
         and not item.get("notified_at")
+        and not item.get("notice_attempt")
         and not item.get("notice_skipped")
     )
 
@@ -229,11 +236,66 @@ def _response_revision_is_stale(
             < (existing[1], int(existing_order)))
 
 
+def _project_shared_replies(items):
+    """Read ledgers from before fan-out without sending a stale sibling.
+
+    A legacy edit or tombstone may exist on just the first of several
+    traces. Keep per-thread notification state and the local audit trail.
+    A read does not write the ledger.
+    """
+    groups = {}
+    for item in items:
+        response = item.get("response")
+        if not isinstance(response, dict) or not response.get("peer_id") or not response.get("message_id"):
+            continue
+        key = str(response["peer_id"]), str(response["message_id"])
+        groups.setdefault(key, []).append(item)
+    for siblings in groups.values():
+        if len(siblings) == 1:
+            continue
+
+        def rank(item):
+            response = item["response"]
+            source = str(response.get("revision_source_id") or "")
+            return (_response_revision_rank(source), int(response.get("revision_order") or 0))
+
+        latest = max(siblings, key=rank)["response"]
+        # Pre-existing ledgers may already contain duplicate armed traces.
+        # Project a single carrier even before the next explicit edit.
+        owed = [item for item in siblings if _owes_owner_notice(item)]
+        sent = any(item.get("notified_at") or item.get("shared_notice_sent") for item in siblings)
+        started = any(item.get("notice_attempt") for item in siblings)
+        carrier = None if sent or started else max(owed, key=lambda x: float(x.get("sent_at") or 0), default=None)
+        for item in siblings:
+            if sent and item.get("status") == "answered":
+                item.update(shared_notice_sent=True, notice_skipped="отчёт по этому ответу уже отправлен")
+            elif item is not carrier and _owes_owner_notice(item):
+                item["notice_skipped"] = "тот же ответ — отчёт уходит по другой нити"
+            response = item["response"]
+            if response.get("revision_source_id") == latest.get("revision_source_id"):
+                continue
+            history = response.setdefault("revisions", [])
+            seen = {entry.get("source_id") for entry in history}
+            history.extend(copy.deepcopy(entry) for entry in latest.get("revisions", ())
+                           if entry.get("source_id") not in seen)
+            for key in ("text", "revision_source_id", "revision_order", "edited_at", "deleted", "deleted_at"):
+                if key in latest:
+                    response[key] = latest[key]
+            if latest.get("deleted"):
+                _tombstone(item, latest.get("deleted_at"))
+
+
+def _tombstone(item, now):
+    if not item.get("notified_at") and item["status"] == "answered":
+        item.update(status="response_deleted", notice_skipped="ответ удалён до отправки отчёта",
+                    notice_skipped_at=now)
+
+
 def _compact(items: list[dict], *, settled_keep: int = _SETTLED_KEEP) -> list[dict]:
     """Bound settled history without ever dropping an unresolved obligation."""
     protected = {
         index for index, item in enumerate(items)
-        if (item.get("status") == "pending" or _owes_owner_notice(item)
+        if (item.get("status") == "pending" or _owes_owner_notice(item) or item.get("notice_attempt")
             or isinstance(item.get("pending_response_revision"), dict))
     }
     settled = [index for index in range(len(items)) if index not in protected]
@@ -396,6 +458,9 @@ class FollowUpLedger:
             "purpose": str(purpose or "")[:64],
             # Отчёт Егору — не свойство механизма, а решение заказчика.
             "notify_owner": bool(notify_owner),
+            # Only threads created with durable attempt tracking can safely
+            # renew an unspent grant. Legacy uncertainty retains its old key.
+            "notice_epoch": 0,
             "notice_source": str(notice_source or "")[:40],
             "notice_skipped": "",
             # У СЛЕДА срок жизни есть и он назван; у ЗАКАЗАННОГО обязательства его
@@ -407,7 +472,7 @@ class FollowUpLedger:
             "notified_at": None,
             "idempotency_key": receipt,
         }
-        with _LOCK:
+        with _LOCK, file_state.locked(self.path.with_suffix('.lock')):
             state = _load(self.path)
             for existing in state["items"]:
                 try:
@@ -434,7 +499,7 @@ class FollowUpLedger:
         return [dict(x) for x in items]
 
     def list(self, *, status: str | None = None) -> list[dict]:
-        with _LOCK:
+        with _LOCK, file_state.locked(self.path.with_suffix('.lock')):
             state = _load(self.path)
             if _expire_pending(state["items"], now=time.time()):
                 state["items"] = _compact(state["items"])
@@ -472,7 +537,7 @@ class FollowUpLedger:
         sender = str(sender_id) if sender_id is not None else None
         mid = int(message_id)
         reply_mid = int(reply_to_message_id) if reply_to_message_id is not None else None
-        with _LOCK:
+        with _LOCK, file_state.locked(self.path.with_suffix('.lock')):
             state = _load(self.path)
             expired = _expire_pending(state["items"], now=now)
             # Telegram may replay an update after reconnect.  One concrete incoming
@@ -516,13 +581,19 @@ class FollowUpLedger:
                 return None
             _, _, index = max(candidates)
             item = state["items"][index]
-            pending_revision = item.pop("pending_response_revision", None)
-            if not isinstance(pending_revision, dict):
-                pending_revision = next((
-                    row for row in state.get("pending_revisions", [])
-                    if str(row.get("peer_id")) == peer
-                    and int(row.get("message_id") or 0) == mid
-                ), None)
+            # A provisional DM match may be on a newer thread than the
+            # concrete reply_to. Consume only this exact peer/message pair.
+            pending = [row for row in state.get("pending_revisions", [])
+                       if str(row.get("peer_id")) == peer and int(row.get("message_id") or 0) == mid]
+            for candidate in state["items"]:
+                if self._pending_revision_matches(candidate, peer, mid):
+                    pending.append(candidate.pop("pending_response_revision"))
+                    if (candidate is not item and candidate.get("status") == "response_deleted"
+                            and not candidate.get("response")):
+                        candidate.update(status="pending", notice_skipped="", notice_skipped_at=None)
+            pending_revision = max(pending, key=lambda p: (
+                _response_revision_rank(p.get("source_id")), int(p.get("revision_order") or 0)),
+                default=None)
             state["pending_revisions"] = [
                 row for row in state.get("pending_revisions", [])
                 if not (str(row.get("peer_id")) == peer
@@ -597,38 +668,28 @@ class FollowUpLedger:
             # ответом. Заказанный Егором отчёт (notify_owner) при этом остаётся
             # должен — намерение не гаснет возрастом; закрытию подлежит только след.
             winner_sent_at = float(item.get("sent_at") or 0)
+            swept = []
             for other in state["items"]:
                 if other is item or str(other.get("target_peer_id")) != peer:
                     continue
                 if other.get("status") != "pending":
                     continue
                 other_target = other.get("target_user_id")
-                if not other_target or str(other_target) != sender:
+                if not other_target or str(other_target) != sender or int(other.get("sent_message_id") or 0) >= mid:
                     continue
                 if float(other.get("sent_at") or 0) >= winner_sent_at:
                     continue
-                other["status"] = "answered"
-                other["response"] = {
-                    "peer_id": peer, "sender_id": sender,
-                    "sender_name": str(sender_name or "")[:120],
-                    "message_id": mid, "reply_to_message_id": reply_mid,
-                    "text": str(text or "")[:4000], "received_at": now,
-                    "revision_source_id": str(mid),
-                    "revisions": [{
-                        "kind": "message", "source_id": str(mid),
-                        "text": str(text or "")[:4000], "observed_at": now,
-                    }],
-                    "superseded_by_later_message": True,
-                }
+                other["status"] = item["status"]
+                other["response"] = dict(copy.deepcopy(response), superseded_by_later_message=True)
+                if sender_is_owner or response.get("deleted"):
+                    other.update(notice_skipped=item["notice_skipped"],
+                                 notice_skipped_at=item["notice_skipped_at"])
+                swept.append(other)
                 other["answered_by_later_message_at"] = now
             # Один входящий ответ — не больше ОДНОГО письма Егору, сколько бы
             # заказанных отчётов он ни закрыл: иначе тот же замкнутый цикл
             # вернётся почтой. Обязательство гасим не молча, а названной причиной.
-            owed_swept = [
-                other for other in state["items"]
-                if other is not item and _owes_owner_notice(other)
-                and other.get("answered_by_later_message_at") == now
-            ]
+            owed_swept = [other for other in swept if _owes_owner_notice(other)]
             if owed_swept:
                 carrier = (item if _owes_owner_notice(item)
                            else max(owed_swept, key=lambda x: float(x.get("sent_at") or 0)))
@@ -681,6 +742,8 @@ class FollowUpLedger:
                 continue
             target_user = item.get("target_user_id")
             if not target_user or mid <= int(item.get("sent_message_id") or 0):
+                continue
+            if item.get("pending_response_revision") and not self._pending_revision_matches(item, peer, mid):
                 continue
             candidates.append((float(item.get("sent_at") or 0), index))
         if candidates:
@@ -745,6 +808,7 @@ class FollowUpLedger:
 
         Returns the changed thread only when the lineage exists and the revision is
         newer/current under the same timestamp ordering as the live Telegram buffer.
+        All matching threads change together. Prefer the notice carrier for the return value.
         Every accepted revision is appended to ``response.revisions``; current consumers
         read only ``response.text``.
         """
@@ -753,112 +817,91 @@ class FollowUpLedger:
         if not source_id or ":edit:" not in source_id:
             raise ValueError("an edit revision source id is required")
         now = float(observed_at if observed_at is not None else time.time())
-        with _LOCK:
-            state = _load(self.path)
-            for item in state["items"]:
-                if not self._response_matches(item, peer, mid):
-                    continue
-                response = item["response"]
-                existing = str(response.get("revision_source_id") or mid)
-                revisions = response.get("revisions")
-                if not isinstance(revisions, list):
-                    revisions = [{
-                        "kind": "message", "source_id": existing,
-                        "text": str(response.get("text") or "")[:4000],
-                        "observed_at": response.get("received_at"),
-                    }]
-                    response["revisions"] = revisions
-                if (source_id == existing
-                        or any(str(row.get("source_id") or "") == source_id
-                               for row in revisions if isinstance(row, dict))
-                        or _response_revision_is_stale(
-                            existing, source_id,
-                            existing_order=int(response.get("revision_order") or 0),
-                            incoming_order=int(revision_order),
-                        )):
-                    return None
-                value = str(text or "")[:4000]
-                revisions.append({
-                    "kind": "edit", "source_id": source_id,
-                    "text": value, "observed_at": now,
-                })
-                response["text"] = value
-                response["revision_source_id"] = source_id
-                response["revision_order"] = int(revision_order)
-                response["edited_at"] = now
-                if not item.get("notified_at"):
-                    item["status"] = "answered"
-                    if str(item.get("notice_skipped") or "").startswith("ответ удалён"):
-                        item["notice_skipped"] = ""
-                        item["notice_skipped_at"] = None
-                _save(state, self.path)
-                return dict(item)
-            return self._store_pending_revision(
-                state, peer=peer, mid=mid, kind="edit", source_id=source_id,
-                observed_at=now, text=text, revision_order=int(revision_order),
-            )
+        return self._revise(peer, mid, "edit", source_id, now, text=text, order=int(revision_order))
 
     def delete_response(
         self, *, peer_id: str | int, message_id: str | int,
         observed_at: float | None = None,
     ) -> dict | None:
-        """Tombstone a stored response and suppress any still-unsent owner notice.
-
-        A notification already marked ``notified`` remains historical truth and is not
-        described as recalled.  The original/edited text survives only in the append-only
-        revision evidence, never in the current response fields or live context.
-        """
+        """Tombstone every trace. A previously sent notice remains historical truth."""
         peer, mid = str(peer_id), int(message_id)
-        source_id = f"{mid}:delete"
         now = float(observed_at if observed_at is not None else time.time())
-        with _LOCK:
+        return self._revise(peer, mid, "deletion", f"{mid}:delete", now)
+
+    def _revise(self, peer, mid, kind, source_id, now, *, text="", order=0):
+        with _LOCK, file_state.locked(self.path.with_suffix('.lock')):
             state = _load(self.path)
-            for item in state["items"]:
-                if not self._response_matches(item, peer, mid):
-                    continue
+            threads = [item for item in state["items"] if self._response_matches(item, peer, mid)]
+            if not threads:
+                return self._store_pending_revision(
+                    state, peer=peer, mid=mid, kind=kind, source_id=source_id,
+                    observed_at=now, text=text, revision_order=order)
+            # The runner uses the returned id to retire a queued notice. Select
+            # that carrier before a deletion extinguishes its obligation.
+            carrier = next((i for i in threads if _owes_owner_notice(i)), None)
+            if carrier is None:
+                carrier = next((i for i in threads if i.get("notified_at")), threads[0])
+            changed = False
+            for item in threads:
                 response = item["response"]
                 existing = str(response.get("revision_source_id") or mid)
                 revisions = response.get("revisions")
                 if not isinstance(revisions, list):
-                    revisions = [{
-                        "kind": "message", "source_id": existing,
-                        "text": str(response.get("text") or "")[:4000],
-                        "observed_at": response.get("received_at"),
-                    }]
+                    revisions = [{"kind": "message", "source_id": existing,
+                                  "text": str(response.get("text") or "")[:4000],
+                                  "observed_at": response.get("received_at")}]
                     response["revisions"] = revisions
-                if (existing == source_id
-                        or any(str(row.get("source_id") or "") == source_id
-                               for row in revisions if isinstance(row, dict))):
-                    return None
-                revisions.append({
-                    "kind": "deletion", "source_id": source_id,
-                    "observed_at": now,
-                })
-                response["text"] = ""
-                response["deleted"] = True
-                response["deleted_at"] = now
+                if (source_id == existing
+                        or any(isinstance(r, dict) and r.get("source_id") == source_id for r in revisions)
+                        or _response_revision_is_stale(existing, source_id,
+                            existing_order=int(response.get("revision_order") or 0), incoming_order=order)):
+                    continue
+                entry = dict(kind=kind, source_id=source_id, observed_at=now)
+                if kind == "deletion":
+                    response.update(text="", deleted=True, deleted_at=now)
+                    _tombstone(item, now)
+                else:
+                    entry["text"] = str(text or "")[:4000]
+                    response.update(text=entry["text"], revision_order=order, edited_at=now)
+                revisions.append(entry)
                 response["revision_source_id"] = source_id
-                if not item.get("notified_at"):
-                    item["status"] = "response_deleted"
-                    item["notice_skipped"] = "ответ удалён до отправки отчёта"
-                    item["notice_skipped_at"] = now
-                _save(state, self.path)
-                return dict(item)
-            return self._store_pending_revision(
-                state, peer=peer, mid=mid, kind="deletion", source_id=source_id,
-                observed_at=now,
-            )
+                changed = True
+            if not changed:
+                return None
+            _save(state, self.path)
+            return dict(carrier)
 
-    def pending_notifications(self) -> list[dict]:
+    def begin_notice(self, followup_id: str, delivery_id: str, source: str, *, epoch: int = 0) -> bool:
+        """Claim one incoming answer at the final transport boundary, across all traces."""
+        with _LOCK, file_state.locked(self.path.with_suffix('.lock')):
+            state = _load(self.path)
+            item = next((i for i in state["items"] if i.get("id") == followup_id), None)
+            if (not item or not delivery_id or not source or not _owes_owner_notice(item)
+                    or item.get("notice_epoch", 0) != epoch):
+                return False
+            response = item.get("response") or {}
+            peer, mid = response.get("peer_id"), response.get("message_id")
+            if (not peer or not mid or str(response.get("revision_source_id") or mid) != source
+                    or any(self._response_matches(other, str(peer), int(mid))
+                           and (other.get("notified_at") or other.get("shared_notice_sent")
+                                or other.get("notice_attempt")) for other in state["items"])):
+                return False
+            item["notice_attempt"] = dict(delivery_id=delivery_id, source=source,
+                                          peer_id=str(peer), message_id=str(mid), started_at=time.time())
+            _save(state, self.path)
+            return True
+
+    def pending_notifications(self, *, include_attempts=False) -> list[dict]:
         """Только ЗАКАЗАННЫЕ отчёты: след нити — её память, а не почта Егору.
 
         До 27.07 здесь стояло «любая отвеченная нить» — отсюда и брались 17 писем
         ему за две недели, ни одного из которых он не просил.
         """
-        return [x for x in self.list(status="answered") if _owes_owner_notice(x)]
+        return [x for x in self.list() if _owes_owner_notice(x)
+                or (include_attempts and x.get("notice_attempt"))]
 
     def cancel(self, followup_id: str) -> bool:
-        with _LOCK:
+        with _LOCK, file_state.locked(self.path.with_suffix('.lock')):
             state = _load(self.path)
             changed = False
             for item in state["items"]:
@@ -880,17 +923,34 @@ class FollowUpLedger:
         где он нужен ей, и снять там, где не нужен. Возвращает None, если нити нет
         или она уже закрыта — молча «получилось» отвечать нельзя.
         """
-        with _LOCK:
+        with _LOCK, file_state.locked(self.path.with_suffix('.lock')):
             state = _load(self.path)
             for item in state["items"]:
                 if item.get("id") != followup_id:
                     continue
                 if item.get("status") not in ("pending", "answered"):
                     return None
+                if (on and not item.get("notify_owner") and item["status"] == "answered"
+                        and "notice_epoch" in item and not item.get("notice_attempt")
+                        and not item.get("notified_at") and not item.get("shared_notice_sent")):
+                    item["notice_epoch"] += 1
                 item["notify_owner"] = bool(on)
                 item["notice_source"] = (str(source or "")[:40] if on else "")
                 if on:
-                    item["notice_skipped"] = ""
+                    # Explicitly arming a silent trace is allowed. It cannot
+                    # create a second carrier for the same incoming message.
+                    response = item.get("response") or {}
+                    peer, mid = response.get("peer_id"), response.get("message_id")
+                    others = [other for other in state["items"] if other is not item and peer and mid
+                              and self._response_matches(other, str(peer), int(mid))]
+                    if item.get("shared_notice_sent") or any(other.get("notified_at") for other in others):
+                        item["shared_notice_sent"] = True
+                        item["notice_skipped"] = "отчёт по этому ответу уже отправлен"
+                    elif any(_owes_owner_notice(other) or other.get("notice_attempt") for other in others):
+                        item["notice_skipped"] = "тот же ответ — отчёт уходит по другой нити"
+                    else:
+                        item["notice_skipped"] = ""
+                        item.pop("notice_skipped_at", None)
                     # Обязательство, в отличие от следа, по возрасту не гаснет.
                     # Явно названный в тексте срок («код действует 30 минут») —
                     # единственное, что остаётся сильнее заказа.
@@ -900,17 +960,44 @@ class FollowUpLedger:
                 return dict(item)
             return None
 
-    def mark_notified(self, followup_id: str, *, at: float | None = None) -> bool:
-        with _LOCK:
+    def mark_notified(self, followup_id: str, *, at: float | None = None,
+                      expected_source: str | None = None, delivery_id: str = "") -> bool:
+        with _LOCK, file_state.locked(self.path.with_suffix('.lock')):
             state = _load(self.path)
             changed = False
             for item in state["items"]:
                 if (item.get("id") == followup_id
-                        and item.get("status") == "answered"
+                        and (item.get("status") == "answered" or item.get("notice_attempt"))
                         and isinstance(item.get("response"), dict)
                         and not item.get("notified_at")):
+                    response = item["response"]
+                    source = str(response.get("revision_source_id") or response.get("message_id") or "")
+                    attempt = item.get("notice_attempt")
+                    if attempt:
+                        # An edit cannot move an accepted receipt to the new text.
+                        if (not delivery_id or attempt["delivery_id"] != delivery_id
+                                or attempt["source"] != expected_source
+                                or attempt["peer_id"] != str(response.get("peer_id"))
+                                or attempt["message_id"] != str(response.get("message_id"))):
+                            return False
+                        item.pop("notice_attempt")
+                    elif expected_source is not None and (not source or source != expected_source):
+                        return False
                     item["notified_at"] = float(at if at is not None else time.time())
-                    item["status"] = "notified"
+                    item["notified_source"] = expected_source or source
+                    item["notified_delivery_id"] = delivery_id
+                    if item["status"] == "answered":
+                        item["status"] = "notified"
+                    elif item["status"] == "response_deleted":
+                        item["notice_skipped"] = "ответ удалён, отправка прежней версии подтверждена"
+                    # Preserve suppression even if the sent carrier ages out first.
+                    peer, mid = response.get("peer_id"), response.get("message_id")
+                    for other in state["items"]:
+                        if (other is not item and peer and mid
+                                and self._response_matches(other, str(peer), int(mid))):
+                            other["shared_notice_sent"] = True
+                            other["notice_skipped"] = "отчёт по этому ответу уже отправлен"
+                            other["notice_skipped_at"] = item["notified_at"]
                     changed = True
                     break
             if changed:
@@ -935,7 +1022,7 @@ class FollowUpLedger:
         skip = max(0, int(offset))
         unresolved = [
             item for item in all_items
-            if item.get("status") == "pending" or _owes_owner_notice(item)
+            if item.get("status") == "pending" or _owes_owner_notice(item) or item.get("notice_attempt")
         ]
         fresh_first = list(reversed(unresolved))
         items = list(reversed(fresh_first[skip:skip + cap]))
@@ -985,6 +1072,11 @@ class FollowUpLedger:
                 }.get(source, f"заказан ({source})" if source else "заказан")
             else:
                 row += "; отчёт Егору: нет — это мой след"
+            if item.get("notice_attempt"):
+                row += " · отправка начата, исход неизвестен, повтор удержан"
+            elif item.get("notified_source") and item["notified_source"] != str(
+                    (item.get("response") or {}).get("revision_source_id") or ""):
+                row += " · отправлена предыдущая версия ответа"
             skipped = str(item.get("notice_skipped") or "").strip()
             if skipped:
                 row += f"; письма не будет: {skipped}"

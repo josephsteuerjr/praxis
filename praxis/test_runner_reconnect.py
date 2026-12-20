@@ -22,6 +22,7 @@ os.environ.setdefault("TELEGRAM_API_HASH", "x")
 os.environ.setdefault("TELEGRAM_SESSION", str(Path(tempfile.gettempdir()) / "praxis_test_reconnect"))
 
 import mtproto_runner  # noqa: E402
+from core import events as core_events  # noqa: E402
 
 
 class FakeTgClient:
@@ -61,6 +62,10 @@ class Base(unittest.TestCase):
         self._orig_shutdown = mtproto_runner._SHUTDOWN
         self._orig_timeout = mtproto_runner.RECONNECT_TIMEOUT_SEC
         self._orig_one_mind = mtproto_runner._ONE_MIND
+        self._event_paths = (core_events.JOURNAL, core_events.DELIVERED)
+        event_dir = Path(tempfile.mkdtemp(prefix="runner-reconnect-events-"))
+        core_events.JOURNAL = event_dir / "events.jsonl"
+        core_events.DELIVERED = event_dir / "delivered.json"
         self.fake = FakeTgClient()
         mtproto_runner.client = self.fake
         mtproto_runner._EXPECT_DISCONNECT = asyncio.Event()
@@ -68,6 +73,7 @@ class Base(unittest.TestCase):
         mtproto_runner._ONE_MIND = mtproto_runner._OneMind()
 
     def tearDown(self):
+        core_events.JOURNAL, core_events.DELIVERED = self._event_paths
         mtproto_runner.client = self._orig_client
         mtproto_runner._EXPECT_DISCONNECT = self._orig_expect
         mtproto_runner._SHUTDOWN = self._orig_shutdown
@@ -291,9 +297,10 @@ class TestControlOnceSetsShutdown(Base):
         orig_clear = selfdev.clear_restart_request
         orig_exit = mtproto_runner.agent._exit_process
         exited = []
+        cleared = []
 
         selfdev.restart_requested = lambda: "тест: смёржили предложение"
-        selfdev.clear_restart_request = lambda: None
+        selfdev.clear_restart_request = lambda reason: cleared.append(reason) or True
         mtproto_runner.agent._exit_process = lambda: exited.append(True)
         try:
             asyncio.run(mtproto_runner._control_once())
@@ -307,6 +314,15 @@ class TestControlOnceSetsShutdown(Base):
         self.assertFalse(mtproto_runner._EXPECT_DISCONNECT.is_set())
         self.assertTrue(self.fake.disconnect_calls >= 1)
         self.assertTrue(exited, "_exit_process должен был вызваться")
+        self.assertEqual(cleared, ["тест: смёржили предложение"])
+        notices = core_events.undelivered({"deployment_notice"})
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["payload"]["phase"], "restart_requested")
+        self.assertIn("смёржили", notices[0]["payload"]["reason"])
+        # The contour restart is its own phase and its own receipt: the accepted request
+        # line, not the SHA of the code and not the merge that asked for it.
+        self.assertTrue(notices[0]["dedup_key"].startswith("deployment:restart_requested:"))
+        self.assertIs(notices[0]["payload"]["merge"], False)
 
 
 class TestControlOnceExitsEvenIfDisconnectHangs(Base):
@@ -333,7 +349,7 @@ class TestControlOnceExitsEvenIfDisconnectHangs(Base):
 
         self.fake.disconnect = _never_returns
         selfdev.restart_requested = lambda: "тест: зависший disconnect"
-        selfdev.clear_restart_request = lambda: None
+        selfdev.clear_restart_request = lambda _reason: True
         mtproto_runner.agent._exit_process = lambda: exited.append(True)
         mtproto_runner._DISCONNECT_TIMEOUT = 0.2
         mtproto_runner._EXIT_FUSE_SECONDS = 30.0     # запал не нужен: срок сработает раньше
@@ -615,6 +631,7 @@ class TestStartupConnectSurvivesOutage(NetBase):
 
     def tearDown(self):
         mtproto_runner._LOOP = None
+        mtproto_runner._GROUP_WAKE_RECOVERY_DONE = None
         super().tearDown()
 
     def test_main_exits_with_intentional_restart_code_when_network_never_comes(self):

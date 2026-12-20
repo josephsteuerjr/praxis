@@ -63,7 +63,7 @@ class AddressedReplies(unittest.IsolatedAsyncioTestCase):
 
     def test_burst_coalesces_and_late_old_ping_cannot_replace_new_ping(self):
         chat = "-700__topic__8"
-        with patch.object(runner, "_group_wakes", {}), patch.object(runner, "_note_address_overwritten"):
+        with patch.object(runner, "_group_wakes", {}), patch.object(runner, "_note_address_yield"):
             for mid in (10, 11, 12):
                 self.assertTrue(runner._install_group_wake(chat, _wake(mid=mid, ts=mid)))
             self.assertEqual(runner._group_wakes[chat].message_id, 12)
@@ -105,7 +105,7 @@ class AddressedReplies(unittest.IsolatedAsyncioTestCase):
                     known=True, family=False)
         parked = epoch_repair.park(chat, wake, {}, "capacity")
         with patch.object(runner, "_group_wakes", {}), \
-                patch.object(runner, "_note_address_overwritten"):
+                patch.object(runner, "_note_address_yield"):
             self.assertTrue(runner._install_group_wake(chat, _wake(mid=90, ts=1)))
             self.assertFalse(runner._release_answered_wake(chat, _wake(mid=80, ts=1)))
             self.assertEqual(runner._group_wakes[chat].message_id, 90)
@@ -122,6 +122,9 @@ class AddressedReplies(unittest.IsolatedAsyncioTestCase):
                            payload={"text": "answer"})
         accepted = self.entry()
         outbox = Mock(mark_accepted=Mock(return_value=accepted))
+        outbox.begin_attempt.return_value = {**entry, "state": "in_flight"}
+        outbox.get.return_value = entry
+        outbox.ready.return_value = True
         with patch.object(runner, "_run_cancel_requested", return_value=False), \
                 patch.object(agent, "direct_outbox_prepared", return_value=True), \
                 patch.object(runner, "_direct_outbox", return_value=outbox), \
@@ -231,6 +234,9 @@ class AddressedReplies(unittest.IsolatedAsyncioTestCase):
                            payload={"text": "answer"})
         accepted = self.entry()
         outbox = Mock(mark_accepted=Mock(return_value=accepted))
+        outbox.begin_attempt.return_value = {**entry, "state": "in_flight"}
+        outbox.get.return_value = entry
+        outbox.ready.return_value = True
         with patch.object(runner, "_run_cancel_requested", return_value=False), \
                 patch.object(agent, "direct_outbox_prepared", return_value=True), \
                 patch.object(runner, "_direct_outbox", return_value=outbox), \

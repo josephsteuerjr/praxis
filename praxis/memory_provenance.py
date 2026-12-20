@@ -11,12 +11,21 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
+import hmac
+import itertools
 import json
+import marshal
+import os
 import re
+import stat
+import sys
+import tempfile
 import threading
 import time as _time
+from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Generator, Iterable
 
 
 UNTRUSTED_EPISODIC_KIND = "journal_episode"
@@ -64,6 +73,10 @@ _EVENT_REQUIRED_KEYS = frozenset({
     "text", "source", "source_id", "salience", "refs", "meta",
 })
 _EVENT_OPTIONAL_KEYS = frozenset({"dedupe_key"})
+_EVENT_KEYS = _EVENT_REQUIRED_KEYS | _EVENT_OPTIONAL_KEYS
+_EVENT_KIND_RE = re.compile(r"[a-z][a-z0-9_]{0,99}")
+_EVENT_SOURCE_RE = re.compile(r"[a-z][a-z0-9_.:-]{0,199}")
+MAX_COMPACT_PRESERVATION_PRIORITY = 1000.0
 _COMPACT_KEYS = frozenset({
     "schema", "id", "chat_id", "created_at", "tier", "depth",
     "preservation_priority", "source_event_ids", "source_compact_ids", "event_count",
@@ -124,7 +137,7 @@ _EVIDENCE_TAIL_BYTES = 64 * 1024
 # неё хвост и заведён. Старая свёртка, которой никто не касался неделю, стоит `stat`.
 _SIGNATURE_FRESH_NS = 5_000_000_000
 _SIGNATURE_CACHE_CAP = 20000
-_SIGNATURE_CACHE: dict[str, tuple[tuple[int, int, int], tuple[str, int, int, int, str]]] = {}
+_SIGNATURE_CACHE: dict[str, tuple[tuple[int, ...], tuple[str, int, int, int, str]]] = {}
 
 _UNTRUSTED_PATH_PREFIXES = ("memory/journal/", "memory/life/reflections/")
 _UNTRUSTED_EXACT_PATHS = {"memory/reflections.md"}
@@ -154,18 +167,26 @@ def _safe_relative_path(value: Any) -> str:
     return "/".join(parts).casefold()
 
 
-def _json_object(raw: str) -> dict[str, Any]:
-    """Load one JSON object while rejecting duplicate keys at every depth."""
-    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in out:
-                raise ValueError(f"duplicate JSON key: {key}")
-            out[key] = value
-        return out
+def _unique_members(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return out
 
+
+_JSON_READER = threading.local()
+
+
+def _json_object(raw: str) -> dict[str, Any]:
+    """Keep the duplicate check at every depth. Build one scanner per reader."""
     try:
-        value = json.loads(raw, object_pairs_hook=unique)
+        if type(raw) is str:
+            decoder = getattr(_JSON_READER, "decoder", None)
+            if decoder is None:
+                _JSON_READER.decoder = decoder = json.JSONDecoder(object_pairs_hook=_unique_members)
+            value = decoder.decode(raw)
+        else:
+            value = json.loads(raw, object_pairs_hook=_unique_members)
     except (TypeError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
@@ -185,6 +206,12 @@ def _utc_millis(value: Any) -> _dt.datetime | None:
     if not _UTC_MILLIS_RE.fullmatch(text):
         return None
     try:
+        # The regex fixes the wire format, the ISO parser checks the calendar.
+        # Preserve strptime's platform-specific handling of non-ASCII digits.
+        if text.isascii():
+            if text[11:13] >= "24":  # fromisoformat may normalize 24:00 to the next day.
+                return None
+            return _dt.datetime.fromisoformat(text[:-1] + "+00:00")
         parsed = _dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ")
     except ValueError:
         return None
@@ -196,6 +223,10 @@ def _id_matches_timestamp(value: str, timestamp: str, pattern: re.Pattern[str]) 
     parsed = _utc_millis(timestamp)
     if not match or parsed is None:
         return False
+    if parsed.year >= 1000 and timestamp.isascii():
+        return (match["date"] == timestamp[:4] + timestamp[5:7] + timestamp[8:10]
+                and match["clock"] == timestamp[11:13] + timestamp[14:16] + timestamp[17:19]
+                and match["micros"][:3] == timestamp[20:23])
     return (
         match.group("date") == parsed.strftime("%Y%m%d")
         and match.group("clock") == parsed.strftime("%H%M%S")
@@ -264,7 +295,7 @@ _TELEGRAM_MESSAGE_SOURCE_RE = re.compile(
 )
 
 
-def telegram_message_key(row: dict[str, Any]) -> tuple[str, int] | None:
+def telegram_revision(row: dict[str, Any]) -> tuple[tuple[str, int], str] | None:
     """Stable Telegram peer/message identity for one life ``conversation_message``.
 
     Topic conversation keys are projections of one Telegram peer.  Message identifiers
@@ -276,35 +307,42 @@ def telegram_message_key(row: dict[str, Any]) -> tuple[str, int] | None:
     if (str(row.get("kind") or "") != "conversation_message"
             or str(row.get("source") or "").casefold() != "telegram"):
         return None
-    match = _TELEGRAM_MESSAGE_SOURCE_RE.fullmatch(str(row.get("source_id") or ""))
-    if not match:
+    source_id = str(row.get("source_id") or "")
+    chat_id = str(row.get("chat_id") or "")
+    if not chat_id:
         return None
-    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    peer_id = chat_id.partition("__topic__")[0]
     # A bare numeric source_id also occurs in old synthetic/provenance fixtures.  Treat it
     # as a Telegram message identity only when the runtime envelope/dedupe marker proves
     # it was captured by the live message path.  Explicit edit/delete source forms are
     # self-identifying and remain usable when recovering older deployments.
-    if (match.group("revision") is None
-            and not str(row.get("dedupe_key") or "")
-            and "is_dm" not in meta and "time_quality" not in meta):
+    if source_id.isdecimal():  # Same Unicode class as the bare message-id pattern.
+        if not str(row.get("dedupe_key") or ""):
+            meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+            if "is_dm" not in meta and "time_quality" not in meta:
+                return None
+        return (peer_id, int(source_id)), "original"
+    match = _TELEGRAM_MESSAGE_SOURCE_RE.fullmatch(source_id)
+    if not match:
         return None
-    chat_id = str(row.get("chat_id") or "")
-    if not chat_id:
-        return None
-    peer_id = chat_id.split("__topic__", 1)[0]
-    return peer_id, int(match.group("message_id"))
+    return (peer_id, int(match["message_id"])), match["revision"]
+
+
+def telegram_message_key(row: dict[str, Any]) -> tuple[str, int] | None:
+    revision = telegram_revision(row)
+    return revision[0] if revision is not None else None
 
 
 def telegram_revision_kind(row: dict[str, Any]) -> str:
     """Return ``original``, ``edit`` or ``delete`` for a Telegram life event."""
 
-    match = _TELEGRAM_MESSAGE_SOURCE_RE.fullmatch(str(row.get("source_id") or ""))
-    if not match or telegram_message_key(row) is None:
-        return ""
-    return str(match.group("revision") or "original")
+    revision = telegram_revision(row)
+    return revision[1] if revision is not None else ""
 
 
 def _event_epoch(value: Any) -> float:
+    if value is None:
+        return 0.0
     if isinstance(value, (int, float)):
         return float(value)
     try:
@@ -316,6 +354,16 @@ def _event_epoch(value: Any) -> float:
 _REVISION_PRIORITY = {"original": 0, "edit": 1, "delete": 2}
 
 
+def _rank_fields(kind, ts, order, observed):
+    return (1 if kind == "delete" else 0, _event_epoch(ts),
+            _REVISION_PRIORITY.get(kind, 0), order, _event_epoch(observed))
+
+
+# Small scalar keys only. Never retain a row, message id, text, or metadata.
+# A malformed / timezone-naive stamp still uses the original uncached path.
+_utc_rank = lru_cache(maxsize=65536)(_rank_fields)
+
+
 def _revision_rank(row: dict[str, Any]) -> tuple[
         tuple[str, int], tuple[int, float, int, int, float]] | None:
     """Ключ линии Telegram и ранг ревизии БЕЗ позиции во входе; None — не сообщение Telegram.
@@ -324,26 +372,25 @@ def _revision_rank(row: dict[str, Any]) -> tuple[
     `current_conversation_events` (добавляя позицию последним полем), и инкрементальный
     отбор индекса доказательств. Два определения разошлись бы молча.
     """
-    key = telegram_message_key(row)
-    if key is None:
+    revision = telegram_revision(row)
+    if revision is None:
         return None
-    kind = telegram_revision_kind(row)
+    key, kind = revision
     meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
-    revision_order = meta.get("revision_order")
+    revision_order = meta.get("revision_order", 0)
     try:
-        revision_order = int(revision_order)
+        revision_order = int(revision_order) if revision_order is not None else 0
     except (TypeError, ValueError):
         revision_order = 0
-    return key, (
-        1 if kind == "delete" else 0,
-        _event_epoch(row.get("ts")),
-        _REVISION_PRIORITY.get(kind, 0),
-        revision_order,
-        _event_epoch(meta.get("observed_at")),
-    )
+    ts, observed = row.get("ts"), meta.get("observed_at")
+    if (type(ts) is str and _UTC_MILLIS_RE.fullmatch(ts)
+            and (observed is None or type(observed) is str and _UTC_MILLIS_RE.fullmatch(observed))
+            and revision_order.bit_length() <= 64):
+        return key, _utc_rank(kind, ts, revision_order, observed)
+    return key, _rank_fields(kind, ts, revision_order, observed)
 
 
-def current_conversation_events(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+def current_conversation_events(rows: Iterable[dict[str, Any]], *, on_telegram=None) -> list[dict[str, Any]]:
     """Materialise current Telegram revisions while preserving immutable raw events.
 
     Telegram edits and deletions are append-only evidence, but ordinary continuity and
@@ -357,20 +404,23 @@ def current_conversation_events(rows: Iterable[dict[str, Any]]) -> list[dict[str
     selected: dict[
         tuple[str, int], tuple[tuple[int, float, int, int, float, int], dict[str, Any]]
     ] = {}
+    current_ids = set()
     for index, row in enumerate(items):
         revision = _revision_rank(row)
         if revision is None:
+            current_ids.add(id(row))
             continue
         key, rank = revision
+        if on_telegram is not None:
+            # Feed every immutable revision to the tape join in source order,
+            # even those superseded below. The first rank field is deletion.
+            on_telegram(row, key, bool(rank[0]))
         ranked = (*rank, index)
         previous = selected.get(key)
         if previous is None or ranked >= previous[0]:
             selected[key] = (ranked, row)
-    current_ids = {id(row) for _rank, row in selected.values()}
-    return [
-        row for row in items
-        if telegram_message_key(row) is None or id(row) in current_ids
-    ]
+    current_ids.update(id(row) for _rank, row in selected.values())
+    return [row for row in items if id(row) in current_ids]
 
 
 def current_conversation_event_ids(rows: Iterable[dict[str, Any]]) -> frozenset[str]:
@@ -579,8 +629,7 @@ def _claim_statement(text: str, claim_id: str, meta: dict[str, Any]) -> tuple[st
 
 def _valid_event(row: dict[str, Any], path: Path) -> bool:
     keys = set(row)
-    if (not _EVENT_REQUIRED_KEYS.issubset(keys)
-            or not keys.issubset(_EVENT_REQUIRED_KEYS | _EVENT_OPTIONAL_KEYS)):
+    if keys != _EVENT_REQUIRED_KEYS and keys != _EVENT_KEYS:
         return False
     event_id, timestamp = row.get("id"), row.get("ts")
     if (type(event_id) is not str or type(timestamp) is not str
@@ -595,13 +644,13 @@ def _valid_event(row: dict[str, Any], path: Path) -> bool:
                   if row.get("kind") == "conversation_message" else _nonempty_string(text))
     if (row.get("schema") != "praxis.life.event.v1"
             or not _nonempty_string(row.get("kind"), limit=100)
-            or not re.fullmatch(r"[a-z][a-z0-9_]{0,99}", row["kind"])
+            or not _EVENT_KIND_RE.fullmatch(row["kind"])
             or not _nonempty_string(row.get("stream"), limit=300)
             or not _nonempty_string(row.get("actor"), limit=1000)
             or row.get("direction") not in {"in", "out", "internal"}
             or not text_valid
             or not _nonempty_string(row.get("source"), limit=200)
-            or not re.fullmatch(r"[a-z][a-z0-9_.:-]{0,199}", row["source"])
+            or not _EVENT_SOURCE_RE.fullmatch(row["source"])
             or type(row.get("salience")) is not int
             or row["salience"] not in {1, 2, 3}
             or type(row.get("refs")) is not list
@@ -619,8 +668,8 @@ def _valid_event(row: dict[str, Any], path: Path) -> bool:
     if source_id is not None and not _nonempty_string(source_id, limit=1000):
         return False
     refs = row["refs"]
-    if (any(not _nonempty_string(ref, limit=2000) for ref in refs)
-            or len(refs) != len(set(refs))):
+    if refs and (any(not _nonempty_string(ref, limit=2000) for ref in refs)
+                 or len(refs) != len(set(refs))):
         return False
     if "dedupe_key" in row and not _nonempty_string(row["dedupe_key"], limit=2000):
         return False
@@ -638,7 +687,8 @@ def _life_file_signature(path: Path) -> tuple[str, int, int, int, str] | None:
     (замер 9be6cbec), а дозапись в тот же тик обязана сбрасывать решение о
     каноничности — хвост это гарантирует и при слепом тике.
 
-    ⚠ Слепое пятно, названное вслух: правка СЕРЕДИНЫ файла — той же длины, в тот же
+    На POSIX ctime дополнительно ловит перепись с восстановлением mtime.
+    Остаточная граница при неизменном ctime: правка СЕРЕДИНЫ файла — той же длины, в тот же
     миллисекундный тик, в ту же иноду, дальше 64К от конца. Такого писателя в дереве
     нет; появится — менять здесь, отпечаток один.
     """
@@ -647,13 +697,13 @@ def _life_file_signature(path: Path) -> tuple[str, int, int, int, str] | None:
     except OSError:
         return None
     key = path.as_posix()
-    stamp = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+    stamp = (stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_dev, stat.st_ctime_ns)
     remembered = _SIGNATURE_CACHE.get(key)
     if (remembered is not None and remembered[0] == stamp
             and _time.time_ns() - stat.st_mtime_ns > _SIGNATURE_FRESH_NS):
         return remembered[1]
     try:
-        digest = hashlib.sha256()
+        digest = hashlib.sha256(f"{stat.st_dev}:{stat.st_ctime_ns}:".encode())
         with path.open("rb") as stream:
             if stat.st_size > _EVIDENCE_TAIL_BYTES:
                 stream.seek(stat.st_size - _EVIDENCE_TAIL_BYTES)
@@ -691,14 +741,154 @@ def _cached_file_parse(path, parser, file_cache, signatures):
     return payload
 
 
-def _event_file_index(path: Path) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
-    counts: dict[str, int] = {}
+# Local optimization for the runner's ordinary evidence reader only. Bind to the
+# code actually loaded, even across a source checkout during a running process.
+# No marshalled data, deserializable objects, rows or IDs are stored on disk.
+try:
+    _DAY_ABI = hashlib.sha256(sys.version.encode() + marshal.dumps(sys._getframe().f_code)).digest()
+except Exception:  # Python implementation or audit policy without code serialization
+    _DAY_ABI = None
+_VERIFIED_DAY_HITS = 0
+_VERIFIED_DAYS = None
+
+
+def _private_bytes(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size != 32):
+            raise PermissionError("not a private cache entry")
+        data = os.read(fd, 33)
+        if len(data) != 32:
+            raise OSError("incomplete cache entry")
+        return data
+    finally:
+        os.close(fd)
+
+
+def enable_verified_days(memory_dir: str | Path) -> None:
+    """Enable proof reuse for one root. Unavailable private storage is a cache miss."""
+    global _VERIFIED_DAYS
+    _VERIFIED_DAYS = None
+    default = "0" if os.getenv("PRAXIS_TEST") else "1"
+    if _DAY_ABI is None or os.name != "posix" or os.getenv("PRAXIS_VERIFIED_DAYS", default) != "1":
+        return
+    try:
+        home = Path.home()
+        folder = home / ".praxis-verified-days"
+        for directory in (home, folder):
+            if directory == folder:
+                folder.mkdir(mode=0o700, exist_ok=True)
+            info = directory.lstat()
+            if (not directory.is_absolute() or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+                return
+        key = folder / "key"
+        try:
+            secret = _private_bytes(key)
+        except FileNotFoundError:
+            _write_private(key, os.urandom(32), create=True)
+            secret = _private_bytes(key)
+        _VERIFIED_DAYS = (Path(memory_dir).resolve() / "life/events", folder, secret)
+    except (OSError, RuntimeError, ValueError):
+        return
+
+
+def _day_tag(path: Path, digest: bytes):
+    settings = _VERIFIED_DAYS
+    if settings is None or path.parent != settings[0]:
+        return None
+    _, folder, key = settings
+    name = hashlib.sha256(os.fsencode(path)).digest()
+    digits = getattr(sys, "get_int_max_str_digits", lambda: -1)()
+    tag = hmac.digest(key, _DAY_ABI + name + digest + str(digits).encode(), "sha256")
+    target = folder / (name.hex() + ".tag")
+    try:
+        hit = hmac.compare_digest(_private_bytes(target), tag)
+    except OSError:
+        hit = False
+    return target, tag, hit
+
+
+def _write_private(target: Path, tag: bytes, *, create=False) -> None:
+    try:
+        fd, tmp = tempfile.mkstemp(dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(tag)
+            if create:
+                os.link(tmp, target)
+            else:
+                os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+class _EventCounts(dict):
+    """Counts for one day, with a proof of the complete decoded input to splitlines."""
+
+    __slots__ = ("prefix", "admitted")
+    prefix: tuple[int, bytes] | None
+
+
+def _event_file_index(path: Path, *, previous=None, strict_io=False
+                      ) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
+    counts = _EventCounts()
+    counts.admitted = []
     candidates: dict[str, dict[str, Any]] = {}
     try:
-        lines = path.read_text(encoding="utf-8", errors="strict").splitlines()
-    except (OSError, UnicodeError):
-        return counts, candidates
-    for line in lines:
+        text = path.read_text(encoding="utf-8", errors="strict")
+    except OSError:
+        if strict_io:
+            raise
+        return {}, {}
+    except UnicodeError:
+        return {}, {}
+    # A size or tail match is insufficient. Verify the entire old input, and only
+    # extend across a complete record boundary. A torn last row must be reparsed.
+    start = prior_count = 0
+    prefix = getattr(previous[0], "prefix", None) if previous is not None else None
+    if prefix is not None:
+        n, digest = prefix
+        if n <= len(text) and hashlib.sha256(text[:n].encode("utf-8")).digest() == digest:
+            counts.update(previous[0])
+            # A returned evidence row is mutable. Reuse validation decisions,
+            # never its object or values. Read *all* fields from the authenticated
+            # bytes, including nested metadata, in their original line order.
+            prior_lines = text[:n].splitlines()
+            prior_count = len(prior_lines)
+            counts.admitted.extend(previous[0].admitted)
+            for position in counts.admitted:
+                row = json.loads(prior_lines[position])
+                candidates[row["id"]] = row
+            start = n
+    counts.prefix = ((len(text), hashlib.sha256(text.encode("utf-8")).digest())
+                     if text.endswith("\n") else None)
+    # Only complete days, only a cold parse. The digest covers precisely the
+    # strict UTF-8 input after universal newline decoding, before splitlines.
+    proof = (_day_tag(path, counts.prefix[1])
+             if strict_io and previous is None and counts.prefix else None)
+    lines = text[start:].splitlines()
+    if proof and proof[2]:
+        global _VERIFIED_DAY_HITS
+        try:
+            for position, line in enumerate(lines):
+                row = json.loads(line)
+                event_id = row["id"]
+                counts[event_id] = counts.get(event_id, 0) + 1
+                counts.admitted.append(position)
+                candidates[event_id] = row
+        except (ValueError, KeyError, TypeError, RecursionError):
+            counts.clear()
+            counts.admitted.clear()
+            candidates.clear()
+        else:
+            _VERIFIED_DAY_HITS += 1
+            return counts, candidates
+    for position, line in enumerate(lines, prior_count):
         row = _json_object(line)
         identity = row or _loose_json_object(line)
         event_id = identity.get("id") if type(identity.get("id")) is str else ""
@@ -706,28 +896,41 @@ def _event_file_index(path: Path) -> tuple[dict[str, int], dict[str, dict[str, A
             continue
         counts[event_id] = counts.get(event_id, 0) + 1
         if _valid_event(row, path):
+            counts.admitted.append(position)
             candidates[event_id] = row
+    if proof and len(counts.admitted) == len(lines):
+        _write_private(proof[0], proof[1])
     return counts, candidates
 
 
-def _event_index(memory_dir: Path, *, file_cache=None, signatures=None, per_file=None,
+def _event_index(memory_dir: Path, *, file_cache=None, signatures=None, per_file=None, retry=None,
                  ) -> tuple[dict[str, dict[str, Any]], set[str]]:
     candidates: dict[str, dict[str, Any]] = {}
     counts: dict[str, int] = {}
     root = memory_dir / "life" / "events"
     for path in sorted(root.glob("*.jsonl")) if root.exists() else []:
-        parsed = _cached_file_parse(path, _event_file_index, file_cache, signatures)
+        key = path.as_posix()
+        cached = file_cache.get(key) if file_cache is not None else None
+        try:
+            parsed = _cached_file_parse(
+                path, lambda p: _event_file_index(p, previous=cached[1] if cached else None,
+                                                  strict_io=True), file_cache, signatures)
+        except OSError:
+            parsed = None
         if parsed is None:
+            if retry is not None:
+                retry.add(key)
             continue
         file_counts, file_candidates = parsed
         for event_id, count in file_counts.items():
             counts[event_id] = counts.get(event_id, 0) + count
         candidates.update(file_candidates)
         if per_file is not None:
-            key = path.as_posix()
             per_file.append((key, (signatures or {}).get(key), file_candidates))
     duplicates = {event_id for event_id, count in counts.items() if count != 1}
-    return ({key: value for key, value in candidates.items() if key not in duplicates}, duplicates)
+    for event_id in duplicates:
+        candidates.pop(event_id, None)
+    return candidates, duplicates
 
 
 def event_row_indexable(row: dict[str, Any]) -> bool:
@@ -774,7 +977,7 @@ def _valid_compact(meta: dict[str, Any], text: str, path: Path, memory_dir: Path
             or type(meta.get("depth")) is not int or meta["depth"] < 1
             or type(meta.get("preservation_priority")) not in {int, float}
             or type(meta.get("preservation_priority")) is bool
-            or not (1.0 <= float(meta["preservation_priority"]) <= 1000.0)
+            or not (1.0 <= float(meta["preservation_priority"]) <= MAX_COMPACT_PRESERVATION_PRIORITY)
             or type(meta.get("event_count")) is not int or meta["event_count"] < 0
             or any(type(meta.get(key)) is not bool for key in (
                 "continued", "legacy", "degraded",
@@ -805,11 +1008,18 @@ def _valid_compact(meta: dict[str, Any], text: str, path: Path, memory_dir: Path
     return True
 
 
-def _compact_file_index(path: Path, memory_dir: Path,
+def _compact_file_index(path: Path, memory_dir: Path, *, text: str | None = None,
                         ) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
     counts: dict[str, int] = {}
     candidates: dict[str, dict[str, Any]] = {}
-    meta, text = _load_json_first_line(path, _ARTIFACT_META_RE, 2)
+    if text is None:
+        meta, text = _load_json_first_line(path, _ARTIFACT_META_RE, 2)
+    else:
+        if len(text) > 2_000_000:
+            raise ValueError(f"oversized canonical compact: {path}")
+        first = text.partition("\n")[0].strip()
+        match = _ARTIFACT_META_RE.fullmatch(first)
+        meta = _json_object(match.group(2)) if match else {}
     identity = meta
     if not identity:
         lines = text.splitlines()
@@ -855,7 +1065,9 @@ def claim_evidence_index(memory_dir: str | Path) -> dict[str, Any]:
         root / "life" / "places.json",
     ]
     signatures: dict[str, tuple[str, int, int, int, str]] = {}
-    for path in sorted(paths):
+    # Only the frozen key needs sorting. Comparing thousands of Path instances
+    # here used to duplicate the ordering work on every warm read.
+    for path in paths:
         signature = _life_file_signature(path)
         if signature is not None:
             signatures[signature[0]] = signature
@@ -867,8 +1079,9 @@ def claim_evidence_index(memory_dir: str | Path) -> dict[str, Any]:
             return cached[1]
         file_cache = _EVIDENCE_FILE_CACHE.setdefault(key, {})
         per_file: list[tuple[str, Any, dict[str, dict[str, Any]]]] = []
+        retry = set()
         events, duplicate_events = _event_index(
-            root, file_cache=file_cache, signatures=signatures, per_file=per_file)
+            root, file_cache=file_cache, signatures=signatures, per_file=per_file, retry=retry)
         current_event_ids = _current_event_ids_incremental(key, per_file, duplicate_events)
         compacts, duplicate_compacts = _compact_index(
             root, file_cache=file_cache, signatures=signatures)
@@ -885,8 +1098,287 @@ def claim_evidence_index(memory_dir: str | Path) -> dict[str, Any]:
         }
         if cached:
             _carry_resolutions(cached[1], result)
-        _EVIDENCE_CACHE[key] = (frozen, result)
+        if not retry:  # Transient day read failures must not freeze a partial index.
+            _EVIDENCE_CACHE[key] = (frozen, result)
         return result
+
+
+def _publication_paths(root: Path) -> tuple[list[Path], list[Path], Path | None]:
+    """Do not use glob for proof: directory enumeration errors are not absence."""
+    def entries(directory):
+        try:
+            return list(directory.iterdir())
+        except FileNotFoundError:
+            return []
+
+    life = root / "life"
+    events = sorted(p for p in entries(life / "events") if p.suffix == ".jsonl")
+    compacts = []
+    for room in entries(life / "compacts"):
+        try:
+            room_paths = list(room.iterdir())
+        except NotADirectoryError:
+            continue
+        compacts.extend(p for p in room_paths if p.suffix == ".md")
+    places = life / "places.json"
+    try:
+        places.stat()
+    except FileNotFoundError:
+        places = None
+    return events, sorted(compacts), places
+
+
+def publication_evidence_stamp(memory_dir: str | Path) -> tuple:
+    """Identity of the complete canonical file set under the publication proof."""
+    events, compacts, places = _publication_paths(Path(memory_dir).resolve())
+    paths = events + compacts + ([places] if places else [])
+    stamp = []
+    for path in paths:
+        st = path.stat()
+        stamp.append((path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(stamp)
+
+
+#: Ключи только для полного чтения публикации: байты каждого журнала и SHA каждой свёртки.
+_PUBLICATION_READ_EVENTS = "_publication_read_events"
+_PUBLICATION_READ_COMPACTS = "_publication_read_compacts"
+
+
+class PublicationEvidenceChanged(ValueError):
+    """The canonical file set changed while assembling a publication proof."""
+
+
+def publication_evidence_index(memory_dir: str | Path) -> tuple[dict[str, Any], tuple]:
+    """Fresh complete read for publication only; never seed the tolerant read cache."""
+    root = Path(memory_dir).resolve()
+    stamp = publication_evidence_stamp(root)
+    events, compacts, places = {}, {}, {}
+    event_counts, compact_counts = {}, {}
+    revision_rows = []
+    # 06.12: длина и отпечаток прочитанного текста каждого журнала событий — чтобы сверка
+    # перед публикацией отличала дописанную строку от переписанного файла (`publication_drift`).
+    read_events: dict[str, tuple[int, str]] = {}
+    read_compacts: dict[str, str] = {}
+    for path, *_ in stamp:
+        raw = path.read_bytes()
+        text = raw.decode("utf-8", errors="strict")
+        if path.suffix == ".jsonl":
+            data = raw
+            if data and not data.endswith(b"\n"):
+                raise ValueError(f"unterminated canonical event row: {path}")
+            read_events[path.as_posix()] = (len(data), hashlib.sha256(data).hexdigest())
+            for line in text.split("\n"):
+                if not line.strip():
+                    continue
+                row = _json_object(line)
+                if not row:
+                    raise ValueError(f"undecodable canonical event row: {path}")
+                # Even a readable but unindexable revision may supersede a
+                # proven event. Its own ID must not become a proven source.
+                if telegram_message_key(row) is not None:
+                    revision_rows.append(row)
+                eid = row.get("id")
+                if type(eid) is not str or not _EVENT_ID_RE.fullmatch(eid):
+                    continue
+                event_counts[eid] = event_counts.get(eid, 0) + 1
+                if _valid_event(row, path):
+                    events[eid] = row
+        elif path.suffix == ".md":
+            read_compacts[path.as_posix()] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            counts, candidates = _compact_file_index(path, root, text=text)
+            if not counts:
+                raise ValueError(f"unidentifiable canonical compact: {path}")
+            for cid in counts:
+                compact_counts[cid] = compact_counts.get(cid, 0) + 1
+            compacts.update(candidates)
+        else:
+            places = _json_object(text)
+            if (not places and text.strip() != "{}") or any(
+                not isinstance(value, str) for value in places.values()
+            ):
+                raise ValueError(f"invalid canonical place bindings: {path}")
+    if publication_evidence_stamp(root) != stamp:
+        raise PublicationEvidenceChanged("canonical evidence changed during publication proof")
+    duplicate_events = {eid for eid, count in event_counts.items() if count != 1}
+    duplicate_compacts = {cid for cid, count in compact_counts.items() if count != 1}
+    events = {eid: row for eid, row in events.items() if eid not in duplicate_events}
+    # Match revisions by row identity, not by an id supplied by an invalid row.
+    current_revisions = {id(row) for row in current_conversation_events(revision_rows)}
+    current = frozenset(eid for eid, row in events.items()
+                        if telegram_message_key(row) is None or id(row) in current_revisions)
+    return {"memory_dir": root, "events": events, "current_event_ids": current,
+            "compacts": {cid: row for cid, row in compacts.items() if cid not in duplicate_compacts},
+            "duplicate_events": duplicate_events, "duplicate_compacts": duplicate_compacts,
+            "places": places, _PUBLICATION_READ_EVENTS: read_events,
+            _PUBLICATION_READ_COMPACTS: read_compacts}, stamp
+
+
+class _PublicationTorn(RuntimeError):
+    """Файл жизни меняли, пока его читали: прочитать ещё раз, а не решить на обрывке."""
+
+
+def publication_place_scope(places: dict[str, str] | None, place: str) -> frozenset[str]:
+    """Ключи, которые карта мест относит к месту: их события и свёртки — собственные источники места."""
+    key = str(place)
+    bound = places or {}
+    return frozenset(candidate for candidate in (*bound, key)
+                     if same_conversation(candidate, key, bound))
+
+
+def _publication_appended_rows(path: Path, read: tuple[int, str] | None) -> list[dict[str, Any]]:
+    """Строки, дописанные в журнал событий после полного чтения.
+
+    Прежний текст сверяется по длине и отпечатку: совпал — новый файл отличается только
+    хвостом, и разбирать нужно его. Переписанный файл почленно не разобрать — он останавливает
+    публикацию, как прежде останавливало любое изменение. Оборванная последняя строка или
+    недокодированный хвост — файл дописывают прямо сейчас: `_PublicationTorn`.
+    """
+    try:
+        data = path.read_bytes()
+        data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as failure:
+        raise _PublicationTorn(f"{path.name}: {failure}") from failure
+    if read is not None:
+        length, digest = read
+        if len(data) < length or hashlib.sha256(data[:length]).hexdigest() != digest:
+            raise ValueError(f"canonical events file rewritten before publication: {path.name}")
+        if length and not data[:length].endswith(b"\n"):
+            raise _PublicationTorn(f"unterminated canonical event row: {path.name}")
+        data = data[length:]
+    try:
+        tail = data.decode("utf-8")
+    except UnicodeDecodeError as failure:
+        raise _PublicationTorn(f"{path.name}: {failure}") from failure
+    if tail and not tail.endswith("\n"):
+        raise _PublicationTorn(f"unterminated canonical event row: {path.name}")
+    rows: list[dict[str, Any]] = []
+    for line in tail.split("\n"):
+        if not line.strip():
+            continue
+        row = _json_object(line)
+        if not row:
+            raise _PublicationTorn(f"undecodable canonical event row: {path.name}")
+        rows.append(row)
+    return rows
+
+
+def _publication_drift_once(root: Path, evidence: dict[str, Any], stamp: tuple, place: str,
+                            belongs) -> dict[str, int]:
+    now = publication_evidence_stamp(root)
+    if now == stamp:
+        return {"changed": 0, "foreign": 0}
+    old = {entry[0]: entry for entry in stamp}
+    fresh = {entry[0]: entry for entry in now}
+    events = evidence.get("events") or {}
+    places = evidence.get("places") or {}
+    read_events = evidence.get(_PUBLICATION_READ_EVENTS)
+    read_compacts = evidence.get(_PUBLICATION_READ_COMPACTS)
+    if read_events is None or read_compacts is None:
+        # Полное чтение без записей о файлах — более старый индекс: доказать «чужое» нечем.
+        raise ValueError("canonical sources changed before publication")
+    known_compacts = (frozenset(evidence.get("compacts") or ())
+                      | frozenset(evidence.get("duplicate_compacts") or ()))
+    if belongs is None:
+        bound = dict(places)
+        belongs = lambda key: same_conversation(key, place, bound)       # noqa: E731
+    lineage: frozenset[tuple[str, int]] | None = None
+
+    def is_own(row: dict[str, Any]) -> bool:
+        """Касается ли дописанная строка доказательства этого места."""
+        nonlocal lineage
+        event_id = row.get("id")
+        if type(event_id) is str and event_id in events:
+            return True                        # вторая строка с тем же id делает событие недоказуемым
+        if belongs(row.get("chat_id")):
+            return True
+        key = telegram_message_key(row)
+        if key is None:
+            return False
+        if lineage is None:
+            # Ревизия меняет актуальность событий места и из-под чужого ключа того же пира.
+            lineage = frozenset(
+                found for known in events.values() if belongs(known.get("chat_id"))
+                for found in (telegram_message_key(known),) if found is not None)
+        return key in lineage
+
+    changed = [path for path in old if fresh.get(path) != old[path]]
+    changed += [path for path in fresh if path not in old]
+    foreign = 0
+    for path in changed:
+        if path not in fresh:
+            raise ValueError(f"canonical evidence file removed before publication: {path.name}")
+        if path.suffix == ".jsonl":
+            if path in old and fresh[path][1:3] != old[path][1:3]:
+                raise ValueError(f"canonical events file replaced before publication: {path.name}")
+            read = read_events.get(path.as_posix()) if path in old else None
+            for row in _publication_appended_rows(path, read):
+                if is_own(row):
+                    raise PublicationEvidenceChanged("canonical sources changed before publication")
+                foreign += 1
+        elif path.suffix == ".md":
+            raw = path.read_bytes()
+            text = raw.decode("utf-8", errors="strict")
+            counts, candidates = _compact_file_index(path, root, text=text)
+            if not counts:
+                raise ValueError(f"unidentifiable canonical compact: {path}")
+            if path in old:
+                # Свёртки неизменяемы целиком, не только в метаданных: поздняя правка любой
+                # части прежнего текста останавливает публикацию. Смена лишь файловых метаданных
+                # при неизменных байтах не делает её другой свёрткой.
+                digest = hashlib.sha256(raw).hexdigest()
+                if read_compacts.get(path.as_posix()) != digest:
+                    raise ValueError(f"canonical compact text changed before publication: {path.name}")
+                if ((candidates.get(path.stem) or {})
+                        != (evidence.get("compacts") or {}).get(path.stem)):
+                    raise ValueError(f"canonical compact rewritten before publication: {path.name}")
+                foreign += 1
+                continue
+            for cid in counts:
+                if cid in known_compacts:
+                    raise ValueError("canonical sources changed before publication")
+                if belongs((candidates.get(cid) or {}).get("chat_id")):
+                    raise PublicationEvidenceChanged("canonical sources changed before publication")
+                foreign += 1
+        else:
+            text = path.read_text(encoding="utf-8", errors="strict")
+            data = _json_object(text)
+            if (not data and text.strip() != "{}") or any(
+                    not isinstance(value, str) for value in data.values()
+            ):
+                raise ValueError(f"invalid canonical place bindings: {path}")
+            if publication_place_scope(data, place) != publication_place_scope(places, place):
+                raise ValueError("canonical place bindings changed before publication")
+            foreign += 1
+    return {"changed": len(changed), "foreign": foreign}
+
+
+def publication_drift(memory_dir: str | Path, evidence: dict[str, Any], stamp: tuple, *,
+                      place: str, belongs=None, attempts: int = 3) -> dict[str, int]:
+    """Что изменилось после полного чтения `publication_evidence_index`, и касается ли это места.
+
+    Прежняя сверка перед публикацией сравнивала отпечаток ВСЕЙ жизни: любое дописание в любом
+    месте срывало уже доказанную свёртку этого. Доказательство свёртки опирается на источники
+    своего места — его события, его свёртки, его связи; чужая запись в нём не участвует.
+
+    Возвращает `{"changed": n, "foreign": n}`. Поднимает `ValueError`, если изменилось что-то
+    своё: событие места (в том числе ревизия его сообщения из-под другого ключа того же пира),
+    свёртка места или совпавший с чужим id, связь места, — а также то, что здесь не разобрать:
+    удалённый, заменённый или переписанный файл, недекодируемая строка.
+
+    `belongs(key)` — принадлежит ли ключ разговору места (журнал свёрток и реестр маршрутов,
+    тем же правилом, что сборка событий места); без него — только журнал свёрток.
+    """
+    tries = max(1, int(attempts))
+    for attempt in range(tries):
+        try:
+            return _publication_drift_once(Path(memory_dir).resolve(), evidence, stamp,
+                                           str(place), belongs)
+        except (OSError, _PublicationTorn) as failure:
+            if attempt + 1 >= tries:
+                raise ValueError("canonical evidence changed during publication proof "
+                                 f"({failure})") from failure
+            _time.sleep(0.02 * (attempt + 1))
+    raise AssertionError("unreachable")
 
 
 def _meta_strings(meta: dict[str, Any], *keys: str) -> bool:
@@ -1037,20 +1529,77 @@ def _resolve_compact(compact_id: str, evidence: dict[str, Any], stack: set[str],
     `superseded` — исходные события, переставшие быть текущими. Это причина, по которой
     свёртка годна для покрытия и не годна для показа, и список затронутых событий.
     """
-    if compact_id in stack:
-        return _invalid_resolution()
+    # Keep the depth-first validation order, but keep its frames on the heap.
+    # A single output list avoids copying the prefix at every rolling edge.
+    # Duplicate leaves invalidate the root, even across disjoint child paths;
+    # Telegram revision lineages are still checked only within each node.
+    leaves: list[str] = []
+    seen_events: set[str] = set()
+    superseded: list[str] = []
+    active = set(stack)
+    # Only private, freshly proved child results in this exact batch and mode.
+    subtrees = evidence.subtrees if isinstance(evidence, _RecordingEvidence) else None
+    frames = []
+    node_id = compact_id
+    current_ids = current_ids_view(evidence)
+    child_result = None
+    while True:
+        if node_id is not None:
+            if node_id in active:
+                return _invalid_resolution()
+            saved = subtrees.get(node_id) if subtrees and frames else None
+            if saved is not None:
+                result, (events, nodes) = saved
+                # Preserve DFS order, all transitive invalidation grounds and
+                # both duplicate checks. On overlap let the ordinary walk decide.
+                if active.isdisjoint(nodes) and seen_events.isdisjoint(result["leaves"]):
+                    evidence.events_seen.update(events)
+                    evidence.compacts_seen.update(nodes)
+                    leaves.extend(result["leaves"])
+                    seen_events.update(result["leaves"])
+                    superseded.extend(result["superseded"])
+                    subtrees.move_to_end(node_id)
+                    child_result = result
+                    node_id = None
+                    continue
+            active.add(node_id)
+            frames.append((node_id, _resolve_compact_node(
+                node_id, evidence, current_ids, require_current,
+                leaves, seen_events, superseded)))
+        try:
+            node_id = frames[-1][1].send(child_result)
+            child_result = None
+        except StopIteration as done:
+            active.remove(frames.pop()[0])
+            child_result = done.value
+            if not child_result["valid"]:
+                return child_result
+            if not frames:
+                return dict(child_result, leaves=leaves, superseded=superseded)
+            node_id = None
+
+
+def _resolve_compact_node(compact_id: str, evidence: dict[str, Any],
+                          current_ids: set[str] | frozenset[str], require_current: bool,
+                          leaves: list[str], seen_events: set[str], superseded: list[str]
+                          ) -> Generator[str, dict[str, Any], dict[str, Any]]:
+    """Validate one node, yielding child IDs and receiving their bound summaries."""
     meta = (evidence.get("compacts") or {}).get(compact_id)
     if not isinstance(meta, dict):
         return _invalid_resolution()
-    stack = {*stack, compact_id}
-    leaves: list[str] = []
+    first_leaf = len(leaves)
     timestamps: list[str] = []
-    superseded: list[str] = []
-    current_ids = current_ids_view(evidence)
     lineages: set[tuple[str, int]] = set()
     automatic = not bool(meta.get("legacy") or meta.get("degraded"))
     direct = True
-    for event_id in meta.get("source_event_ids") or []:
+    event_ids = meta.get("source_event_ids") or ()
+    child_ids = meta.get("source_compact_ids") or ()
+    tier, depth = meta.get("tier"), meta.get("depth")
+    if event_ids and child_ids and len(child_ids) != 1:
+        return _invalid_resolution()
+    if event_ids and not child_ids and not meta.get("legacy") and (tier, depth) != (1, 1):
+        return _invalid_resolution()
+    for event_id in event_ids:
         event_id = str(event_id)
         row = (evidence.get("events") or {}).get(event_id)
         # КАЖДОЕ событие доказывается ЯВНО и в обоих режимах. Раньше эти четыре
@@ -1076,8 +1625,8 @@ def _resolve_compact(compact_id: str, evidence: dict[str, Any], stack: set[str],
             # non-Telegram event remains eligible; only Telegram message lineages
             # collapse»). Любая другая причина — чужой вид, подделка, событие вне
             # ленты — остаётся отказом в ОБОИХ режимах.
-            if (str(row.get("kind") or "") != "conversation_message"
-                    or telegram_message_key(row) is None):
+            lineage = telegram_message_key(row)
+            if str(row.get("kind") or "") != "conversation_message" or lineage is None:
                 return _invalid_resolution()
             # Ещё одно, что молча гарантировало членство: внутри ОДНОЙ свёртки не
             # могло оказаться двух ревизий одного сообщения — текущая ревизия ровно
@@ -1086,53 +1635,53 @@ def _resolve_compact(compact_id: str, evidence: dict[str, Any], stack: set[str],
             # только внутри своей свёртки: ветвь родителей ЗАКОННО может нести
             # старую ревизию в одном компакте и новую в другом — это история, а не
             # подделка.
-            lineage = telegram_message_key(row)
-            if lineage is not None:
-                if lineage in lineages:
-                    return _invalid_resolution()
-                lineages.add(lineage)
             superseded.append(event_id)
         else:
             lineage = telegram_message_key(row)
-            if lineage is not None:
-                if lineage in lineages:
-                    return _invalid_resolution()
-                lineages.add(lineage)
+        if lineage is not None:
+            if lineage in lineages:
+                return _invalid_resolution()
+            lineages.add(lineage)
+        if event_id in seen_events:
+            return _invalid_resolution()
+        seen_events.add(event_id)
         leaves.append(event_id)
         timestamps.append(str(row.get("ts") or ""))
         event_automatic, event_direct = _event_evidence_class(row)
         automatic = automatic and event_automatic
         direct = direct and event_direct
-    for parent in meta.get("source_compact_ids") or []:
-        resolved = _resolve_compact(str(parent), evidence, stack,
-                                    require_current=require_current)
-        if not resolved["valid"]:
-            return resolved
-        superseded.extend(resolved.get("superseded") or ())
-        parent_meta = (evidence.get("compacts") or {}).get(str(parent)) or {}
-        if not same_conversation(parent_meta.get("chat_id"), meta.get("chat_id"),
-                                 evidence.get("places")):
+    for child_id in child_ids:
+        child = (evidence.get("compacts") or {}).get(str(child_id))
+        if not isinstance(child, dict) or child.get("legacy"):
             return _invalid_resolution()
-        leaves.extend(resolved["leaves"])
+        child_tier, child_depth = child.get("tier"), child.get("depth")
+        if not all(type(value) is int for value in (tier, depth, child_tier, child_depth)):
+            return _invalid_resolution()
+        # Rolling uses exactly one predecessor at the same tier and adds one
+        # level. An ordinary tier fold consumes only lower, shallower children.
+        if event_ids:
+            if tier != child_tier or depth != child_depth + 1:
+                return _invalid_resolution()
+        elif tier <= child_tier or depth <= child_depth:
+            return _invalid_resolution()
+        if not same_conversation(child.get("chat_id"), meta.get("chat_id"), evidence.get("places")):
+            return _invalid_resolution()
+        # The explicit driver resumes this node only after a valid child.
+        resolved = yield str(child_id)
         timestamps.extend([resolved["first_ts"], resolved["last_ts"]])
         automatic = automatic and bool(resolved["automatic"])
         direct = direct and bool(resolved["direct"])
-    unique_leaves = list(dict.fromkeys(leaves))
     timestamps = [value for value in timestamps if value]
     first_ts = min(timestamps, default="")
     last_ts = max(timestamps, default="")
-    if (not unique_leaves
-            or len(unique_leaves) != len(leaves)
-            or meta.get("event_count") != len(unique_leaves)
+    count = len(leaves) - first_leaf
+    if (not count
+            or meta.get("event_count") != count
             or meta.get("first_ts") != first_ts
             or meta.get("last_ts") != last_ts):
         return _invalid_resolution()
-    return {
-        "valid": True, "automatic": automatic,
-        "leaves": unique_leaves, "direct": direct,
-        "first_ts": first_ts, "last_ts": last_ts,
-        "superseded": list(dict.fromkeys(superseded)),
-    }
+    return {"valid": True, "automatic": automatic, "direct": direct,
+            "first_ts": first_ts, "last_ts": last_ts}
 
 
 def _resolve_claim_evidence(meta: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
@@ -1201,10 +1750,11 @@ class _RecordingEvidence:
     докстринге `_memoized_resolution`): `events` и `compacts` заворачиваются в
     регистраторы, `current_event_ids` и `places` отдаются как есть — членство в них
     влияет только на события и свёртки, которые разрешение и так спросило."""
-    __slots__ = ("_base", "_events", "_compacts", "events_seen", "compacts_seen")
+    __slots__ = ("_base", "_events", "_compacts", "events_seen", "compacts_seen", "subtrees")
 
     def __init__(self, base: dict[str, Any]) -> None:
         self._base = base
+        self.subtrees = None
         self.events_seen: set[str] = set()
         self.compacts_seen: set[str] = set()
         self._events = _RecordingMap(base.get("events") or {}, self.events_seen)
@@ -1240,9 +1790,9 @@ def _carry_resolutions(previous: dict[str, Any], result: dict[str, Any]) -> None
         return
     old_events = previous.get("events") or {}
     new_events = result.get("events") or {}
-    changed_events: set[str] = set(old_events.keys() ^ new_events.keys())
-    for event_id in old_events.keys() & new_events.keys():
-        old_row, new_row = old_events[event_id], new_events[event_id]
+    changed_events = old_events.keys() ^ new_events.keys()
+    for event_id, old_row in old_events.items():
+        new_row = new_events.get(event_id)
         # Строки из неизменённых файлов — те же объекты (пофайловый кэш), поэтому
         # почти всё решается сравнением идентичности, без сравнения словарей.
         if old_row is not new_row and old_row != new_row:
@@ -1260,15 +1810,26 @@ def _carry_resolutions(previous: dict[str, Any], result: dict[str, Any]) -> None
             changed_compacts.add(compact_id)
     changed_compacts |= ((previous.get("duplicate_compacts") or set())
                          ^ (result.get("duplicate_compacts") or set()))
+    # Symmetric difference of two near-identical large dict views may leave
+    # a one-element set with hundreds of thousands of empty slots. Iterate
+    # that sparse table only once, not once per dependent compact below.
+    changed_events = set(changed_events)
+    changed_compacts = set(changed_compacts)
     carried_memo: dict[Any, dict[str, Any]] = {}
     carried_deps: dict[Any, tuple[frozenset[str], frozenset[str]]] = {}
+    # A validity batch shares one dependency pair across many entries. Keep
+    # the pairs alive in deps and check each pair just once per rebuild.
+    checked = {}
     for memo_key, resolved in memo.items():
         dep = deps.get(memo_key)
         if dep is None:
             continue
-        dep_events, dep_compacts = dep
-        if (dep_events.isdisjoint(changed_events)
-                and dep_compacts.isdisjoint(changed_compacts)):
+        unchanged = checked.get(id(dep))
+        if unchanged is None:
+            dep_events, dep_compacts = dep
+            unchanged = checked[id(dep)] = (dep_events.isdisjoint(changed_events)
+                                           and dep_compacts.isdisjoint(changed_compacts))
+        if unchanged:
             carried_memo[memo_key] = resolved
             carried_deps[memo_key] = dep
     if carried_memo:
@@ -1277,7 +1838,7 @@ def _carry_resolutions(previous: dict[str, Any], result: dict[str, Any]) -> None
 
 
 def _memoized_resolution(compact_id: str, evidence_index: dict[str, Any], *,
-                         require_current: bool) -> dict[str, Any]:
+                         require_current: bool, _subtrees=None) -> dict[str, Any]:
     """Разрешение свёртки — ЧИСТАЯ функция от индекса доказательств.
 
     Проверено построчно: `_resolve_compact` не открывает ни одного файла и читает
@@ -1309,10 +1870,19 @@ def _memoized_resolution(compact_id: str, evidence_index: dict[str, Any], *,
         # ни одно из оснований не изменилось. Гонка двух потоков на одном ключе
         # безвредна: функция чистая, оба посчитают одно и то же.
         view = _RecordingEvidence(evidence_index)
+        view.subtrees = _subtrees
         hit = _resolve_compact(str(compact_id), view, set(),
                                require_current=require_current)
+        grounds = (frozenset(view.events_seen), frozenset(view.compacts_seen))
+        if _subtrees is not None and hit["valid"] and len(hit["leaves"]) <= 8192:
+            # Snapshot before publishing the mutable public result. Bound both
+            # entry count and retained leaf references. Discard at batch end.
+            saved = dict(hit, leaves=tuple(hit["leaves"]), superseded=tuple(hit["superseded"]))
+            if len(_subtrees) >= 256:
+                _subtrees.popitem(last=False)
+            _subtrees[str(compact_id)] = (saved, grounds)
         memo[key] = hit
-        deps[key] = (frozenset(view.events_seen), frozenset(view.compacts_seen))
+        deps[key] = grounds
     return hit
 
 
@@ -1331,6 +1901,456 @@ def compact_coverage(compact_id: str, evidence_index: dict[str, Any]) -> dict[st
     события, чья ревизия устарела, и такая свёртка обязана считаться `needs_refresh`,
     а её recap — не ехать в живой кадр."""
     return _memoized_resolution(compact_id, evidence_index, require_current=False)
+
+
+# ---------------------------------------------------------------------------
+# Валидность БЕЗ упорядоченного списка листьев — 05.12.2026.
+#
+# Блокер кандидата 7991a7f5 (задача d32e7c5c). `_filter_compact_graph` спрашивает о
+# каждой свёртке места два вопроса — «можно показать» и «уже свёрнуто» — и на каждый
+# получал ПОЛНЫЙ ответ: упорядоченные `leaves`, `superseded` и основания, то есть весь
+# вывод своего поддерева. Для rolling-цепочки с одним событием на поколение это сумма
+# длин: i посещений у поколения i, Θ(n²). На 2856 поколениях — по 4,08 млн посещений узла
+# на режим, столько же ссылок в `leaves` и в основаниях, на каждый холодный индекс, под
+# замком места. Диагностика координатора: 25-секундный пробник не вернулся из
+# `_resolve_compact_node`, полный пробник — из подготовки refresh за 360 с.
+#
+# Здесь тот же вопрос решается тем же кодом проверки, но лист попадает в доказательство
+# один раз на путь, а не один раз на каждого предка:
+#
+#   * узел с НЕ БОЛЕЕ одним ребёнком доказывается тем же генератором `_resolve_compact_node`
+#     — собственные события, кромка к ребёнку, event_count и границы времени проверяет он.
+#     Его ребёнок к этому моменту уже доказан, и генератор получает готовый ответ ребёнка:
+#     ровно тот, который прежний водитель получил бы от обхода поддерева ребёнка.
+#     Общим на весь путь снизу вверх служит только множество листьев `seen_events`;
+#     итог узла — словарь из пяти полей, без `leaves`;
+#   * узел с несколькими детьми (ярусная свёртка) остаётся прежнему полному обходу
+#     `_memoized_resolution` — со своим memo и своими основаниями; его листья становятся
+#     началом пути, когда по узлу катаят дальше;
+#   * отказа ничем не обходится: раз один узел под ним недоказуем, всё выше него
+#     недоказуемо тоже, и это запоминается с теми же основаниями.
+#
+# Валидность родителя ИЗ валидности ребёнка не выводится. В прежнем водителе `count`
+# узла — собственные события ПЛЮС всё поддерево ребёнка, добавленное рекурсией между
+# двумя `len(leaves)`; здесь поддерево уже посчитано, и в точке `yield` к длине
+# прибавляется его ЧИСЛО (`_NodeLeaves`). Повтор листа в поддереве бывший водитель
+# встречал на втором вхождении — в любом узле; этот встречает его там же: множество
+# листьев ребёнка стоит под собственными событиями родителя.
+#
+# Память: одна запись на узел и один путь, линейные. Публичные `compact_evidence` и
+# `compact_coverage` эту память не читают и не пишут: им по-прежнему принадлежат ключи
+# `(id, режим)` с полным ответом, а здесь ключи другого вида — (`"validity"`, id, режим)
+# и (`"path"`, номер, режим). `_carry_resolutions` не менялся: он переносит и снимает
+# эти записи тем же правилом, что и полные ответы, — по основаниям. Место узла в пути
+# (`_path`, `_at`) записано в самой записи узла и едет вместе с ней.
+#
+# Потоки (06.12.2026, после первого прогона центра на Linux). Пакет — приватное состояние
+# до своей записи, и два пакета одного процесса вперемешку портили индекс: поток B,
+# доказавший часть цепочки, находил ответы потока A на остальное — и его собственный
+# частичный путь оставался «продлённым» и публиковался рядом с полным (красный тест
+# `test_two_threads_proving_one_cold_chain_agree`); записи публиковались раньше путей,
+# и читатель в этом окне видел ответ со ссылкой на ещё невидимый путь. Теперь:
+#   * пакеты одного процесса идут по одному (`_VALIDITY_LOCK`): второй находит ответы
+#     первого готовыми и не делает ничего;
+#   * основания, затем ответы И пути — одной записью в memo: читатель, который замка
+#     не берёт (`_carry_resolutions` на другом потоке), видит либо всё, либо ничего;
+#   * и каждая запись сама по себе правильно оформлена, даже если два пакета всё же
+#     исполняются вперемешку (`_ValidityBatch.commit`): путь, оставленный ради более
+#     длинного продолжления, не публикуется, а опубликованный путь не заменяется более
+#     коротким. Это страховка — сегодня перемешивание исключено замком.
+_VALIDITY_KIND = "validity"
+_PATH_KIND = "path"
+_PATH_SEQUENCE = itertools.count()
+_VALIDITY_LOCK = threading.RLock()
+
+
+class _PathProof:
+    """Доказанный путь: узлы с не более чем одним ребёнком, снизу вверх.
+
+    `nodes`, `results` и `counts` параллельны; `leaves[:counts[i]]` — в точности
+    исходные события под `nodes[i]`. Выше первого отказа ответы неверны, а `leaves`
+    заканчиваются на последнем верном узле. После записи в индекс не меняется: продление
+    пути строит новый объект — старый могут держать другой поток и прежний индекс."""
+
+    __slots__ = ("nodes", "results", "counts", "leaves")
+
+    def __init__(self, nodes: tuple, results: tuple, counts: tuple, leaves: tuple) -> None:
+        self.nodes = nodes
+        self.results = results
+        self.counts = counts
+        self.leaves = leaves
+
+
+class _NodeLeaves:
+    """`leaves` глазами генератора ОДНОГО узла: поддерево ребёнка посчитано по ссылке.
+
+    `_resolve_compact_node` обращается к `leaves` ровно двумя способами: `len` в начале
+    и в конце и `append` на каждое собственное событие. Прежнему водителе между этими
+    `len` рекурсия добавляла листья всего поддерева ребёнка. Здесь они уже в множестве
+    пути, и в точке `yield` достаточно прибавить их число — без копий на каждого предка.
+    Любое иное обращение к `leaves` упадёт здесь громко, а не примет свёртку молча."""
+
+    __slots__ = ("own", "_base")
+
+    def __init__(self) -> None:
+        self.own: list[str] = []
+        self._base = 0
+
+    def __len__(self) -> int:
+        return self._base + len(self.own)
+
+    def append(self, event_id: str) -> None:
+        self.own.append(event_id)
+
+    def inherit(self, count: int) -> None:
+        self._base += count
+
+
+class _PathWork:
+    """Рабочая копия пути на время одного пакета: списки и множество приватны пакету."""
+
+    __slots__ = ("key", "nodes", "results", "counts", "leaves", "seen", "grounds", "extended")
+
+    def __init__(self, key, nodes: list, results: list, counts: list, leaves: list,
+                 seen: set, grounds: tuple) -> None:
+        self.key = key
+        self.nodes = nodes
+        self.results = results
+        self.counts = counts
+        self.leaves = leaves
+        self.seen = seen
+        self.grounds = grounds
+        self.extended = False
+
+    def prefix(self, position: int) -> "_PathWork":
+        """Новый путь до среднего узла: второй родитель над ним не продлевает чужой."""
+        count = self.counts[position]
+        leaves = self.leaves[:count]
+        return _PathWork(None, self.nodes[:position + 1], self.results[:position + 1],
+                         self.counts[:position + 1], leaves, set(leaves), self.grounds)
+
+    def freeze(self) -> _PathProof:
+        return _PathProof(tuple(self.nodes), tuple(self.results), tuple(self.counts),
+                          tuple(self.leaves))
+
+
+class _ValidityBatch:
+    """Валидность нескольких свёрток ОДНОГО индекса в ОДНОМ режиме, записываемая разом.
+
+    Пакет не виден другим потокам, пока не записан (`commit`). Основания у всех его
+    записей общие — всё, что пакет спрашивал у индекса, плюс основания того, на чём он
+    строил; это шире точных оснований узла и потому всегда безопасно: снимается лишнее,
+    но не переносится протухшее. Порядок записи — основания прежде ответов, ответы и
+    пути — одной записью (`commit`)."""
+
+    __slots__ = ("index", "mode", "view", "memo", "deps", "records", "working", "extra",
+                 "adopted", "current_ids", "invalid", "subtrees")
+
+    def __init__(self, evidence_index: dict[str, Any], require_current: bool) -> None:
+        self.index = evidence_index
+        self.mode = bool(require_current)
+        self.subtrees = OrderedDict()
+        self.view = _RecordingEvidence(evidence_index)
+        self.memo = evidence_index.get(_RESOLUTION_MEMO_KEY)
+        if self.memo is None:
+            self.memo = evidence_index[_RESOLUTION_MEMO_KEY] = {}
+        self.deps = evidence_index.get(_RESOLUTION_DEPS_KEY)
+        if self.deps is None:
+            self.deps = evidence_index[_RESOLUTION_DEPS_KEY] = {}
+        self.records: dict[Any, dict[str, Any]] = {}
+        self.working: dict[Any, _PathWork] = {}
+        self.extra: dict[Any, tuple[Any, ...]] = {}
+        # Чужие пути, встреченные уже после того, как пакет нарастил собственный.
+        self.adopted: list[tuple[str, ...]] = []
+        self.current_ids = current_ids_view(evidence_index)
+        self.invalid = _invalid_resolution()
+
+    def existing(self, node: str) -> tuple[dict[str, Any], Any, bool] | None:
+        """(ответ, его ключ в memo, записан этим пакетом) или None — ещё не доказан."""
+        mode = self.mode
+        full = self.memo.get((node, mode))
+        if full is not None:
+            return full, (node, mode), False
+        key = (_VALIDITY_KIND, node, mode)
+        answer = self.records.get(key)
+        if answer is not None:
+            return answer, key, True
+        answer = self.memo.get(key)
+        return None if answer is None else (answer, key, False)
+
+    def grounds(self, key: Any, local: bool) -> tuple[Any, ...] | None:
+        """Прежние основания готового ответа; None — в это мгновение они неизвестны."""
+        if local:
+            return self.extra.get(key, ())
+        pair = self.deps.get(key)
+        return None if pair is None else (pair,)
+
+    def place(self, answer: dict[str, Any], node: str) -> tuple[Any, int] | None:
+        """(ключ пути, позиция узла в нём) или None, когда ссылкой пользоваться нельзя."""
+        path_key, position = answer.get("_path"), answer.get("_at")
+        if path_key is None or type(position) is not int or position < 0:
+            return None
+        work = self.working.get(path_key)
+        members = getattr(work if work is not None else self.memo.get(path_key), "nodes", None)
+        # Устаревшая ссылка: путь, который она называет, заменён другим потоком или снят переносом.
+        if members is None or position >= len(members) or members[position] != node:
+            return None
+        return path_key, position
+
+    def hold(self, path_key: Any) -> _PathWork | None:
+        """Рабочая копия записанного пути — одна на пакет, каким бы ни был его возраст."""
+        work = self.working.get(path_key)
+        if work is None:
+            proof = self.memo.get(path_key)
+            pair = self.deps.get(path_key)
+            if not isinstance(proof, _PathProof) or pair is None:
+                return None
+            work = _PathWork(path_key, list(proof.nodes), list(proof.results),
+                             list(proof.counts), list(proof.leaves), set(proof.leaves),
+                             (pair,))
+            self.working[path_key] = work
+        return work
+
+    def bury(self, path: list[str], grounds: tuple[Any, ...] | None) -> dict[str, Any]:
+        """Под каждым узлом `path` есть недоказуемый узел — значит, недоказуемы и они."""
+        if grounds is None:
+            return self.invalid
+        for node in path:
+            key = (_VALIDITY_KIND, node, self.mode)
+            self.records[key] = self.invalid
+            self.extra[key] = grounds
+        return self.invalid
+
+    def note_foreign(self, answer: dict[str, Any], key: Any, local: bool) -> None:
+        """Пакет, уже доказавший что-то своё, встретил чужой готовый ответ.
+
+        Так бывает, только если другой пакет писал в тот же индекс вперемешку с этим.
+        Свой наращённый путь может оказаться началом чужого — чужой запоминается, чтобы
+        свой потом не опубликовать рядом (`commit`). В обычном потоке, где пакеты идут по
+        одному, чужой ответ встречается лишь пока у пакета нет своего наращённого пути."""
+        if local or key[0] != _VALIDITY_KIND or not answer.get("valid"):
+            return
+        if not any(work.extended for work in self.working.values()):
+            return
+        proof = self.memo.get(answer.get("_path"))
+        if isinstance(proof, _PathProof):
+            nodes = tuple(proof.nodes)
+            if nodes not in self.adopted:
+                self.adopted.append(nodes)
+
+    def prove(self, compact_id: str) -> dict[str, Any] | None:
+        """Валидность одной свёртки; None — ответить может только прежний полный обход.
+
+        Сверху вниз собираются недоказанные узлы единственной цепочки ребёнка, снизу
+        вверх по ним поднимается доказательство. В пакете, где дети идут раньше
+        родителей, вниз не приходится идти дальше собственного ребёнка."""
+        found = self.existing(compact_id)
+        if found is not None:
+            self.note_foreign(*found)
+            return found[0]
+        compacts = self.view.get("compacts")
+        path: list[str] = []
+        on_path: set[str] = set()
+        node = compact_id
+        while True:
+            found = self.existing(node)
+            if found is not None:
+                answer, key, local = found
+                grounds = self.grounds(key, local)
+                if not answer["valid"]:
+                    return self.bury(path, grounds)
+                if grounds is None:
+                    return None
+                if key[0] == _VALIDITY_KIND:
+                    placed = self.place(answer, node)
+                    if placed is None:
+                        return None
+                    path_key, position = placed
+                    self.note_foreign(answer, key, local)
+                    held = self.hold(path_key)
+                    if held is None:
+                        return None
+                    work = held if position == len(held.nodes) - 1 else held.prefix(position)
+                else:
+                    leaves = answer.get("leaves") or ()
+                    work = _PathWork(None, [node], [answer], [len(leaves)], list(leaves),
+                                     set(leaves), grounds)
+                break
+            if node in on_path:
+                return self.bury(path, ())          # цикл: он в поддереве каждого из них
+            meta = compacts.get(node)
+            if not isinstance(meta, dict):
+                path.append(node)
+                return self.bury(path, ())
+            children = meta.get("source_compact_ids") or ()
+            if len(children) > 1:
+                # Несколько детей: узел остаётся прежнему полному обходу с его основаниями.
+                _memoized_resolution(node, self.index, require_current=self.mode,
+                                     _subtrees=self.subtrees)
+                continue
+            on_path.add(node)
+            path.append(node)
+            if not children:
+                work = _PathWork(None, [], [], [], [], set(), ())
+                break
+            node = str(children[0])
+        if not path:
+            # Сама свёртка — узел с несколькими детьми: прежний обход только что ответил на неё.
+            return self.existing(compact_id)[0]
+        return self.raise_path(work, path)
+
+    def raise_path(self, work: _PathWork, path: list[str]) -> dict[str, Any]:
+        """Доказать `path` (сверху вниз) по уже доказанному началу `work`, снизу вверх."""
+        nodes, results, counts = work.nodes, work.results, work.counts
+        seen = work.seen
+        inherited = counts[-1] if counts else 0
+        child = results[-1] if results else None
+        superseded: list[str] = []
+        upward = list(reversed(path))
+        base = len(nodes)
+        for index, node in enumerate(upward):
+            node_leaves = _NodeLeaves()
+            generator = _resolve_compact_node(
+                node, self.view, self.current_ids, self.mode, node_leaves, seen, superseded)
+            try:
+                generator.send(None)
+            except StopIteration as done:
+                answer = done.value
+            else:
+                node_leaves.inherit(inherited)
+                try:
+                    generator.send(child)
+                except StopIteration as done:
+                    answer = done.value
+                else:
+                    answer = self.invalid        # у узла с одним ребёнком один `yield`
+            if not answer["valid"]:
+                # Генератор добавил в множество то, что успел проверить у этого узла.
+                seen.difference_update(node_leaves.own)
+                for dead in upward[index:]:
+                    nodes.append(dead)
+                    results.append(self.invalid)
+                    counts.append(inherited)
+                break
+            child = answer
+            inherited += len(node_leaves.own)
+            nodes.append(node)
+            results.append(answer)
+            counts.append(inherited)
+            work.leaves.extend(node_leaves.own)
+        if work.key is None:
+            work.key = (_PATH_KIND, next(_PATH_SEQUENCE), self.mode)
+        work.extended = True
+        self.working[work.key] = work
+        self.extra[work.key] = work.grounds
+        for offset, node in enumerate(upward):
+            key = (_VALIDITY_KIND, node, self.mode)
+            answer = results[base + offset]
+            # Доказанному узлу записывается и его место в пути: следующее поколение
+            # продолжит путь отсюда. Отказу продолжать нечего.
+            self.records[key] = (self.invalid if not answer["valid"]
+                                 else dict(answer, _path=work.key, _at=base + offset))
+            self.extra[key] = work.grounds
+        # Спрашивали верхний узел пути (`path` собран сверху вниз).
+        return self.records[(_VALIDITY_KIND, path[0], self.mode)]
+
+    def commit(self) -> None:
+        """Записать пакет в индекс: основания прежде ответов, ответы и пути — одной записью."""
+        proved = [work for work in self.working.values() if work.extended]
+        if not self.records:
+            return
+        left: set[Any] = set()
+        kept: list[_PathWork] = []
+        # A longer path can only shadow another path with the same first node.
+        # Independent compacts used to pay a full pairwise scan here.
+        by_start = {}
+        for work in proved:
+            by_start.setdefault(work.nodes[0], []).append(work)
+        for work in proved:
+            nodes = tuple(work.nodes)
+            stored = self.memo.get(work.key)
+            # Путь — начало более длинного: его взяли из индекса либо нарастили в этом же
+            # пакете другим образом. Публиковать его не нужно: для всех его узлов в индексе
+            # лежат ответы продолжения.
+            shadowed = any(len(other) > len(nodes) and other[:len(nodes)] == nodes
+                           for other in self.adopted)
+            shadowed = shadowed or any(
+                other is not work and len(other.nodes) > len(nodes)
+                and tuple(other.nodes[:len(nodes)]) == nodes for other in by_start[nodes[0]])
+            # Published path is never replaced by a shorter one or by another beginning:
+            # записи, которые на него указывают, остались бы ссылками в пустоту.
+            regressed = (isinstance(stored, _PathProof)
+                         and (len(nodes) < len(stored.nodes)
+                              or nodes[:len(stored.nodes)] != stored.nodes))
+            if shadowed or regressed:
+                left.add(work.key)
+            else:
+                kept.append(work)
+        published = self.records
+        if left:
+            # Записи, указывающие на непубликованный путь, не пишутся тоже.
+            published = {key: record for key, record in self.records.items()
+                         if record.get("_path") not in left}
+            if not published:
+                return
+        asked = (frozenset(self.view.events_seen), frozenset(self.view.compacts_seen))
+        fresh: dict[Any, Any] = {}
+        # 06.12: записи, продолжившие один и тот же путь, получают ОДНУ пару расширенных
+        # оснований. Прежде объединение считалось для каждой записи: пакет, доказавший
+        # заново длинную цепочку поверх уже доказанного начала, тратил на каждую запись
+        # объединение размера всей цепочки — n записей × n членов. Состав тот же.
+        widened: dict[tuple, tuple] = {}
+        for key in (*published, *(work.key for work in kept)):
+            older = self.extra.get(key)
+            if not older:
+                fresh[key] = asked
+                continue
+            shared = widened.get(older)
+            if shared is None:
+                shared = widened[older] = (asked[0].union(*(pair[0] for pair in older)),
+                                           asked[1].union(*(pair[1] for pair in older)))
+            fresh[key] = shared
+        # Читатель между двумя записями видит либо прежний ответ с более широкими
+        # основаниями, либо новый ответ целиком — но никогда не новый ответ со старыми.
+        # Ответы и пути уходят ОДНИМ слиянием словарей (атомарно под GIL): записи,
+        # ссылающиеся на путь, не могут быть видны раньше самого пути.
+        self.deps.update(fresh)
+        answers = dict(published)
+        answers.update((work.key, work.freeze()) for work in kept)
+        self.memo.update(answers)
+
+
+def compact_validity_batch(parsed: dict[str, Any], evidence_index: dict[str, Any], *,
+                           require_current: bool = True) -> dict[str, dict[str, Any]]:
+    """Validity of every compact of ``parsed`` (``{id: (meta, recap)}``), children first.
+
+    Same ``valid``/``automatic``/``direct``/``first_ts``/``last_ts`` as the full
+    resolution of each compact, without ordering its leaves.  The answers are the
+    index's own memo records: read-only.  A record proven on a path also names its
+    place there (``_path``, ``_at``) — bookkeeping for the next generation, not part
+    of the answer; a record that already had a full proof still carries ``leaves``.
+
+    One proving batch runs in a process at a time.  The work is memory-only and
+    under the GIL two batches could only interleave, never run side by side: the
+    second one finds what the first published and proves nothing twice."""
+    proved: dict[str, dict[str, Any]] = {}
+    with _VALIDITY_LOCK:
+        batch = _ValidityBatch(evidence_index, require_current)
+        for compact_id in sorted(parsed, key=lambda cid: parsed[cid][0]["depth"]):
+            answer = batch.prove(str(compact_id))
+            if answer is None:
+                answer = _memoized_resolution(compact_id, evidence_index,
+                                              require_current=require_current)
+            proved[compact_id] = answer
+        batch.commit()
+    return proved
+
+
+def compact_validity(compact_id: str, evidence_index: dict[str, Any], *,
+                     require_current: bool = True) -> dict[str, Any]:
+    """One compact's validity without its ordered leaf proof; see the module note above."""
+    return compact_validity_batch({str(compact_id): ({"depth": 0}, "")}, evidence_index,
+                                  require_current=require_current)[str(compact_id)]
 
 
 def claim_source(path: str | Path, *, evidence_index: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:

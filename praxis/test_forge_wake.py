@@ -732,7 +732,7 @@ class TestFinishTellsTheTruthAndDoesNotHoldTheLock(unittest.TestCase):
             calls.append("lock")
             yield lambda lease_sec=0.0: calls.append(f"beat:{lease_sec:.0f}")
 
-        with mock.patch.object(forge, "serverd_client", self._fake_serverd(calls)), \
+        with mock.patch.object(forge, "serverd_client", self._fake_serverd(calls, ok=True)), \
              mock.patch.object(forge, "_mutation_lock", _fake_lock):
             forge.finish("hcode-t", checked="глазами", submit=False)
         rpc = [i for i, c in enumerate(calls) if c.startswith("rpc:")]
@@ -768,9 +768,9 @@ class TestFinishTellsTheTruthAndDoesNotHoldTheLock(unittest.TestCase):
         with mock.patch.object(forge, "serverd_client", self._fake_serverd(calls)):
             out = forge.finish("hcode-t", checked="глазами", submit=False)
         self.assertIn("НЕИЗВЕСТН", out.upper())
-        self.assertIn("не знала", out)
+        self.assertIn("finish заблокирован", out)
         task = json.loads((forge.TASKS_DIR / "hcode-t" / "task.json").read_text(encoding="utf-8"))
-        self.assertTrue(task["finish_unknowns"], "незнание осталось в записи задачи")
+        self.assertEqual(task["status"], "active")
 
     def test_finish_asks_the_host_for_a_live_only_operation_survey(self):
         """Terminal history must not make a completed Forge task permanently uncloseable."""
@@ -926,6 +926,33 @@ class TestLostTaskReaperWakesHer(unittest.TestCase):
         self.assertEqual(forge.reconcile_lost_tasks(), 0)
         task = json.loads((forge.TASKS_DIR / "code-fresh" / "task.json").read_text(encoding="utf-8"))
         self.assertEqual(task["status"], "active")
+
+    def test_dead_unit_observation_does_not_refresh_task_idle_time(self):
+        d = self._task("code-dead-observed", forge.TASK_ABANDONED_SEC + 3600)
+        unit = d / "agents" / "agent-1"
+        unit.mkdir(parents=True)
+        forge._atomic_json(unit / "request.json", {"id": unit.name, "status": "running",
+                           "supervisor_pid": 999999, "supervisor_started_at": "fixture-birth"})
+        self._age_out(d, forge.TASK_ABANDONED_SEC + 3600)
+        forge._atomic_json(unit / "liveness.json", {"state": "exited", "observed_at": forge._now()})
+        with mock.patch.object(forge, "_pid_alive", return_value=False):
+            self.assertEqual(forge.reconcile_lost_tasks(), 1)
+            self.assertEqual(forge.reconcile_lost_tasks(), 0)
+        self.assertEqual(forge._read_json(d / "task.json")["status"], "lost")
+        self.assertFalse((unit / "result.json").exists())
+        self.assertEqual(len(self.core_events.undelivered({"subagent_result"})), 1)
+
+    def test_subagent_progress_preserves_task_idle_time_without_directory_replace(self):
+        d = self._task("code-just-worked", forge.TASK_ABANDONED_SEC + 3600)
+        unit = d / "agents" / "agent-1"
+        unit.mkdir(parents=True)
+        events = unit / "events.jsonl"
+        events.write_text("", encoding="utf-8")
+        self._age_out(d, forge.TASK_ABANDONED_SEC + 3600)
+        with events.open("a", encoding="utf-8") as stream:
+            stream.write('{"kind":"tool_result"}\n')
+        self.assertEqual(forge.reconcile_lost_tasks(), 0)
+        self.assertEqual(forge._read_json(d / "task.json")["status"], "active")
 
     def test_a_task_with_a_live_unit_is_left_alone(self):
         d = self._task("code-live", forge.TASK_ABANDONED_SEC + 3600)

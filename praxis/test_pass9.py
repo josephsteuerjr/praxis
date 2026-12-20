@@ -13,6 +13,7 @@ import json
 import time
 import types
 import unittest
+from unittest import mock
 
 import praxis_time
 
@@ -444,7 +445,7 @@ def _mk_repo() -> Path:
     _sh(d, "git", "init", "-q", "-b", "master")
     _sh(d, "git", "config", "user.name", "t")
     _sh(d, "git", "config", "user.email", "t@t")
-    (d / ".gitignore").write_text(".env\n", encoding="utf-8")  # как в живом: decoy .env не трекается
+    (d / ".gitignore").write_text(".env\n.proposals/\nignored/\n__pycache__/\n", encoding="utf-8")  # как в живом: служебные worktree и кэш не делают checkout грязным
     (d / "core.py").write_text("VALUE = 1\n", encoding="utf-8")
     (d / "soul").mkdir()
     (d / "soul" / "note.md").write_text("# n\n", encoding="utf-8")
@@ -545,6 +546,38 @@ GN_16_4 = ("Гном смотрел дифф целиком (свежий кон
 
 
 class TestImmuneAutoZone(ImmuneBase):
+    def setUp(self):
+        super().setUp()
+        # These cases exercise advisory immunity, not the durable process boundary.
+        # A completed deterministic gate keeps that distinction after submit became async.
+        self._gate_patch = mock.patch.object(
+            selfdev, "run_tests", side_effect=self._completed_gate)
+        self._gate_patch.start()
+        self.addCleanup(self._gate_patch.stop)
+        self.enterContext(mock.patch.object(selfdev, "_read_test_verification",
+            side_effect=lambda pid, vid, **kw: self._completed_gate(pid)))
+        self.enterContext(mock.patch.object(selfdev, "reviewer_gate",
+            side_effect=self._reviewer_receipt))
+
+    @staticmethod
+    def _reviewer_receipt(reviewer="", *args, **kwargs):
+        stage = kwargs.get("stage")
+        return {"status": "ok", "verdict": "approved", "note": str(reviewer or ""),
+                "review_task_id": "code-review-fixture", "review_id": "review-0123456789abcdef",
+                "reviewer_tree": stage.observed["proposal_tree_sha"] if stage is not None else ""}
+
+    @staticmethod
+    def _completed_gate(pid):
+        observed = selfdev._test_tree(pid)
+        core = (selfdev.worktree_path(pid) / "core.py").read_text(encoding="utf-8")
+        failed = "VALUE = 99" in core
+        return {"ok": not failed, "status": "failed" if failed else "passed",
+                "proposal_id": pid, "verification_id": selfdev._verification_id(pid, observed),
+                **observed, "incomplete": False, "exit": int(failed), "count": 1, "skips": 0,
+                "whole_case_skips": 0, "executed_cases": 1, "discovery_errors": 0,
+                "blocking": failed,
+                "summary": "1 тест, ЕСТЬ ПАДЕНИЯ" if failed else "1 тест, зелёные"}
+
     def _proposal(self, rel="soul/note.md", content="# n\nновая строка\n", title="заметка"):
         r = selfdev.begin("хочу лучше")
         self.assertTrue(r["ok"], r)

@@ -52,7 +52,19 @@ _AMBIENT_FLUSH_SEC = 60.0  # фоновый счётчик персиститс�
 CLASSES = ("не_увидела", "не_сочла_важным", "отложила", "запретил_егор", "мой_ритм")
 
 # Рычаги: env — дефолт Егора, мой персист поверх; границы — физика (широкие), не поведение.
+_HANDOVER = ("off", "owner", "dm", "addressed", "ask")
+_HANDOVER_DESC = ("off — продолжить работу, owner — дать ход личке Егора, "
+                  "dm — любой личке, addressed — ещё и прямым обращениям в группах. "
+                  "ask — решу сама коротким вызовом голоса по типу и ожиданию обращения "
+                  "без его текста. Один запрос на ожидающий проход за эту работу. "
+                  "Один ход за раз, затем вернусь к работе.")
+
 KNOBS: dict[str, dict] = {
+    "night_handover": dict(env="PRAXIS_NIGHT_HANDOVER", default="off", kind="choice",
+                           choices=_HANDOVER, desc="Между этапами ночного цикла. " + _HANDOVER_DESC),
+    "service_handover": dict(env="PRAXIS_SERVICE_HANDOVER", default="off", kind="choice",
+                             choices=_HANDOVER, desc="После сохранённого шага служебного хода "
+                             "с открытым Telegram. " + _HANDOVER_DESC),
     "debounce_sec": dict(env="PRAXIS_DEBOUNCE_SEC", default=4.0, lo=0.0, hi=120.0, kind="float",
                          desc="склейка всплеска сообщений перед ходом, сек"),
     "cooldown_dm": dict(env="PRAXIS_COOLDOWN_DM", default=8.0, lo=0.0, hi=3600.0, kind="float",
@@ -262,6 +274,9 @@ def _save_state(d: dict) -> None:
 def _parse(knob: str, raw) -> object | None:
     meta = KNOBS[knob]
     try:
+        if meta["kind"] == "choice":
+            value = str(raw).strip().lower()
+            return value if value in meta["choices"] else None
         if meta["kind"] == "float":
             return float(raw)
         if meta["kind"] == "int":
@@ -278,6 +293,8 @@ def _parse(knob: str, raw) -> object | None:
 
 def _in_bounds(knob: str, val) -> bool:
     meta = KNOBS[knob]
+    if meta["kind"] == "choice":
+        return val in meta["choices"]
     if meta["kind"] == "hours":
         return True
     return meta["lo"] <= val <= meta["hi"]
@@ -316,7 +333,9 @@ def effective() -> list[dict]:
     for knob, meta in KNOBS.items():
         row = {"knob": knob, "value": value(knob), "source": source_of(knob),
                "env": meta["env"], "default": meta["default"], "desc": meta["desc"]}
-        if meta["kind"] != "hours":
+        if meta["kind"] == "choice":
+            row["choices"] = list(meta["choices"])
+        elif meta["kind"] != "hours":
             row["bounds"] = [meta["lo"], meta["hi"]]
         ov = (_state().get("overrides") or {}).get(knob) or {}
         if ov.get("reason"):
@@ -408,13 +427,14 @@ def _skip_meta(meta: dict | None) -> dict:
 
     Список белый ради размера записи, а не ради запрета: журнал — кольцо, и произвольный
     payload вытеснил бы из него причины пропусков. Новую провенанс-строку сюда добавляют
-    вместе с её потребителем (`dropped`/`owner_lost` читает canary.dropped_addresses).
+    вместе с её потребителем (`dropped`/`owner_lost` читает canary.dropped_addresses,
+    `carried`/`waiting` — canary.coalesced_addresses).
     """
     if not isinstance(meta, dict):
         return {}
     clipped = {}
     limits = {"mode": 20, "mode_set_by": 40, "mode_reason": 200, "mode_until": 40,
-              "dropped": 24, "owner_lost": 8}
+              "dropped": 24, "owner_lost": 8, "carried": 24, "waiting": 24}
     for key, limit in limits.items():
         value = meta.get(key)
         if value not in (None, ""):
@@ -575,7 +595,7 @@ def describe() -> str:
         total = sum(amb.values())
         lines.append(f"Фон групп сегодня (среда, не пропуск): {total} сообщений в {len(amb)} чатах.")
     lines.append("Каждый пропуск имеет класс причины: не_увидела / не_сочла_важным / отложила / "
-                 "запретил_егор. Менять рычаги — set из owner-скоупа; это мои рычаги, "
+                 "запретил_егор. Менять рычаги можно через set в моём ходе, "
                  "Егор ставит свои через пульт (источник виден).")
     return "\n".join(lines)
 

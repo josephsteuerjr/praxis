@@ -254,6 +254,42 @@ class ToolCase(GenerationFixture):
                 delivered.assert_called_once_with(['late-result'])
                 self.assertEqual(frozen.call_count, 0 if is_dm else 1)
 
+    def test_late_result_with_ready_media_finishes_or_waits_for_retry(self):
+        import mtproto_runner as runner
+        from core import events
+        origin = {'chat_id': '777', 'scope': 'owner', 'is_dm': True, 'known': True}
+        value = self.submit(call='late-ready-media', channel=origin)
+        event = {'id': 'late-ready', 'payload': {'generation_id': value['generation_id']}}
+        envelope = SimpleNamespace(run_id='run-ready', failed=False, deferred=False,
+                                   retry_media=False, outbound=[SimpleNamespace(queue_id='file')])
+        for accepted in (True, False):
+            with (
+                self.subTest(accepted=accepted),
+                mock.patch.object(runner, '_ONE_MIND', asyncio.Lock()),
+                mock.patch('xtts_generations.Generations', return_value=self.store),
+                mock.patch.object(self.agent.llm, 'configured', return_value=True),
+                mock.patch.object(events, 'undelivered', return_value=[event]),
+                mock.patch.object(events, 'bump_attempts', return_value={'late-ready': 1}),
+                mock.patch.object(events, 'mark_delivered') as delivered,
+                mock.patch.object(self.agent, 'voice_generation_event_turn',
+                                  return_value=(envelope, SimpleNamespace(chat_id='777'))),
+                mock.patch.object(runner, '_stage_authorized_media'),
+                mock.patch.object(self.agent, 'run_delivery_started', return_value=True),
+                mock.patch.object(runner, '_queue_and_send_media', return_value=accepted) as send,
+                mock.patch.object(self.agent, 'run_delivery_finalize_recovered') as finished,
+                mock.patch.object(self.agent, 'run_delivery_blocked') as blocked,
+            ):
+                asyncio.run(runner._run_voice_result_pass())
+                send.assert_awaited_once()
+                self.assertNotIn(envelope.run_id, runner._MEDIA_HANDOFFS)
+                delivered.assert_called_once_with(['late-ready'])
+                if accepted:
+                    finished.assert_called_once_with('run-ready', media_count=1)
+                    blocked.assert_not_called()
+                else:
+                    blocked.assert_called_once()
+                    finished.assert_not_called()
+
     def test_unavailable_group_tape_does_not_consume_a_late_result(self):
         import mtproto_runner as runner
         import frame_epoch

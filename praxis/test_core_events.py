@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import tempfile
 import unittest
@@ -16,6 +17,22 @@ from pathlib import Path
 from unittest import mock
 
 from core import events as core_events
+
+
+def _emit_after_compact_snapshot(start, done):
+    assert start.wait(5)
+    assert core_events.emit("mail_received", "mailroom", {}, dedup_key="during-compact")
+    done.set()
+
+
+def _concurrent_state_writer(journal, delivered, prefix, start):
+    core_events.JOURNAL = Path(journal)
+    core_events.DELIVERED = Path(delivered)
+    start.wait(10)
+    for index in range(250):
+        key = f"{prefix}:{index}"
+        core_events.bump_attempts([key])
+        core_events.mark_delivered([key])
 
 
 class Base(unittest.TestCase):
@@ -87,6 +104,20 @@ class EmitDeliverTests(Base):
 
 
 class CompactTests(Base):
+    def test_consumed_restart_request_stays_delivered_after_republication(self):
+        key = "deployment:restart_requested:example"
+        with mock.patch.object(core_events, "KEEP", 1):
+            core_events.emit("deployment", "runner", {}, dedup_key=key)
+            core_events.mark_delivered([key])
+            for index in range(5):
+                newer = f"newer:{index}"
+                core_events.emit("other_kind", "runner", {}, dedup_key=newer)
+                core_events.mark_delivered([newer])
+            core_events.compact()
+            self.assertNotIn(key, core_events.JOURNAL.read_text(encoding="utf-8"))
+            core_events.emit("deployment", "runner", {}, dedup_key=key)
+            self.assertNotIn(key, [row["dedup_key"] for row in core_events.undelivered()])
+
     def test_compact_keeps_undelivered_and_prunes_delivered(self):
         old_keep = core_events.KEEP
         core_events.KEEP = 5
@@ -107,6 +138,53 @@ class CompactTests(Base):
             self.assertEqual([p["dedup_key"] for p in pend], ["undelivered-old"])
         finally:
             core_events.KEEP = old_keep
+
+    @unittest.skipUnless(os.name == "posix" and "fork" in multiprocessing.get_all_start_methods(),
+                         "requires fork and POSIX journal locking")
+    def test_compactor_snapshot_cannot_discard_another_process_append(self):
+        with mock.patch.object(core_events, "KEEP", 1):
+            for i in range(6):
+                key = f"old-{i}"
+                core_events.emit("k", "s", {}, dedup_key=key)
+                core_events.mark_delivered([key])
+            ctx = multiprocessing.get_context("fork")
+            start, done = ctx.Event(), ctx.Event()
+            child = ctx.Process(target=_emit_after_compact_snapshot, args=(start, done))
+            child.start()
+            real_read = core_events._read_journal
+
+            def read_snapshot(**kwargs):
+                rows = real_read(**kwargs)
+                start.set()
+                self.assertFalse(done.wait(0.25), "append escaped the compaction transaction")
+                return rows
+
+            try:
+                with mock.patch.object(core_events, "_read_journal", side_effect=read_snapshot):
+                    core_events.compact()
+                child.join(5)
+                self.assertEqual(child.exitcode, 0)
+            finally:
+                if child.is_alive():
+                    child.terminate()
+                    child.join(5)
+        self.assertEqual([e["dedup_key"] for e in core_events.undelivered()], ["during-compact"])
+
+    def test_compact_read_error_keeps_the_old_journal(self):
+        with mock.patch.object(core_events, "KEEP", 1):
+            for i in range(6):
+                core_events.emit("k", "s", {}, dedup_key=f"pending-{i}")
+            before = core_events.JOURNAL.read_bytes()
+            with mock.patch.object(Path, "read_bytes", side_effect=OSError("cannot load snapshot")):
+                with self.assertRaises(OSError):
+                    core_events.compact()
+        self.assertEqual(core_events.JOURNAL.read_bytes(), before)
+
+    def test_corrupt_delivery_state_is_not_reset_by_a_writer(self):
+        core_events.DELIVERED.write_bytes(b"{bad receipt")
+        with self.assertRaises(json.JSONDecodeError):
+            core_events.bump_attempts(["pending"])
+        self.assertEqual(core_events.DELIVERED.read_bytes(), b"{bad receipt")
 
     def test_compact_noop_under_threshold(self):
         core_events.emit("k", "s", {}, dedup_key="one")
@@ -188,6 +266,36 @@ class CrashOrderTests(Base):
         self.assertGreater(len(calls), 1, "остаток не дописывался")
         self.assertEqual([p["dedup_key"] for p in core_events.undelivered()],
                          ["капли"])
+
+
+class ConcurrentConsumerTests(Base):
+    @unittest.skipUnless(os.name == "posix" and "fork" in multiprocessing.get_all_start_methods(),
+                         "нужен fork для точной проверки двух независимых потребителей")
+    def test_two_processes_never_lose_each_others_delivery_receipts(self):
+        ctx = multiprocessing.get_context("fork")
+        start = ctx.Event()
+        children = [ctx.Process(target=_concurrent_state_writer,
+                                args=(str(core_events.JOURNAL), str(core_events.DELIVERED),
+                                      prefix, start))
+                    for prefix in ("runner", "mailbot")]
+        for child in children:
+            child.start()
+        start.set()
+        try:
+            for child in children:
+                # This profile includes 1,000 durable state replacements on
+                # the same filesystem as the parallel verification shards.
+                child.join(90)
+                self.assertEqual(child.exitcode, 0, "потребитель упал на общем state-файле")
+        finally:
+            for child in children:
+                if child.is_alive():
+                    child.terminate()
+                    child.join(5)
+        state = core_events._load_state()
+        self.assertEqual(len(state["delivered"]), 500,
+                         "read-modify-write одного процесса стёр расписки другого")
+        self.assertEqual(state["attempts"], {})
 
 
 if __name__ == "__main__":

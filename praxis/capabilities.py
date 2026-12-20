@@ -28,6 +28,8 @@ import llm
 import mailer
 import rails
 import resident_skills
+import skill_writer
+import skill_catalog
 import selfdev
 import work_loop
 
@@ -416,10 +418,10 @@ def _fingerprint() -> str:
     return "|".join(parts)
 
 
-NO_PURPOSE = "назначение не написано"
+NO_PURPOSE = skill_catalog.NO_PURPOSE
 
 
-def _skills_list() -> list[dict]:
+def _skills_list(domain: str = "chat") -> list[dict]:
     """Список навыков = ДИСК. INDEX.md даёт только описания, и только там, где совпал адрес.
 
     ЕЁ РЕШЕНИЕ 13.08.2026, дословно: «Ни один навык не должен исчезать из capability
@@ -441,37 +443,10 @@ def _skills_list() -> list[dict]:
     Обратное расхождение (индекс называет то, чего на диске нет) не молчит тоже:
     `orphans` в снимке. Врать в обе стороны одинаково нельзя.
     """
-    import re
-    described: dict[str, str] = {}
-    named: set[str] = set()
-    try:
-        text = SKILLS_INDEX.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        text = ""
-    # Обе прежние формы остаются понятными, но ключ теперь — файл, а не подпись.
-    for pattern in (r"^\|\s*\[[^\]]+\]\(([^)]+)\)\s*\|\s*([^|]+)\|",
-                    r"^-\s*\[[^\]]+\]\(([^)]+)\)(?:\s*[—–-]\s*(.*))?$"):
-        for m in re.finditer(pattern, text, re.M):
-            slug = str(m.group(1) or "").rsplit("/", 1)[-1].removesuffix(".md").strip()
-            if not slug:
-                continue
-            named.add(slug)
-            line = (m.group(2) or "").strip()
-            if line and slug not in described:
-                described[slug] = line
-    try:
-        on_disk = sorted(p.stem for p in SKILLS_INDEX.parent.glob("*.md")
-                         if p.name != SKILLS_INDEX.name)
-    except OSError:
-        on_disk = []
-    out = [{"name": slug, "line": described.get(slug) or NO_PURPOSE} for slug in on_disk]
-    for slug in sorted(named - set(on_disk)):
-        out.append({"name": slug, "line": "⚠ назван в индексе, но файла нет",
-                    "orphan": True})
-    # 14.11: постоянная часть навыка (soul/skills/<slug>/resident.md) стоит в кадре каждого
-    # хода, папка навыка — материалы по потребности. Ключи появляются только там, где это
-    # правда, как и `orphan`: у обычного навыка строка прежняя.
-    _, resident_rows = resident_skills.render(SKILLS_INDEX.parent)
+    with skill_writer.reading(BASE / "memory" / ".state") as pending:
+        out = skill_catalog.entries(SKILLS_INDEX.parent)
+        _, resident_rows = (resident_skills.render(SKILLS_INDEX.parent, domain=domain, exclude=pending.slug)
+                            if pending.slug is not None else ("", []))
     by_name = {row["name"]: row for row in out}
     for res in resident_rows:
         row = by_name.get(res["slug"])
@@ -481,18 +456,17 @@ def _skills_list() -> list[dict]:
             out.append(row)
             by_name[res["slug"]] = row
         row["resident"] = {"path": res["path"], "chars": res.get("chars", 0),
+                           "domains": res.get("domains", []),
                            "in_frame": bool(res.get("in_frame")),
                            **({"refused": res["refused"]} if res.get("refused") else {})}
         if res.get("materials"):
             row["materials"] = [f"soul/skills/{res['slug']}/{name}" for name in res["materials"]]
+        if pending.notice and pending.slug == res["slug"]:
+            row["metadata_error"] = pending.notice
     return out
 
 
-def snapshot() -> dict:
-    """Полный снимок возможностей (owner-взгляд). Кэш по отпечатку; модель не зовётся."""
-    fp = _fingerprint()
-    if _CACHE["fp"] == fp and _CACHE["snap"] is not None:
-        return _CACHE["snap"]
+def _tool_summary(*, full: bool):
     import agent  # лениво: агент импортирует нас
     base_tools = [t["name"] for t in (agent.BASE_TOOLS + agent.SHARED_CONTEXT_TOOLS)
                   if isinstance(t, dict) and t.get("name")]
@@ -512,13 +486,14 @@ def snapshot() -> dict:
     # оба набора из тех же констант, что раздают руки, — иначе сюда снова заедет разница.
     self_tools = [t["name"] for t in agent.PRAXIS_SELF_TOOLS
                   if isinstance(t, dict) and t.get("name")]
-    gated = {"web_search": _web_search_on(),
-             "web_search_backend": llm.web_search_backend()}
-    try:  # PASS 15: клиентские веб-руки (web_read/web_find) — не зависят от фреймворка
-        import webtool
-        gated["web_hands"] = bool(webtool.enabled())
-    except Exception:
-        gated["web_hands"] = False
+    gated = {"web_search": _web_search_on()}
+    if full:
+        gated["web_search_backend"] = llm.web_search_backend()
+        try:
+            import webtool
+            gated["web_hands"] = bool(webtool.enabled())
+        except Exception:
+            gated["web_hands"] = False
     try:
         gated["mail"] = bool(mailer.configured())
     except Exception:
@@ -530,10 +505,28 @@ def snapshot() -> dict:
         mail_hands = ["send_email", "mail_read", "mail_draft_reply"]
         owner_tools = owner_tools + mail_hands
         self_tools = self_tools + mail_hands
+    return {"base": base_tools, "owner": sorted(set(owner_tools)),
+            "self": sorted(set(self_tools)), "gates": gated}
+
+
+def state_snapshot():
+    """Only fields rendered in STATE. No skill walk, host health checks or RPCs."""
+    return {"tools": _tool_summary(full=False),
+            "limits": {"max_tool_iters": llm.limits().max_tool_iters},
+            "autonomy": {"merge_mode": selfdev.merge_mode()}}
+
+
+def snapshot(*, domain: str | None = None) -> dict:
+    """Полный снимок возможностей (owner-взгляд). Кэш по отпечатку; модель не зовётся."""
+    domain = domain or resident_skills.situation()
+    fp = (_fingerprint(), domain)
+    if _CACHE["fp"] == fp and _CACHE["snap"] is not None:
+        return _CACHE["snap"]
+    import agent
+    tools = _tool_summary(full=True)
     lim = llm.limits()
     snap = {
-        "tools": {"base": base_tools, "owner": sorted(set(owner_tools)),
-                  "self": sorted(set(self_tools)), "gates": gated},
+        "tools": tools,
         "brain": llm.snapshot(),
         "limits": {
             "max_tool_iters": lim.max_tool_iters,
@@ -576,7 +569,7 @@ def snapshot() -> dict:
             "host_master": _serverd_state(),      # 23.2: root-демон — полная хозяйка хоста
             "windows_body": _windows_body_state(),  # PASS 24: локальные руки без второго мозга
         },
-        "skills": _skills_list(),
+        "skills": _skills_list(domain),
         "panel": _panel_sections(),
         "closed": {
             # 10.11 (Егор, «сними»): советника на голосе больше нет — граница раскрытия
@@ -592,11 +585,14 @@ def snapshot() -> dict:
             # действительно знает: чьи команды я исполняю в этом канале. Что у меня в
             # руках — отдельная строка, и она собирается из фактически предложенного
             # списка, а не из статических списков модуля.
-            "non_owner": ("здесь я исполняю только собственные решения: произвольный shell/Forge/root, "
-                          "правку файлов, отправку от моего имени, рестарты, почту и управление "
-                          "сервером я по чужой просьбе не делаю. Собеседник может предложить мне "
-                          "собственное автономное окно, но не получает его инструменты напрямую — "
-                          "решение открыть его моё"),
+            "non_owner": ("Ты сама выбираешь, за что браться. Собеседник может предложить задачу "
+                          "или помочь тебе заметить проблему. Если берёшься, двигай её вперёд "
+                          "доступными тебе средствами. Выбери следующий полезный шаг, сделай его "
+                          "и проверь, что изменилось. Если нужна пауза, оставь себе понятную точку "
+                          "возврата к работе. Если действительно мешает препятствие, назови его "
+                          "и то, что позволит продолжить. "
+                          "Предложение не даёт собеседнику доступа к твоим инструментам или чужим "
+                          "данным. Полномочия, границы раскрытия и условия выпуска остаются прежними."),
             "llm_json": "ключи мозга (memory/llm.json) — только пульт; но МОДЕЛИ по ролям "
                         "я меняю сама (switch_brain, PASS 22) — каталог и наблюдения без ключей",
         },
@@ -610,24 +606,29 @@ def _resident_line(skills: list[dict]) -> str:
 
     Механизм называется и тогда, когда постоянных навыков нет: иначе о нём не узнать."""
     rows = [x for x in skills if isinstance(x.get("resident"), dict)]
-    how = ("постоянная часть навыка — soul/skills/<slug>/resident.md, стоит в персоне каждого "
-           "хода сразу после VOICE, во всех чатах; потолок суммы "
+    how = ("постоянная часть навыка — soul/skills/<slug>/resident.md, стоит после VOICE "
+           "в выбранных доменах; потолок суммы "
            f"{resident_skills.max_chars() or 'не задан'} знаков")
     if not rows:
-        return f"постоянные навыки: нет ({how})"
+        return f"постоянные навыки: нет ({how}). Это настройка для следующего хода в этом домене."
     shown = []
     for x in rows:
         res = x["resident"]
-        state = ("в кадре" if res.get("in_frame")
-                 else f"НЕ в кадре: {res.get('refused') or 'не поместилась в потолок'}")
-        bit = f"{x['name']} ({state}, {res.get('chars', 0)} зн.) — {x.get('line') or NO_PURPOSE}"
+        state = "в кадре" if res.get("in_frame") else res.get("refused") or "вне кадра"
+        domains = ", ".join(res.get("domains", [])) or "выключена"
+        detail = f"{state}, {domains}" if "trigger" in x else state
+        bit = (f"{x['name']} ({detail}, {res.get('chars', 0)} зн.) — "
+               f"{x.get('line') or NO_PURPOSE}")
         if x.get("materials"):
             bit += "; материалы по потребности: " + ", ".join(x["materials"])
         shown.append(bit)
-    return "постоянные навыки: " + " | ".join(shown) + f" ({how})"
+    return ("постоянные навыки: " + " | ".join(shown) + f" ({how}). "
+            "Статус рассчитан для следующего хода в этом домене по текущим настройкам. "
+            "Состав уже начатого хода сохраняется.")
 
 
-def describe(scope: str = "owner", *, offered: list[str] | None = None) -> str:
+def describe(scope: str = "owner", *, offered: list[str] | None = None,
+             domain: str | None = None) -> str:
     """Текст для my_capabilities: аудитория и руки — РАЗНЫЕ измерения (контракт A1).
 
     scope — кто слушает (граница раскрытия и чьи команды я исполняю).
@@ -635,7 +636,7 @@ def describe(scope: str = "owner", *, offered: list[str] | None = None) -> str:
     (`agent.offered_tools_for`). Когда он передан, руки описываются по нему, а не по
     статическим спискам модуля: только так ответ относится к текущему рану.
     None — вызов вне хода (пульт, тесты): тогда о руках честно молчим."""
-    s = snapshot()
+    s = snapshot() if domain is None else snapshot(domain=domain)
     g = s["tools"]["gates"]
     if scope == "owner":
         # ⚠ 28.07: max_tokens лежал в снимке с самого начала и не печатался нигде — ни
@@ -748,7 +749,7 @@ def describe(scope: str = "owner", *, offered: list[str] | None = None) -> str:
     else:
         lines.append("- граница раскрытия: чужие секреты не становятся твоими оттого, что я их помню; "
                      "твои собственные чувствительные факты могу вернуть тебе по уместному запросу")
-    lines.append(f"- чьи команды исполняю здесь: {s['closed']['non_owner']}")
+    lines.append(f"- {s['closed']['non_owner']}")
     if offered is not None:
         names = [str(n) for n in offered if str(n or "").strip()]
         # «Суверенные» считаем по СВОЕМУ набору: пересечение с owner-списком назвало бы
@@ -772,7 +773,7 @@ def describe(scope: str = "owner", *, offered: list[str] | None = None) -> str:
 def state_line() -> str:
     """Одна строка-сводка для STATE (owner tier-0). Маркер фолбэка даёт llm.state_line."""
     try:
-        s = snapshot()
+        s = state_snapshot()
         g = s["tools"]["gates"]
         lim = s["limits"]
         # Счёт по СВОЕМУ набору: STATE едет каждым ходом (с 10.11 он равен полному).

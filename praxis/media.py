@@ -467,7 +467,6 @@ _WINDOWS_RESERVED = re.compile(
 _QUEUE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SPOOL_NAME_PREFIX = re.compile(r"^msg-[0-9a-f]{10}-[0-9a-f]{12}-")
-ATTACHMENT_ZEN_PAUSE_SECONDS = 30.0
 
 _OUTBOX_SCHEMA = "praxis.media.outbox.v1"
 _OUTBOX_MAINTENANCE_SCHEMA = "praxis.media.outbox-maintenance.v1"
@@ -1174,9 +1173,8 @@ class MediaSpool:
             "queue_id": item.queue_id,
             "state": "pending",
             "created_at": now,
-            # Staging into the authorized outbox is the latest possible decision
-            # seam: never start the pause earlier than the explicit tool call.
-            "not_before": now + ATTACHMENT_ZEN_PAUSE_SECONDS,
+            # New uploads are due as soon as the authorized intent is durable.
+            "not_before": now,
             "updated_at": now,
             "item": self._item_payload(item),
             "result": None,
@@ -1932,12 +1930,7 @@ class MediaSpool:
             )
 
     def ready(self, queue_id: str, *, now: float | None = None) -> bool:
-        """True only for a pending intent whose durable zen pause has elapsed.
-
-        Legacy pending rows acquire a pause on first observation, durably, rather
-        than relying on a parse-time default that changes after each restart.
-        Terminal rows are never sendable (including already delivered uploads).
-        """
+        """New attachments are due at staging. Respect persisted deadlines on recovery."""
         current = time.time() if now is None else float(now)
         if not math.isfinite(current):
             raise MediaValidationError("invalid outbox clock")
@@ -1948,15 +1941,14 @@ class MediaSpool:
             record = self._read_record_locked(path)
             if record.get("state") != "pending":
                 return False
-            if "not_before" not in record:
-                record["not_before"] = current + ATTACHMENT_ZEN_PAUSE_SECONDS
-                self._write_record_locked(record)
-            threshold = record["not_before"]
             staged = record.get("created_at")
+            # A legacy pending entry without a deadline is due at creation.
+            # Do not manufacture a fresh delay on the first read or restart.
+            threshold = record.get("not_before", staged)
             if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
                     or isinstance(staged, bool) or not isinstance(staged, (int, float))
                     or not math.isfinite(threshold) or not math.isfinite(staged)
-                    or threshold < staged + ATTACHMENT_ZEN_PAUSE_SECONDS):
+                    or threshold < staged):
                 raise MediaValidationError("invalid outbox not_before/staged timestamp")
             return current >= threshold
 
@@ -2068,8 +2060,12 @@ class MediaSpool:
         *,
         now: float | None = None,
         ttl_seconds: int | None = None,
+        held_queue_ids: set[str] | None = None,
     ) -> tuple[Path, ...]:
         """Delete expired media and prune old terminal outbox receipts.
+
+        Pending media held by the recovery authority check is not expired by
+        this pass: its previous delivery outcome may still be unknown.
 
         Symlinks encountered below ``inbound/`` or ``outbound/`` are unlinked as
         unsafe spool artifacts; their targets are never followed or deleted.
@@ -2084,6 +2080,8 @@ class MediaSpool:
         removed: list[Path] = []
         with self._lock, self._ledger_guard():
             self._reload_ledger_locked()
+            held_paths = {item.path for item in self._queue
+                          if item.queue_id in (held_queue_ids or ())}
             for direction in ("inbound", "outbound"):
                 top = self.root / direction
                 if not top.exists():
@@ -2099,7 +2097,7 @@ class MediaSpool:
                             path.unlink()
                             removed.append(path)
                             continue
-                        if not path.is_file():
+                        if path in held_paths or not path.is_file():
                             continue
                         if current - path.stat().st_mtime > ttl:
                             for item in tuple(self._queue):

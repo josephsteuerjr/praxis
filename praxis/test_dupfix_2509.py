@@ -174,9 +174,11 @@ class FrozenChatGetsNoOutgoing(unittest.TestCase):
         with patch.object(rooms, "is_frozen", return_value=False):
             self.assertIsNone(runner._frozen_refusal("809306689", "Егор"))
 
-    def test_a_broken_freeze_check_does_not_block(self):
+    def test_a_broken_freeze_check_blocks_fail_closed(self):
         with patch.object(rooms, "is_frozen", side_effect=OSError("disk")):
-            self.assertIsNone(runner._frozen_refusal("1", "x"))
+            refusal = runner._frozen_refusal("1", "x")
+        self.assertIsNotNone(refusal)
+        self.assertIn("не смогла проверить", refusal)
 
     def test_sync_send_refuses_before_any_transport(self):
         ent = types.SimpleNamespace(id=412244782, first_name="Иван", last_name=None,

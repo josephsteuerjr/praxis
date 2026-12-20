@@ -611,7 +611,7 @@ def topic_of(conversation_id):
     if _SEP not in raw:
         return None
     tail = raw.split(_SEP, 1)[1]
-    return int(tail) if tail.lstrip("-").isdigit() else None
+    return int(tail) if re.fullmatch(r"-?[0-9]{1,19}", tail) else None
 
 
 def place_of(conversation_id) -> str:

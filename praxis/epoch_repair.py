@@ -127,7 +127,7 @@ def availability_status():
                             and request["at"] <= row["at"]}
                 if row["event"] == "blocked":
                     blocked.update(affected)
-                else:
+                elif not row.get("consecutive_errors"):
                     blocked.difference_update(affected)
         return {"source": "epoch_repair/events.jsonl", "pending": len(requests),
                 "blocked": len(blocked.intersection(requests))}
@@ -143,9 +143,15 @@ def pending(now=None):
     for r in rows:
         if r.get("event") in _CLOSED:
             requests.pop(r.get("id"), None)
+        elif r.get("event") == "proof_retry":
+            for q in requests.values():
+                if q["chat"] == r["chat"] and q["id"] == r["id"] and not q.get("blocked"):
+                    q["retry_at"] = max(q.get("retry_at", 0), r["retry_at"])
         elif r.get("event") in {"blocked", "retry"}:
             for q in requests.values():
                 if q["chat"] == r.get("chat") and q["at"] <= r["at"]:
+                    if r["event"] == "retry" and r.get("consecutive_errors") and q.get("blocked"):
+                        continue
                     q["retry_at"] = r.get("retry_at", float("inf"))
                     q["blocked"] = r["event"] == "blocked"
     # A repair can finish after a later ordinary reply. Its old trigger then
@@ -292,19 +298,204 @@ def _recap(prepared):
     return cached
 
 
+# One best-effort hint per room, never a wake or a second durable request. Only
+# the maintenance worker may read saved sources and call an auxiliary model.
+_HINT_LOCK = threading.Lock()
+_HINTS = {}
+_COOLDOWN = {}
+_EARLY = "PRAXIS_EPOCH_ARCHIVE_EARLY"
+
+
+def _pressure(capacity):
+    cap = capacity.get("cap") or 0
+    return cap > 0 and 5 * capacity.get("chars", 0) >= 4 * cap
+
+
+def _early_enabled():
+    # The existing maintenance policy owns both paths. An explicit off wins.
+    return os.getenv(_EARLY, "1") == "1" and enabled()
+
+
+def offer_archive_check(chat, selected):
+    if (not selected.get("complete") or not selected.get("capacity", {}).get("within")
+            or not _pressure(selected["capacity"]) or not _early_enabled()):
+        return
+    with _HINT_LOCK:
+        if _COOLDOWN.get(str(chat), 0) > time.monotonic():
+            return
+        if str(chat) not in _HINTS and len(_HINTS) >= 64:
+            return
+        _HINTS[str(chat)] = (selected.get("n"), selected.get("scope"))
+
+
+def next_archive_check():
+    with _HINT_LOCK:
+        if not _HINTS:
+            return None
+        chat = next(iter(_HINTS))
+        return chat, *_HINTS.pop(chat)
+
+
+def _saved_archive(hint, *, early=True):
+    import archive_repair
+    import frame_epoch
+    import telegram_routes
+    chat, n, scope = hint
+    if not (_early_enabled() if early else enabled()) or not frame_epoch.room_enabled(chat):
+        return None
+    t = (frame_epoch.load(chat) or {}).get("tape") or {}
+    if (t.get("v") != 4 or t.get("n") != n or not scope or t.get("scope") != scope
+            or t.get("gaps", True) or t.get("incomplete_tail_bytes", True)):
+        return None
+    current = telegram_routes.read_scope(scope["peer_id"], scope.get("topic_id"))
+    if (current.whole_room != scope.get("whole_room")
+            or current.thread_word != scope.get("thread_word")
+            or (None if current.members is None else set(current.members))
+            != (None if scope.get("members") is None else set(scope["members"]))):
+        return None
+    # Receipts written since the wake might already cover the same prefix.
+    archive_repair.project(t, archive_repair.receipts(scope["peer_id"]))
+    chars = max(sum(len(row[k]) + 1 for row in t["rows"])
+                for k in ("line", "role_line")) + len(t["summary"])
+    cap = frame_epoch.max_chars()
+    capacity = dict(cap=cap, chars=chars, within=chars <= cap)
+    if not _pressure(capacity):
+        return None
+    return dict(t, chat=chat, capacity=capacity, complete=True)
+
+
+def _large_archive(selected):
+    total = sum(len(row.get("line", "")) + 1 for row in selected["rows"]
+                if row.get("archive_occurrence"))
+    return total >= 32000
+
+
+def _archive_batch(selected, prepared, request, *, hint=None):
+    import archive_repair
+    recap = _recap(prepared)
+    if hint is not None:
+        fresh = _saved_archive(hint, early=request["id"].startswith("early-"))
+        if not fresh:
+            return {"state": "retry", "reason": "archive_changed"}
+        present = {archive_repair.key(r["archive_occurrence"]) for r in fresh["rows"]
+                   if r.get("archive_occurrence")}
+        if not {archive_repair.key(r) for r in prepared["sources"]} < present:
+            return {"state": "retry", "reason": "archive_changed"}
+    result = archive_repair.commit(prepared, recap)
+    note("batch", request=request, place=request["chat"], selection=prepared["selection"],
+         model=recap["model"], prompt_sha256=recap["prompt_sha256"],
+         output_sha256=recap["output_sha256"], source_kind="exact_archive_occurrences",
+         result=result)
+    return {"state": "progress", "folded": result["folded"], "capacity": selected["capacity"]}
+
+
+def check_archive(hint):
+    """One idle compaction job. Never a wake, rearm or replay."""
+    try:
+        return _check_early(hint)
+    except Exception:
+        with _HINT_LOCK:
+            _HINTS.pop(hint[0], None)
+            now = time.monotonic()
+            for room in list(_COOLDOWN):
+                if _COOLDOWN[room] <= now:
+                    del _COOLDOWN[room]
+            _COOLDOWN[hint[0]] = now + 300
+        raise
+
+
+def _check_early(hint):
+    import archive_repair
+    selected = _saved_archive(hint)
+    if not selected or not selected["capacity"]["within"]:
+        return
+    if _large_archive(selected):
+        plan = archive_repair.prepare(selected, budget_chars=96000)
+        if plan.get("ok"):
+            request = {"chat": hint[0], "id": "early-" + plan["selection"]}
+            result = _archive_batch(selected, plan, request, hint=hint)
+            if result["state"] == "progress":
+                return result
+            return
+    # Regular Telegram life events, not just orphaned archive occurrences.
+    # This path never owns a parked request or advances a wake's frozen cursor.
+    return _hot_batch(selected, {"chat": hint[0]}, hint=hint)
+
+
+def _represented(selected, prepared):
+    if not selected or not selected["capacity"]["within"]:
+        return False
+    displayed = {r["source"]["id"] for r in selected["rows"]
+                 if (r.get("source") or {}).get("id")}
+    return all(x.get("id") in displayed for x in prepared["sources"])
+
+
+def _defer_proof(request):
+    """Churn is neither a failed model call nor permission to reopen a blocked wake."""
+    with _guard():
+        failures = 1
+        for row in reversed(_rows()):
+            if row["chat"] != request["chat"]:
+                continue
+            if row["event"] == "batch" and (row.get("result") or {}).get("ok"):
+                break
+            if row["event"] == "proof_retry":
+                failures += 1
+                if failures >= 5:
+                    break
+        _append({"event": "proof_retry", "chat": request["chat"], "id": request["id"],
+                 "retry_at": time.time() + min(300, 30 * 2 ** (failures - 1))})
+
+
 def repair_step(request):
     """One bounded maintenance batch. No ordinary voice or transport calls."""
-    import memory_life
     selected = _selection(request)
     if not selected["complete"]:
         return {"state": "blocked", "reason": "incomplete_source", "capacity": selected["capacity"]}
     if selected["capacity"]["within"]:
         return {"state": "ready", "capacity": selected["capacity"]}
+    import archive_repair
+    # A busy room may change canonical evidence during every hot fold. Relieve
+    # pressure using exact archive bytes before taking the place writer lock.
+    if _large_archive(selected):
+        hint = (request["chat"], selected["n"], selected["scope"])
+        if not _saved_archive(hint, early=False):
+            _defer_proof(request)
+            return {"state": "retry", "reason": "archive_scope_or_state_changed",
+                    "capacity": selected["capacity"]}
+        plan = archive_repair.prepare(selected, budget_chars=160000)
+        if plan.get("ok"):
+            result = _archive_batch(selected, plan, request, hint=hint)
+            if result["state"] == "retry":
+                _defer_proof(request)
+            return result
+    result = _hot_batch(selected, request)
+    if result is not None:
+        return result
+    prepared = archive_repair.prepare(selected)
+    if prepared.get("ok"):
+        return _archive_batch(selected, prepared, request)
+    return {"state": "blocked", "reason": prepared.get("reason", "no_provable_fold_sources"),
+            "capacity": selected["capacity"]}
+
+
+def _hot_batch(selected, request, *, hint=None):
+    """Use one worker and the normal exact-source writer for both thresholds."""
+    import memory_life
     for place in _candidate_places(selected, request["chat"]):
-        prepared = memory_life.prepare_repair_fold(place)
+        # Catch up in larger complete batches, keeping at least one current
+        # message live. The source budget is separate from the tape threshold.
+        prepared = memory_life.prepare_repair_fold(
+            place, budget_chars=96000 if hint is not None else 160000)
         if not prepared.get("ok") or not prepared.get("sources") or prepared.get("kind") == "tier":
             continue
+        if hint is not None:
+            if not _represented(selected, prepared):
+                continue
+            request = {"chat": hint[0], "id": "early-" + prepared["selection"]}
         recap = _recap(prepared)
+        if hint is not None and not _represented(_saved_archive(hint), prepared):
+            return
         result = memory_life.apply_repair_fold(place, prepared["selection"], recap["text"],
                     model=recap["model"], prompt_sha256=recap["prompt_sha256"])
         note("batch", request=request, place=place, selection=prepared["selection"],
@@ -312,20 +503,13 @@ def repair_step(request):
              output_sha256=recap["output_sha256"],
              result={key: result.get(key) for key in ("ok", "reason", "folded", "compact_id", "hot")})
         if not result.get("ok"):
+            if hint is not None:
+                # A pressure hint cannot block or rearm any real user request.
+                log.warning("early hot compaction deferred: %s", result.get("reason"))
+                return
+            if result.get("proof_changed"):
+                _defer_proof(request)
+                return {"state": "retry", "reason": "proof_changed", "capacity": selected["capacity"]}
             return {"state": "progress" if result.get("reason") == "state_changed" else "blocked",
                     "reason": result.get("reason"), "capacity": selected["capacity"]}
         return {"state": "progress", "folded": result.get("folded"), "capacity": selected["capacity"]}
-    # Archive-only receipts cannot be covered by inventing conversation events.
-    # Compact their exact byte occurrences as an explicitly separate source kind.
-    import archive_repair
-    prepared = archive_repair.prepare(selected)
-    if prepared.get("ok"):
-        recap = _recap(prepared)
-        result = archive_repair.commit(prepared, recap)
-        note("batch", request=request, place=request["chat"], selection=prepared["selection"],
-             model=recap["model"], prompt_sha256=recap["prompt_sha256"],
-             output_sha256=recap["output_sha256"], source_kind="exact_archive_occurrences",
-             result=result)
-        return {"state": "progress", "folded": result["folded"], "capacity": selected["capacity"]}
-    return {"state": "blocked", "reason": prepared.get("reason", "no_provable_fold_sources"),
-            "capacity": selected["capacity"]}

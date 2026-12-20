@@ -196,7 +196,8 @@ class DeliveryTruthTests(unittest.TestCase):
     def test_dead_letter_is_reported_as_not_sent_with_its_reason(self):
         self._stage()
         self.outbox.dead_letter(self.KEY, "peer is gone")
-        with self._execution():
+        with self._execution(), mock.patch.object(
+                agent, "direct_outbox_acceptance_unknown", return_value=False):
             out = agent._direct_send_outcome(
                 "Сообщение", run_manager.RunConflict("ledger"))
         self.assertIn("НЕ ушло", out)

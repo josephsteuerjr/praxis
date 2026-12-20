@@ -717,6 +717,39 @@ def status() -> dict:
     return call("admin.status", {})
 
 
+_prompt = threading.local()
+
+
+@contextmanager
+def prompt_status_scope(*, reuse=False):
+    """Share one successful observation only inside a synchronous prompt build.
+
+    state_line() and the typed state counters read the same snapshot. Neither
+    status() itself nor an operation invoked by a tool ever uses this cache.
+    """
+    previous = getattr(_prompt, "frame", None)
+    if reuse and previous is not None:
+        yield
+        return
+    _prompt.frame = {}
+    try:
+        yield
+    finally:
+        _prompt.frame = previous
+
+
+def prompt_status() -> dict:
+    frame = getattr(_prompt, "frame", None)
+    if frame is None:
+        return status()
+    if "status" not in frame:
+        result = status()
+        if not result.get("ok"):
+            return result
+        frame["status"] = result
+    return frame["status"]
+
+
 def audit_verify() -> dict:
     return call("admin.audit.verify", {})
 
@@ -724,7 +757,7 @@ def audit_verify() -> dict:
 def state_line() -> str:
     if not available():
         return ""
-    result = status()
+    result = prompt_status()
     if not result.get("ok"):
         if result.get("code") == "timeout":
             # «Не смогла спросить» ≠ «его нет». Эта строка едет в манифест рельсов

@@ -9,6 +9,9 @@ as accelerators; correctness never depends on them being installed.
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
+import hashlib
+import threading
 import bisect
 import json
 import os
@@ -253,7 +256,15 @@ def source_files(root: Path, *, limit: int = 20000, suffixes: set[str] | None = 
                     if budget is not None and budget.expired():
                         stopped = "deadline"
                         break
-                    path = (git / raw).resolve()
+                    member = git / raw
+                    # An export may omit thousands of tracked entries. A missing
+                    # leaf needs no realpath walk. Resolve all other entries as
+                    # before, including links, before checking their scope.
+                    try:
+                        member.lstat()
+                    except FileNotFoundError:
+                        continue
+                    path = member.resolve()
                     try:
                         path.relative_to(root)
                     except ValueError:
@@ -766,6 +777,43 @@ def _python_module(path: Path, root: Path) -> str:
     return ".".join(parts)
 
 
+_import_memo: OrderedDict[bytes, frozenset[str]] = OrderedDict()
+_memo_lock = threading.Lock()
+
+
+def _imports(source: bytes, filename: str) -> frozenset[str]:
+    # A hit stores only syntactic names, never a project, a plan or the contents.
+    key = hashlib.sha256(source).digest()
+    with _memo_lock:
+        if key in _import_memo:
+            _import_memo.move_to_end(key)
+            return _import_memo[key]
+    module = ast.parse(source.decode("utf-8", errors="replace"), filename=filename)
+    # Imports are statements. Expressions cannot contain an import statement.
+    # Descend through compound statements, match cases and exception handlers.
+    stack = list(module.body)
+    names = set()
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                names.add(node.module)
+        else:
+            for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+                children = getattr(node, field, None)
+                if isinstance(children, list):
+                    stack.extend(children)
+    result = frozenset(names)
+    if len(result) <= 1024 and sum(map(len, result)) < 4096:
+        with _memo_lock:
+            _import_memo[key] = result
+            if len(_import_memo) > 2048:
+                _import_memo.popitem(last=False)
+    return result
+
+
 def impact(root: Path, changed: Iterable[str] | None = None, base: str = "",
            *, budget: Budget | None = None) -> dict:
     root = root.resolve()
@@ -785,16 +833,10 @@ def impact(root: Path, changed: Iterable[str] | None = None, base: str = "",
             break
         parsed += 1
         try:
-            tree = ast.parse(file.read_text(encoding="utf-8", errors="replace"), filename=str(file))
+            deps = _imports(file.read_bytes(), str(file))
         except (OSError, SyntaxError):
             parse_errors.append(str(file.relative_to(root)))
             continue
-        deps: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                deps.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                deps.add(node.module)
         for dep in deps:
             for candidate in index.resolve(dep):
                 reverse.setdefault(candidate, set()).add(module)

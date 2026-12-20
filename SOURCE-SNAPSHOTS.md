@@ -3,7 +3,7 @@
 ## Hélène 3.0.0 source base
 
 The immutable `v3.0.0` tag at
-`043372658d5663a373e5730b6db3f77e3835188b` identifies the latest all-platform
+`043372658d5663a373e5730b6db3f77e3835188b` identifies the 3.0.0 all-platform
 release. Shipped per-platform inventories bind its qualified composition.
 This main sync incorporates that already-public history and then the newer
 cloud source below. It does not redefine the shipped desktop composition.
@@ -50,12 +50,18 @@ beyond that frozen desktop code.
 
 ## Current cloud Praxis mirror
 
-`praxis/` mirrors the selected public code of running cloud Praxis at
-`ba6ae6cecb5385d2cdf2a3de39b105c9809b3b52`. [CORE-SOURCE.json](CORE-SOURCE.json) binds 824 files and their
-executable modes. This refresh includes the honest hourly tick and bounded
-memory-maintenance prompts and the edited-message moderation advisory. The
-selected deployed product source equals HEAD. The sync itself runs no core tests,
-does not deploy and does not include the separate repaired candidate.
+`praxis/` mirrors 920 selected source files from the running Praxis core at
+`a3f4f69030502e5796e6deb1ac77146a3f595bbf` on 20 December 2026 UTC.
+[CORE-SOURCE.json](CORE-SOURCE.json) records live and mirror hashes, executable
+modes, line endings, anonymized comments and retained local additions.
+The sync includes the Forge review checkpoint repair. It verified the running
+mount against Git and read the live service without modifying it.
+Private state, runtime gitlinks and the separate desk and relay projects are outside this capture.
+
+Hélène 3.5.1 remains bound to tag `v3.5.1` at
+`bad985814924361633c6aa629e5c2cb4dd922474` and its package inventories.
+
+## Historical desk and desktop bindings from 30 November 2026
 
 `remote/praxis-desk/` mirrors the deployed server app. All 23 deployed backend
 files equal this source after line-ending normalization; the 46 MiniApp/PWA files

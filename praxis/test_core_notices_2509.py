@@ -16,9 +16,11 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -52,6 +54,71 @@ class Base(unittest.TestCase):
     def block(run="run-A", kind="chat", chat="-100A", owner=False, mid=False, now=None):
         return core_notices.block_for_input(run_id=run, run_kind=kind, chat_id=chat,
                                             owner_context=owner, mid_turn=mid, now=now)
+
+
+class RecoveryConcurrency(Base):
+    def test_reversed_fallback_writers_cannot_restore_an_older_same_id_revision(self):
+        stamp = "2026-12-01T02:00:00Z"
+        old = {
+            "kind": "mention", "speaker": "старый автор",
+            "query": "старый текст", "inbound_text": "старый текст",
+            "revision_source_id": f"10:edit:{stamp}:old", "revision_order": 41,
+        }
+        new = {
+            "kind": "mention", "speaker": "новый автор",
+            "query": "новый текст", "inbound_text": "новый текст",
+            "revision_source_id": f"10:edit:{stamp}:new", "revision_order": 42,
+        }
+        core_notices.note_incoming(
+            kind="mention", chat_id="-100B", chat_title="room", who="Алиса",
+            message_id=10, gist="исходный текст", private=False, ts=time.time())
+        real_load = core_notices._load
+        old_loaded = threading.Event()
+        release_old = threading.Event()
+        blocked = False
+        results = []
+        errors = []
+
+        def reversed_load():
+            nonlocal blocked
+            snapshot = real_load()
+            if not blocked:
+                blocked = True
+                old_loaded.set()
+                if not release_old.wait(2.0):
+                    raise AssertionError("old fallback writer was not released")
+            return snapshot
+
+        def write_old():
+            try:
+                results.append(core_notices.attach_group_wake_recovery("-100B", 10, old))
+            except Exception as exc:  # surfaced in the main test thread below
+                errors.append(exc)
+
+        # Force the admitted overlap at the real storage seam.  The old writer has
+        # already captured its stale rows; the new same-ID attach then commits in
+        # full before the old writer resumes its load-modify-save completion.
+        with mock.patch.object(core_notices, "_locked",
+                               side_effect=lambda: contextlib.nullcontext()), \
+                mock.patch.object(core_notices, "_load", side_effect=reversed_load):
+            writer = threading.Thread(target=write_old)
+            writer.start()
+            self.assertTrue(old_loaded.wait(2.0), "old writer did not capture its rows")
+            try:
+                self.assertTrue(core_notices.attach_group_wake_recovery("-100B", 10, new))
+            finally:
+                release_old.set()
+            writer.join(2.0)
+        self.assertFalse(writer.is_alive(), "old fallback writer did not finish")
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [True],
+                         "an already-durable newer revision is a successful no-op")
+        durable = next(row["group_wake"] for row in core_notices.pending()
+                       if isinstance(row.get("group_wake"), dict))
+        self.assertEqual(durable["inbound_text"], "новый текст")
+        self.assertEqual(durable["speaker"], "новый автор")
+        self.assertEqual(durable["revision_source_id"], new["revision_source_id"])
+        self.assertEqual(durable["revision_order"], 42)
 
 
 class RoomEvents(Base):

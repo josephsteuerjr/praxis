@@ -370,6 +370,37 @@ def due(now: _dt.datetime | None = None) -> list:
     return out
 
 
+def _occurrence_identity(row: dict) -> dict:
+    """Fields that identify one scheduled side effect, not its mutable delivery state."""
+    return {name: row.get(name) for name in (
+        "id", "kind", "when", "recur", "target", "goal", "after_run", "after_forge",
+    )}
+
+
+class OccurrenceOperationError(RuntimeError):
+    """The authorized operation itself failed; scheduler reads never use this wrapper."""
+
+
+@_serialized_writer
+def call_occurrence_if_open(snapshot: dict, operation):
+    """Run ``operation`` only while this exact open occurrence still owns the schedule.
+
+    The schedule lock remains held through the side-effect boundary. Cancellation therefore
+    happens either before SMTP is admitted (and suppresses it) or after the call has already
+    begun; a stale ``due()`` snapshot cannot squeeze a send between those two outcomes.
+    """
+    items = _load(strict=True)
+    expected = _occurrence_identity(snapshot)
+    for row in items:
+        if (row.get("id") == snapshot.get("id") and _is_open(row)
+                and not row.get("claim") and _occurrence_identity(row) == expected):
+            try:
+                return True, operation()
+            except Exception as exc:
+                raise OccurrenceOperationError("scheduled occurrence operation failed") from exc
+    return False, None
+
+
 @_serialized_writer
 def claim_open(task_id: str, kind: str = "", *, run_id: str = "", work_id: str = "",
                forge_result: dict | None = None) -> bool:

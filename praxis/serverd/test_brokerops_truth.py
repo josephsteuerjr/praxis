@@ -288,6 +288,20 @@ class OperationListHonestyCase(unittest.TestCase):
         self.assertEqual(rows["shown"], 1)
         self.assertNotIn("note", rows)
 
+    def test_live_only_retains_operations_with_unknown_custody(self):
+        self._unit("op-uncertain", json.dumps({"root": "/srv/app"}), status="lost")
+        rows = brokerops.op_list("/srv/app", live_only=True)
+        self.assertEqual([row["id"] for row in rows["operations"]], ["op-uncertain"])
+
+    def test_failed_supervisor_stays_visible_until_command_tree_exit_is_proven(self):
+        self._unit("op-crashed", json.dumps({"root": "/srv/app"}), status="error")
+        for exit_proof in (None, {"receipt": {"exit_code": 1}}):
+            with self.subTest(exit_proof=exit_proof), mock.patch.object(
+                brokerops.hostproc, "tree_receipt", return_value=exit_proof,
+            ):
+                rows = brokerops.op_list("/srv/app", live_only=True)
+                self.assertEqual([row["id"] for row in rows["operations"]], [] if exit_proof else ["op-crashed"])
+
     def test_a_root_that_did_not_resolve_is_not_answered_with_an_empty_list(self):
         self._unit("op-good", json.dumps({"root": "/srv/app"}))
         with mock.patch.object(brokerops.Path, "resolve", side_effect=OSError("ELOOP")):
@@ -572,18 +586,33 @@ class SearchAndEditHonestyCase(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_exact_host_search_uses_only_the_named_file(self):
+        (self.project / "wanted.txt").write_text("wanted\n", encoding="utf-8")
+        (self.project / "neighbor.txt").write_text("neighbor\n", encoding="utf-8")
+        rg = brokerops.shutil.which("rg")
+        for binary in (rg, None):
+            with self.subTest(binary=binary), mock.patch.object(brokerops.shutil, "which", return_value=binary):
+                reply = brokerops.inspect(str(self.project), "search", path="wanted.txt", query="neighbor")
+                self.assertTrue(reply["ok"], reply)
+                self.assertNotIn("neighbor", reply["text"])
+                reply = brokerops.inspect(str(self.project), "search", path="wanted.txt", query="wanted")
+                self.assertIn("wanted", reply["text"])
+                reply = brokerops.inspect(str(self.project), "search", path="missing.txt", query="neighbor")
+                self.assertFalse(reply["ok"], reply)
+
     def test_nothing_found_is_not_said_when_part_of_the_tree_was_never_read(self):
         (self.project / "plain.txt").write_text("ничего похожего\n", encoding="utf-8")
         (self.project / "locked.txt").write_text("иголка\n", encoding="utf-8")
-        real_read_text = brokerops.Path.read_text
+        real_open = brokerops.Path.open
 
         def refuse(self, *args, **kwargs):
             if self.name == "locked.txt":
                 raise PermissionError("EACCES")
-            return real_read_text(self, *args, **kwargs)
+            return real_open(self, *args, **kwargs)
 
         with mock.patch.object(brokerops.shutil, "which", return_value=None), \
-                mock.patch.object(brokerops.Path, "read_text", refuse):
+                mock.patch.object(brokerops, "_isolated_search", brokerops._search_without_rg), \
+                mock.patch.object(brokerops.Path, "open", refuse):
             answer = brokerops.inspect(str(self.project), action="search", query="иголка")
         self.assertEqual(answer["hits"], 0)
         self.assertEqual(answer["unreadable"], 1)
@@ -604,6 +633,7 @@ class SearchAndEditHonestyCase(unittest.TestCase):
             return real_walk(path)
 
         with mock.patch.object(brokerops.shutil, "which", return_value=None), \
+                mock.patch.object(brokerops, "_isolated_search", brokerops._search_without_rg), \
                 mock.patch.object(brokerops.os, "walk", blind):
             answer = brokerops.inspect(str(self.project), action="search", query="иголка")
         self.assertEqual(answer["hits"], 0)
@@ -629,6 +659,28 @@ class SearchAndEditHonestyCase(unittest.TestCase):
             answer = brokerops.inspect(str(self.project), action="search", query="иголка")
         self.assertIn("Nothing found.", answer["text"])
         self.assertEqual(answer["unreadable"], 0)
+
+    def test_slow_fallback_regex_cannot_hold_the_broker_request(self):
+        (self.project / "sample.txt").write_text("a" * 100 + "\n", encoding="utf-8")
+        with mock.patch.object(brokerops.shutil, "which", return_value=None):
+            answer = brokerops.inspect(str(self.project), "search", path="sample.txt",
+                                       query="^(a+)+b$", budget_seconds=0.5)
+        self.assertTrue(answer["ok"], answer)
+        self.assertFalse(answer["complete"], answer)
+        self.assertIn("истёк срок", answer["note"])
+
+    @unittest.skipUnless(os.name == "posix", "host broker uses POSIX pipes")
+    def test_host_search_caps_streamed_output(self):
+        binary = brokerops.shutil.which("rg")
+        if not binary:
+            self.skipTest("rg unavailable")
+        (self.project / "sample.txt").write_text(("needle here " + "x" * 200 + "\n") * 3000,
+                                                 encoding="utf-8")
+        answer = brokerops.inspect(str(self.project), "search", path="sample.txt", query="needle")
+        self.assertTrue(answer["ok"], answer)
+        self.assertFalse(answer["complete"], answer)
+        self.assertIn("needle", answer["text"])
+        self.assertLess(len(answer["text"]), 31_000)
 
     def test_an_overwritten_file_that_could_not_be_hashed_is_not_called_new(self):
         target = self.project / "conf.yml"

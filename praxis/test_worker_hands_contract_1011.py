@@ -1,8 +1,10 @@
 """The model sees a usable task-local contract; no authority or schema drift."""
 import inspect
+import json
 import unittest
 from unittest.mock import patch
 
+import catalog_families
 import editor
 import forge
 import forge_worker as worker
@@ -42,6 +44,45 @@ class WorkerHandsContract(unittest.TestCase):
         self.assertIn('shell/python', workshop.run('true', 'missing-project-for-contract'))
         with patch.object(workshop.selfdev, 'all_items', return_value=[]):
             self.assertIn('proposal(action=test)', workshop.run_tests('self'))
+
+    def test_core_tests_require_exact_proposal_and_do_not_apply(self):
+        selected = {"id": "chosen", "status": "proposed", "verification_id": "verify-chosen",
+                    "reviewed_commit": "commit-chosen"}
+        other = {"id": "newest", "status": "proposed"}
+        receipts = {"chosen": selected, "newest": other}
+        gate = {"status": "passed", "ok": True, "verification_id": "verify-chosen",
+                "commit": "commit-chosen"}
+        dev = workshop.selfdev
+        with (patch.object(dev, "all_items", return_value=[selected, other]) as list_items,
+              patch.object(dev, "get", side_effect=receipts.get) as get,
+              patch.object(dev, "run_tests", return_value=gate) as run,
+              patch.object(dev, "_update") as update,
+              patch.object(dev, "submit") as submit,
+              patch.object(dev, "_recover_merge") as recover,
+              patch.object(dev, "apply") as apply):
+            for name in ("self", " SELF "):
+                with self.subTest(name=name):
+                    self.assertIn("proposal(action=test)", workshop.run_tests(name))
+                    with patch.object(workshop, "run_tests") as project_runner:
+                        with self.assertRaisesRegex(catalog_families.PreflightRefusal, "id="):
+                            catalog_families.project(action="test", name=name)
+                        project_runner.assert_not_called()
+            for args in ({}, {"id": "   "}):
+                with self.assertRaisesRegex(catalog_families.PreflightRefusal, "id"):
+                    catalog_families.proposal(action="test", **args)
+            get.assert_not_called()
+            run.assert_not_called()
+            update.assert_not_called()
+            receipt = json.loads(catalog_families.proposal(action="test", id="chosen"))
+            self.assertEqual((receipt["status"], receipt["proposal_status"]), ("passed", "proposed"))
+            run.assert_called_once_with("chosen")
+            self.assertTrue(get.call_args_list)
+            self.assertTrue(all(call.args == ("chosen",) for call in get.call_args_list))
+            update.assert_called_once_with("chosen", tests=gate)
+            list_items.assert_not_called()
+            submit.assert_not_called()
+            recover.assert_not_called()
+            apply.assert_not_called()
 
     def test_empty_batch_has_no_phantom_file_receipt(self):
         result={'status':'refused','message':'no files','files':[]}

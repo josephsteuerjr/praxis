@@ -71,6 +71,26 @@ class LivenessDiscovery(unittest.TestCase):
             live.refresh(root, self.put, {}, interval=0)
         observe.assert_not_called()
 
+    def test_exact_exit_without_result_keeps_original_observation(self):
+        directory = self.unit()
+        request = forge._read_json(directory / 'request.json')
+        request.update(supervisor_pid=os.getpid(), process_identity=live.capture(os.getpid()))
+        self.put(directory / 'request.json', request)
+        root = directory.parents[2]
+        import process_liveness
+        exit_fact = process_liveness.Identity(process_liveness.GONE, 'exited')
+        with mock.patch.object(process_liveness, 'identify', return_value=exit_fact) as identify:
+            self.assertEqual(live.refresh(root, self.put, {directory: request}, interval=0), set())
+            original = (directory / 'liveness.json').read_bytes()
+            self.assertEqual(live.refresh(root, self.put, {directory: request}, interval=0), set())
+            self.assertEqual((directory / 'liveness.json').read_bytes(), original)
+            self.assertFalse((directory / 'result.json').exists())
+            identify.assert_called_once()
+            request['process_identity'] = {**request['process_identity'], 'birth': 'different-birth'}
+            self.put(directory / 'request.json', request)
+            live.refresh(root, self.put, {directory: request}, interval=0)
+            self.assertEqual(identify.call_count, 2)
+
 
 if __name__ == '__main__':
     unittest.main()

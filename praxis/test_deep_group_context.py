@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -570,6 +571,8 @@ class TestEditedIncoming(TempGroupMemory, unittest.IsolatedAsyncioTestCase):
             patch.object(runner.bufstore, "meta_update", meta_update),
             patch.object(runner, "_refresh_group_wake_context_offloop", refresh),
             patch.object(runner, "_group_wakes", wakes),
+            patch.object(runner, "_revision_reception_counter", 0),
+            patch.object(runner, "_revision_reception_orders", {}),
         ):
             await runner.on_edited(event)
             await runner.on_edited(event)
@@ -617,7 +620,7 @@ class TestEditedIncoming(TempGroupMemory, unittest.IsolatedAsyncioTestCase):
         refresh.assert_awaited_with(
             "-1001__topic__77", message_id=41,
             query="[Изображение] corrected caption", author="Alice",
-            source_id=source_id, media_snapshot=(),
+            source_id=source_id, media_snapshot=(), revision_order=1,
         )
         self.assertEqual(wakes, {})
 
@@ -740,6 +743,72 @@ class TestEditedIncoming(TempGroupMemory, unittest.IsolatedAsyncioTestCase):
         hot = runner.memory_life.hot_records("-1001__topic__77")
         self.assertEqual(len(hot), 1)
         self.assertIn("received second", hot[0]["line"])
+
+    async def test_same_second_root_edits_capture_order_before_keat_invalidation(self):
+        """The root KEAT await must not reorder two revisions received together."""
+        first = _LiveEvent(_EditedMessage(521, "received first"))
+        second = _LiveEvent(_EditedMessage(521, "received second"))
+        first.chat_id = second.chat_id = -1001240718803
+        peer = str(first.chat_id)
+        self.assertEqual(first.message.edit_date, second.message.edit_date)
+
+        entered = threading.Event()
+        release = threading.Event()
+        invalidate_calls = []
+
+        def controlled_invalidate(peer_id, message_id):
+            invalidate_calls.append((peer_id, message_id))
+            if len(invalidate_calls) == 1:
+                entered.set()
+                if not release.wait(2.0):
+                    raise TimeoutError("test did not release the first KEAT invalidation")
+
+        buffers = defaultdict(lambda: deque(maxlen=600))
+        message_ids = defaultdict(lambda: deque(maxlen=600))
+        self.addCleanup(release.set)
+        with (
+            patch.dict(sys.modules, {"keat_live": types.SimpleNamespace(
+                invalidate_native=controlled_invalidate)}),
+            patch.object(runner, "_GROUP_WAKE_RECOVERY_DONE", None),
+            patch.object(runner.rooms, "is_frozen", return_value=False),
+            patch.object(runner.rooms, "is_allowed", return_value=True),
+            patch.object(runner.rooms, "effective_mode", return_value="normal"),
+            patch.object(runner, "_known_forum", return_value=True),
+            patch.object(runner, "_catalog_for_routing",
+                         AsyncMock(return_value=frozenset({77}))),
+            patch.object(runner, "_group_archive_enabled", return_value=True),
+            patch.object(runner.group_context, "topic_title", return_value="Ideas"),
+            patch.object(runner, "_topic_titles", {}),
+            patch.object(runner, "_buf", buffers),
+            patch.object(runner, "_buffer_message_ids", message_ids),
+            patch.object(runner, "_buf_dirty", set()),
+            patch.object(runner, "_under_tests", return_value=False),
+            patch.object(runner.memory_life, "note_message_revision",
+                         return_value={"matched": True}),
+            patch.object(runner.bufstore, "meta_update"),
+            patch.object(runner, "_group_wakes", {}),
+            patch.object(runner.telegram_followups.LEDGER, "revise_response",
+                         return_value=None),
+            patch.object(runner, "_revision_reception_counter", 0),
+            patch.object(runner, "_revision_reception_orders", {}),
+        ):
+            first_task = asyncio.create_task(runner.on_edited(first))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2.0),
+                            "the first edit did not reach KEAT invalidation")
+            # The later update completes all of its work while the earlier
+            # update is still suspended in the earlier root-only await.
+            await asyncio.wait_for(runner.on_edited(second), timeout=2.0)
+            release.set()
+            await asyncio.wait_for(first_task, timeout=2.0)
+
+        current = group_context.latest_message(peer, 521)
+        self.assertEqual(current["text"], "received second")
+        self.assertEqual(len(buffers[f"{peer}__topic__77"]), 1)
+        self.assertIn("received second", buffers[f"{peer}__topic__77"][0])
+        hot = runner.memory_life.hot_records(f"{peer}__topic__77")
+        self.assertEqual(len(hot), 1)
+        self.assertIn("received second", hot[0]["line"])
+        self.assertEqual(invalidate_calls[:2], [(peer, 521), (peer, 521)])
 
     def test_route_drift_edit_collapses_stale_topic_copy(self):
         self.add("-1001", 77, 53, "stale topic-routed original", reply=77)
@@ -926,20 +995,21 @@ class TestDeletedIncoming(TempGroupMemory, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(deleted["self"], "Telegram tombstone must not become my assistant turn")
         self.assertEqual(group_context.search("-1001", "resurrected"), [])
 
-    def test_unknown_deletion_binds_to_only_one_backfilled_topic(self):
+    def test_unknown_deletion_retires_all_backfilled_copies_of_the_same_id(self):
         self.assertTrue(group_context.observe_deletion(
             peer_id="-1001", message_id=41,
             timestamp="2026-07-14T12:06:00Z",
         ))
         self.add("-1001", 11, 41, "first backfilled body", reply=11)
-        self.add("-1001", 22, 41, "independent topic body", reply=22)
+        self.add("-1001", 22, 41, "second routed copy", reply=22)
 
         first = group_context.context("-1001", topic_id=11, limit=10)
         second = group_context.context("-1001", topic_id=22, limit=10)
         self.assertIn("[message deleted in Telegram]", first)
         self.assertNotIn("first backfilled body", first)
-        self.assertIn("independent topic body", second)
+        self.assertNotIn("second routed copy", second)
         self.assertNotIn("[message deleted in Telegram]", second)
+        self.assertEqual(group_context.search("-1001", "routed copy"), [])
 
     async def test_admitted_deletion_archives_and_updates_live_context_without_wake(self):
         self.add("-1001", 77, 41, "soon removed", reply=77, title="Ideas")

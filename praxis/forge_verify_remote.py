@@ -147,16 +147,31 @@ def reconcile_dead_supervisor(forge,directory):
         current=forge._read_json(directory/'request.json',{}) or {}
         if current!=request or _owner_snapshot(forge,directory,current)!=task or not forge._writer_ended(directory):return False
         result_path=directory/'result.json'
-        if result_path.exists():
-            existing=forge._read_json(result_path,{}) or {}
-            scope=(forge.get(tid) or {}).get('scope') or 'self'
-            if result_status(current,existing,scope) not in MATRIX_TERMINAL:return False
-        else:
+        try:
+            prior=json.loads((directory/'stop.json').read_bytes())
+        except FileNotFoundError:
+            prior={}
+        except ValueError:
+            return False
+        if not isinstance(prior,dict):return False
+        try:
+            raw=result_path.read_bytes()
+        except FileNotFoundError:
+            if prior.get('state')=='settled':return False
             forge._atomic_json(result_path,{'status':'stopped','checks':rows,'finished':forge._now(),
                                'reconciled':'exact check custody after proven supervisor exit'})
-        digest=hashlib.sha256(result_path.read_bytes()).hexdigest()
-        prior=forge._read_json(directory/'stop.json',{}) or {}
-        if prior.get('state')!='settled' or prior.get('result_sha256')!=digest:
-            forge._atomic_json(directory/'stop.json',{'state':'settled','at':forge._now(),
-                'result_sha256':digest,'note':'all admitted check trees settled; exact result retained'})
+            raw=result_path.read_bytes()
+        try:
+            existing=json.loads(raw)
+        except ValueError:
+            return False
+        scope=(forge.get(tid) or {}).get('scope') or 'self'
+        status=result_status(current,existing,scope)
+        if status not in MATRIX_TERMINAL or result_path.read_bytes()!=raw:return False
+        digest=hashlib.sha256(raw).hexdigest()
+        # Never rebind a settled Stop to replacement bytes.
+        if prior.get('state')=='settled':
+            return prior.get('result_sha256')==digest and prior.get('result_status',status)==status
+        forge._atomic_json(directory/'stop.json',{'state':'settled','at':forge._now(),
+            'result_sha256':digest,'note':'all admitted check trees settled; exact result retained'})
         return True

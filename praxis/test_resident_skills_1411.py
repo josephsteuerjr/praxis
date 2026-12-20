@@ -123,7 +123,7 @@ class PersonaPlace(Home):
         self.assertLess(persona.index("RESIDENT_SENTINEL"),
                         persona.index("RESIDENT_CURRENT_SENTINEL"))
         self.assertIn("\n\n---\n## Живая речь\n\nRESIDENT_SENTINEL\n"
-                      "[из: soul/skills/living-prose/resident.md · навык в кадре: "
+                      "[из: soul/skills/living-prose/resident.md · навык по требованию: "
                       "soul/skills/living-prose.md]\n\n---\n", persona)
         names = [r["name"] for r in rows]
         self.assertEqual(names, ["persona.soul", "persona.voice", "persona.resident_skills",
@@ -196,6 +196,41 @@ class Rendering(Home):
         self.assertNotIn("ЧУЖОЕ", text)
         self.assertEqual(rows[0]["refused"], "symlink")
         self.assertIn("не прочитана (symlink)", text)
+
+    @unittest.skipIf(os.name == "nt", "symlink fixture is POSIX")
+    def test_linked_skill_folder_does_not_expose_outside_materials(self):
+        outside = self.base / "outside-folder"
+        outside.mkdir()
+        (outside / "resident.md").write_text("FOLDER_SENTINEL", encoding="utf-8")
+        (outside / "OUTSIDE_SECRET_NAME.txt").write_text("материал", encoding="utf-8")
+        linked = self.skills / "linked"
+        linked.symlink_to(outside, target_is_directory=True)
+        original = Path.is_dir
+
+        def refuse_target_stat(path):
+            if path == linked:
+                raise AssertionError("followed skill-folder symlink target")
+            return original(path)
+
+        with mock.patch.object(Path, "is_dir", refuse_target_stat):
+            text, rows = resident_skills.render(self.skills)
+            fingerprint = resident_skills.fingerprint(self.skills)
+        self.assertNotIn("FOLDER_SENTINEL", text)
+        self.assertNotIn("OUTSIDE_SECRET_NAME.txt", text)
+        self.assertEqual(rows[0]["materials"], [])
+        self.assertEqual(fingerprint, "")
+
+    @unittest.skipIf(os.name == "nt", "symlink fixture is POSIX")
+    def test_linked_skills_root_is_not_read(self):
+        outside = self.base / "outside-skills"
+        (outside / "linked").mkdir(parents=True)
+        (outside / "linked" / "resident.md").write_text("ROOT_SENTINEL", encoding="utf-8")
+        self.skills.rmdir()
+        self.skills.symlink_to(outside, target_is_directory=True)
+        text, rows = resident_skills.render(self.skills)
+        self.assertNotIn("ROOT_SENTINEL", text)
+        self.assertEqual(rows, [])
+        self.assertEqual(resident_skills.fingerprint(self.skills), "")
 
     def test_fingerprint_moves_on_add_edit_remove(self):
         f0 = resident_skills.fingerprint(self.skills)

@@ -127,17 +127,58 @@ def commit(prepared, recap):
     return {"ok": True, "folded": len(payload["sources"]), "compact_id": selection}
 
 
-def receipts(peer):
+# Only for the private frame projection. The public reader still returns
+# newly decoded full receipts. The cache retains one peer's offsets and hashes.
+_verified = None
+
+
+def _check_bytes(peer, spans):
+    import group_context
+    with group_context.archive_path(peer).open("rb") as stream:
+        for start, end, expected in spans:
+            stream.seek(start)
+            if hashlib.sha256(stream.read(end - start)).hexdigest() != expected:
+                raise ValueError("archive source changed")
+
+
+class _FrameRecord(dict):
+    """Only this process can construct a verified projection, never JSON."""
+
+
+def _compact_view(selection, body, spans):
+    return _FrameRecord(selection=selection, body=body,
+                body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+                _verified_spans=spans)
+
+
+def receipts(peer, *, _frame=False):
     """Fail closed to raw sources for malformed, changed or partial receipts."""
     result = []
     try:
         paths = sorted(directory(peer).glob("*.json"))
     except ValueError:
         return result
+    global _verified
+    held = _verified
+    previous = held[1] if _frame and held and held[0] == str(peer) else {}
+    new = {}
+    total = 0
     for path in paths:
         try:
-            record = json.loads(path.read_text(encoding="utf-8"));payload = record["payload"]
+            raw = path.read_text(encoding="utf-8")
             body = path.with_suffix(".md").read_text(encoding="utf-8")
+            if _frame:
+                total += len(raw) + len(body)
+                stamp = (path, hashlib.sha256(raw.encode()).digest(),
+                         hashlib.sha256(body.encode()).digest())
+                if stamp in previous:
+                    selection, spans = previous[stamp]
+                    _check_bytes(peer, spans)
+                    result.append(_compact_view(selection, body, spans))
+                    new[stamp] = previous[stamp]
+                    continue
+            record = json.loads(raw)
+            payload = record["payload"]
             if (record["schema"] != "praxis.archive-repair.compact.v1"
                     or payload["schema"] != "praxis.archive-repair.selection.v1"
                     or str(payload["scope"]["peer_id"]) != str(peer)
@@ -146,9 +187,17 @@ def receipts(peer):
                     or hashlib.sha256(body.encode()).hexdigest() != record["body_sha256"]):
                 raise ValueError("invalid archive compact")
             verify(peer, payload["sources"])
-            result.append(dict(record, body=body))
+            if _frame:
+                spans = tuple((int(x["offset"]), int(x["end"]), str(x["sha256"]))
+                              for x in payload["sources"])
+                result.append(_compact_view(record["selection"], body, spans))
+                new[stamp] = record["selection"], spans
+            else:
+                result.append(dict(record, body=body))
         except (OSError, ValueError, KeyError, TypeError):
             log.error("Invalid archive maintenance receipt; raw sources remain selected: %s", path.name)
+    if _frame:
+        _verified = (str(peer), new) if total < 32 * 1024 * 1024 else None
     return result
 
 
@@ -156,7 +205,10 @@ def project(tape, records):
     """Replace only complete selected source sets; never expose another scope."""
     rows = tape["rows"]
     for record in records:
-        wanted = {key(s) for s in record["payload"]["sources"]}
+        if isinstance(record, _FrameRecord):
+            wanted = {(start, sha) for start, _, sha in record["_verified_spans"]}
+        else:
+            wanted = {key(s) for s in record["payload"]["sources"]}
         indexes = [i for i,r in enumerate(rows) if r.get("archive_occurrence")
                    and key(r["archive_occurrence"]) in wanted]
         present = {key(rows[i]["archive_occurrence"]) for i in indexes}

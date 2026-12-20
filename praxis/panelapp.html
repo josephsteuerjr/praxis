@@ -850,8 +850,8 @@ async function openLetter(hash) {
     const b = $("#b-letter"); b.innerHTML = `<div class="skel"></div><div class="skel"></div>`;
     let e; try { e = await api("/api/letter/" + hash); } catch (err) { b.innerHTML = `<div class="empty">${esc(err.message)}</div>`; return; }
     $("#lettertitle").textContent = e.subject || "Письмо";
-    const canDraft = e.status === "new" || !(e.draft || "").trim();
-    const canApprove = (e.draft || "").trim() && e.status !== "sent" && e.status !== "approved";
+    const canDraft = e.status === "new" || (e.status === "drafted" && !(e.draft || "").trim());
+    const canApprove = (e.draft || "").trim() && ["drafted", "approved"].includes(e.status);
     b.innerHTML = `
       <div class="card"><div class="row"><span class="k">от</span><span class="v small">${esc(e.from)}</span></div>
         <div class="row"><span class="k">дата</span><span class="v small">${esc(e.date)}</span></div>
@@ -861,13 +861,13 @@ async function openLetter(hash) {
       <div class="btnrow">
         ${canDraft ? `<button class="btn sec" id="lDraft">✍️ Черновик от неё</button>` : ""}
         ${canApprove ? `<button class="btn" id="lApprove">Approve — отправить</button>` : ""}
-        ${e.status !== "rejected" && e.status !== "sent" ? `<button class="btn danger" id="lReject">Отклонить</button>` : ""}
+        ${["new", "drafted"].includes(e.status) ? `<button class="btn danger" id="lReject">Отклонить</button>` : ""}
       </div>`;
-    const act = async (path, okMsg) => { try { await post(path, {}); toast(okMsg); hap("medium"); back(); loadMail(); }
+    const act = async (path, okMsg, body = {}) => { try { await post(path, body); toast(okMsg); hap("medium"); back(); loadMail(); }
       catch (err) { toast(err.message); } };
     const q = sel => b.querySelector(sel);
     if (q("#lDraft")) q("#lDraft").onclick = () => { toast("пишет…"); act("/api/compose/" + hash, "черновик готов"); };
-    if (q("#lApprove")) q("#lApprove").onclick = () => act("/api/approve/" + hash, "отправлено");
+    if (q("#lApprove")) q("#lApprove").onclick = () => act("/api/approve/" + hash, "отправлено", {draft: e.draft.trim()});
     if (q("#lReject")) q("#lReject").onclick = () => act("/api/reject/" + hash, "отклонено");
   });
 }
@@ -1317,7 +1317,10 @@ async function openProp(pid) {
     $("#propApply").onclick = async () => {
       $("#propApply").disabled = true;
       try { const r = await post("/api/panel/proposal/" + pid + "/apply", {});
-        if (r.ok) { toast("смёржено — перезапустится"); hap("medium"); back(); loadProps(); }
+        // Merge доказан; перезапуск — только по прочитанной заявке (r.restart_requested), не по факту merge.
+        if (r.ok) { toast(r.restart_requested === false
+          ? "смёржено — заявку на перезапуск записать не удалось, перезапусти вручную"
+          : "смёржено — заявка на перезапуск записана"); hap("medium"); back(); loadProps(); }
         else toast(r.msg || r.error || "не вышло"); }
       catch (e) { toast("не вышло: " + e.message); }
       $("#propApply").disabled = false; };

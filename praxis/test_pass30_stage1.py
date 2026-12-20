@@ -164,6 +164,44 @@ class ReconcileTests(ForgeEventsBase):
             self.assertEqual(forge.reconcile_subagent_events(force=True), 0,
                              "шов спавна (starting без pid) — не падение")
 
+    def test_scan_skips_irrelevant_results_but_reads_new_completion(self):
+        for name, extra in (("adapter", {"source_update": True}),
+                            ("queued", {"status": "queued"}),
+                            ("shown", {}), ("known", {}), ("new", {})):
+            self._unit("t", name, request={"created": _now_iso(3), **extra},
+                       result={"status": "done", "finished": _now_iso()})
+        forge.mark_seen(["t:shown"])
+        known = {core_subagents.event_key("t", "known")}
+        with mock.patch.object(core_events, "known_keys", return_value=known), \
+             mock.patch.object(core_subagents, "overdue_minutes", return_value=90), \
+             mock.patch.object(core_subagents, "load_unit_file",
+                               wraps=core_subagents.load_unit_file) as read:
+            self.assertEqual(forge.reconcile_subagent_events(force=True), 1)
+        self.assertEqual([c.args[0].parent.name for c in read.call_args_list
+                          if c.args[0].name == "result.json"], ["new"])
+        self.assertEqual(core_events.undelivered()[0]["dedup_key"],
+                         core_subagents.event_key("t", "new"))
+
+    def test_shown_with_broken_result_still_gets_independent_overdue_signal(self):
+        d = self._unit("t", "slow", request={"created": _now_iso(180),
+                                             "status": "running", "supervisor_pid": 123})
+        (d / "result.json").write_bytes(b"{")
+        forge.mark_seen(["t:slow"])
+        with mock.patch.object(forge, "_pid_alive", return_value=True), \
+             mock.patch.object(core_subagents, "overdue_minutes", return_value=90):
+            self.assertEqual(forge.reconcile_subagent_events(force=True), 1)
+            self.assertEqual(forge.reconcile_subagent_events(force=True), 0)
+        self.assertEqual(core_events.undelivered()[0]["dedup_key"],
+                         core_subagents.event_key("t", "slow", "overdue"))
+
+    def test_old_request_with_new_result_keeps_replacement_decoding(self):
+        d = self._unit("t", "fresh", request={"created": _now_iso(60 * 72)},
+                       result={"finished": _now_iso(), "status": "done", "result": "body"})
+        f = d / "result.json"
+        f.write_bytes(f.read_bytes().replace(b"body", b"b\xffdy"))
+        self.assertEqual(forge.reconcile_subagent_events(force=True), 1)
+        self.assertEqual(core_subagents.load_unit(d)[1]["result"], "b\ufffddy")
+
     def test_alive_overdue_worker_gets_one_timeout_signal(self):
         self._unit("code-6", "agent-f6",
                    request={"id": "agent-f6", "role": "worker", "status": "running",

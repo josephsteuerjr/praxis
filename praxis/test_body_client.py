@@ -12,6 +12,61 @@ import body_client
 import run_context
 
 
+class ColdPromptProbe(unittest.TestCase):
+    def setUp(self):
+        body_client.probe_cache_reset()
+        self.addCleanup(body_client.probe_cache_reset)
+
+    def test_cold_warmup_and_prompt_share_one_nonblocking_probe(self):
+        import threading
+        entered, release = threading.Event(), threading.Event()
+        threads = []
+        def slow(**kw):
+            threads.append(threading.current_thread())
+            entered.set()
+            release.wait(5)
+            return {"ok": True}
+        with mock.patch.object(body_client, "status_probe", side_effect=slow) as call, \
+                mock.patch.object(body_client, "available", return_value=True), \
+                mock.patch.object(body_client, "_probe_ttl", return_value=60):
+            try:
+                body_client.warm_prompt_probe()
+                self.assertTrue(entered.wait(2))
+                self.assertIsNone(body_client.status_probe_cached(background=True))
+                self.assertIsNone(body_client.status_probe_cached(background=True))
+                self.assertEqual(call.call_count, 1)
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(2)
+            result = body_client.status_probe_cached(background=True)
+            self.assertTrue(result["ok"])
+            result.clear()
+            self.assertTrue(body_client.status_probe_cached()["ok"])
+
+    def test_reset_discards_inflight_older_bridge(self):
+        old = body_client._PROBE_GENERATION
+        body_client.probe_cache_reset()
+        with mock.patch.object(body_client,"status_probe",return_value={"ok":True}):
+            body_client._probe_refresh(.3, 60, old)
+        self.assertIsNone(body_client._PROBE_CACHE["probe"])
+
+    def test_disabled_cache_no_warmup_and_synchronous_status(self):
+        with mock.patch.object(body_client,"status_probe",return_value={"ok":False}) as call, \
+                mock.patch.object(body_client,"available",return_value=True), \
+                mock.patch.object(body_client,"_probe_ttl",return_value=0):
+            body_client.warm_prompt_probe()
+            call.assert_not_called()
+            self.assertEqual(body_client.status_probe_cached(background=True), {"ok":False})
+            call.assert_called_once()
+
+    def test_thread_start_failure_does_not_wedge_cache(self):
+        with mock.patch.object(body_client.threading.Thread,"start",side_effect=RuntimeError()), \
+                self.assertRaises(RuntimeError):
+            body_client.status_probe_cached(background=True,ttl=60)
+        self.assertFalse(body_client._PROBE_CACHE["refreshing"])
+
+
 class _Response:
     def __init__(self, payload):
         self.payload = payload

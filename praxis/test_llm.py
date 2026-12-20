@@ -956,6 +956,32 @@ class TestSnapshotPing(Base):
         self.assertEqual(fake.calls[0]["max_tokens"], 2048,
                          "Anthropic thinking needs room for its budget plus the visible answer")
 
+    def test_ping_kimi_retries_empty_one_token_probe_with_a_normal_prompt(self):
+        self._write_cfg(voice={"framework": "anthropic", "model": "k3.1-pro"})
+        fake = FakeAnthropic([FakeAnthResp(""), FakeAnthResp("OK")])
+        llm.use_test_client(fake)
+
+        ok, err = llm.ping("voice")
+
+        self.assertTrue(ok, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.calls[0]["max_tokens"], 1)
+        self.assertEqual(fake.calls[1]["max_tokens"], 16)
+        self.assertEqual(fake.calls[1]["messages"],
+                         [{"role": "user", "content": "Ответь ровно: OK"}])
+
+    def test_ping_kimi_reports_an_empty_normal_prompt_as_failure(self):
+        self._write_cfg(voice={"framework": "anthropic", "model": "k3.1-pro"})
+        fake = FakeAnthropic([FakeAnthResp(""), FakeAnthResp("")])
+        llm.use_test_client(fake)
+
+        ok, err = llm.ping("voice")
+
+        self.assertFalse(ok)
+        self.assertIn("EmptyResponseError", err)
+        self.assertEqual(len(fake.calls), 2)
+
     def test_state_line_separates_configured_from_observed(self):
         """⚠ РАНЬШЕ ЗДЕСЬ ПРОВЕРЯЛОСЬ ТОЛЬКО НАСТРОЕННОЕ, И ЭТОГО ХВАТАЛО, ЧТОБЫ КАДР
         ВРАЛ ЕЙ О НЕЙ.

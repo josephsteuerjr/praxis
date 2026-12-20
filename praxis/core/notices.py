@@ -20,13 +20,15 @@
 аудиторией (owner-DM, её окно к владельцу); в кадре публичной комнаты та же строка —
 «кто и где», без «что». Без живого run блок не строится вовсе: аудитория неизвестна.
 
-Файл — `memory/.state/notices.json`, запись атомарная (tmp + replace), потолок CAP
-записей, старше TTL уходят. Блок в кадре живёт в изменчивом хвосте (последнее user-
-сообщение), не в замороженном префиксе: кэш z.ai режется сообщениями, и хвост меняется
+Файл — `memory/.state/notices.json`, запись атомарная (tmp + replace), CAP ограничивает
+обычные записи; durable group-wake recovery не вытесняется переполнением, пока его не
+снял обычный ход. Старше TTL уходят. Блок в кадре живёт в изменчивом хвосте (последнее
+user-сообщение), не в замороженном префиксе: кэш z.ai режется сообщениями, и хвост меняется
 каждым ходом и так. Рычаг: PRAXIS_NOTICES=off.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import logging
@@ -48,7 +50,7 @@ log = logging.getLogger(__name__)
 live_window_runs = None
 pending_alarm_ids = None
 
-CAP = 200                 # потолок записей в накопителе
+CAP = 200                 # потолок обычных записей; recovery не вытесняется
 TTL_SEC = 48 * 3600       # старше двух суток — уходят
 ROWS = 6                  # потолок строк блока; остальное — «…и ещё N»
 GIST_CHARS = 120          # первые знаки чужой реплики в строке блока
@@ -67,13 +69,19 @@ def enabled() -> bool:
 
 # ─────────────────────────────────────────────── хранилище
 
-def _load() -> list[dict]:
+def _load(*, strict=False) -> list[dict]:
     """Список записей; любое повреждение — пустой накопитель (теряем показ, не ход)."""
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
     except Exception:
+        if strict:
+            raise
         return []
     items = data.get("items") if isinstance(data, dict) else None
+    if strict and (not isinstance(items, list) or not all(isinstance(row, dict) for row in items)):
+        raise ValueError("unreadable notice state during wake recovery")
     return [row for row in (items or []) if isinstance(row, dict)]
 
 
@@ -138,9 +146,31 @@ class _locked:
         return False
 
 
+def _cap_fresh(items: list[dict]) -> list[dict]:
+    """Cap display traffic without silently evicting a durable wake fallback.
+
+    A group-wake row is not expendable notice noise: until its primary snapshot or
+    ordinary pass lands, it may be the only surviving copy of an addressed event.
+    Thus recovery rows from the evicted prefix stay in front of the ordinary tail.
+    """
+    if len(items) <= CAP:
+        return items
+    protected = [row for row in items[:-CAP] if isinstance(row.get("group_wake"), dict)]
+    return protected + items[-CAP:]
+
+
 def _prune(items: list[dict], now: float) -> list[dict]:
-    fresh = [row for row in items if float(row.get("ts") or 0) >= now - TTL_SEC]
-    return fresh[-CAP:]
+    fresh = []
+    for row in items:
+        try:
+            ts = float(row.get("ts") or 0)
+        except (TypeError, ValueError, OverflowError):
+            # A semantically malformed row must not abort startup recovery or hide
+            # every other valid notice.  It has no trustworthy freshness evidence.
+            continue
+        if ts >= now - TTL_SEC:
+            fresh.append(row)
+    return _cap_fresh(fresh)
 
 
 def _clip(text, limit: int = GIST_CHARS) -> str:
@@ -166,7 +196,7 @@ def _put(record: dict, *, dedup: str) -> dict | None:
         record = dict(record, id=record.get("id") or f"ntc-{uuid.uuid4().hex[:10]}",
                       dedup=dedup, shown_first_at=None, shown_runs={})
         items.append(record)
-        _save(items[-CAP:])
+        _save(_cap_fresh(items))
     return record
 
 
@@ -284,16 +314,18 @@ def note_node(*, task_id: str, unit_id: str, status: str, goal: str = "",
                 dedup=f"node:{task_id}:{unit_id}")
 
 
-def clear_chat(chat_id) -> int:
-    """Ход в этом чате начался — его комнатные уведомления сняты. Слова владельца
-    (`owner_*`) не трогаются: они адресованы окнам, а не ходу чата."""
+def clear_chat(chat_id, *, message_ids=None, wake_matches=None) -> int:
+    """Снять комнатные уведомления чата целиком или по обработанным ID."""
     chat = str(chat_id if chat_id is not None else "")
-    if not chat:
+    ids = None if message_ids is None else {str(mid) for mid in message_ids if mid is not None}
+    if not chat or (ids is not None and not ids):
         return 0
     with _locked():
-        items = _load()
+        items = _load(strict=True) if wake_matches is not None else _load()
         keep = [row for row in items
-                if not (row.get("kind") in ROOM_KINDS and str(row.get("chat_id")) == chat)]
+                if not (row.get("kind") in ROOM_KINDS and str(row.get("chat_id")) == chat
+                        and (ids is None or str(row.get("message_id")) in ids)
+                        and (wake_matches is None or wake_matches(row.get("group_wake"))))]
         removed = len(items) - len(keep)
         if removed:
             _save(keep)
@@ -305,6 +337,99 @@ def pending(now: float | None = None) -> list[dict]:
     now = float(now or time.time())
     with _locked():
         return _prune(_load(), now)
+
+
+def _group_wake_revision_rank(wake_state: dict) -> tuple[int, float, int]:
+    """Durable Telegram freshness; payload identity is never an ordering key."""
+    source = str(wake_state.get("revision_source_id") or "")
+    if ":delete" in source:
+        return 2, float("inf"), 0
+    if ":edit:" not in source:
+        return 0, 0.0, 0
+    revision = source.split(":edit:", 1)[1].rsplit(":", 1)[0]
+    try:
+        stamp = datetime.datetime.fromisoformat(revision.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+        epoch = stamp.timestamp()
+    except (TypeError, ValueError):
+        epoch = 0.0
+    try:
+        order = int(wake_state.get("revision_order") or 0)
+    except (TypeError, ValueError, OverflowError):
+        order = 0
+    return 1, epoch, order
+
+
+def _group_wake_is_newer(incoming: dict, existing: dict) -> bool:
+    """Only strict durable freshness replaces a fallback; redelivery is a no-op."""
+    incoming_source = str(incoming.get("revision_source_id") or "")
+    existing_source = str(existing.get("revision_source_id") or "")
+    if incoming_source == existing_source:
+        return False
+    return _group_wake_revision_rank(incoming) > _group_wake_revision_rank(existing)
+
+
+def _newer_group_wake_is_durable(chat: str, mid: str, incoming: dict) -> bool:
+    """Recheck at the write boundary so a resumed stale writer cannot clobber new data."""
+    for row in reversed(_prune(_load(), time.time())):
+        if (row.get("kind") in ROOM_KINDS and row.get("kind") != "dm"
+                and str(row.get("chat_id")) == chat
+                and str(row.get("message_id")) == mid):
+            existing = row.get("group_wake")
+            return (isinstance(existing, dict)
+                    and not _group_wake_is_newer(incoming, existing))
+    return False
+
+
+def attach_group_wake_recovery(chat_id, message_id, wake_state: dict) -> bool:
+    """Attach the frozen addressed wake to its already-durable notice.
+
+    This is the fallback only for a failed primary group-wake snapshot.  The notice
+    is cleared by the ordinary chat pass, after that pass has persisted its own
+    snapshot, so the recovery payload cannot outlive the address it can restore.
+    """
+    if not isinstance(wake_state, dict):
+        raise ValueError("group-wake recovery must be a typed dictionary")
+    chat = str(chat_id if chat_id is not None else "")
+    mid = str(message_id if message_id is not None else "")
+    if not chat or not mid:
+        return False
+    with _locked():
+        items = _prune(_load(), time.time())
+        for row in reversed(items):
+            if (row.get("kind") in ROOM_KINDS and row.get("kind") != "dm"
+                    and str(row.get("chat_id")) == chat
+                    and str(row.get("message_id")) == mid):
+                row["group_wake"] = wake_state
+                if _newer_group_wake_is_durable(chat, mid, wake_state):
+                    return True
+                _save(items)
+                return True
+        # PRAXIS_NOTICES controls display, not whether an admitted address may be
+        # lost.  If intake could not create its ordinary notice (or notices are off),
+        # create the minimal durable row here, before the runner arms any retry.
+        kind = str(wake_state.get("kind") or "mention")
+        if kind not in ROOM_KINDS or kind == "dm":
+            kind = "mention"
+        # Retention belongs to recovery creation time, not the Telegram message's
+        # original date: catch-up may admit an old address that still needs a pass.
+        # The exact original timestamp remains inside wake_state unchanged.
+        ts = time.time()
+        items.append({
+            "id": f"ntc-{uuid.uuid4().hex[:10]}",
+            "dedup": f"room:{chat}:{mid}",
+            "kind": kind, "ts": ts, "chat_id": chat, "chat_title": "",
+            "who": _clip(wake_state.get("speaker"), 40), "message_id": mid,
+            "gist": _clip(wake_state.get("inbound_text") or wake_state.get("query")),
+            "private": False, "owner": False,
+            "shown_first_at": None, "shown_runs": {}, "group_wake": wake_state,
+        })
+        if _newer_group_wake_is_durable(chat, mid, wake_state):
+            return True
+        _save(_cap_fresh(items))
+        return True
+    return False
 
 
 # ─────────────────────────────────────────────── блок в кадре

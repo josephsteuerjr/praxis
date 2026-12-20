@@ -29,20 +29,12 @@ import json
 import os
 from pathlib import Path
 
+from forge_outcome import WORKER_STATUS
+
 SCHEMA = "praxis.subagent-result.v1"
 STATUSES = ("succeeded", "failed", "timeout", "cancelled", "needs_input")
 
-_STATUS_MAP = {
-    "done": "succeeded",
-    "error": "failed",
-    "failed": "failed",
-    "stopped": "cancelled",
-    "timed_out": "timeout",
-    "timeout": "timeout",
-    "lost": "failed",
-    "needs_input": "needs_input",
-    "stalled": "failed",  # v1 не имеет incomplete; точная причина остаётся в forge_status
-}
+_STATUS_MAP = {**WORKER_STATUS, "timeout": "timeout", "lost": "failed", "needs_input": "needs_input"}
 
 RECAP_CHARS = 2048
 GOAL_CHARS = 200
@@ -115,7 +107,7 @@ def _tests_from(result: dict) -> dict:
 
 def normalize(task_id: str, agent_id: str, result: dict | None,
               request: dict | None = None, task: dict | None = None,
-              unit_dir: str | Path | None = None) -> dict:
+              unit_dir: str | Path | None = None, *, result_sha256: str = "") -> dict:
     """result.json (+request/task.json) → praxis.subagent-result.v1. Чистая функция."""
     result = result if isinstance(result, dict) else {}
     request = request if isinstance(request, dict) else {}
@@ -139,6 +131,10 @@ def normalize(task_id: str, agent_id: str, result: dict | None,
         "role": role,
         "status": status,
         "forge_status": raw_status,
+        **({"generation": result["generation"]} if result_sha256 and result.get("generation") else {}),
+        **({"result_sha256": result_sha256} if result_sha256 else {}),
+        **({"linked_work": True} if task.get("linked_work") and
+           (result_sha256 or result.get("status") == "lost") else {}),
         "goal": _clip(task.get("goal"), GOAL_CHARS),
         "priority": str(task.get("priority") or "normal"),
         "origin_chat": str(task.get("origin_chat") or ""),  # тред-заказчик (наррация)
@@ -172,15 +168,18 @@ def normalize(task_id: str, agent_id: str, result: dict | None,
     }
 
 
+def load_unit_file(path: Path) -> dict | None:
+    """Read one request or result with the same tolerance for damaged text."""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
 def load_unit(unit_dir: Path) -> tuple[dict | None, dict | None]:
     """(request, result) юнита; битые байты не слепят (errors=replace)."""
-    def _read(name: str) -> dict | None:
-        try:
-            d = json.loads((unit_dir / name).read_text(encoding="utf-8", errors="replace"))
-            return d if isinstance(d, dict) else None
-        except Exception:
-            return None
-    return _read("request.json"), _read("result.json")
+    return load_unit_file(unit_dir / "request.json"), load_unit_file(unit_dir / "result.json")
 
 
 _VERBS = {"succeeded": "закончил", "failed": "упал", "timeout": "просрочен (ещё жив)",

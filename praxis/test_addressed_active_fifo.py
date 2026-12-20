@@ -17,7 +17,7 @@ class ActiveAddressedFIFO(unittest.TestCase):
         self.stack.enter_context(patch.object(runner, '_active_addressed_inboxes', {self.chat: self.inbox}))
         self.stack.enter_context(patch.object(runner, '_group_wakes', {}))
         self.stack.enter_context(patch.object(runner.addressed_replies, 'covered', return_value=False))
-        self.stack.enter_context(patch.object(runner, '_note_address_overwritten'))
+        self.stack.enter_context(patch.object(runner, '_note_address_yield'))
 
     def incoming(self, mid, text='', chat=None, addressed=True):
         wake = replace(_wake(mid=mid, ts=mid), query=text, inbound_text=text, addressed=addressed)

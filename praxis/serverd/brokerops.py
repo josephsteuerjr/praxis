@@ -12,8 +12,10 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -66,6 +68,8 @@ def _search_stop_note(stopped: str) -> str:
     неверно и рычаг предлагался мёртвый — обе лжи разом. Демон обязан говорить о своём
     пределе правду и советовать то, что вправду работает, либо честно сказать, что рычага нет.
     """
+    if stopped == "search-byte-cap":
+        return "достигнут лимит объёма чтения или длины строки для поиска без rg"
     if stopped == "search-file-cap":
         return (f"остановил МОЙ кап search: прочитано {SEARCH_FILE_CAP} файлов "
                 f"(SEARCH_FILE_CAP, константа демона). Env-рычага у него НЕТ, и совет «поднять "
@@ -546,119 +550,213 @@ def inspect(root_value: str, action: str = "status", path: str = "", query: str 
     if action == "search":
         if not query:
             return {"ok": False, "error": "query is required"}
+        directory = target.is_dir()
+        if not directory and not target.is_file():
+            return {"ok": False, "error": f"no such file or directory: {target.relative_to(root)}"}
         rg = shutil.which("rg")
         if rg:
-            code, out = _sh([rg, "--line-number", "--no-heading", "--color", "never",
-                             "-g", glob or "**/*", "--", query, str(target)], timeout=60)
-            out, dropped = _safe_rg_output(out, root)
-            if code not in (0, 1):
-                # Раньше упавший rg отдавал `ok:false` вообще без `error`, и клиент печатал ей
-                # `[serverd] None`. Причина есть — она просто не доезжала.
-                return {"ok": False, "exit": code, "code": "search_failed",
-                        "error": (f"rg завершился с кодом {code}, поиск НЕ выполнен: "
-                                  f"{out[:600] or 'без вывода'}")}
-            body = out or "Nothing found."
-            if dropped:
-                # Строки кредовых файлов вырезались молча: «ничего не нашла» покрывало и
-                # «совпадений нет», и «совпадения есть, но я их спрятал».
-                body += (f"\n[{dropped} строк вырезано: это совпадения в файлах, помеченных "
-                         f"советником как кредовые — их содержимое я не показываю]")
-            return {"ok": True, "text": _cap(body, 30000), "exit": code,
-                    "redacted_lines": dropped}
-        try:
-            regex = re.compile(query)
-        except re.error as exc:
-            return {"ok": False, "error": f"bad regex: {exc}"}
-        hits = []
-        base_path = target if target.is_dir() else target.parent
-        seen = 0
-        read = 0
-        stopped = ""
-        # Два молчаливых пропуска: кредовые файлы (законно не читаю) и файлы, которые не
-        # прочитались (права/гонка/носитель). Оба уходили в `continue` без следа, и ответ
-        # «Nothing found.» покрывал собой «искала везде» и «часть дерева не смотрела вовсе».
-        skipped_secret = 0
-        unreadable = 0
-        first_unreadable = ""
-        # Третий немой пропуск: каталоги, которые не открылись целиком (см. _iter_search_files).
-        blind_dirs: list = []
-        blind_walk = bool(glob) and glob != "**/*"
-        # Раньше этот цикл читал ВСЁ дерево без срока и без счётчика, а «Nothing found.» на
-        # оборванном обходе было неотличимо от «искала везде и не нашла».
-        for file in _iter_search_files(base_path, glob or "**/*", blind_dirs):
-            seen += 1
-            # Коды СВОИ (`search-*`), а не общие «hit-cap»/«file-cap»: по общим `Budget.note()`
-            # подставлял чужие числа обхода дерева и выдавал их за причину. Незнакомый код он
-            # называет нейтрально «предел», а точное имя и число даёт `_search_stop_note`.
-            if len(hits) >= SEARCH_HIT_CAP:
-                stopped = stopped or "search-hit-cap"
-                break
-            if read >= SEARCH_FILE_CAP:
-                stopped = "search-file-cap"
-                break
-            if budget.expired():
-                stopped = "deadline"
-                break
-            if not file.is_file() or any(part in SKIP for part in file.parts):
-                continue
-            if advisor.is_secret(str(file)):
-                skipped_secret += 1
-                continue
-            read += 1
+            scope = ["-g", glob or "**/*"] if directory else ["--with-filename"]
+            argv = [rg, "--line-number", "--no-heading", "--color", "never",
+                    "--max-columns", "240", "--max-columns-preview", *scope, "--", query, str(target)]
+            return _bounded_rg_search(argv, root, budget)
+        return _isolated_search(root, target, query, glob, budget)
+    return {"ok": False, "error": "action: status|orientation|overview|review|model|symbols|references|diagnostics|impact|checks|read|list|search|diff"}
+
+
+
+def _search_incomplete(note: str, *, text: str = "") -> dict:
+    return {"ok": True, "text": text or "Поиск не завершён.", "complete": False,
+            "truncated": True, "note": note}
+
+
+def _bounded_rg_search(argv: list[str], root: Path, budget) -> dict:
+    # Read a bounded number of bytes, even if a single line or the process
+    # itself is slow. Pipes and the child are closed on every return.
+    cap = 256 * 1024
+    output = bytearray()
+    stopped = ""
+    try:
+        # POSIX host broker. The fallback handles installations without rg.
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
             try:
-                for number, line in enumerate(file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while len(output) < cap:
+                        remaining = budget.left()
+                        if remaining <= 0 or not selector.select(remaining):
+                            stopped = "истёк срок поиска"
+                            break
+                        chunk = os.read(proc.stdout.fileno(), min(16 * 1024, cap - len(output)))
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                    if len(output) == cap:
+                        stopped = "достигнут лимит вывода поиска"
+                if not stopped:
+                    proc.wait(timeout=max(0.001, budget.left()))
+            except subprocess.TimeoutExpired:
+                stopped = "истёк срок поиска"
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    except OSError as exc:
+        return {"ok": False, "code": "search_failed", "error": type(exc).__name__}
+    if stopped:
+        output = output[:output.rfind(b"\n") + 1]
+    out, dropped = _safe_rg_output(output.decode("utf-8", "replace"), root)
+    if not stopped and proc.returncode not in (0, 1):
+        return {"ok": False, "exit": proc.returncode, "code": "search_failed",
+                "error": f"rg завершился с кодом {proc.returncode}: {out[:600] or 'без вывода'}"}
+    body = out or ("Поиск не завершён." if stopped else "Nothing found.")
+    if dropped:
+        body += f"\n[{dropped} совпадений скрыто в файлах с учётными данными]"
+    if stopped or len(body) > 30000:
+        return {**_search_incomplete(stopped or "достигнут лимит ответа",
+                                     text=_cap(body, 30000)), "redacted_lines": dropped}
+    return {"ok": True, "text": body, "exit": proc.returncode, "redacted_lines": dropped}
+
+
+def _isolated_search(root: Path, target: Path, query: str, glob: str, budget) -> dict:
+    # Python's regex matcher cannot be interrupted reliably inside a broker
+    # request thread. The child shares the absolute deadline and can be reaped.
+    request = json.dumps([str(root), str(target), query, glob, budget.deadline], ensure_ascii=True)
+    timeout = budget.left()
+    if timeout <= 0:
+        return _search_incomplete("истёк срок поиска")
+    module = Path(__file__).resolve()
+    environment = os.environ.copy()
+    import_paths = [str(module.parent.parent), environment.get("PYTHONPATH", "")]
+    environment["PYTHONPATH"] = os.pathsep.join(path for path in import_paths if path)
+    try:
+        process = subprocess.run(
+            [sys.executable, str(module), "--search-child"], env=environment,
+            input=request, encoding="utf-8", capture_output=True, timeout=timeout,
+        )
+        if process.returncode == 0:
+            return json.loads(process.stdout)
+    except subprocess.TimeoutExpired:
+        return _search_incomplete("истёк срок поиска, проверка оставшихся строк прервана")
+    except (OSError, ValueError):
+        pass
+    return {"ok": False, "code": "search_failed", "error": "процесс поиска не вернул результат"}
+
+
+def _search_without_rg(root: Path, target: Path, query: str, glob: str, budget) -> dict:
+    directory = target.is_dir()
+    try:
+        regex = re.compile(query)
+    except re.error as exc:
+        return {"ok": False, "error": f"bad regex: {exc}"}
+    hits = []
+    seen = 0
+    read = 0
+    stopped = ""
+    # Два молчаливых пропуска: кредовые файлы (законно не читаю) и файлы, которые не
+    # прочитались (права/гонка/носитель). Оба уходили в `continue` без следа, и ответ
+    # «Nothing found.» покрывал собой «искала везде» и «часть дерева не смотрела вовсе».
+    skipped_secret = 0
+    unreadable = 0
+    first_unreadable = ""
+    remaining_bytes = 32 * 1024 * 1024
+    # Третий немой пропуск: каталоги, которые не открылись целиком (см. _iter_search_files).
+    blind_dirs: list = []
+    blind_walk = directory and bool(glob) and glob != "**/*"
+    # Раньше этот цикл читал ВСЁ дерево без срока и без счётчика, а «Nothing found.» на
+    # оборванном обходе было неотличимо от «искала везде и не нашла».
+    files = _iter_search_files(target, glob or "**/*", blind_dirs) if directory else (target,)
+    for file in files:
+        seen += 1
+        # Коды СВОИ (`search-*`), а не общие «hit-cap»/«file-cap»: по общим `Budget.note()`
+        # подставлял чужие числа обхода дерева и выдавал их за причину. Незнакомый код он
+        # называет нейтрально «предел», а точное имя и число даёт `_search_stop_note`.
+        if len(hits) >= SEARCH_HIT_CAP:
+            stopped = stopped or "search-hit-cap"
+            break
+        if read >= SEARCH_FILE_CAP:
+            stopped = "search-file-cap"
+            break
+        if budget.expired():
+            stopped = "deadline"
+            break
+        if not file.is_file() or any(part in SKIP for part in file.parts):
+            continue
+        if directory and file.is_symlink() and not file.resolve().is_relative_to(target):
+            continue
+        if advisor.is_secret(str(file)):
+            skipped_secret += 1
+            continue
+        read += 1
+        try:
+            with file.open("rb") as stream:
+                number = 0
+                while remaining_bytes > 0 and not budget.expired():
+                    raw = stream.readline(min(65_537, remaining_bytes))
+                    if not raw:
+                        break
+                    number += 1
+                    remaining_bytes -= len(raw)
+                    if len(raw) > 65_536 or (not remaining_bytes and not raw.endswith(b"\n")):
+                        stopped = "search-byte-cap"
+                        break
+                    line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                     if regex.search(line):
                         hits.append(f"{file.relative_to(root)}:{number}: {line[:240]}")
-            except OSError as exc:
-                unreadable += 1
-                first_unreadable = first_unreadable or f"{file}: {type(exc).__name__}: {exc}"
-                continue
-        budget.stage("файлы (search, без rg)", taken=read, seen=seen,
-                     exhausted=not stopped, stopped=stopped)
-        skips = []
-        if skipped_secret:
-            skips.append(f"{skipped_secret} файлов не читал: советник считает их кредовыми "
-                         f"(придержка на содержимое, не на факт)")
-        if unreadable:
-            skips.append(f"{unreadable} файлов не прочитались, первый — {first_unreadable}")
-        if blind_dirs:
-            first_dir = blind_dirs[0]
-            skips.append(f"{len(blind_dirs)} каталогов не открылись и НЕ обойдены целиком, "
-                         f"первый — {getattr(first_dir, 'filename', '') or first_dir}: "
-                         f"{type(first_dir).__name__}: {first_dir}")
-        caveats = []
-        if blind_walk and not hits and not stopped:
-            # Оговорка, а не пропуск: утверждать «прочитано НЕ всё» я тут не вправе — я именно
-            # НЕ ЗНАЮ, всё ли. Поэтому она едет отдельно от `skips` и предложение про полноту
-            # обхода не переписывает.
-            caveats.append(f"маска glob={glob!r} своя, поэтому дерево обходил glob — каталоги, "
-                           f"которые не открылись, он пропускает МОЛЧА, и были ли такие, я не "
-                           f"знаю. Хочешь обход с отчётом о пропусках — не задавай маску")
-        own_note = _search_stop_note(stopped)
-        if hits:
-            text = "\n".join(hits)
-        elif stopped:
-            text = "Пока ничего не нашла."
-        elif skips:
-            # Ровно та подмена, ради которой всё это: «не нашла» ≠ «посмотрела всё».
-            text = "Совпадений среди прочитанного нет — но прочитано НЕ всё, см. ниже."
-        else:
-            text = "Nothing found."
-        pieces = [piece for piece in
-                  (own_note, budget.note() if stopped else "", *skips, *caveats) if piece]
-        tail = ("\n[" + "; ".join(pieces) + "]") if pieces else ""
-        answer = _budgeted({"ok": True, "text": _cap(text, 30000) + tail, "hits": len(hits),
-                            "skipped_secret": skipped_secret, "unreadable": unreadable,
-                            "unreadable_dirs": len(blind_dirs)}, budget)
-        # `note` печатают все обёртки клиента, а `_budgeted` кладёт туда приписку бюджета —
-        # ту самую, что называла чужой кап. Своя правда идёт первой; пропуски — следом, и
-        # ВСЕГДА, а не только когда усечения не было (иначе оборванный обход прятал бы их).
-        answer["note"] = "\n".join(piece for piece in (
-            own_note, "; ".join([*skips, *caveats]), str(answer.get("note") or "")) if piece)
-        if not answer["note"]:
-            answer.pop("note")
-        return answer
-    return {"ok": False, "error": "action: status|orientation|overview|review|model|symbols|references|diagnostics|impact|checks|read|list|search|diff"}
+                        if len(hits) >= SEARCH_HIT_CAP:
+                            stopped = "search-hit-cap"
+                            break
+                else:
+                    stopped = "deadline" if budget.expired() else "search-byte-cap"
+            if stopped:
+                break
+        except OSError as exc:
+            unreadable += 1
+            first_unreadable = first_unreadable or f"{file}: {type(exc).__name__}: {exc}"
+            continue
+    budget.stage("файлы (search, без rg)", taken=read, seen=seen,
+                 exhausted=not stopped, stopped=stopped)
+    skips = []
+    if skipped_secret:
+        skips.append(f"{skipped_secret} файлов не читал: советник считает их кредовыми "
+                     f"(придержка на содержимое, не на факт)")
+    if unreadable:
+        skips.append(f"{unreadable} файлов не прочитались, первый — {first_unreadable}")
+    if blind_dirs:
+        first_dir = blind_dirs[0]
+        skips.append(f"{len(blind_dirs)} каталогов не открылись и НЕ обойдены целиком, "
+                     f"первый — {getattr(first_dir, 'filename', '') or first_dir}: "
+                     f"{type(first_dir).__name__}: {first_dir}")
+    caveats = []
+    if blind_walk and not hits and not stopped:
+        # Оговорка, а не пропуск: утверждать «прочитано НЕ всё» я тут не вправе — я именно
+        # НЕ ЗНАЮ, всё ли. Поэтому она едет отдельно от `skips` и предложение про полноту
+        # обхода не переписывает.
+        caveats.append(f"маска glob={glob!r} своя, поэтому дерево обходил glob — каталоги, "
+                       f"которые не открылись, он пропускает МОЛЧА, и были ли такие, я не "
+                       f"знаю. Хочешь обход с отчётом о пропусках — не задавай маску")
+    own_note = _search_stop_note(stopped)
+    if hits:
+        text = "\n".join(hits)
+    elif stopped:
+        text = "Пока ничего не нашла."
+    elif skips:
+        # Ровно та подмена, ради которой всё это: «не нашла» ≠ «посмотрела всё».
+        text = "Совпадений среди прочитанного нет — но прочитано НЕ всё, см. ниже."
+    else:
+        text = "Nothing found."
+    pieces = [piece for piece in
+              (own_note, budget.note() if stopped else "", *skips, *caveats) if piece]
+    tail = ("\n[" + "; ".join(pieces) + "]") if pieces else ""
+    answer = _budgeted({"ok": True, "text": _cap(text, 30000) + tail, "hits": len(hits),
+                        "skipped_secret": skipped_secret, "unreadable": unreadable,
+                        "unreadable_dirs": len(blind_dirs)}, budget)
+    # `note` печатают все обёртки клиента, а `_budgeted` кладёт туда приписку бюджета —
+    # ту самую, что называла чужой кап. Своя правда идёт первой; пропуски — следом, и
+    # ВСЕГДА, а не только когда усечения не было (иначе оборванный обход прятал бы их).
+    answer["note"] = "\n".join(piece for piece in (
+        own_note, "; ".join([*skips, *caveats]), str(answer.get("note") or "")) if piece)
+    if not answer["note"]:
+        answer.pop("note")
+    return answer
 
 
 def _backup(path: Path) -> tuple[str, str]:
@@ -683,13 +781,30 @@ def _backup(path: Path) -> tuple[str, str]:
 
 
 def _atomic_write(path: Path, content: str) -> None:
+    directories = []
+    for parent in path.parents:
+        directories.append(parent)
+        if parent.is_dir():
+            break
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode if path.exists() else None
     tmp = path.with_name(path.name + f".{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    if mode is not None:
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    try:
+        with tmp.open("x", encoding="utf-8") as stream:
+            stream.write(content)
+            if mode is not None:
+                os.fchmod(stream.fileno(), mode)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        for parent in directories:
+            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def edit(root_value: str, action: str, path: str = "", content: str = "", old: str = "",
@@ -1176,7 +1291,10 @@ def op_list(root_value: str = "", limit: int = 100, live_only: bool = False) -> 
         # Finish не просит историю: ему нужен ровно факт, есть ли сейчас что-то живое.
         # Отбор делается ДО капа, иначе terminal churn снова способен вытеснить старую
         # running-операцию и превратить «не знаю» в вечный ложный блок.
-        rows = [row for row in rows if str(row.get("status") or "") in LIVE_STATUSES]
+        has_tree_exit = getattr(hostproc, "tree_receipt", None)
+        rows = [row for row in rows if row.get("status") not in SETTLED_STATUSES
+                or (row.get("status") == "error" and
+                    (has_tree_exit is None or not has_tree_exit(OPERATIONS / row["id"])))]
     cap = max(1, min(int(limit or 100), OPERATION_LIST_CAP))
     shown = rows[:cap]
     answer = {"ok": True, "operations": shown, "total": total, "matched": len(rows),
@@ -1327,3 +1445,10 @@ def reconcile() -> dict:
         # «на хосте чисто» — и точно так же читал бы человек, разбирающий инцидент.
         answer["listing_error"] = listing_error
     return answer
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--search-child"]:
+    raw_root, raw_target, pattern, mask, deadline = json.load(sys.stdin)
+    search_budget = forge_intelligence.Budget(label="search", deadline=deadline)
+    answer = _search_without_rg(Path(raw_root), Path(raw_target), pattern, mask, search_budget)
+    print(json.dumps(answer, ensure_ascii=True))

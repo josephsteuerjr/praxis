@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 import asyncio
 import getpass
 import hashlib
@@ -24,6 +25,16 @@ import telegram_outbox
 import focus_interrupt
 import telegram_registry
 from telegram_topics import parse_selector
+
+
+_invocation = ContextVar("owner_telegram_invocation", default=None)
+
+
+def _current():
+    invocation = _invocation.get()
+    if invocation is None:
+        raise rpc.Refused("owner Telegram invocation required")
+    return invocation
 
 
 log = logging.getLogger(__name__)
@@ -134,6 +145,18 @@ class OwnerTelegram:
             return types.InputNotifyPeer(peer=utils.get_input_peer(peer))
         return utils.get_input_peer(peer)
 
+    def _peer(self, peer):
+        return self.account if isinstance(peer, types.InputPeerSelf) else utils.get_peer_id(peer)
+
+    def _check_destination(self, peer, reference):
+        identity = self._peer(peer)
+        reference = _reference(reference)
+        if isinstance(reference, str) and reference.lower() in ("me", "self"):
+            reference = self.account
+        if type(reference) is int and reference != identity:
+            raise rpc.Refused("resolved Telegram destination changed")
+        return identity
+
     async def route(self, chat, topic=None):
         name, suffix = parse_selector(chat)
         if topic is not None and suffix is not None and topic != suffix:
@@ -142,7 +165,7 @@ class OwnerTelegram:
         if topic is not None and (type(topic) is not int or topic < 1):
             raise ValueError("topic must be a positive integer")
         peer = await self.resolve(name)
-        peer_id = self.account if isinstance(peer, types.InputPeerSelf) else utils.get_peer_id(peer)
+        peer_id = self._check_destination(peer, name)
         return peer, peer_id, topic
 
     async def read(self, chat, limit=30, before=None, topic=None, message=None) -> dict:
@@ -206,6 +229,7 @@ class OwnerTelegram:
         arguments = {**self.delivery_identity(execution), "peer_id": peer_id,
                      "topic_id": topic, "reply_to": reply_to}
         async with self.delivery:
+            _current().check()
             if path is None:
                 if secrets.credential_floor(text):
                     return {"status": "refused", "reason": "credential_floor"}
@@ -226,12 +250,23 @@ class OwnerTelegram:
                 )
                 if await asyncio.to_thread(secrets.document_floor, entry["payload"]["staged_path"]):
                     return {"status": "refused", "reason": "credential_floor"}
-            if entry["state"] != "accepted":
-                entry = await self._deliver(entry, peer)
-            message = entry["receipt"]["message_id"]
-            self.wakes.note_sent(peer_id, message)
-            return {"status": "ok", "receipt": {"account": self.account, "chat": peer_id,
-                     "topic": topic, **entry["receipt"]}}
+            try:
+                if entry["state"] != "accepted":
+                    entry = await self._deliver(entry, peer)
+                message = entry["receipt"]["message_id"]
+                self.wakes.note_sent(peer_id, message)
+                return {"status": "ok", "receipt": {"account": self.account, "chat": peer_id,
+                         "topic": topic, **entry["receipt"]}}
+            except rpc.AlreadyAdmitted:
+                raise
+            except Exception as exc:
+                # Conversion, dispatch and local receipt handling can fail after
+                # an effect. Even replay of an accepted outbox entry is not a refusal.
+                if not _current().effect_started and entry.get("state") != "accepted":
+                    raise
+                if isinstance(exc, errors.UnauthorizedError):
+                    self.state = "login_required"
+                raise rpc.AlreadyAdmitted("Telegram delivery admitted, outcome unknown") from exc
 
     async def _deliver(self, entry, peer) -> dict:
         topic, reply_to = entry["topic_id"], entry["reply_to"]
@@ -251,12 +286,22 @@ class OwnerTelegram:
             if kind in {"audio", "document"}:
                 conversion.update(mime_type=payload["mime"],
                                   attributes=[types.DocumentAttributeFilename(payload["visible_filename"])])
+            # Telethon can transmit the file here, before SendMediaRequest.
+            self._check_destination(peer, entry["peer_id"])
+            _current().begin_upload()
             handle, media, _ = await self.client._file_to_media(payload["staged_path"], **conversion)
             if media is None:
                 raise ValueError("Telegram cannot encode the attachment")
             if handle is not None:
                 handle.name = payload["visible_filename"]
             request = functions.messages.SendMediaRequest(media=media, **params)
+        try:
+            self._check_destination(request.peer, entry["peer_id"])
+            _current().check(consume=True)
+        except rpc.Refused as exc:
+            if entry["kind"] != "text":
+                raise rpc.AlreadyAdmitted("attachment upload started, message withheld") from exc
+            raise
         response = await self.client(request)
         sent = (response if isinstance(response, types.UpdateShortSentMessage)
                 else self.client._get_response_message(request, response, peer))
@@ -291,12 +336,21 @@ class OwnerTelegram:
         sends = (functions.messages.SendMessageRequest, functions.messages.SendMediaRequest,
                  functions.messages.SendMultiMediaRequest, functions.messages.ForwardMessagesRequest,
                  functions.messages.SendInlineBotResultRequest)
+        invocation = _current()
         if not isinstance(request, sends):
+            invocation.check(consume=True)
             return await self.client(request)
+        field = "to_peer" if isinstance(request, functions.messages.ForwardMessagesRequest) else "peer"
+        target = getattr(request, field)
+        selector = (invocation.arguments.get("params") or {}).get(field)
+        destination = (self._check_destination(target, selector)
+                       if type(selector) in (str, int) else self._peer(target))
         if secrets.credential_floor(getattr(request, "message", ""),
                                     *(getattr(item, "message", "") for item in getattr(request, "multi_media", ()))):
             raise PermissionError("credential_floor")
         async with self.delivery:
+            self._check_destination(getattr(request, field), destination)
+            invocation.check(consume=True)
             result = await self.client(request)
             if isinstance(result, types.UpdateShortSentMessage):
                 peer = getattr(request, "peer", None) or request.to_peer
@@ -318,16 +372,28 @@ class OwnerTelegram:
             arguments = {"query": query or "", "limit": limit}
         else:
             arguments = {"limit": limit, "offset": offset}
-        result = await self.dispatcher.handle(action, arguments, principal="praxis:self")
-        receipt = result.get("receipt")
-        if receipt is None:
-            return result
-        status = receipt["status"]
-        error = receipt.get("error") or {}
-        transport_errors = {"ConnectionError", "TimeoutError", "OSError", "ServerError", "RandomIdDuplicateError"}
-        if status == "error" and error.get("type") in transport_errors:
-            status = "in_doubt"
-        return {**result, "status": status}
+        invocation = _current() if action == "call" else None
+        actor = invocation.check() if invocation else ""
+        try:
+            result = await self.dispatcher.handle(action, arguments, principal=actor)
+            if invocation is None:
+                return result
+            receipt = result["receipt"]
+            status = receipt["status"]
+            error = receipt.get("error") or {}
+            transport_errors = {"ConnectionError", "TimeoutError", "OSError", "ServerError", "RandomIdDuplicateError"}
+            if ((status != "ok" and invocation.effect_started)
+                    or (status == "error" and error.get("type") in transport_errors | {"AlreadyAdmitted"})):
+                # The dispatcher converts exceptions, including failures of
+                # note_sent and response serialization, into error receipts.
+                # Do not recommend another dispatch after the one-use grant.
+                return {**result, "status": "in_doubt",
+                        "receipt": {**receipt, "status": "in_doubt", "retry": None}}
+            return {**result, "status": status}
+        except Exception as exc:
+            if invocation is None or not invocation.effect_started:
+                raise
+            raise rpc.AlreadyAdmitted("raw Telegram dispatch admitted, outcome unknown") from exc
 
     async def _notify(self, peer):
         key = repr(peer)
@@ -418,7 +484,13 @@ class OwnerTelegram:
                     "account": self.account}
         if self.state != "ready":
             return {"status": self.state}
+        token = None
         try:
+            if method.startswith("yegor_") and rpc.mutates(method, arguments):
+                invocation = rpc.Invocation(execution, method, arguments)
+                token = _invocation.set(invocation)
+                arguments = dict(invocation.arguments)
+                execution = invocation.execution
             if method == "next_event":
                 return {"status": "ok", "event": self.wakes.next_event()}
             if method == "ack_event":
@@ -429,6 +501,7 @@ class OwnerTelegram:
                 if action == "get":
                     return {"status": "ok", "policy": self.wakes.policy, "signals": sorted(SIGNALS)}
                 if action == "set":
+                    _current().check(consume=True)
                     return self.wakes.change(**arguments)
                 if action == "preview":
                     return self.wakes.preview(arguments.get("rules"))
@@ -448,6 +521,8 @@ class OwnerTelegram:
             else:
                 raise ValueError("unknown Telegram operation")
             return {"status": "ok", **result}
+        except rpc.AlreadyAdmitted as exc:
+            return {"status": "in_doubt", "reason": str(exc)}
         except errors.FloodWaitError as exc:
             return {"status": "retry_later", "seconds": exc.seconds}
         except errors.UnauthorizedError:
@@ -463,6 +538,9 @@ class OwnerTelegram:
         except (OSError, EOFError) as exc:
             return {"status": "in_doubt" if rpc.mutates(method, arguments) else "unavailable",
                     "reason": type(exc).__name__}
+        finally:
+            if token is not None:
+                _invocation.reset(token)
 
 
 async def serve(service: OwnerTelegram, path: Path) -> None:
@@ -473,7 +551,13 @@ async def serve(service: OwnerTelegram, path: Path) -> None:
                 header = await reader.readexactly(rpc.HEADER.size)
                 payload = rpc.decode_payload(await reader.readexactly(rpc.frame_size(header)))
             request_id = payload["id"]
-            result = await service.handle(payload["method"], payload["arguments"], payload["execution"])
+            method, arguments = payload["method"], payload["arguments"]
+            operation = method.removeprefix("admit_v3/")
+            guarded = operation.startswith("yegor_") and rpc.mutates(operation, arguments)
+            if guarded != (operation != method):
+                result = {"status": "refused", "reason": "incompatible owner Telegram protocol"}
+            else:
+                result = await service.handle(operation, arguments, payload["execution"])
             writer.write(rpc.encode_frame({"id": request_id, "result": result}))
             await writer.drain()
         except (EOFError, TimeoutError, ConnectionError):

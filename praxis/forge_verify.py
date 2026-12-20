@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import hashlib
 import json
 import os
 import signal
@@ -51,10 +52,14 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def _encoded(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+
+
 def _write(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.write_bytes(_encoded(data))
     os.replace(tmp, path)
 
 
@@ -305,7 +310,11 @@ def run(request_path: Path) -> int:
             # A parent can have written stop.json unresolved while its bounded
             # wait elapsed. This producer owns the final readback: only after
             # every check has returned without unknown custody may it heal it.
+            raw = _encoded(final)
+            if result_path.read_bytes() != raw:
+                raise ValueError("verification result changed during Stop publication")
             _write(directory / "stop.json", {"state": "settled", "at": _now(),
+                                             "result_sha256": hashlib.sha256(raw).hexdigest(),
                                              "note": "all checks settled after stop request",
                                              "result_status": "stopped"})
         return 0 if final_status in {"passed", "passed_with_skips"} else 1

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import shutil
 import tempfile
@@ -191,15 +192,29 @@ class TheForge(unittest.TestCase):
         self.assertEqual(forge._edit_outcome("Нет файла a.py."), "refused")
         self.assertEqual(forge._edit_outcome("Patch применён.\nM a"), "ok")
 
-    def _remote(self, reply):
+    def _remote(self, reply, scope="host"):
         with Slot() as report:
-            forge._note_remote_run("make", ".", reply)
+            forge._note_remote_run("make", ".", reply, scope=scope)
         return report
 
     def test_a_remote_success_is_ok_and_names_the_command(self):
-        report = self._remote('{"status": "done", "cwd": "/x", "remote_id": "op-1", "remote_result": {"exit": 0}}')
+        report = self._remote('{"status": "done", "cwd": ".", "remote_id": "op-1", "remote_result": '
+                              '{"ok": true, "id": "op-1", "cwd": "/x", "exit": 0}}')
         self.assertEqual((report["outcome"], report["target"]), ("ok", "/x"))
         self.assertEqual(report["executions"][0]["command"], "make")
+        self.assertEqual(report["executions"][0]["cwd_space"], "host")
+
+    def test_a_remote_request_cannot_supply_an_observed_cwd(self):
+        cases = [
+            {"status": "done", "cwd": "C:\\project", "remote_result": {"ok": True, "exit": 0}},
+            {"status": "unknown", "remote_id": "mine", "remote_result":
+                {"ok": True, "operation_id": "other", "cwd": "C:\\other"}},
+        ]
+        for reply in cases:
+            with self.subTest(reply=reply):
+                row = self._remote(json.dumps(reply), scope="windows")["executions"][0]
+                self.assertNotIn("cwd", row)
+                self.assertEqual((row["requested_cwd"], row["cwd_space"]), (".", "windows"))
 
     def test_a_remote_nonzero_exit_is_failed(self):
         self.assertEqual(self._remote('{"status": "done", "remote_result": {"exit": 2}}')["outcome"], "failed")

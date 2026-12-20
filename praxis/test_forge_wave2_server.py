@@ -1,6 +1,7 @@
 """Praxis consumers for the port's new server boundaries, not UI-shaped mocks."""
 from __future__ import annotations
 import copy
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -146,24 +147,46 @@ class ServerWave2(unittest.TestCase):
         (directory/'swarm.json').write_text('{broken')
         with self.assertRaises(ValueError):forge_swarm.load(directory)
 
+    def _bound_critic(self, directory, record, unit):
+        tid = unit.parent.parent.name
+        task = forge.self_review_task(tid, str(directory), record["subject_sha256"],
+                                      str(Path(forge_review_worker.__file__).resolve()))
+        task.update(coordinator_task_id=self.tid, coordinator_review_id=record["id"])
+        forge._save_task(task)
+        request = dict(id=unit.name, task_id=tid, root=str(directory), role="reviewer",
+                       brief="review", status="starting", self_review=task["self_review"], max_iters=3)
+        forge._atomic_json(unit/"request.json", request)
+        return dict(task_id=tid, agent_id=unit.name, self_review=True, subject_sha256=record["subject_sha256"])
+
     def test_frozen_review_actual_adapter_full_reads_and_stale_fixes(self):
         initial=forge_review.prepare(self.tid,criteria='check answer',paths=['code.py'])
         review_id=initial['id'];directory,record=forge_review._record(self.tid,review_id)
         tid='code-77889900'
-        script=str(Path(forge_review_worker.__file__).resolve())
-        forge.self_review_task(tid,str(directory),record['subject_sha256'],script)
         unit=forge._unit_dir(tid,'agents','agent-11223344')
-        request={'id':unit.name,'task_id':tid,'root':str(directory),'role':'reviewer','brief':'review',
-                 'status':'starting','self_review':forge.get(tid)['self_review'],'max_iters':2}
-        forge._atomic_json(unit/'request.json',request)
+        self._bound_critic(directory, record, unit)
         record.update(review_task_id=tid,units=[{'id':unit.name}]);forge_runtime.atomic_json(directory/'record.json',record)
-        def chat(_role,**kwargs):
-            if len(kwargs['messages'])==1:
-                return types.SimpleNamespace(model='fixture',stop_reason='tool_use',text='',usage={},blocks=[
-                    {'type':'tool_use','id':'read-source','name':'review_source','input':{'action':'read','side':'candidate','path':'code.py'}}])
-            return types.SimpleNamespace(model='fixture',stop_reason='end_turn',usage={},blocks=[],text=json.dumps({
-                'subject_sha256':record['subject_sha256'],'verdict':'clear','summary':'exact read','findings':[],'coverage':['candidate/code.py']}))
-        with mock.patch.object(forge_worker.llm,'chat',side_effect=chat):self.assertEqual(forge_review_worker.run(unit/'request.json'),0)
+        # Exercise the adapter including budget, real lowering and model receipts.
+        from test_forge_critic_crash import setup, URL
+        ns = types.SimpleNamespace
+        def create(**kwargs):
+            n = forge_runtime._read(unit / 'checkpoint.json')['iteration']
+            calls, text = [], None
+            if n < 3:
+                name, args = (('review_source', dict(action='read', side='candidate', path='code.py'))
+                              if n == 1 else ('review_note', dict(memo='checked', findings=[], questions=[], answers=[])))
+                calls.append(ns(id=f'c{n}', index=0, type='function',
+                                function=ns(name=name, arguments=json.dumps(args))))
+            else:
+                self.assertNotIn('tools', kwargs)
+                text = json.dumps(dict(subject_sha256=record['subject_sha256'], verdict='clear',
+                                       summary='exact read', findings=[], coverage=['candidate/code.py']))
+            return ns(choices=[ns(message=ns(content=text, tool_calls=calls),
+                                  finish_reason='tool_calls' if calls else 'stop')], model='fixture')
+        sdk = ns(base_url=URL, chat=ns(completions=ns(create=create)), with_options=lambda **k: sdk)
+        with contextlib.ExitStack() as stack:
+            setup(self.base, stack)
+            stack.enter_context(mock.patch.object(forge_worker.llm, '_client_for', return_value=sdk))
+            self.assertEqual(forge_review_worker.run(unit/'request.json'), 0)
         self.assertEqual(forge_review.status(self.tid,review_id)['verdict'],'clear')
         original=(directory/'candidate/code.py').read_bytes()
         (self.root/'code.py').write_text('answer = 2\n')
@@ -179,11 +202,12 @@ class ServerWave2(unittest.TestCase):
     def test_clear_without_actual_read_is_insufficient_and_no_role_escalation(self):
         initial=forge_review.prepare(self.tid,paths=['code.py']);directory,record=forge_review._record(self.tid,initial['id'])
         tid='code-77889900';unit=forge._unit_dir(tid,'agents','agent-11223344')
-        forge._atomic_json(unit/'result.json',{'status':'done','result':json.dumps({'subject_sha256':record['subject_sha256'],'verdict':'clear','coverage':['candidate/code.py']})})
+        forge._atomic_json(unit/'result.json',{**self._bound_critic(directory, record, unit), 'status':'done','result':json.dumps({'subject_sha256':record['subject_sha256'],'verdict':'clear','coverage':['candidate/code.py']})})
         record.update(review_task_id=tid,units=[{'id':unit.name}]);forge_runtime.atomic_json(directory/'record.json',record)
         value=forge_review.status(self.tid,record['id'])
         self.assertEqual(value['verdict'],'insufficient')
-        self.assertIn('coverage',value['critics'][0]['error'])
+        self.assertIn('exact complete staged review report',value['critics'][0]['error'])
+        self.assertTrue(value['critics'][0]['legacy_unconfirmed'])
 
     def test_isolated_ALBM_actual_merger_adapter_CAS_absence_binary_and_rework(self):
         roots={side:self.base/side for side in ('A','L','B')}
@@ -307,12 +331,106 @@ class ServerWave2(unittest.TestCase):
             payload_sha256=forge._result_identity(directory/'result.json'),kind='result',limit=128))
         self.assertEqual(record['offset'],0);self.assertIsNotNone(record['next_offset'])
 
+    def _finished_review(self):
+        value = forge_review.prepare(self.tid, paths=['code.py'])
+        directory, record = forge_review._record(self.tid, value['id'])
+        critic = forge._unit_dir('code-55667788', 'agents', 'agent-11223344')
+        coverage = ['candidate/code.py']
+        from test_forge_review_windows import clear_fixture
+        self._bound_critic(directory, record, critic)
+        clear_fixture(critic, dict(subject_sha256=record['subject_sha256'], verdict='clear',
+                                   summary='complete', coverage=coverage))
+        record.update(review_task_id='code-55667788', units=[{'id': critic.name}])
+        forge_runtime.atomic_json(directory / 'record.json', record)
+        forge_review._OBSERVED.clear()
+        self.addCleanup(forge_review._OBSERVED.clear)
+        from core import events
+        emit = mock.patch.object(events, 'emit', side_effect=lambda *a, **k: {'dedup_key': k['dedup_key']})
+        self.addCleanup(emit.stop)
+        sent = emit.start()
+        self.assertEqual(forge_review.tick(), 1)
+        self.assertEqual(sent.call_args.kwargs['payload']['verdict'], 'clear')
+        sent.reset_mock()
+        forge_review._OBSERVED.clear()
+        return directory, record, critic, sent
+
+    def test_cold_tick_reproduces_receipt_without_walking_old_sources(self):
+        directory, record, critic, sent = self._finished_review()
+        with mock.patch.object(forge_review, 'validate_snapshot', wraps=forge_review.validate_snapshot) as validate, \
+             mock.patch.object(forge_review, 'inventory', wraps=forge_review.inventory) as inventory:
+            self.assertEqual(forge_review.tick(), 0)
+            validate.assert_not_called()
+            inventory.assert_not_called()
+            sent.assert_not_called()
+            (self.root / 'code.py').write_text('changed')
+            status = forge_review.status(self.tid, record['id'])
+            self.assertEqual(status['current_eligibility'], 'stale')
+            self.assertEqual(status['expected_files'], 1)
+            validate.assert_called_once()
+            inventory.assert_called_once()
+
+    def test_tick_rechecks_read_proof_and_rejects_tampered_snapshot(self):
+        directory, record, critic, sent = self._finished_review()
+        self.assertEqual(forge_review.tick(), 0)
+        # Damage the actual trace, not the retired review-reads.json flag.
+        checkpoint = forge_runtime._read(critic / 'checkpoint.json')
+        checkpoint['trace'].pop()
+        forge_runtime.atomic_json(critic / 'checkpoint.json', checkpoint)
+        frozen = directory / 'candidate/code.py'
+        original = frozen.read_bytes()
+        mode = frozen.stat().st_mode
+        frozen.chmod(0o644)
+        frozen.write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            forge_review.status(self.tid, record['id'])
+        self.assertEqual(forge_review.tick(), 0)
+        sent.assert_not_called()
+        frozen.write_bytes(original)
+        frozen.chmod(mode)
+        self.assertEqual(forge_review.tick(), 1)
+        self.assertEqual(sent.call_args.kwargs['payload']['verdict'], 'insufficient')
+
+    def test_unrelated_or_wrong_receipt_cannot_bypass_full_check(self):
+        directory, record, critic, sent = self._finished_review()
+        marker, = (directory / 'completion-events').glob('*.json')
+        original = marker.read_bytes()
+        marker.write_text('{}')
+        with mock.patch.object(forge_review, 'validate_snapshot', wraps=forge_review.validate_snapshot) as validate:
+            self.assertEqual(forge_review.tick(), 0)
+            self.assertEqual(validate.call_count, 2)  # status and pre-publication recheck
+            self.assertEqual(marker.read_bytes(), original)
+        forge_review._OBSERVED.clear()
+        marker.write_bytes(original)
+        result = json.loads((critic / 'result.json').read_text())
+        report = json.loads(result['result'])
+        report.update(verdict='findings', summary='new finding')
+        result['result'] = json.dumps(report)
+        forge._atomic_json(critic / 'result.json', result)
+        with mock.patch.object(forge_review, 'validate_snapshot', wraps=forge_review.validate_snapshot) as validate:
+            self.assertEqual(forge_review.tick(), 1)
+            validate.assert_called_once()
+        self.assertEqual(sent.call_args.kwargs['payload']['verdict'], 'findings')
+
+    def test_cold_tick_missing_marker_replays_only_after_source_validation(self):
+        directory, record, critic, sent = self._finished_review()
+        marker, = (directory / 'completion-events').glob('*.json')
+        marker.unlink()
+        sent.side_effect = None
+        sent.return_value = None
+        self.assertEqual(forge_review.tick(), 0)
+        self.assertFalse(marker.exists())
+        sent.side_effect = lambda *a, **k: {'dedup_key': k['dedup_key']}
+        self.assertEqual(forge_review.tick(), 1)
+        self.assertTrue(marker.exists())
+        self.assertEqual(forge_review.tick(), 0)
+        self.assertEqual(sent.call_count, 2)
+
     def test_real_review_event_is_durable_deduplicated_and_explicitly_not_acceptance(self):
         from core import events,subagents
         value=forge_review.prepare(self.tid,paths=['code.py'])
         directory,record=forge_review._record(self.tid,value['id'])
         critic=forge._unit_dir('code-55667788','agents','agent-11223344')
-        forge._atomic_json(critic/'result.json',{'status':'done','result':json.dumps({
+        forge._atomic_json(critic/'result.json',{**self._bound_critic(directory, record, critic), 'status':'done','result':json.dumps({
             'subject_sha256':record['subject_sha256'],'verdict':'findings','summary':'one defect',
             'findings':[{'path':'candidate/code.py','reason':'fixture finding'}],'coverage':[]})})
         record.update(review_task_id='code-55667788',units=[{'id':critic.name}])

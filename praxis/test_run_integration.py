@@ -660,6 +660,37 @@ class RunIntegrationTests(unittest.TestCase):
         self.assertEqual(self.manager.manifest(current.run_id)["status"], "done")
         self.assertTrue((self.manager.path(current.run_id) / "RECAP.md").is_file())
 
+    def test_delivery_scan_rechecks_even_after_absent_intent(self):
+        run_id = self._context().run_id
+        with mock.patch.object(agent, "_delivery_evidence",
+                               wraps=agent._delivery_evidence) as reduce:
+            self.assertEqual(agent.run_pending_text_deliveries(), [])
+            reduce.assert_not_called()
+            self.manager.append_event(run_id, "tool_started", tool="telegram.deliver",
+                                      call_id=f"delivery:{run_id}", args={})
+            self.assertEqual(agent.run_pending_text_deliveries(), [])
+            reduce.assert_called_once_with(run_id)
+
+    def test_delivery_scan_keeps_split_and_escaped_tool_names(self):
+        run_id = self._context().run_id
+        wal = self.manager.path(run_id) / "events.jsonl"
+        with wal.open("ab") as stream:
+            start = stream.tell()
+            for name in (b"telegram.deliver", br"t\u0065legram.deliver"):
+                for split in range(1, len(name)):
+                    stream.truncate(start)
+                    stream.seek(start)
+                    prefix = b'{"tool":"'
+                    stream.write(b" " * (256 * 1024 - start - split - len(prefix)))
+                    stream.write(prefix + name + b'"}\n')
+                    stream.flush()
+                    self.assertTrue(agent._may_have_text_intent(run_id), (name, split))
+
+    def test_delivery_scan_falls_back_on_read_error(self):
+        run_id = self._context().run_id
+        with mock.patch.object(Path, "open", side_effect=OSError("test")):
+            self.assertTrue(agent._may_have_text_intent(run_id))
+
     def test_versioned_text_plan_replays_only_missing_chunks_and_then_reconciles(self):
         current = self._context("durable topic text")
         chunks = ["first ", "second"]
@@ -689,7 +720,14 @@ class RunIntegrationTests(unittest.TestCase):
         )
 
         self.manager.recover()
+        ordinary = agent.run_pending_text_deliveries()
+        wal = self.manager.path(current.run_id) / "events.jsonl"
+        raw = wal.read_bytes()
+        self.assertIn(b"telegram.deliver", raw)
+        wal.write_bytes(raw.replace(b"telegram.deliver", br"telegram.\u0064eliver"))
         pending = agent.run_pending_text_deliveries()
+        wal.write_bytes(raw)
+        self.assertEqual(pending, ordinary)
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["peer_id"], "-10042")
         self.assertEqual(pending[0]["topic_id"], 101)

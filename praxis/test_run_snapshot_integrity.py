@@ -1449,8 +1449,10 @@ class FrameDidNotMove(unittest.TestCase):
                 # 10.11: approved families; public descriptions name sovereign hands too.
                 # Same fixed environment and frozen voice/editor normalization as before.
                 # 10.11 (Егор, «сними»): строка группы больше не обещает outbound-советника.
-                ("describe('group')", capabilities.describe("group"), "826e8af1fc3b5acd"),
-                ("describe('known')", capabilities.describe("known"), "177dbfd087af21b9"),
+                # 14.12: согласованный абзац о выборе работы и границах доступа.
+                # Та же среда, остальные строки и оба шаблона присутствия неизменны.
+                ("describe('group')", capabilities.describe("group"), "088bab4457ee0f24"),
+                ("describe('known')", capabilities.describe("known"), "f65083c3389e42cf"),
             )
         for name, value, expected in probes:
             with self.subTest(probe=name):

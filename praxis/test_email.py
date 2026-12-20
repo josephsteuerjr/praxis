@@ -55,6 +55,9 @@ class TestSend(unittest.TestCase):
 
 
 class TestFetch(unittest.TestCase):
+    def test_decoded_folded_header_is_single_line(self):
+        self.assertEqual(mailer._decode("Re: agents\r\n\tcontinued"), "Re: agents continued")
+
     def test_fetch_parses(self):
         raw = (b"From: Hope <hope@x.com>\r\nSubject: Re: agents\r\n"
                b"Date: Mon, 30 Jun 2026 00:00:00 +0000\r\n"
@@ -86,6 +89,42 @@ class TestFetch(unittest.TestCase):
         self.assertIn("hello there", msgs[0]["body"])
         self.assertIn("Hope", msgs[0]["from"])
         self.assertEqual(msgs[0]["subject"], "Re: agents")
+        self.assertFalse(msgs[0]["body_truncated"])
+        self.assertEqual(msgs[0]["content_kind"], "plain")
+
+    def test_fetch_html_only_and_truncation_metadata(self):
+        raw = (b"From: Hope <hope@x.com>\r\nSubject: HTML\r\n"
+               b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+               b"<html><body><script>ignore()</script><p>Hello <b>HTML</b></p>"
+               b"<a href='https://example.invalid/doc'>document</a></body></html>")
+
+        class FakeIMAP:
+            def __init__(self, host, port, ssl_context=None): pass
+            def login(self, a, p): pass
+            def select(self, box): pass
+            def search(self, charset, crit): return ("OK", [b"1"])
+            def fetch(self, i, spec): return ("OK", [(b"1 (RFC822)", raw)])
+            def logout(self): pass
+
+        with mock.patch.dict(os.environ, {"PRAXIS_EMAIL_ADDR": "p@m.com", "PRAXIS_EMAIL_PASS": "x"}), \
+                mock.patch.object(mailer, "IMAP4_SSL", FakeIMAP):
+            msgs = mailer.fetch(limit=5)
+        self.assertIn("Hello HTML", msgs[0]["body"])
+        self.assertIn("document (https://example.invalid/doc)", msgs[0]["body"])
+        self.assertNotIn("ignore", msgs[0]["body"])
+        self.assertEqual(msgs[0]["content_kind"], "html")
+
+        with mock.patch.object(mailer.mail_text, "BODY_LIMIT", 20):
+            class LongIMAP(FakeIMAP):
+                def fetch(self, i, spec):
+                    long_raw = raw.replace(b"Hello <b>HTML</b>", b"Hello <b>HTML with a much longer body</b>")
+                    return ("OK", [(b"1 (RFC822)", long_raw)])
+            with mock.patch.dict(os.environ, {"PRAXIS_EMAIL_ADDR": "p@m.com", "PRAXIS_EMAIL_PASS": "x"}), \
+                    mock.patch.object(mailer, "IMAP4_SSL", LongIMAP):
+                long_msg = mailer.fetch(limit=5)[0]
+        self.assertLessEqual(len(long_msg["body"]), 20)
+        self.assertTrue(long_msg["body_truncated"])
+        self.assertGreater(long_msg["body_chars"], 20)
 
     def test_send_attachments(self):
         sent = {}

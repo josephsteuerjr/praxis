@@ -59,6 +59,101 @@ class ReviewDispatcherLedgerTests(_RunHarness):
             self.assertEqual(result['metadata']['outcome'], 'refused')
         return agent.run_resume.read_full_result_bytes(self.manager, run_id, result['result']).decode()
 
+    def test_list_is_a_settled_read_without_verdict_or_snapshot_io(self):
+        tid = self.fixture.tid
+        schema = next(t for t in agent.FORGE_TOOLS if t['name'] == 'coding_review')
+        self.assertIn('list', schema['input_schema']['properties']['action']['enum'])
+        self.assertIn('review_id', schema['description'])
+        review = forge_review.prepare(tid, paths=['code.py'])
+        with mock.patch.object(forge_review, 'status', side_effect=AssertionError) as status, \
+                mock.patch.object(forge_review, 'inventory', side_effect=AssertionError) as inventory:
+            run_id, rows = self._dispatch('review-discover', {
+                'task_id': tid, 'action': 'list', 'review_id': None})
+            payload = json.loads(self._assert_settled(run_id, rows, side_effect=False))
+        status.assert_not_called()
+        inventory.assert_not_called()
+        self.assertIs(payload['checked'], False)
+        self.assertEqual(payload['reviews'], [{
+            'id': review['id'], 'kind': 'review', 'created': review['created'], 'checked': False}])
+        self.assertEqual(payload['incomplete_directories'], [])
+        run_id, rows = self._dispatch('review-list-conflict', {
+            'task_id': tid, 'action': 'list', 'review_id': review['id']})
+        self.assertIn('status', self._assert_settled(run_id, rows, side_effect=False, refused=True))
+
+    def test_list_never_grants_eligibility_and_status_still_rechecks(self):
+        tid = self.fixture.tid
+        rid = forge_review.prepare(tid, paths=['code.py'])['id']
+        before = json.loads(agent.tool_coding_review(tid, 'list'))
+        (self.fixture.root / 'code.py').write_text('answer = 2\n')
+        self.assertEqual(json.loads(agent.tool_coding_review(tid, 'list')), before)
+        for kwargs in ({}, {'review_id': rid}):
+            value = json.loads(agent.tool_coding_review(tid, 'status', **kwargs))
+            self.assertEqual((value if kwargs else value['reviews'][0])['current_eligibility'], 'stale')
+        with mock.patch.object(forge_review, 'list_reviews', side_effect=AssertionError):
+            text, selected = forge_review.forge._reviewer_receipt(tid)
+            self.assertEqual(selected, rid)
+            self.assertIn('eligibility=stale', text)
+        directory, _ = forge_review._record(tid, rid)
+        (directory / 'candidate' / 'code.py').write_text('damaged')
+        self.assertEqual(json.loads(agent.tool_coding_review(tid, 'list')), before)
+        self.assertIn('error', json.loads(agent.tool_coding_review(tid))['reviews'][0])
+        self.assertEqual(forge_review.forge._reviewer_receipt(tid), ('', ''))
+
+    def test_list_orders_review_and_merge_and_marks_incomplete_without_echoing_content(self):
+        tid = self.fixture.tid
+        folder = forge_review.forge._task_dir(tid) / 'reviews'
+        folder.mkdir(exist_ok=True)
+        self.assertEqual(forge_review.list_reviews(tid)['reviews'], [])
+        def record(i, kind='review', **fields):
+            rid = f'{kind}-{i:016x}'
+            directory = folder / rid
+            directory.mkdir()
+            value = dict(task_id=tid, id=rid, kind=kind, created='2026-12-13T04:00:00+00:00',
+                         verdict='clear', current_eligibility='current', criteria='PRIVATE')
+            value.update(fields)
+            (directory / 'record.json').write_text(json.dumps(value))
+            return directory
+        first = record(1)
+        second = record(2)
+        newest = record(3, 'merge', created='2026-12-13T05:00:00+00:00')
+        broken = [record(4, task_id='code-99999999'), record(5, id=first.name),
+                  record(6, created='PRIVATE'), record(7, created='2026-02-31T12:00:00Z')]
+        missing = record(8)
+        (missing / 'record.json').unlink()
+        linked = record(9)
+        (linked / 'record.json').unlink()
+        (linked / 'record.json').symlink_to(first / 'record.json')
+        redirected = folder / 'merge-000000000000000a'
+        redirected.symlink_to(first, target_is_directory=True)
+        corrupt = record(11)
+        (corrupt / 'record.json').write_text('{')
+        (folder / 'PRIVATE').mkdir()
+        broken.extend([missing, linked, redirected, corrupt])
+        result = forge_review.command(tid, 'list')
+        self.assertNotIn('PRIVATE', result)
+        value = json.loads(result)
+        self.assertEqual([r['id'] for r in value['reviews']], [newest.name, first.name, second.name])
+        self.assertEqual(value['incomplete_directories'], sorted(d.name for d in broken))
+        for row in value['reviews']:
+            self.assertEqual(set(row), {'id', 'created', 'kind', 'checked'})
+            self.assertIs(row['checked'], False)
+
+    def test_direct_outstanding_list_replays_only_as_a_read(self):
+        context = self._create('resume-discover')
+        args = {'task_id': self.fixture.tid, 'action': 'list'}
+        self._model_output(context, text='', stop_reason='tool_use', blocks=[{
+            'type': 'tool_use', 'id': 'pending', 'name': 'coding_review', 'input': args}])
+        self.manager.start_tool(context.run_id, 'pending', 'coding_review', args, side_effect=False)
+        self._pause(context)
+        with mock.patch.object(agent.social, 'owner_id', return_value='100'), \
+                mock.patch.object(agent, 'guard_outbound_reply', side_effect=self._passthrough), \
+                mock.patch.object(agent, '_terminal_tool_loop', return_value='Continued.') as continued, \
+                mock.patch.object(forge_review, 'list_reviews', wraps=forge_review.list_reviews) as listing:
+            agent.resume_durable_run(context.run_id)
+        continued.assert_called_once()
+        listing.assert_called_once_with(self.fixture.tid)
+        self.assertNotIn('pending', self.manager.outstanding_tools(context.run_id))
+
     def test_default_status_and_bad_exact_status_close_as_reads(self):
         run_id, rows = self._dispatch('review-list', {'task_id': self.fixture.tid})
         self.assertEqual(json.loads(self._assert_settled(run_id, rows, side_effect=False))['reviews'], [])

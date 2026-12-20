@@ -112,7 +112,7 @@ def mark_notified(oid: str) -> None:
 def card_text(op: dict, content_preview: str = "") -> str:
     """Текст карточки Егору. Без кнопок: апрув — команда на хосте (её процесс его не подделает)."""
     oid = op.get("id", "?")
-    return ("🖥 Заявка на правку ХОСТА от Praxis (применяешь ты, на хосте)\n"
+    return ("Пракс · хост\nЗаявка на правку хоста (применяешь ты, на хосте)\n"
             f"#{oid} · {op.get('path')}\n"
             f"Зачем: {op.get('reason') or '—'}\n\n"
             + (f"Превью:\n{content_preview[:900]}\n\n" if content_preview else "")

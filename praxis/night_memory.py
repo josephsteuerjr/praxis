@@ -22,6 +22,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import logging
+import service_turns
 import os
 import re
 import time
@@ -305,6 +306,7 @@ def gnome_compact_audit(day: str | None = None) -> list[dict]:
                   {"verdict": "unverifiable", "detail": "аудитор не ответил"}
         _gnome_record("compacts", cid, day, verdict)
         verdicts.append({"compact_id": cid, **verdict})
+        service_turns.checkpoint("night", "compact_audit")
     return verdicts
 
 
@@ -337,6 +339,7 @@ def gnome_contradiction_audit(day: str | None = None) -> list[dict]:
         _gnome_record("contradictions", slug, day, verdict,
                       detail=f"{len(conflicts)} противоречий-кандидатов")
         verdicts.append({"slug": slug, "conflicts": conflicts})
+        service_turns.checkpoint("night", "contradiction_audit")
     return verdicts
 
 

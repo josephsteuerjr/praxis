@@ -1,9 +1,12 @@
-"""Editable code map and active skill sources shared by every Praxis turn."""
+"""A short working map and the disk-complete skill catalog for every Praxis turn."""
 from pathlib import Path
+
+import skill_catalog
+import resident_skills
+import skill_writer
 
 
 def _document(path: Path, label: str) -> str:
-    # Do not follow a skill link into another person's files or credentials.
     if path.is_symlink() or not path.is_file():
         return f'[{label} — unavailable: expected a regular file]'
     try:
@@ -14,17 +17,23 @@ def _document(path: Path, label: str) -> str:
 
 
 def render(base: Path, skills: Path) -> str:
-    """Active skills use the capability catalog's on-disk slug convention."""
+    """Keep the full body map and catalog fresh; read full skills only on demand."""
     parts = [_document(base / 'CODEMAP.md', 'CODEMAP.md')]
     if skills.is_symlink() or skills.parent.is_symlink():
-        parts.append('[soul/skills — linked directory]')
+        parts.append('[soul/skills — linked directory; catalog is not read through it]')
     else:
-        try:
-            entries = sorted(skills.iterdir(), key=lambda p: p.name)
-        except OSError as exc:
-            parts.append(f'[soul/skills — unreadable: {type(exc).__name__}]')
-        else:
-            for path in entries:
-                if path.suffix == '.md' and path.name != 'INDEX.md':
-                    parts.append(_document(path, f'soul/skills/{path.name}'))
-    return '\n\n---\nMy working code map and active skills (editable sources)\n\n' + '\n\n'.join(parts)
+        parts.append(skill_catalog.render(skills))
+    return ('\n\n---\nMy working code map and active skill catalog '
+            '(full skills are read on demand)\n\n' + '\n\n'.join(parts))
+
+
+def frame(base: Path, skills: Path, ctx=None) -> tuple[str, str]:
+    """Take a consistent resident and catalog snapshot for the current turn."""
+    with skill_writer.reading(base / "memory" / ".state") as pending:
+        resident, _ = resident_skills.render(
+            skills, domain=resident_skills.situation(ctx), exclude=pending.slug,
+        ) if pending.slug is not None else ("", [])
+        library = render(base, skills)
+        if pending.notice:
+            library += "\n\n" + pending.notice
+        return resident, library

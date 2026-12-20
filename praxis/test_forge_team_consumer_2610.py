@@ -209,6 +209,7 @@ class TeamConsumers:
         (self.root / "seed.txt").write_text("consumer source", encoding="utf-8")
         if not self.process_mode:
             self.stack.enter_context(mock.patch.object(forge, "_spawn_runner", self.spawn_thread))
+            self.stack.enter_context(mock.patch.object(forge, "_published_worker_owner", self.thread_owns_request))
             process_birth = forge._proc_started_at
             self.stack.enter_context(mock.patch.object(forge, "_proc_started_at",
                 lambda pid: process_birth(pid) if pid == os.getpid() else "thread-test"))
@@ -226,6 +227,12 @@ class TeamConsumers:
         self.threads[pid] = thread
         thread.start()
         return pid
+
+    def thread_owns_request(self, request):
+        if not request.get("supervisor_publication_required"):
+            return True
+        return (request.get("status") == "running"
+                and self.threads.get(request.get("supervisor_pid")) is threading.current_thread())
 
     def join_workers(self):
         for thread in list(self.threads.values()):
@@ -365,7 +372,7 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
     def test_same_logical_worker_returns_after_parent_and_child_owner_exit(self):
         self.exercise_wait(outage=False)
 
-    def test_unpublished_new_process_identity_cannot_execute_or_relaunch(self):
+    def test_only_the_published_wait_replacement_can_continue(self):
         self.exercise_wait(outage=True)
 
     def test_post_spawn_log_close_failure_does_not_publish_terminal(self):
@@ -416,7 +423,11 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
                              + forge._tail(parent / "supervisor.log", 4000))
         if outage:
             self.assert_start_gap_held(middle, pre[middle], args)
-            return
+            resumed = subprocess.run(
+                args, capture_output=True, timeout=16,
+                env={**os.environ, "PRAXIS_STAND_LIFT_PAUSE": str(int(outage is True))},
+            )
+            self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self.assertEqual(self.wait_result(aid)["result"], "parent settled")
         self.assertEqual((self.root / "serial.txt").read_text(), "PMLMP")
         self.assertEqual({p.name for p in units.iterdir()}, {aid, middle.name, leaf_id})
@@ -489,10 +500,11 @@ def recover_queue(root: Path, parent: str, *, held=False) -> int:
     with worker_environment(), contextlib.ExitStack() as stack:
         if held:
             if os.environ.get('PRAXIS_STAND_EXPECT_PAUSE') == '1':
-                assert forge.control("code-12345678", "resume")["status"] == "resumed"
-            for _ in range(3):
-                assert forge.tick_queued() == []
+                for _ in range(3):
+                    assert forge.tick_queued() == []
             return 0
+        if os.environ.get("PRAXIS_STAND_LIFT_PAUSE") == "1":
+            assert forge.control("code-12345678", "resume")["status"] == "resumed"
         if os.environ.get("PRAXIS_STAND_UNPUBLISHED") == "1":
             spawn = forge._spawn_runner
             def lose_coordinator(*call):

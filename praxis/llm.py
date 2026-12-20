@@ -41,18 +41,55 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 _SINGLE_PROVIDER_ATTEMPT = _cv.ContextVar('single_provider_attempt',default=False)
+_ATTEMPT_TIMEOUT = _cv.ContextVar("attempt_io_timeout", default=None)
+_PROVIDER_ADMISSION = _cv.ContextVar("provider_admission", default=None)
+_BOUND_PROVIDER_CONFIG = _cv.ContextVar("bound_provider_config", default=None)
 
 
 @contextlib.contextmanager
-def single_provider_attempt():
+def bind_provider_config():
+    import copy
+    snapshot = copy.deepcopy(_config())
+    token = _BOUND_PROVIDER_CONFIG.set(snapshot)
+    try:
+        yield
+    finally:
+        _BOUND_PROVIDER_CONFIG.reset(token)
+
+
+@contextlib.contextmanager
+def observe_live_provider_config():
+    token = _BOUND_PROVIDER_CONFIG.set(None)
+    try:
+        yield
+    finally:
+        _BOUND_PROVIDER_CONFIG.reset(token)
+
+
+@contextlib.contextmanager
+def bind_provider_admission(check):
+    """Run a durable caller's last admission check on the resolved route."""
+    token = _PROVIDER_ADMISSION.set(check)
+    try:
+        yield
+    finally:
+        _PROVIDER_ADMISSION.reset(token)
+
+
+@contextlib.contextmanager
+def single_provider_attempt(*, io_timeout=None):
     """Durable executors own retries; SDK/fallback cannot replay an unknown call.
 
     Ordinary voice/evaluator callers keep their existing routing policy.
     No provider-facing fields or configuration defaults are changed.
     """
-    token=_SINGLE_PROVIDER_ATTEMPT.set(True)
-    try:yield
-    finally:_SINGLE_PROVIDER_ATTEMPT.reset(token)
+    token = _SINGLE_PROVIDER_ATTEMPT.set(True)
+    timeout_token = _ATTEMPT_TIMEOUT.set(io_timeout)
+    try:
+        yield
+    finally:
+        _ATTEMPT_TIMEOUT.reset(timeout_token)
+        _SINGLE_PROVIDER_ATTEMPT.reset(token)
 
 
 def _custody_client(client):
@@ -175,6 +212,7 @@ class RelayTerminalError(RuntimeError):
         self.slot = str(slot or "")
         self.resets_at = resets_at
         self.attempts = list(attempts or ())
+        self.partial = None
         # Синтетический — поднят нами же по действующему удержанию эндпойнта, без
         # похода в реле: в brain-статистику как сбой не пишется.
         self.synthetic = bool(synthetic)
@@ -592,6 +630,9 @@ def _config_stamp():
 
 def _config() -> dict:
     """Живой конфиг: перечитывается при смене отпечатка; нет файла — миграция из env."""
+    snapshot = _BOUND_PROVIDER_CONFIG.get()
+    if snapshot is not None:
+        return snapshot
     mtime = _config_stamp()
     if mtime is None:
         if _CACHE["cfg"] is None or _CACHE["mtime"] is not None:
@@ -989,6 +1030,13 @@ def is_malformed_json_input(call_input: object) -> bool:
     return isinstance(call_input, dict) and MALFORMED_JSON_KEY in call_input
 
 
+def _parse_critic_or_regular_args(raw):
+    if getattr(_PROVIDER_ADMISSION.get(), 'review_wire', None) is not None:
+        from forge_outcome import critic_object
+        return critic_object(raw)
+    return json.loads(raw)
+
+
 def blocks_from_openai(msg) -> list:
     """openai message -> блоки anthropic-формы (text + tool_use, JSON-аргументы распарсены).
 
@@ -1004,13 +1052,13 @@ def blocks_from_openai(msg) -> list:
         raw = getattr(fn, "arguments", "") or ""
         malformed = {MALFORMED_JSON_KEY: str(raw)[:MALFORMED_JSON_KEEP]}
         try:
-            args = json.loads(raw) if str(raw).strip() else {}
+            args = _parse_critic_or_regular_args(raw) if str(raw).strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
         except Exception:
             args = malformed
         if not isinstance(args, dict):
             args = malformed
-        blocks.append({"type": "tool_use", "id": str(getattr(tc, "id", "")),
-                       "name": str(getattr(fn, "name", "")), "input": args})
+        blocks.append({"type": "tool_use", "id": str(getattr(tc, "id", "") or ""),
+                       "name": str(getattr(fn, "name", "") or ""), "input": args})
     return blocks
 
 
@@ -1225,11 +1273,19 @@ _OPENAI_COMPLETION_TOKENS_RE = re.compile(r"^(o\d|gpt-5)")
 # Other empty responses retain the existing narrow transport-retry contract.
 def _guard_answer(out: LLMResponse) -> LLMResponse:
     """Единственная проверка «это вообще ответ?». Возвращает ответ или поднимает свой класс."""
+    stop = str(out.stop_reason or "")
     # An explicit budget stop is not transport emptiness, even if all tokens went
     # into hidden reasoning/server work. Retrying could repeat that work. Return
     # the incomplete response for the caller to persist and terminalize honestly.
-    if str(out.stop_reason or "") == "max_tokens":
+    if stop == "max_tokens":
         return out
+    if stop == "error" and (
+            out.text.strip() or any((block or {}).get("type") != "text" for block in (out.blocks or ()))
+            or (out.usage or {}).get("out", 0)
+            or (out.provider_observation or {}).get("hidden_output_received")):
+        log.warning("llm: стрим %s/%s оборван после начала ответа (%d знаков, %d блоков)",
+                    out.framework or "?", out.model or "?", len(out.text or ""), len(out.blocks or ()))
+        raise TornStreamError(out.text[:200] or "стрим оборван ошибкой", partial=out)
     if not out.blocks and not out.text.strip():
         raise EmptyResponseError(out.text[:200] or "пустой ответ (ни текста, ни инструмента)")
     # ⚠ Три пути расходились ещё и ЗДЕСЬ, и это нашлось прогоном, а не глазами. Ответ из
@@ -1242,13 +1298,33 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
             (b or {}).get("type") in {"tool_use", "tool_use_fragment"}
             for b in (out.blocks or ())):
         raise EmptyResponseError("пустой ответ (блок есть, знаков в нём нет)")
-    if str(out.stop_reason or "") == "error":
-        # Текст/блоки есть, но канал закончил ошибкой — оборванный стрим, НЕ пустота.
-        log.warning("llm: стрим %s/%s оборван ошибкой уже после %d знаков и %d блоков — "
-                    "это не пустой ответ, повтора по тому же каналу не будет",
-                    out.framework or "?", out.model or "?", len(out.text or ""), len(out.blocks or ()))
-        raise TornStreamError(out.text[:200] or "стрим оборван ошибкой", partial=out)
     return out
+
+
+def _anthropic_stream_message(stream):
+    """Keep the SDK snapshot, and require the event that seals the message."""
+    response = None
+    closed_blocks = set()
+    try:
+        for event in stream:
+            response = stream.current_message_snapshot
+            if event.type == "content_block_stop":
+                closed_blocks.add(event.index)
+            if event.type == "message_stop":
+                tool_blocks = {index for index, block in enumerate(response.content)
+                               if block.type in {"tool_use", "server_tool_use"}}
+                if tool_blocks - closed_blocks:
+                    return response, "error", None
+                return response, str(getattr(response, "stop_reason", None) or "error"), None
+    except Exception as exc:
+        # The SDK raises a status error using the already-open HTTP 200 response
+        # when the Messages SSE feed emits an explicit error event.
+        event_error = (type(exc).__module__.split(".", 1)[0] == "anthropic"
+                       and getattr(getattr(exc, "response", None), "status_code", None) == 200)
+        if not event_error and not _stream_transport_error(exc):
+            raise
+        return response, "error", exc
+    return response, "error", None
 
 
 def _call_anthropic(cli, model: str, *, system, messages, tools, max_tokens, thinking,
@@ -1290,16 +1366,16 @@ def _call_anthropic(cli, model: str, *, system, messages, tools, max_tokens, thi
         effort = str(reasoning_effort).strip().lower()
         if effort in ("low", "high", "max"):
             kw["extra_body"] = {"output_config": {"effort": effort}}
-    # PASS 10.0: всегда стримом — SDK кидает «Streaming is required for operations that
-    # may take longer than 10 minutes» на больших max_tokens (ночные окна умирали, кап
-    # сгорал впустую). get_final_message() возвращает тот же Message (blocks/usage/
-    # stop_reason на месте). Фейки без .stream (легаси-тесты) идут через create.
+    # The SDK requires streaming for long calls. Its final snapshot alone
+    # cannot distinguish message_stop from premature EOF.
     streamer = getattr(getattr(cli, "messages", None), "stream", None)
+    stream_error = None
     if callable(streamer):
         with streamer(**kw) as st:
-            resp = st.get_final_message()
+            resp, stop, stream_error = _anthropic_stream_message(st)
     else:
         resp = cli.messages.create(**kw)
+        stop = str(getattr(resp, "stop_reason", None) or "error")
     usage = getattr(resp, "usage", None)
     _usage = {"schema": USAGE_SCHEMA,
               "in": int(getattr(usage, "input_tokens", 0) or 0),
@@ -1316,18 +1392,31 @@ def _call_anthropic(cli, model: str, *, system, messages, tools, max_tokens, thi
         _usage["cache_creation"] = int(_cc)
     # Сторож общий с openai-путём: до 15.08 здесь его не было вовсе, и пустой ответ glm
     # уезжал наверх успешным 'end_turn' — то есть неотличимо от её решения промолчать.
-    actual_model = str(getattr(resp, "model", None) or model)
+    observed_model = getattr(resp, "model", None)
+    actual_model = str(observed_model or model)
     if actual_model != model:
         # Anthropic-compatible providers may accept one catalogue alias and serve another
         # model without an error. Preserve what the response says: usage/brain telemetry
         # downstream is explicitly defined as the actually observed backend, not config.
         log.warning("llm: запросила %s/%s, ответ пришёл от %s", "anthropic", model, actual_model)
-    blocks = _blocks_from_anthropic(resp, preserve_thinking=kimi)
-    return _guard_answer(LLMResponse(
+    blocks = _blocks_from_anthropic(resp, preserve_thinking=kimi or stop == "error")
+    hidden = stop == "error" and any(getattr(block, "type", None) in SIGNED_THINKING_TYPES
+                                     for block in (getattr(resp, "content", None) or ()))
+    result = LLMResponse(
         text="".join(b["text"] for b in blocks if b["type"] == "text").strip(), blocks=blocks,
-        stop_reason=str(getattr(resp, "stop_reason", None) or "end_turn"),
-        usage=_usage,
-        framework="anthropic", model=actual_model))
+        stop_reason=stop, usage=_usage, framework="anthropic", model=actual_model,
+        provider_observation={
+            "served_model": observed_model if isinstance(observed_model, str) else "",
+            **({"hidden_output_received": True} if hidden else {}),
+        })
+    try:
+        return _guard_answer(result)
+    except BrokenChannelError as broken:
+        if stream_error is not None:
+            if isinstance(broken, EmptyResponseError) and not _stream_transport_error(stream_error):
+                raise stream_error from None
+            raise broken from stream_error
+        raise
 
 
 _OPENAI_STOP = {"tool_calls": "tool_use", "stop": "end_turn", "length": "max_tokens"}
@@ -2020,6 +2109,15 @@ def cache_address(model: str, sys_text: str) -> str:
     return "praxis:%s:%s:%s" % (model or "?", mark or "-", room.group(1) if room else "-")
 
 
+def _tool_cache_address(model: str, system: str, tools: list | None) -> str:
+    address = cache_address(model, system)
+    if not address or not any(tool.get("name") == "tool_profile" for tool in tools or ()):
+        return address
+    content = tool_offerings.content_fingerprint(tools)
+    digest = hashlib.sha256(f"{address}\n{content}".encode("utf-8")).hexdigest()
+    return f"praxis:profile:{digest[:44]}"
+
+
 def _max_tokens_field(cli) -> str:
     """Имя потолка ответа — по АДРЕСАТУ клиента, не по имени модели.
 
@@ -2071,7 +2169,7 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
     # умеет stream, так что путь общий. Фейки/не-стриминговые сервера отдают единый объект (ветка ниже).
     kw: dict = {"model": model, "messages": msgs, "stream": True,
                 "stream_options": {"include_usage": True}}
-    address = cache_address(model, sys_text)
+    address = _tool_cache_address(model, sys_text, tools)
     if address:
         kw["extra_body"] = {"prompt_cache_key": address}
     if service_tier is not None:
@@ -2116,6 +2214,10 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
     sent_tier = kw.get("extra_body", {}).get("service_tier")
     speed_route = service_tier_relay and sent_tier in ("fast", "ultrafast")
     try:
+        review_guard = getattr(_PROVIDER_ADMISSION.get(), 'review_wire', None)
+        if review_guard is not None:
+            review_guard(cli, kw)
+        wire_start = _time.monotonic()
         resp = cli.chat.completions.create(**kw)
     except Exception as exc:
         if speed_route and getattr(exc, "status_code", None) == 404:
@@ -2128,7 +2230,11 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
         # с пустым message, возвращался успешным 'end_turn'. Теперь сторож один на оба разбора.
         result = _openai_from_completion(resp, model)
     else:
-        result = _openai_from_stream(resp, model, speed_route=speed_route)
+        marks = [wire_start, None, None]
+        result = _openai_from_stream(resp, model, speed_route=speed_route, marks=marks)
+        # Keep local timing out of provider observations, payloads and receipts.
+        result._stream_ms = [round((t-wire_start)*1000, 3) if t is not None else None
+                             for t in marks[1:]]
     if sent_tier:
         log.info("llm: %s service tier requested=%s observed=%s", model, sent_tier,
                  result.provider_observation.get("service_tier", "unknown"))
@@ -2189,22 +2295,43 @@ def _note_truncation(out: "LLMResponse", role: str) -> None:
         log.debug("обрыв ответа не записался в прожитый ход", exc_info=True)
 
 
+def _openai_stop_reason(finish: str, blocks: list[dict], *, legacy_stream: bool = False) -> str:
+    mapped = _OPENAI_STOP.get(finish, finish)
+    tools = [block for block in blocks if block["type"] in {"tool_use", "tool_use_fragment"}]
+    if _PROVIDER_ADMISSION.get():
+        if mapped == "end_turn" and tools:
+            return "error"
+        if mapped == "tool_use" and (not tools or any(
+                block["type"] != "tool_use" or not block.get("id") or not block.get("name")
+                or not isinstance(block.get("input"), dict) or is_malformed_json_input(block["input"])
+                for block in tools)):
+            return "error"
+    elif legacy_stream and mapped == "end_turn" and any(block["type"] == "tool_use" for block in tools):
+        return "tool_use"
+    return mapped
+
+
 def _openai_from_completion(resp, model: str) -> LLMResponse:
     choice = (getattr(resp, "choices", None) or [None])[0]
     msg = getattr(choice, "message", None)
-    finish = str(getattr(choice, "finish_reason", None) or "stop")
+    finish = str(getattr(choice, "finish_reason", None) or "error")
     blocks = blocks_from_openai(msg) if msg is not None else []
     usage = getattr(resp, "usage", None)
     cached = _openai_cached_tokens(usage)
+    observation = _speed_observation(resp)
+    observed_model = getattr(resp, "model", None)
+    observation["served_model"] = observed_model if isinstance(observed_model, str) else ""
+    if getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None):
+        observation["hidden_output_received"] = True
     return LLMResponse(
         text="\n".join(b["text"] for b in blocks if b["type"] == "text").strip(),
-        blocks=blocks, stop_reason=_OPENAI_STOP.get(finish, finish),
+        blocks=blocks, stop_reason=_openai_stop_reason(finish, blocks),
         usage={"schema": USAGE_SCHEMA,
                "in": _openai_fresh_in(usage, cached),
                "out": int(getattr(usage, "completion_tokens", 0) or 0),
                **({"cache_read": cached} if cached else {})},
         framework="openai", model=model,
-        provider_observation=_speed_observation(resp))
+        provider_observation=observation)
 
 
 def _speed_observation(packet) -> dict:
@@ -2288,31 +2415,39 @@ def _stream_transport_error(exc: Exception) -> bool:
 _SPEED_RELAY_FAILURES = frozenset({"upstream_error", "speed_request_rejected", "upstream_torn"})
 
 
-def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLMResponse:
+def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=None) -> LLMResponse:
     """Собрать ответ из SSE-чанков openai-протокола (delta.content + delta.tool_calls)."""
     parts: list[str] = []
     tools_acc: dict[int, dict] = {}
-    finish = "stop"
+    finish = None
     u_in = u_out = u_cached = 0
     observations = provider_observation.Collector()
-    speed = {}
+    stream_observation = {"served_model": ""}
+    served_models: set[str] = set()
+    changed_tool_identity = False
 
     def reject_speed():
-        if not (parts or tools_acc):
+        if not (parts or tools_acc or u_out or stream_observation.get("hidden_output_received")):
             raise SpeedRequestRejected("Upstream rejected the Praxis speed request")
         partial = _openai_stream_result(parts, tools_acc, "error", u_in, u_out, u_cached, model,
-                                        observation={**observations.receipt(), **speed})
+                                        observation={**observations.receipt(), **stream_observation})
         raise SpeedStreamRejected("The Praxis speed stream failed after output began", partial=partial)
 
     try:
         for chunk in stream:
+            if marks is not None and marks[1] is None:
+                marks[1] = _time.monotonic()
             import model_progress
             progress = model_progress.packet_of(chunk)
             if progress:model_progress.emit(progress)
             observations.merge(provider_observation.packet_of(chunk))
+            observed_model = getattr(chunk, "model", None)
+            if isinstance(observed_model, str) and observed_model:
+                served_models.add(observed_model)
+                stream_observation["served_model"] = observed_model if len(served_models) == 1 else ""
             tier = getattr(chunk, "service_tier", None)
             if tier in ("default", "fast", "priority", "ultrafast"):
-                speed["service_tier"] = tier
+                stream_observation["service_tier"] = tier
             # 25.09: терминал реле — ДО choices и content. Диагностика лимита подписки
             # приходила текстом в content и читалась как ответ модели (см.
             # RelayTerminalError); типизированный код становится типизированной ошибкой,
@@ -2329,6 +2464,10 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
                     reject_speed()
                 typed = _terminal_error(term)
                 if typed is not None:
+                    if parts or tools_acc or u_out or stream_observation.get("hidden_output_received"):
+                        typed.partial = _openai_stream_result(
+                            parts, tools_acc, "error", u_in, u_out, u_cached, model,
+                            observation={**observations.receipt(), **stream_observation})
                     raise typed
             u = getattr(chunk, "usage", None)
             if u is not None:
@@ -2343,23 +2482,37 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
             if speed_route and reason in _SPEED_RELAY_FAILURES:
                 reject_speed()
             d = getattr(ch, "delta", None)
-            if d is not None:
-                c = getattr(d, "content", None)
-                if c:
-                    parts.append(c)
-                for tc in getattr(d, "tool_calls", None) or []:
-                    idx = int(getattr(tc, "index", 0) or 0)
-                    slot = tools_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
-                    if getattr(tc, "id", None):
-                        slot["id"] = tc.id
-                    fn = getattr(tc, "function", None)
-                    if fn is not None:
-                        if getattr(fn, "name", None):
-                            slot["name"] = fn.name
-                        if getattr(fn, "arguments", None):
-                            slot["args"] += fn.arguments
-            if reason:
-                finish = "error" if reason in ("upstream_torn", "upstream_error") else reason
+            c = getattr(d, "content", None)
+            deltas = getattr(d, "tool_calls", None) or ()
+            if marks is not None and marks[2] is None and (c or deltas):
+                marks[2] = _time.monotonic()
+            hidden = getattr(d, "reasoning_content", None) or getattr(d, "reasoning", None)
+            if hidden:
+                stream_observation["hidden_output_received"] = True
+            reason = "error" if reason in ("upstream_torn", "upstream_error") else reason
+            if finish is not None and (c or deltas or hidden or (reason and reason != finish)):
+                # Usage-only trailers are valid. Output after a terminal choice
+                # has no matching completion and must stay in the partial.
+                finish = "error"
+            elif finish is None and reason:
+                finish = reason
+            if c:
+                parts.append(c)
+            for tc in deltas:
+                idx = int(getattr(tc, "index", 0) or 0)
+                slot = tools_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
+                if getattr(tc, "id", None):
+                    if slot["id"] and slot["id"] != tc.id:
+                        changed_tool_identity = True
+                    slot["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        if slot["name"] and slot["name"] != fn.name:
+                            changed_tool_identity = True
+                        slot["name"] = fn.name
+                    if getattr(fn, "arguments", None):
+                        slot["args"] += fn.arguments
     except Exception as exc:
         if not _stream_transport_error(exc):
             raise
@@ -2368,13 +2521,15 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False) -> LLM
         # это EmptyResponseError (same-channel retry допустим), после текста/фрагмента руки
         # — TornStreamError с partial (повтор поверх уже начатого ответа запрещён).
         partial = _openai_stream_result(parts, tools_acc, "error", u_in, u_out, u_cached, model,
-                                        observation={**observations.receipt(), **speed})
+                                        observation={**observations.receipt(), **stream_observation})
         try:
             return _guard_answer(partial)
         except BrokenChannelError as broken:
             raise broken from exc
-    return _openai_stream_result(parts, tools_acc, finish, u_in, u_out, u_cached, model,
-                                 observation={**observations.receipt(), **speed})
+    if changed_tool_identity and _PROVIDER_ADMISSION.get():
+        finish = "error"
+    return _openai_stream_result(parts, tools_acc, finish or "error", u_in, u_out, u_cached, model,
+                                 observation={**observations.receipt(), **stream_observation})
 
 
 def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: str,
@@ -2385,7 +2540,7 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
     for idx in sorted(tools_acc):
         s = tools_acc[idx]
         if not s["name"]:
-            if _OPENAI_STOP.get(finish, finish) in {"error", "max_tokens"}:
+            if _PROVIDER_ADMISSION.get() or _OPENAI_STOP.get(finish, finish) in {"error", "max_tokens"}:
                 # Начало tool-call уже приехало, даже если имя ещё не успело. Это не
                 # исполнимый tool_use, но и не пустота: partial обязан удержать факт,
                 # чтобы общий сторож дал TornStreamError, а не same-channel retry.
@@ -2394,10 +2549,11 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
             continue
         malformed = {MALFORMED_JSON_KEY: str(s["args"])[:MALFORMED_JSON_KEEP]}
         try:
-            args = json.loads(s["args"]) if (s["args"] or "").strip() else {}
+            args = _parse_critic_or_regular_args(s["args"]) if (s["args"] or "").strip() else (
+                malformed if _PROVIDER_ADMISSION.get() else {})
         except Exception:
             args = malformed
-        blocks.append({"type": "tool_use", "id": s["id"] or f"call_{idx}",
+        blocks.append({"type": "tool_use", "id": s["id"] or ("" if _PROVIDER_ADMISSION.get() else f"call_{idx}"),
                        "name": s["name"],
                        "input": args if isinstance(args, dict) else malformed})
     # ⚠ 15.08.2026, найдено враждебной сверкой. `finish_reason='error'` НЕ имеет права
@@ -2407,9 +2563,7 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
     # `{}` (ниже). То есть оборванный стрим выглядел как её решение вызвать руку — ровно
     # та подмена, ради которой писан весь этот участок, только на другом пути.
     # Budget exhaustion likewise dominates even syntactically complete tool calls.
-    mapped = _OPENAI_STOP.get(finish, finish)
-    stop = (mapped if mapped in {"error", "max_tokens"}
-            else "tool_use" if any(b["type"] == "tool_use" for b in blocks) else mapped)
+    stop = _openai_stop_reason(finish, blocks, legacy_stream=True)
     return LLMResponse(text=text, blocks=blocks, stop_reason=stop,
                        usage={"schema": USAGE_SCHEMA,
                               "in": max(0, u_in - u_cached), "out": u_out,
@@ -2649,6 +2803,10 @@ def _resolve_fallback_model(primary_framework: str, primary_model: str,
 def _call(framework: str, model: str, *, _resolved: bool = False, **kw) -> LLMResponse:
     import run_context
     context = run_context.current_run()
+    # Carry the local transport option through a run-owned adapter, too.
+    # It never goes into the provider body or changes the shared SDK client.
+    if _ATTEMPT_TIMEOUT.get() is not None:
+        kw["_io_timeout"] = _ATTEMPT_TIMEOUT.get()
     if context is not None and not os.environ.get('PRAXIS_TEST') and framework not in _TEST_CLIENTS:
         import model_step
         if not _resolved:
@@ -2658,6 +2816,9 @@ def _call(framework: str, model: str, *, _resolved: bool = False, **kw) -> LLMRe
     cli = _client_for(framework)
     if cli is None:
         raise RuntimeError(f"llm: фреймворк {framework} не настроен (нет ключа)")
+    timeout = kw.pop("_io_timeout", None)
+    if timeout is not None:
+        cli = cli.with_options(timeout=timeout, max_retries=0)
     if not _resolved:
         model = _resolve_model(framework, model)  # ротация наименований провайдера
     if framework == "anthropic":
@@ -2727,7 +2888,13 @@ def _call_retrying_empty(fw: str, model: str, retries: int | None = None,
     if _SINGLE_PROVIDER_ATTEMPT.get():retries=0
     for attempt in range(retries + 1):
         try:
-            return _call(fw, model, _resolved=_resolved, **kw), attempt
+            response = _call(fw, model, _resolved=_resolved, **kw)
+            timing = getattr(response, "_stream_ms", None)
+            if (isinstance(timing, list) and len(timing) == 2
+                    and all(v is None or type(v) in (float, int) for v in timing)):
+                log.info("provider_stream first_chunk_ms=%s first_content_or_tool_ms=%s",
+                         timing[0], timing[1])
+            return response, attempt
         except EmptyResponseError as exc:
             last = exc
             if attempt >= retries:
@@ -2736,6 +2903,10 @@ def _call_retrying_empty(fw: str, model: str, retries: int | None = None,
             log.warning("llm: пустой ответ %s/%s — повтор %d из %d по тому же каналу",
                         fw, model, attempt + 1, EMPTY_RETRIES)
     raise last
+
+
+class RequestedModelUnavailable(ValueError):
+    """The explicitly addressed model is absent from both routable catalogs."""
 
 
 def _resolve_requested_model(role: str, requested: str) -> tuple[str, str]:
@@ -2753,8 +2924,11 @@ def _resolve_requested_model(role: str, requested: str) -> tuple[str, str]:
     cfg = _config()
     rc = (cfg.get("roles") or {}).get(role) or {}
     matches: list[str] = []
+    live_matches: list[str] = []
     for framework in FRAMEWORKS:
         names = set(_available_models(framework))
+        if requested in names:
+            live_matches.append(framework)
         for role_cfg in (cfg.get("roles") or {}).values():
             role_fw = str(role_cfg.get("framework") or "")
             if role_fw == framework and role_cfg.get("model"):
@@ -2765,12 +2939,19 @@ def _resolve_requested_model(role: str, requested: str) -> tuple[str, str]:
                 names.add(str(role_cfg["fallback_model"]))
         if requested in names:
             matches.append(framework)
+    if _PROVIDER_ADMISSION.get() and live_matches:
+        matches = live_matches
     if not matches:
-        raise ValueError(f"llm: модель {requested!r} отсутствует в доступном каталоге")
+        raise RequestedModelUnavailable(f"llm: модель {requested!r} отсутствует в доступном каталоге")
     framework = str(rc.get("framework") or "")
     if framework not in matches:
         framework = matches[0]
-    return framework, _resolve_model(framework, requested)
+    if _PROVIDER_ADMISSION.get() and framework in live_matches:
+        return framework, requested
+    resolved = _resolve_model(framework, requested)
+    if _PROVIDER_ADMISSION.get() and resolved != requested:
+        raise RequestedModelUnavailable(f"llm: explicitly requested model {requested!r} is unavailable")
+    return framework, resolved
 
 
 def chat(role: str, *, system=None, messages: list, tools: list | None = None,
@@ -2845,7 +3026,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
     _sys_len = len(_sys_text)
     _sys_sha = (hashlib.sha1(_sys_text.encode("utf-8", "replace")).hexdigest()[:8]
                 if _sys_text else "")
-    _key = cache_address(model, _sys_text) if fw == "openai" else ""
+    _key = _tool_cache_address(model, _sys_text, tools) if fw == "openai" else ""
     # 22.11: тиры в следе вызова. Инициализация до try: синтетический отказ
     # удержания эндпойнта поднимается ДО расчёта тира, и терминальная нога
     # должна видеть пустой запрошенный тир, а не NameError.
@@ -2877,6 +3058,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
             log.warning("llm: %s — requested speed unavailable for %s; using ordinary request",
                         role, model)
         try:
+            if admit := _PROVIDER_ADMISSION.get():
+                admit(fw, model)
             resp, empty_retries = _call_retrying_empty(
                 fw, model, retries=(1 if end_after_spoken else None), _resolved=True,
                 system=system, messages=messages, tools=tools,
@@ -2981,7 +3164,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
             _journal("%s: канал оборвал стрим ошибкой уже после %d знаков — начатый ответ "
                      "потерян; по тому же каналу не переспрашиваю, это была бы не транспортная "
                      "попытка, а повтор поверх сказанного" % (_ROLE_RU[role], _lost))
-        if _SINGLE_PROVIDER_ATTEMPT.get() or not _fallbackable(e):
+        if (_SINGLE_PROVIDER_ATTEMPT.get() or not _fallbackable(e)
+                or isinstance(e, RelayTerminalError) and e.partial is not None):
             raise
         # 17.08.2026: фреймворк фолбэка стал настраиваемым. По умолчанию — противоположный
         # (прежнее поведение байт-в-байт); `fallback_framework: "openai"` при framework=openai
@@ -3034,7 +3218,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                         out_tokens=0, latency_ms=(_time.time() - t1) * 1000,
                         error=f"{type(e2).__name__}: {str(e2)[:120]}",
                         fallback=True, tools_digest=_tools, vision=fallback_vision_used,
-                        key=(cache_address(resolved_fb_model, _sys_text) if other == "openai" else ""),
+                        key=(_tool_cache_address(resolved_fb_model, _sys_text, tools)
+                             if other == "openai" else ""),
                         sys_sha8=_sys_sha, sys_len=_sys_len)
             raise
         _note_truncation(resp, role)   # фолбэк-модель обрывается ровно так же
@@ -3058,7 +3243,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                     latency_ms=(_time.time() - t1) * 1000,
                     fallback=True, tools_digest=_tools,
                     vision=fallback_vision_used,
-                    key=(cache_address(resolved_fb_model, _sys_text) if other == "openai" else ""),
+                    key=(_tool_cache_address(resolved_fb_model, _sys_text, tools)
+                         if other == "openai" else ""),
                     sys_sha8=_sys_sha, sys_len=_sys_len,
                     cc=(int(_fu["cache_creation"]) if "cache_creation" in _fu else -1))
         return resp
@@ -3220,6 +3406,8 @@ def ping(role: str) -> tuple[bool, str]:
     GLM-5.3 на Anthropic-compatible API отклоняет запросы с выключенным thinking,
     поэтому только её рукопожатие получает минимальный разрешённый бюджет. Остальные
     модели сохраняют прежний одностокенный ping; общий guard ответа не обходится.
+    Kimi k3.1-pro может ответить пустотой на такой ping, хотя обычный короткий запрос
+    проходит: только для неё делаем один повтор с нормальным prompt и запасом токенов.
     """
     try:
         rc = _config()["roles"][role]
@@ -3229,8 +3417,15 @@ def ping(role: str) -> tuple[bool, str]:
         framework = str(rc["framework"])
         model = str(rc["model"])
         thinking = 1024 if framework == "anthropic" and model.strip().lower() == "glm-5.3" else None
-        resp = _call(framework, model, system="", messages=[{"role": "user", "content": "ping"}],
-                     tools=None, max_tokens=1, thinking=thinking)
+        try:
+            resp = _call(framework, model, system="", messages=[{"role": "user", "content": "ping"}],
+                         tools=None, max_tokens=1, thinking=thinking)
+        except EmptyResponseError:
+            if framework != "anthropic" or model.strip().lower() != "k3.1-pro":
+                raise
+            resp = _call(framework, model, system="",
+                         messages=[{"role": "user", "content": "Ответь ровно: OK"}],
+                         tools=None, max_tokens=16, thinking=None)
         _usage_add(role, resp.usage, model=model)  # 18.5: пинг — тоже расход, не мимо счётчика
         return (True, "")
     except Exception as e:

@@ -15,7 +15,8 @@ def _required(**values):
 def proposal(action: str, id: str = "", reason: str = "", title: str = "",
              why: str = "", review: str = "", checked: str = "",
              override_reason: str = "", reviewer: str = "",
-             risk_action: str = "list", pattern: str = "") -> str:
+             risk_action: str = "list", pattern: str = "", review_task_id: str = "",
+             review_id: str = "", skip_tests: bool = False) -> str:
     import agent as a
     if action == "start":
         return a.tool_start_proposal(reason)
@@ -26,12 +27,12 @@ def proposal(action: str, id: str = "", reason: str = "", title: str = "",
         return a.tool_proposal_diff(id)
     if action == "submit":
         _required(id=id, title=title)
-        return a.tool_submit_proposal(id, title, why, review, checked, override_reason, reviewer)
+        return a.tool_submit_proposal(id, title, why, review, checked, override_reason, reviewer,
+                                      review_task_id=review_task_id, review_id=review_id,
+                                      skip_tests=skip_tests)
     if action == "test":
-        # This is the existing current-open-proposal route, not an arbitrary id.
-        if id:
-            raise PreflightRefusal("test uses the current open proposal; omit id")
-        return a.workshop.run_tests("self")
+        _required(id=id)
+        return a.workshop.selfdev.poll_tests(id)
     if action == "risk":
         if risk_action not in {"list", "add", "remove"}:
             raise PreflightRefusal("risk_action: list | add | remove")
@@ -53,8 +54,8 @@ def project(action: str, name: str = "", brief: str = "", packages: str = "") ->
     if action == "status":
         return w.project_status(name)
     if action == "test":
-        if name == "self":
-            raise PreflightRefusal("Core proposal tests: proposal(action='test')")
+        if name.strip().lower() == "self":
+            raise PreflightRefusal("Core proposal tests: proposal(action='test', id=...)")
         return w.run_tests(name)
     _required(packages=packages)
     return w.pip_install(name, packages)
@@ -93,24 +94,28 @@ def schema(name, description, properties, required=()):
 
 PROPOSAL_TOOL = schema("proposal",
     "Work on your own core through a separate proposal worktree: start, inspect diff, "
-    "test the current open proposal, submit with evidence/reviewer or explicit override, list. "
+    "test a named proposal without merging, submit with own evidence and an exact Forge CLEAR receipt, list. "
+    "skip_tests omits only the full test run; review_task_id/review_id and exact tree checks remain mandatory. "
     "risk manages advisory low-risk patterns; it does not grant authority or replace review.", {
         "action": field("Operation", enum=["start", "diff", "test", "submit", "list", "risk"]),
-        "id": field("Proposal id for diff or submit; test uses the current open proposal"),
+        "id": field("Proposal id required for diff, test and submit"),
         "reason": field("Why to open a new proposal"),
         "title": field("Submit: concise change title"),
         "why": field("Submit: purpose and expected behavior"),
         "review": field("Submit: review evidence"),
         "checked": field("Submit: actual verification evidence"),
-        "override_reason": field("Submit: explicit reason to override an advisory result"),
-        "reviewer": field("Submit: independent reviewer verdict and provenance"),
+        "override_reason": field("Submit: red-test override; never overrides review"),
+        "reviewer": field("Submit: display text only"),
+        "review_task_id": field("Submit: Forge task owning the review"),
+        "review_id": field("Submit: current CLEAR review of this exact tree"),
+        "skip_tests": field("Submit: skip tests only; review/tree gates remain", type="boolean"),
         "risk_action": field("risk: list (default), add or remove a pattern", enum=["list", "add", "remove"]),
         "pattern": field("risk add/remove: exact path pattern"),
     }, ["action"])
 
 PROJECT_TOOL = schema("project",
     "Create/list/inspect workshop projects; run their tests or install pip dependencies into "
-    "their venv. Use python or shell with cwd for execution; proposal(action='test') tests core.", {
+    "their venv. Use python or shell with cwd for execution; proposal(action='test', id=...) tests core without merging.", {
         "action": field("Operation", enum=["create", "list", "status", "test", "pip"]),
         "name": field("Project name, required except for list"),
         "brief": field("create: project purpose"),

@@ -64,7 +64,8 @@ class WorkerDurability(unittest.TestCase):
         fake_forge = types.ModuleType("forge")
         fake_forge._LIVE_UNIT_STATES = {"starting", "running", "finishing"}
         fake_forge._mutation_lock = lambda task: contextlib.nullcontext()
-        fake_forge._read_json = lambda p: json.loads(Path(p).read_text("utf-8")) if Path(p).exists() else None
+        fake_forge._read_json = lambda p, default=None: json.loads(Path(p).read_text("utf-8")) if Path(p).exists() else default
+        fake_forge._published_worker_owner = lambda request: not request.get("supervisor_publication_required")
         fake_forge.worker_control = lambda path: {"allowed": self.allowed, "reason": "owner Pause"}
         fake_forge._admission_reason = lambda *args: "owner Pause" if not self.allowed else ""
         fake_forge._event = lambda *args, **kw: None
@@ -128,6 +129,343 @@ class WorkerDurability(unittest.TestCase):
             "old_writer_ended": True, "task_control_permits": True,
             "generation": info["generation"], "checkpoint_sha256": info["checkpoint_sha256"]})
         return info
+
+    def continue_in_new_unit(self, name="agent-recovery"):
+        source = self.request_path.parent
+        info = self.runtime.continuation_info(source)
+        self.assertTrue(info["safe"], info)
+        path, request = self.make_request(name, continuation_source={
+            "unit_dir": str(source), "generation": info["generation"],
+            "checkpoint_sha256": info["checkpoint_sha256"]})
+        self.authorize(path.parent, source)
+        return path, request
+
+    def test_empty_model_retry_keeps_consumed_tool_result(self):
+        adapter = Adapter()
+        adapter.dispatch = mock.Mock(return_value="written once")
+        empty = self.worker.llm.EmptyResponseError("empty fixture")
+        self.responses = [self.response("inspect", 1), empty, self.response(text="continued")]
+        with mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "0"}):
+            self.assertEqual(self.run_worker(adapter), 0)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.calls[1], self.calls[2])
+        adapter.dispatch.assert_called_once()
+        result = json.loads((self.request_path.parent / "result.json").read_bytes())
+        self.assertEqual((result["status"], result["iters_used"]), ("done", 2))
+        self.assertEqual(result["trace"][0]["output"], "written once")
+
+    def test_token_cut_retains_evidence_and_never_dispatches_cut_tool(self):
+        adapter = Adapter()
+        adapter.dispatch = mock.Mock()
+        cut = self.response("inspect", 91)
+        cut.stop_reason = "max_tokens"
+        cut.text = "partial conclusion to retain"
+        cut.usage = {"out": 9}
+        final = self.response(text="short finished answer")
+        final.usage = {"out": 3}
+        self.responses = [cut, final]
+        with mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "0"}):
+            self.assertEqual(self.run_worker(adapter), 0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn(cut.text, str(self.calls[1]["messages"]))
+        self.assertNotIn("call-91", str(self.calls[1]["messages"]))
+        adapter.dispatch.assert_not_called()
+        result = json.loads((self.request_path.parent / "result.json").read_bytes())
+        self.assertEqual((result["result"], result["iters_used"]), (final.text, 1))
+        import forge_usage
+        usage = forge_usage.summary(self.request_path.parent.parent.parent)
+        self.assertEqual((usage["logical_calls"], usage["observed_output_tokens"]), (1, 12))
+
+    def test_hidden_cut_keeps_last_visible_excerpt_across_resume(self):
+        adapter = Adapter()
+        visible = self.response(text="earlier visible excerpt")
+        hidden = self.response(text="")
+        visible.stop_reason = hidden.stop_reason = "max_tokens"
+        self.responses = [visible, hidden]
+        with mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRIES": "1",
+                                            "PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "0"}):
+            self.assertEqual(self.run_worker(adapter), 0)
+        path, request = self.continue_in_new_unit()
+        self.responses = [self.response(text="completed")]
+        self.assertEqual(self.run_worker(adapter, path=path, request=request), 0)
+        self.assertIn("earlier visible excerpt", str(self.calls[-1]["messages"]))
+
+    def test_completed_model_response_before_tool_checkpoint_is_applied_once(self):
+        import forge_usage
+
+        adapter = Adapter()
+        adapter.dispatch = mock.Mock(return_value="executed once")
+        self.responses = [self.response("inspect", 19)]
+        event = self.runtime.Journal.event
+
+        def crash(journal, kind, **fields):
+            result = event(journal, kind, **fields)
+            if kind == "model_result":
+                raise Interrupted
+            return result
+
+        with mock.patch.object(self.runtime.Journal, "event", crash):
+            with self.assertRaises(Interrupted):
+                self.run_worker(adapter)
+        adapter.dispatch.assert_not_called()
+        ledger = self.request_path.parent.parent.parent / "usage-ledger.jsonl"
+        intact = ledger.read_bytes()
+        self.assertTrue(self.runtime.continuation_info(self.request_path.parent)["safe"])
+        ledger.write_bytes(intact.splitlines(keepends=True)[0])
+        self.assertFalse(self.runtime.continuation_info(self.request_path.parent)["safe"])
+        ledger.write_bytes(intact)
+        path, request = self.continue_in_new_unit()
+        self.responses = [self.response(text="finished after old response")]
+        self.assertEqual(self.run_worker(adapter, path=path, request=request), 0)
+        adapter.dispatch.assert_called_once()
+        self.assertEqual(adapter.dispatch.call_args.args[1:], ("inspect", {"value": 19}))
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("executed once", str(self.calls[-1]["messages"]))
+        rows = forge_usage.rows(path.parent.parent.parent)
+        self.assertEqual(len([row for row in rows if row["kind"] == "model_result"]), 2)
+
+    def test_completed_response_in_usage_ledger_survives_exit_before_journal_append(self):
+        adapter = Adapter()
+        self.responses = [self.response(text="closed response")]
+        event = self.runtime.Journal.event
+
+        def crash(journal, kind, **fields):
+            if kind == "model_result":
+                raise Interrupted
+            return event(journal, kind, **fields)
+
+        with mock.patch.object(self.runtime.Journal, "event", crash):
+            with self.assertRaises(Interrupted):
+                self.run_worker(adapter)
+        path, request = self.continue_in_new_unit()
+        self.assertEqual(self.run_worker(adapter, path=path, request=request), 0)
+        self.assertEqual(len(self.calls), 1)
+        result = json.loads((path.parent / "result.json").read_bytes())
+        self.assertEqual((result["status"], result["result"]), ("done", "closed response"))
+
+    def test_completed_model_row_losing_only_newline_is_recoverable(self):
+        self.responses = [self.response(text="closed response")]
+        publish = self.runtime.Journal.event
+
+        def crash(journal, kind, **fields):
+            fact = publish(journal, kind, **fields)
+            if kind == "model_result":
+                raise Interrupted
+            return fact
+
+        with mock.patch.object(self.runtime.Journal, "event", crash):
+            with self.assertRaises(Interrupted):
+                self.run_worker(Adapter())
+        directory = self.request_path.parent
+        path = directory / "events.jsonl"
+        raw = path.read_bytes()
+        self.assertTrue(raw.endswith(b"\n"))
+        path.write_bytes(raw[:-1])
+        info = self.runtime.continuation_info(directory, allow_torn_tail=True)
+        self.assertTrue(info["safe"], info)
+        self.assertEqual(info["next_boundary"], "model_received")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_closed_attempt_survives_exit_before_retry_checkpoint(self):
+        response = self.response(text="closed truncated response")
+        response.stop_reason = "max_tokens"
+        self.responses = [response]
+        save = self.runtime.Journal.save
+
+        def crash(journal, boundary, phase, **fields):
+            if boundary == "model_retry_ready":
+                raise Interrupted
+            return save(journal, boundary, phase, **fields)
+
+        with mock.patch.object(self.runtime.Journal, "save", crash):
+            with self.assertRaises(Interrupted):
+                self.run_worker(Adapter())
+        info = self.runtime.continuation_info(self.request_path.parent)
+        self.assertTrue(info["safe"], info)
+        self.assertEqual(info["next_boundary"], "model_retry_ready")
+        self.assertEqual(info["model_recovery"]["attempts"], 1)
+
+    def test_empty_budget_is_ten_and_manual_resume_has_a_new_generation(self):
+        adapter = Adapter()
+        empty = self.worker.llm.EmptyResponseError("empty fixture")
+        self.responses = [empty] * 11
+        with mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "0",
+                                          "PRAXIS_FORGE_TRANSPORT_RETRIES": ""}):
+            self.assertEqual(self.run_worker(adapter), 2)
+        self.assertEqual(len(self.calls), 10)
+        old_result = (self.request_path.parent / "result.json").read_bytes()
+        path, request = self.continue_in_new_unit()
+        self.responses = [self.response(text="owner resumed")]
+        self.assertEqual(self.run_worker(adapter, path=path, request=request), 0)
+        self.assertEqual(len(self.calls), 11)
+        self.assertEqual((self.request_path.parent / "result.json").read_bytes(), old_result)
+        resumed = json.loads((path.parent / "checkpoint.json").read_bytes())
+        self.assertEqual((resumed["iteration"], resumed["continued_from"]["unit_id"]), (1, "agent-first"))
+
+    def test_restart_after_failed_attempt_keeps_retry_budget(self):
+        adapter = Adapter()
+        empty = self.worker.llm.EmptyResponseError("empty fixture")
+        self.responses = [empty]
+        with mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRIES": "1",
+                                          "PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "1"}), \
+                mock.patch.object(self.worker.time, "sleep", side_effect=Interrupted):
+            with self.assertRaises(Interrupted):
+                self.run_worker(adapter)
+        path, request = self.continue_in_new_unit()
+        self.responses = [empty, self.response()]
+        with mock.patch.object(self.worker.time, "time", return_value=10**11):
+            self.assertEqual(self.run_worker(adapter, path=path, request=request), 2)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_rate_limit_retries_without_changing_provider_input(self):
+        refused = RuntimeError("provider refused temporarily")
+        refused.status_code = 429
+        self.responses = [refused, self.response()]
+        with mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "0"}):
+            self.assertEqual(self.run_worker(Adapter()), 0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[0], self.calls[1])
+
+    def test_summary_recovery_remains_tool_free_after_token_cut(self):
+        adapter = Adapter()
+        adapter.dispatch = mock.Mock(return_value="already executed")
+        self.request["max_iters"] = 1
+        self.runtime.atomic_json(self.request_path, self.request)
+        cut = self.response(text="short half summary")
+        cut.stop_reason = "max_tokens"
+        self.responses = [self.response("inspect", 10), cut, self.response(text="summary completed")]
+        with mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "0"}):
+            self.assertEqual(self.run_worker(adapter), 0)
+        adapter.dispatch.assert_called_once()
+        self.assertIsNone(self.calls[1]["tools"])
+        self.assertIsNone(self.calls[2]["tools"])
+        self.assertIn(cut.text, str(self.calls[2]["messages"]))
+
+    def test_route_change_during_retry_wait_prevents_next_call(self):
+        adapter = Adapter()
+        route = ["first"]
+        clock = [100.0]
+        def wait(seconds):
+            clock[0] += seconds
+            route[0] = "second"
+        self.responses = [self.worker.llm.EmptyResponseError("empty fixture"), self.response()]
+        with mock.patch.object(self.worker, "_route_identity", side_effect=lambda _: route[0]), \
+                mock.patch.object(self.worker.time, "sleep", side_effect=wait), \
+                mock.patch.object(self.worker.time, "time", side_effect=lambda: clock[0]):
+            self.assertEqual(self.run_worker(adapter), 2)
+        self.assertEqual(len(self.calls), 1)
+        result = json.loads((self.request_path.parent / "result.json").read_bytes())
+        self.assertEqual(result["stop_reason"], "provider_route_changed")
+
+    def test_route_change_during_discovery_refuses_provider_dispatch(self):
+        actual = load("_durability_actual_llm", CORE / "llm.py")
+        route = {"roles": {"voice": {"model": "original"}}}
+        fake = self.worker.llm
+
+        def config():
+            return actual._BOUND_PROVIDER_CONFIG.get() or route
+
+        def discover(*_args, **_kwargs):
+            route["roles"]["voice"]["model"] = "replacement"
+            self.assertEqual(config()["roles"]["voice"]["model"], "original")
+            actual._PROVIDER_ADMISSION.get()("fake", "original")
+            self.fail("provider dispatch reached")
+
+        with mock.patch.object(actual, "_config", config):
+            fake._config = config
+            fake.bind_provider_config = actual.bind_provider_config
+            fake.observe_live_provider_config = actual.observe_live_provider_config
+            fake.bind_provider_admission = actual.bind_provider_admission
+            fake.chat = discover
+            self.assertEqual(self.run_worker(Adapter()), 2)
+        result = json.loads((self.request_path.parent / "result.json").read_bytes())
+        self.assertEqual(result["stop_reason"], "provider_route_changed")
+
+    def test_stop_during_start_record_prevents_first_model_request(self):
+        import forge_usage
+
+        publish = forge_usage.record
+        def stop_after_start(*args, **kwargs):
+            fact = publish(*args, **kwargs)
+            if kwargs["kind"] == "model_start":
+                self.allowed = False
+            return fact
+        self.responses = [self.response(text="must not reach provider")]
+        with mock.patch.object(forge_usage, "record", stop_after_start):
+            self.assertEqual(self.run_worker(Adapter()), 2)
+        self.assertEqual(self.calls, [])
+        state = json.loads((self.request_path.parent / "checkpoint.json").read_bytes())
+        self.assertEqual((state["next_boundary"], state["iteration"]), ("model_ready", 0))
+        self.assertTrue(self.runtime.continuation_info(self.request_path.parent)["safe"])
+
+    def test_route_change_during_retry_start_record_prevents_second_model_request(self):
+        import forge_usage
+
+        route = ["first"]
+        publish = forge_usage.record
+        def redirect_after_start(*args, **kwargs):
+            fact = publish(*args, **kwargs)
+            if kwargs["kind"] == "model_start" and kwargs.get("attempt") == 1:
+                route[0] = "second"
+            return fact
+        self.responses = [self.worker.llm.EmptyResponseError("empty fixture"), self.response()]
+        with mock.patch.object(self.worker, "_route_identity", side_effect=lambda _: route[0]), \
+                mock.patch.object(forge_usage, "record", redirect_after_start), \
+                mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC": "0"}):
+            self.assertEqual(self.run_worker(Adapter()), 2)
+        self.assertEqual(len(self.calls), 1)
+        directory = self.request_path.parent
+        result = json.loads((directory / "result.json").read_bytes())
+        self.assertEqual(result["stop_reason"], "provider_route_changed")
+        info = self.runtime.continuation_info(directory)
+        self.assertTrue(info["safe"])
+        self.assertEqual(info["model_recovery"]["attempts"], 1)
+
+    def test_openai_response_with_a_different_served_model_has_no_effect(self):
+        response = self.response(text="unexpected model response")
+        response.provider_observation = {'served_model': 'fixture-unexpected-route'}
+        self.responses = [response]
+        self.assertEqual(self.run_worker(Adapter()), 2)
+        result = json.loads((self.request_path.parent / "result.json").read_bytes())
+        self.assertEqual(result["stop_reason"], "provider_route_changed")
+        self.assertNotIn("unexpected model response", result.get("result", ""))
+
+    def test_recovery_checkpoint_rejects_damaged_partial_payload(self):
+        cut = self.response(text="known incomplete answer")
+        cut.stop_reason = "max_tokens"
+        self.responses = [cut]
+        with mock.patch.dict("os.environ", {"PRAXIS_FORGE_TRANSPORT_RETRIES": "0"}):
+            self.assertEqual(self.run_worker(Adapter()), 0)
+        directory = self.request_path.parent
+        state = json.loads((directory / "checkpoint.json").read_bytes())
+        payload = self.runtime._payload_path(directory, state["model_recovery"]["output_ref"]["sha256"])
+        payload.write_text("changed bytes", encoding="utf-8")
+        with self.assertRaisesRegex(self.runtime.ContinuationRefused, "payload missing or changed"):
+            self.runtime.continuation_info(directory)
+
+    def test_checkpoint_alone_retains_the_closed_attempt_before_its_display_event(self):
+        self.responses = [self.worker.llm.EmptyResponseError("empty fixture")]
+        publish = self.runtime.Journal.event
+        def display(journal, kind, **fields):
+            if kind == "model_transport_error":
+                raise Interrupted()
+            return publish(journal, kind, **fields)
+        with mock.patch.object(self.runtime.Journal, "event", display):
+            with self.assertRaises(Interrupted):
+                self.run_worker(Adapter())
+        info = self.runtime.continuation_info(self.request_path.parent)
+        self.assertTrue(info["safe"])
+        self.assertEqual(info["model_recovery"]["attempts"], 1)
+
+    def test_unknown_http_failure_does_not_create_a_retry_checkpoint(self):
+        ambiguous = RuntimeError("undetermined gateway failure")
+        ambiguous.status_code = 503
+        self.responses = [ambiguous, self.response()]
+        self.assertEqual(self.run_worker(Adapter()), 2)
+        self.assertEqual(len(self.calls), 1)
+        info = self.runtime.continuation_info(self.request_path.parent)
+        self.assertFalse(info["safe"])
+        self.assertEqual(info["next_boundary"], "model_in_flight")
 
     def test_premature_final_continues_same_worker_to_validated_completion(self):
         adapter = Adapter()
@@ -237,17 +575,97 @@ class WorkerDurability(unittest.TestCase):
 
     def test_intent_and_exact_args_are_persisted_before_dispatch(self):
         adapter = Adapter()
+        observed = []
+
         def dispatch(request, name, args):
             cp = json.loads((self.request_path.parent / "checkpoint.json").read_text("utf-8"))
-            self.assertEqual(cp["next_boundary"], "tool_in_flight")
             events = list(self.runtime._events(self.request_path.parent))
-            self.assertEqual(events[-1]["kind"], "tool_start")
-            self.assertEqual(json.loads(self.runtime.read_payload_full(
-                self.request_path.parent, events[-1]["input_ref"])), args)
+            observed.append((cp['next_boundary'], events[-2:], args))
             return "effect completed"
+
         adapter.dispatch = dispatch
         self.responses = [self.response("inspect", 1), self.response()]
         self.assertEqual(self.run_worker(adapter), 0)
+        self.assertEqual(len(observed), 1)
+        boundary, events, args = observed[0]
+        self.assertEqual(boundary, 'tool_in_flight')
+        self.assertEqual([event['kind'] for event in events], ['tool_start', 'tool_dispatch'])
+        self.assertEqual(json.loads(self.runtime.read_payload_full(
+            self.request_path.parent, events[0]['input_ref'])), args)
+        self.assertEqual(args, {'value': 1})
+        result = json.loads((self.request_path.parent / 'result.json').read_text('utf-8'))
+        self.assertEqual(result['trace'][0]['output'], 'effect completed')
+
+    def test_stop_after_tool_intent_keeps_the_tool_pending(self):
+        self.responses = [self.response("inspect", 19)]
+        adapter = Adapter()
+        adapter.dispatch = mock.Mock()
+        publish = self.runtime.Journal.event
+
+        def stop(journal, kind, **fields):
+            fact = publish(journal, kind, **fields)
+            if kind == "tool_dispatch":
+                self.allowed = False
+            return fact
+
+        with mock.patch.object(self.runtime.Journal, "event", stop):
+            self.assertEqual(self.run_worker(adapter), 2)
+        adapter.dispatch.assert_not_called()
+        info = self.runtime.continuation_info(self.request_path.parent)
+        self.assertTrue(info["safe"], info)
+        self.assertEqual(info["next_boundary"], "tools_ready")
+
+    def test_durable_tool_refusal_recovers_if_saving_the_ready_checkpoint_is_interrupted(self):
+        self.responses = [self.response("inspect", 19)]
+        adapter = Adapter()
+        adapter.dispatch = mock.Mock()
+        publish = self.runtime.Journal.event
+        save = self.runtime.Journal.save
+
+        def stop(journal, kind, **fields):
+            fact = publish(journal, kind, **fields)
+            if kind == "tool_dispatch":
+                self.allowed = False
+            return fact
+
+        def crash(journal, boundary, phase, **fields):
+            if not self.allowed and boundary == "tools_ready":
+                raise Interrupted
+            return save(journal, boundary, phase, **fields)
+
+        with (mock.patch.object(self.runtime.Journal, "event", stop),
+              mock.patch.object(self.runtime.Journal, "save", crash)):
+            with self.assertRaises(Interrupted):
+                self.run_worker(adapter)
+        adapter.dispatch.assert_not_called()
+        info = self.runtime.continuation_info(self.request_path.parent)
+        self.assertTrue(info["safe"], info)
+        self.assertEqual(info["next_boundary"], "tools_ready")
+
+    def test_a_tool_batch_with_repeated_identity_has_no_dispatch(self):
+        adapter = Adapter()
+        adapter.dispatch = mock.Mock()
+        response = self.response('inspect', 1)
+        response.blocks.append(dict(response.blocks[0]))
+        self.responses = [response]
+        self.assertNotEqual(self.run_worker(adapter), 0)
+        adapter.dispatch.assert_not_called()
+
+    def test_usage_ledger_preserves_torn_bytes_and_accepts_later_observations(self):
+        import forge_usage
+
+        directory = self.request_path.parent.parent.parent
+        first = forge_usage.record(directory, unit_id='agent-first', generation='g1',
+                                  call_id='1:model', kind='model_start')
+        ledger = directory / 'usage-ledger.jsonl'
+        torn = b'{"schema":1,"event_id":'
+        with ledger.open('ab') as stream:
+            stream.write(torn)
+        self.assertEqual(forge_usage.rows(directory), [first])
+        next_event = forge_usage.record(directory, unit_id='agent-next', generation='g2',
+                                       call_id='1:model', kind='model_start')
+        self.assertEqual(forge_usage.rows(directory), [first, next_event])
+        self.assertEqual([path.read_bytes() for path in directory.glob('usage-torn-*.bin')], [torn])
 
     def test_interrupted_unknown_tool_refuses_even_with_resume_receipt(self):
         adapter = Adapter()
@@ -345,7 +763,9 @@ class WorkerDurability(unittest.TestCase):
         initial = json.loads((origin/'checkpoint.json').read_text())
         prefix = original.splitlines(keepends=True)[0]
         self.assertGreater(initial['event_seq'], 1)
-        for index, damaged in enumerate((original+b'{', original+b'{"seq":999999}\n', b'', prefix)):
+        altered = original.replace(b'"kind":"generation_started"', b'"kind":"generation_changed"', 1)
+        self.assertNotEqual(altered, original)
+        for index, damaged in enumerate((original+b'{', original+b'{"seq":999999}\n', b'', prefix, altered)):
             with self.subTest(corruption=index):
                 path.write_bytes(original)
                 target, request = self.make_request('agent-damaged-'+str(index), continuation_source={
@@ -377,6 +797,17 @@ class WorkerDurability(unittest.TestCase):
         self.assertEqual(path.read_bytes(), prefix)
         self.assertEqual((directory/'checkpoint.json').read_bytes(), checkpoint)
         self.assertTrue((directory/'resume.json').is_file())
+
+    def test_receipt_remains_pending_if_resume_dies_before_first_checkpoint(self):
+        self._crash_adapter_once()
+        target, request = self.continue_in_new_unit()
+        with mock.patch.object(self.runtime.Journal, "save", side_effect=Interrupted):
+            with self.assertRaises(Interrupted):
+                self.run_worker(Adapter(), target, request)
+        self.assertTrue((target.parent / "resume.json").is_file())
+        self.assertFalse((target.parent / "checkpoint.json").exists())
+        self.assertEqual(list(target.parent.glob("resume-consumed-*.json")), [])
+        self.assertEqual([x["kind"] for x in self.runtime._events(target.parent)], ["generation_started"])
 
     def test_pause_during_final_diff_cannot_publish_success(self):
         adapter = Adapter()
@@ -439,6 +870,16 @@ class WorkerDurability(unittest.TestCase):
         self.assertFalse(receipt["retry"])
         retained = json.loads(self.runtime.read_payload_full(self.request_path.parent, receipt["output_ref"]))
         self.assertEqual(retained["assistant"]["provider_continuation"]["payload"], "signed-carry")
+        old_result = (self.request_path.parent / "result.json").read_bytes()
+        path, request = self.continue_in_new_unit()
+        self.responses = [self.response(text="continued after reviewing partial")]
+        self.assertEqual(self.run_worker(adapter, path=path, request=request), 0)
+        self.assertEqual((self.request_path.parent / "result.json").read_bytes(), old_result)
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotIn("call-99", str(self.calls[1]["messages"]))
+        self.assertNotIn("signed-carry", str(self.calls[1]["messages"]))
+        self.assertEqual(self.runtime.read_payload_full(path.parent, receipt["output_ref"]),
+                         self.runtime.read_payload_full(self.request_path.parent, receipt["output_ref"]))
 
     def test_unknown_model_boundary_never_replays_provider_call(self):
         self.responses = [Interrupted()]
@@ -460,6 +901,70 @@ class WorkerDurability(unittest.TestCase):
         self.assertEqual((self.request_path.parent / "checkpoint.json").read_bytes(), before)
         self.assertTrue((self.request_path.parent / "resume.json").exists())
 
+    def test_running_worker_records_route_change_after_completed_tool(self):
+        adapter = Adapter()
+        route = {"roles": {"voice": {"model": "original"}}}
+        self.worker.llm._config = lambda: route
+        self.responses = [self.response("inspect", 1)]
+
+        def finish_tool(_request, _name, _args):
+            route["roles"]["voice"]["model"] = "replacement"
+            return "original tool result"
+
+        adapter.dispatch = mock.Mock(side_effect=finish_tool)
+        self.worker.forge.emit_unit_event = mock.Mock()
+        self.assertEqual(self.run_worker(adapter), 2)
+        directory = self.request_path.parent
+        result = self.runtime._read(directory / "result.json")
+        self.assertIsInstance(result, dict)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["stop_reason"], "provider_route_changed")
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["trace"][0]["output"], "original tool result")
+        checkpoint = self.runtime._read(directory / "checkpoint.json")
+        self.assertEqual(result["generation"], checkpoint["generation"])
+        self.assertEqual(checkpoint["next_boundary"], "model_ready")
+        self.assertEqual(checkpoint["iteration"], 1)
+        self.assertTrue(self.runtime.continuation_info(directory)["safe"])
+        self.assertEqual(len(self.calls), 1)
+        adapter.dispatch.assert_called_once()
+        self.worker.forge.emit_unit_event.assert_called_once()
+
+        old_result = (directory / "result.json").read_bytes()
+        info = self.runtime.continuation_info(directory)
+        resumed_path, resumed = self.make_request("agent-resume", continuation_source={
+            "unit_dir": str(directory), "generation": info["generation"],
+            "checkpoint_sha256": info["checkpoint_sha256"],
+        })
+        self.authorize(resumed_path.parent, source=directory)
+        route["roles"]["voice"]["model"] = "original"
+        self.responses = [self.response(text="resumed")]
+        self.assertEqual(self.run_worker(adapter, path=resumed_path, request=resumed), 0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[1]["messages"][-1]["content"][0]["content"], "original tool result")
+        adapter.dispatch.assert_called_once()
+        self.assertEqual((directory / "result.json").read_bytes(), old_result)
+
+    def test_route_change_preserves_a_stop_that_won_result_publication(self):
+        adapter = Adapter()
+        route = {"roles": {"voice": {"model": "original"}}}
+        self.worker.llm._config = lambda: route
+        self.responses = [self.response("inspect", 1)]
+        directory = self.request_path.parent
+        settled = {"status": "stopped", "finished": "2026-12-10T00:00:00+00:00"}
+
+        def finish_tool(_request, _name, _args):
+            self.runtime.atomic_json(directory / "result.json", settled)
+            route["roles"]["voice"]["model"] = "replacement"
+            return "original tool result"
+
+        adapter.dispatch = mock.Mock(side_effect=finish_tool)
+        self.worker.forge.emit_unit_event = mock.Mock()
+        self.assertEqual(self.run_worker(adapter), 2)
+        self.assertEqual(self.runtime._read(directory / "result.json"), settled)
+        self.worker.forge.emit_unit_event.assert_not_called()
+        self.assertEqual(len(self.calls), 1)
+
     def _crash_adapter_once(self):
         adapter = Adapter()
         self.responses = [self.response("inspect", 1)]
@@ -480,13 +985,13 @@ class WorkerDurability(unittest.TestCase):
         self.assertEqual((self.request_path.parent / "result.json").read_bytes(), old)
 
     def test_exclusive_adapter_tools_even_for_worker_role(self):
-        self.responses = [self.response("run", 1), self.response()]
+        self.responses = [self.response("run", 1)]
         adapter = Adapter()
-        self.assertEqual(self.run_worker(adapter), 0)
+        adapter.dispatch = mock.Mock()
+        self.assertEqual(self.run_worker(adapter), 2)
         self.assertEqual([row["name"] for row in self.calls[0]["tools"]], ["inspect"])
         self.assertEqual(len(adapter.tools), 1)
-        result = json.loads((self.request_path.parent / "result.json").read_text("utf-8"))
-        self.assertEqual(result["trace"][0]["output"], "Refused")
+        adapter.dispatch.assert_not_called()
         with self.assertRaises(ValueError):
             self.run_worker(adapter, reviewer=adapter)
 

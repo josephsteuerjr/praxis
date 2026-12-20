@@ -101,6 +101,51 @@ class Base(unittest.TestCase):
         return memory_provenance.claim_evidence_index(ml.MEM_DIR)
 
 
+class TestRefreshPollInputs(Base):
+    def test_empty_place_skips_index_but_full_snapshot_and_new_fold_do_not(self):
+        from unittest import mock
+        rows = [self._msg(1, "one"), self._msg(2, "two")]
+        expected = ml.refresh_debt(ROOM, evidence=self._evidence())
+        with mock.patch.object(memory_provenance, "claim_evidence_index",
+                               wraps=memory_provenance.claim_evidence_index) as index:
+            self.assertEqual(ml.refresh_debt(ROOM), expected)
+            index.assert_not_called()
+            self.assertIn(rows[0]["id"], ml._refresh_snapshot(ROOM)["current_ids"])
+            index.assert_called_once()
+        self._compact(rows)
+        self.assertEqual(ml.refresh_debt(ROOM)["presentable"], 1)
+        self._edit(1, "replacement")
+        debt = ml.refresh_debt(ROOM)
+        self.assertEqual(debt["needs_refresh"], 1)
+        self.assertEqual(debt, ml.refresh_debt(ROOM, evidence=self._evidence()))
+
+    def test_clean_debt_does_not_copy_the_global_id_set(self):
+        class Guarded(frozenset):
+            def __iter__(self):
+                raise AssertionError("unnecessary global ID traversal")
+        self._compact([self._msg(1, "only")])
+        evidence = self._evidence()
+        expected = ml.refresh_debt(ROOM)
+        self.assertEqual(expected["covered"], 1)
+        guarded = {**evidence, "current_event_ids": Guarded(evidence["current_event_ids"])}
+        self.assertEqual(ml.refresh_debt(ROOM, evidence=guarded), expected)
+
+    def test_sibling_compact_still_reaches_global_duplicate_check(self):
+        from unittest import mock
+        branch = ROOM + "__topic__315"
+        compact = self._compact([self._msg(1, "one", chat=branch)], chat=branch)
+        ml.bind_place(ROOM, [branch])
+        with mock.patch.object(memory_provenance, "claim_evidence_index",
+                               wraps=memory_provenance.claim_evidence_index) as index:
+            self.assertEqual(ml.refresh_debt(ROOM)["covered"], 1)
+            index.assert_called_once()
+        target = ml._compact_dir(OTHER)
+        target.mkdir(parents=True, exist_ok=True)
+        name = compact["id"] + ".md"
+        shutil.copyfile(ml._compact_dir(branch) / name, target / name)
+        self.assertEqual(ml.refresh_debt(ROOM)["covered"], 0)
+
+
 class TestOneEditDoesNotUndoTheWholeFold(Base):
     """Пункт 1 её гейта."""
 
@@ -148,6 +193,25 @@ class TestTheStaleRecapNeverReachesTheFrame(Base):
         self.assertFalse(
             memory_fts._compact_markdown_current(path, ml.MEM_DIR, evidence=evidence),
             "устаревшая сводка осталась в обычном поиске")
+
+    def test_empty_and_current_snapshots_skip_unrelated_event_scans(self):
+        from unittest import mock
+        class Guarded(dict):
+            def values(self):
+                raise AssertionError("unnecessary global receipt scan")
+        for covered in (0, 1):
+            if covered:
+                self._hundred()
+            evidence = self._evidence()
+            evidence = {**evidence, "events": Guarded(evidence["events"])}
+            with mock.patch.object(ml, "_refresh_current_targets",
+                                   side_effect=AssertionError("global target scan")):
+                snapshot = ml._refresh_snapshot(ROOM, evidence=evidence)
+            self.assertEqual(len(snapshot["coverage"]), covered)
+            self.assertEqual(snapshot["coverage"], snapshot["presentable"])
+            self.assertEqual(snapshot["current_ids"], set(evidence["current_event_ids"]))
+            self.assertFalse(snapshot["groups"])
+            self.assertFalse(snapshot["unresolved_artifacts"])
 
     def test_a_fresh_compact_is_visible_everywhere(self):
         """Обратная сторона: без правок ничего не пропадает."""
@@ -580,6 +644,24 @@ class _AuthoredRefreshMixin:
 class TestAddressedCompactRefresh(_AuthoredRefreshMixin, Base):
     """The next layer: immutable stale audit, bounded current-only replacement."""
 
+
+    def test_changed_then_repaired_source_still_sees_targets_and_receipts(self):
+        from unittest import mock
+        rows = [self._msg(i, f"line {i}") for i in range(1, 7)]
+        compact = self._compact(rows, summary="first")
+        self.assertEqual(ml.refresh_debt(ROOM)["needs_refresh"], 0)
+        latest = self._edit(3, "new source", ts=60_001.0)
+        with mock.patch.object(ml, "_refresh_current_targets",
+                               wraps=ml._refresh_current_targets) as targets:
+            snapshot = ml._refresh_snapshot(ROOM)
+            targets.assert_called_once()
+        group, = snapshot["unresolved_groups"]
+        self.assertIn(latest["id"], group["target_ids"])
+        self._author_refresh(compact["id"], "new recap")
+        repaired = ml._refresh_snapshot(ROOM)
+        self.assertTrue(repaired["groups"][group["group_id"]]["receipt_complete"])
+        self.assertIn(compact["id"], repaired["resolved_stale"])
+        self.assertEqual(ml.refresh_debt(ROOM)["needs_refresh"], 0)
 
     def test_edit_refresh_uses_latest_body_and_keeps_old_bytes(self):
         rows = [self._msg(i, f"исходная реплика {i}") for i in range(1, 7)]
@@ -1062,14 +1144,15 @@ class TestAddressedRefreshAdversarial(_AuthoredRefreshMixin, Base):
         refresh_done = threading.Event()
         outputs = {}
         errors = []
-        original_adopt = ml.adopt_place
+        original_resolve = ml.place_key
         original_guard = ml._state_write_guard
         original_write = ml._write_compact
 
-        def staged_adopt(chat):
-            place = original_adopt(chat)
-            if threading.current_thread().name == "refresh-thread":
-                # Preserve real adoption, but stage the contender immediately
+        def staged_resolve(chat):
+            place = original_resolve(chat)
+            if (threading.current_thread().name == "refresh-thread"
+                    and not refresh_adopted.is_set()):
+                # Preserve real resolution, but stage the contender immediately
                 # before apply reaches its own state transaction.
                 refresh_adopted.set()
                 if not allow_refresh_commit.wait(10.0):
@@ -1111,13 +1194,13 @@ class TestAddressedRefreshAdversarial(_AuthoredRefreshMixin, Base):
             target=run_refresh, name="refresh-thread")
         compact_thread = threading.Thread(
             target=run_hot, name="compact-thread")
-        ml.adopt_place = staged_adopt
+        ml.place_key = staged_resolve
         ml._state_write_guard = observed_guard
         ml._write_compact = paused_write
         try:
             refresh_thread.start()
             self.assertTrue(refresh_adopted.wait(5.0),
-                            "refresh never completed real place adoption")
+                            "refresh never completed real place resolution")
             compact_thread.start()
             self.assertTrue(hot_in_commit.wait(5.0),
                             "hot author never entered the real compact writer")
@@ -1133,7 +1216,7 @@ class TestAddressedRefreshAdversarial(_AuthoredRefreshMixin, Base):
             for thread in (refresh_thread, compact_thread):
                 if thread.ident is not None:
                     thread.join(35.0)
-            ml.adopt_place = original_adopt
+            ml.place_key = original_resolve
             ml._state_write_guard = original_guard
             ml._write_compact = original_write
 
@@ -1222,14 +1305,15 @@ class TestAddressedRefreshAdversarial(_AuthoredRefreshMixin, Base):
                 ml._write_compact = original_write
 
         def compact_child():
-            original_adopt = ml.adopt_place
+            original_resolve = ml.place_key
             original_guard = ml._state_write_guard
 
-            def staged_adopt(chat):
-                place = original_adopt(chat)
-                compact_adopted.set()
-                if not allow_compact_commit.wait(10.0):
-                    raise TimeoutError("refresh never entered its commit")
+            def staged_resolve(chat):
+                place = original_resolve(chat)
+                if not compact_adopted.is_set():
+                    compact_adopted.set()
+                    if not allow_compact_commit.wait(10.0):
+                        raise TimeoutError("refresh never entered its commit")
                 return place
 
             @contextlib.contextmanager
@@ -1239,7 +1323,7 @@ class TestAddressedRefreshAdversarial(_AuthoredRefreshMixin, Base):
                 with original_guard(chat):
                     yield
 
-            ml.adopt_place = staged_adopt
+            ml.place_key = staged_resolve
             ml._state_write_guard = observed_guard
             try:
                 result = ml.apply_authored_fold(
@@ -1249,7 +1333,7 @@ class TestAddressedRefreshAdversarial(_AuthoredRefreshMixin, Base):
                 child_out.put(("compact", "error", repr(exc)))
             finally:
                 compact_done.set()
-                ml.adopt_place = original_adopt
+                ml.place_key = original_resolve
                 ml._state_write_guard = original_guard
 
         compact_process = ctx.Process(target=compact_child)
@@ -1257,7 +1341,7 @@ class TestAddressedRefreshAdversarial(_AuthoredRefreshMixin, Base):
         compact_process.start()
         try:
             self.assertTrue(compact_adopted.wait(5.0),
-                            "hot author never completed real place adoption")
+                            "hot author never completed real place resolution")
             refresh_process.start()
             self.assertTrue(refresh_in_commit.wait(5.0),
                             "refresh never entered the real compact writer")

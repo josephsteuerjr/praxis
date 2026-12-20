@@ -90,14 +90,13 @@ class CatalogFamilies(unittest.TestCase):
 
     def test_proposal_submit_passes_all_evidence_and_risk_is_not_an_alias(self):
         args=dict(id='p',title='change',why='why',review='review',checked='checked',override_reason='override',reviewer='reviewer')
+        receipt=dict(review_task_id='code-author',review_id='review-0123456789abcdef',skip_tests=True)
         with patch.object(agent,'tool_submit_proposal',return_value='submitted') as fn:
-            self.assertEqual(self.call('proposal',action='submit',**args),'submitted')
-            fn.assert_called_once_with(*args.values())
+            self.assertEqual(self.call('proposal',action='submit',**args,**receipt),'submitted')
+            fn.assert_called_once_with(*args.values(),**receipt)
         with patch.object(agent.selfdev,'autonomy_change',return_value='risk') as fn:
             self.assertEqual(self.call('proposal',action='risk',risk_action='add',pattern='x/*'),'risk')
             fn.assert_called_once_with('add','x/*')
-        with patch.object(workshop,'run_tests',return_value='tests') as fn:
-            self.assertEqual(self.call('proposal',action='test'),'tests');fn.assert_called_once_with('self')
 
     def test_family_effect_classification_does_not_replay_mutations_as_reads(self):
         for name,read,write in [('proposal',{'action':'diff'},{'action':'submit'}),

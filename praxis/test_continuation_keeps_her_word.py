@@ -52,7 +52,7 @@ def _loop(texts: list[str], *, keep: list[bool]):
     def _model_call(system, messages, tools=None):
         return _Resp(next(calls))
 
-    def _continue(reply, resp, messages, tool_trace, *, hands=0):
+    def _continue(reply, resp, messages, tool_trace, *, hands=0, **_):
         return next(decisions, False)
 
     with (

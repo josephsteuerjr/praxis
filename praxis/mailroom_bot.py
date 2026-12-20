@@ -22,6 +22,8 @@ from urllib.parse import parse_qsl, quote
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter,
+                                TelegramUnauthorizedError)
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
                            KeyboardButtonRequestUsers, MenuButtonDefault, Message,
@@ -35,6 +37,7 @@ import mailer
 import selfdev
 import mailroom
 import memory_viz
+import notification_text
 import panel
 import praxis_app
 import praxis_device_auth
@@ -269,7 +272,14 @@ async def api_approve(request: web.Request):
     if not _owner(request):
         return _deny()
     h = request.match_info["hash"]
-    out = await asyncio.to_thread(mailroom.send_approved, h)
+    try:
+        body = await request.json()
+    except (ValueError, TypeError):
+        body = None
+    draft = body.get("draft") if isinstance(body, dict) else None
+    if type(draft) is not str or not draft.strip():
+        return web.json_response({"error": "Подтверди точный текст черновика."}, status=400)
+    out = await asyncio.to_thread(mailroom.send_approved, h, expected_draft=draft)
     ok = out.startswith("Отправлено")
     return web.json_response({"hash": h, "ok": ok, "status": out},
                              status=200 if ok else 502)
@@ -1627,40 +1637,155 @@ async def on_note_text(message: Message) -> None:
 
 
 def _proposal_card(t: dict) -> str:
-    tests = t.get("tests") or {}
-    files = t.get("files") or []
-    flist = ", ".join(files[:6]) + (f" (+{len(files) - 6})" if len(files) > 6 else "")
-    zone = {"protected": "⚠️ защищённая зона (рельсы/секреты)", "review": "обычная",
-            "auto": "авто"}.get(t.get("zone"), t.get("zone") or "—")
-    status = selfdev.test_status(tests)
-    test_icon = {"passed": "✅", "timed_out": "⏭", "not_run": "➖"}.get(status, "❌")
-    im = t.get("immune") or {}
-    im_line = ""
-    if im.get("verdict"):
-        mark = {"ok": "✅", "warn": "⚠️", "red": "⛔"}.get(im["verdict"], "")
-        im_line = (f"\nИммунитет: {mark} {im['verdict']}"
-                   + (f" — {im.get('why')}" if im.get("why") else "")
-                   + ("\n(red — сильное второе мнение, не veto)"
-                      if im["verdict"] == "red" else ""))
-    review = (t.get("review") or "").strip()       # PASS 16.4: её собственное ревью диффа
-    checked = (t.get("checked") or "").strip()     # и чем она проверила
-    rv_line = f"\nЕё ревью: {review[:600]}" if review else ""
-    ck_line = f"\nПроверено: {checked[:200]}" if checked else ""
-    return (f"🛠 Она предлагает изменить свой код — #{t['id']}\n"
-            f"«{t.get('title') or 'без названия'}»\n"
-            f"Зачем: {t.get('why') or '—'}\n"
-            f"Файлы: {flist or '—'}\n"
-            f"Дифф: {t.get('diffstat') or '—'}\n"
-            f"Тесты: {test_icon} {(tests.get('summary') or '—').splitlines()[0]}"
-            f"{rv_line}{ck_line}\n"
-            f"Зона: {zone}{im_line}")
+    return notification_text.proposal_card(t)
+
+
+def _legacy_self_merged_needed(item: dict, known_event_keys: set) -> bool:
+    """Старую карточку пускать, только если merge этого предложения не объявил себя событием.
+
+    Сверяется ключ именно фазы merge: событие перезапуска того же SHA — другая фаза и
+    не заменяет карточку merge (и наоборот)."""
+    if "merge_notice_restart" in item:
+        return False
+    identity = str(item.get("merge_sha") or item.get("merge_commit") or item.get("id") or "").strip()
+    return bool(identity and notification_text.deployment_key("merged", identity) not in known_event_keys)
+
+
+def _queue_legacy_merge(item: dict) -> bool:
+    from core import events as core_events
+
+    sha = str(item.get("merge_sha") or item.get("merge_commit") or "").strip()
+    identity = sha or item["id"]
+    entry = core_events.emit(
+        "deployment_notice", "mailroom_bot.legacy",
+        notification_text.deployment_payload(f"proposal {item['id']} merged — {item.get('title') or item['id']}",
+                                             sha=sha, merge=True, phase="merged"),
+        dedup_key=notification_text.deployment_key("merged", identity))
+    return entry is not None
 
 
 def _proposal_kb(pid: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Мёрж", callback_data=f"prop:ok:{pid}"),
-        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"prop:no:{pid}"),
+        InlineKeyboardButton(text="Смёржить", callback_data=f"prop:ok:{pid}"),
+        InlineKeyboardButton(text="Отклонить", callback_data=f"prop:no:{pid}"),
     ]])
+
+
+# Причина последнего удержания, о которой уже сказано в логе.
+_OWNER_HELD_NOTED = ""
+
+
+def _owner_dm() -> tuple[int | None, str]:
+    """Личный чат владельца для уведомления; None — адресат не доказан (hold)."""
+    global _OWNER_HELD_NOTED
+    try:
+        chat, why = notification_text.owner_dm(os.getenv("PRAXIS_OWNER_ID"), OWNER_ID)
+    except Exception:
+        chat, why = None, "unreadable"
+    if chat is None and _OWNER_HELD_NOTED != why:
+        _OWNER_HELD_NOTED = why
+        log.warning("уведомления владельцу придержаны: личка не доказана (%s)", why)
+    return chat, why
+
+
+async def _owner_send(bot: Bot, text: str, *, custody_key: str = "", **kwargs) -> bool:
+    """Return whether the owner transport has a confirmed delivery for this card."""
+    from core import events as core_events
+
+    if custody_key and await asyncio.to_thread(core_events.owner_transport_delivered, custody_key):
+        return True
+    chat, _why = _owner_dm()
+    if chat is None or not await _confirm_owner_user(bot, chat) or _owner_dm()[0] != chat:
+        return False
+    if not custody_key:
+        await bot.send_message(chat, text, **kwargs)
+        return True
+    count = core_events.reserve_owner_transport(custody_key, lambda: _owner_dm()[0] == chat)
+    if count is None:
+        return await asyncio.to_thread(core_events.owner_transport_delivered, custody_key)
+    if _owner_dm()[0] != chat:
+        await asyncio.to_thread(core_events.release_owner_transport, custody_key, return_attempt=True)
+        return False
+    try:
+        await bot.send_message(chat, text, **kwargs)
+    except TelegramRetryAfter as exc:
+        await asyncio.to_thread(core_events.release_owner_transport, custody_key, return_attempt=True,
+                                retry_after=exc.retry_after)
+        return False
+    except (TelegramBadRequest, TelegramForbiddenError, TelegramUnauthorizedError):
+        await asyncio.to_thread(core_events.release_owner_transport, custody_key, return_attempt=True)
+        return False
+    await asyncio.to_thread(core_events.mark_delivered, [custody_key])
+    return True
+
+
+async def _confirm_owner_user(bot: Bot, expected: int) -> bool:
+    """The configured owner address must resolve to this bot's exact private user."""
+    try:
+        chat = await bot.get_chat(expected)
+    except Exception:
+        log.warning("личка владельца недоступна для проверки Bot API", exc_info=True)
+        return False
+    return chat.id == expected and chat.type == "private"
+
+
+async def _deliver_notification_events(bot: Bot) -> None:
+    """Deliver owner-only event kinds; one failure never blocks the next letter."""
+    from core import events as core_events
+    if not core_events.enabled():
+        return
+    held = await asyncio.to_thread(core_events.unavailable_owner_transport)
+    pending = await asyncio.to_thread(
+        core_events.undelivered, {"mail_owner", "deployment_notice"}, 20, exclude_keys=held)
+    confirmed = None
+    for event in pending:
+        key = str(event.get("dedup_key") or event.get("id") or "")
+        chat, _why = _owner_dm()
+        if chat is None:
+            continue
+        if confirmed != chat:
+            if not await _confirm_owner_user(bot, chat):
+                continue
+            confirmed = chat
+        kind = event.get("kind")
+        payload = event.get("payload") or {}
+        if kind == "mail_owner":
+            text = notification_text.mail_card(payload)
+        elif payload.get("phase") == "mailbot_restart":
+            text = notification_text.mailbot_restart_card(str(payload.get("reason") or ""))
+        else:
+            text = notification_text.deployment_card(payload)
+        try:
+            count = core_events.reserve_owner_transport(key, lambda: _owner_dm()[0] == chat)
+        except OSError:
+            log.warning("owner-событие %s: квитанция попытки не записалась", key, exc_info=True)
+            continue
+        if count is None:
+            continue
+        try:
+            if _owner_dm()[0] != chat:
+                await asyncio.to_thread(core_events.release_owner_transport, key, return_attempt=True)
+                continue
+            if count > core_events.MAX_DELIVERY_ATTEMPTS:
+                log.warning("owner-событие %s погашено после %d неудачных доставок",
+                            key, core_events.MAX_DELIVERY_ATTEMPTS)
+            else:
+                await bot.send_message(chat, text)
+        except TelegramRetryAfter as exc:
+            await asyncio.to_thread(core_events.release_owner_transport, key, return_attempt=True,
+                                    retry_after=exc.retry_after)
+            continue
+        except (TelegramBadRequest, TelegramForbiddenError, TelegramUnauthorizedError):
+            await asyncio.to_thread(core_events.release_owner_transport, key)
+            log.warning("Bot API явно отклонил owner-событие %s", key)
+            continue
+        except Exception:
+            log.warning("owner-событие %s: сбой отправки, сохранённая опека проверяется перед повтором",
+                        key, exc_info=True)
+            continue
+        await asyncio.to_thread(core_events.mark_delivered, [key])
+    if pending:
+        await asyncio.to_thread(core_events.compact)
 
 
 async def _watch_proposals(bot: Bot) -> None:
@@ -1669,66 +1794,56 @@ async def _watch_proposals(bot: Bot) -> None:
     откат не автоматический, git всё хранит)."""
     while True:
         try:
+            await _deliver_notification_events(bot)
+        except Exception:
+            log.exception("вотчер owner-событий упал")
+        try:
+            # Каждая карточка идёт только в доказанную личку владельца. Не доказана —
+            # ничего не уходит, отметки «отправлено» нет, повтор на следующем тике.
             for t in await asyncio.to_thread(selfdev.unnotified):
                 try:
                     if t.get("status") == "proposed":
-                        await bot.send_message(OWNER_ID, _proposal_card(t),
-                                               reply_markup=_proposal_kb(t["id"]))
-                    else:  # self-merged — post-factum receipt, not an approval request
-                        im = t.get("immune") or {}
-                        im_note = f" Иммунитет: {im['verdict']}." if im.get("verdict") else ""
-                        rv = (t.get("review") or "").strip()   # PASS 16.4: ревью видно и здесь
-                        rv_note = f"\nЕё ревью: {rv[:400]}" if rv else ""
-                        tests = t.get("tests") or {}
-                        state = selfdev.test_status(tests)
-                        test_note = {
-                            "passed": "Тесты зелёные.",
-                            "timed_out": (f"Тесты пропущены по таймауту: "
-                                          f"{(tests.get('summary') or 'без сводки').splitlines()[0]}."),
-                            "not_run": "Тесты не запускались.",
-                        }.get(state, f"Тесты красные: "
-                                     f"{(tests.get('summary') or 'без сводки').splitlines()[0]}.")
-                        override = str(t.get("override_reason") or "").strip()
-                        override_note = f"\nОсознанный override: {override[:500]}" if override else ""
-                        await bot.send_message(
-                            OWNER_ID, f"🔧 Смёржила сама (зона {t.get('zone') or '—'}): "
-                                      f"«{t.get('title') or t['id']}» ({t.get('diffstat') or '—'})."
-                                      f" {test_note}{im_note} "
-                                      f"Перезапустится на новом коде.{rv_note}{override_note}")
+                        sent = await _owner_send(bot, _proposal_card(t),
+                                                 custody_key=f"owner-card:proposal:{t['id']}",
+                                                 reply_markup=_proposal_kb(t["id"]))
+                    else:  # legacy fallback; the shared deployment event owns new merges
+                        sent = True
+                        from core import events as core_events
+                        known = await asyncio.to_thread(core_events.known_keys, include_delivered=True)
+                        if _legacy_self_merged_needed(t, known):
+                            sent = await asyncio.to_thread(_queue_legacy_merge, t)
+                    if not sent:
+                        continue
                     await asyncio.to_thread(selfdev.mark_notified, t["id"])
                 except Exception:
                     log.warning("карточка предложения %s не ушла (Start у бота?)", t.get("id"))
-                    break  # не помечаем notified — повторим на следующем тике
             for c in await asyncio.to_thread(immune.pending_cards):
                 try:
-                    await bot.send_message(
-                        OWNER_ID,
-                        f"🛡 Иммунитет: red на её живую самоправку {c.get('sha', '')[:8]}\n"
-                        f"«{c.get('message') or '—'}»\n"
-                        f"Почему: {c.get('why') or '—'}\n\n"
-                        f"Дифф (git хранит всё, откат — твоё решение):\n"
-                        f"{(c.get('diff') or '')[:3000]}")
+                    if not await _owner_send(bot, notification_text.immune_card(c),
+                                             custody_key=f"owner-card:immune:{c['id']}"):
+                        continue
                     await asyncio.to_thread(immune.mark_card_sent, c.get("id"))
                 except Exception:
                     log.warning("карточка иммунитета %s не ушла", c.get("id"))
-                    break
             # PASS 10.4/10.5/10.7: карточки комнат (замри/дрейф-freeze/вошла в группу)
             for c in await asyncio.to_thread(_rooms.pending_cards):
                 try:
-                    await bot.send_message(OWNER_ID, f"🚪 Комната {c.get('chat_id')}:\n{c.get('text')}")
+                    if not await _owner_send(bot, notification_text.room_card(c),
+                                             custody_key=f"owner-card:room:{c['id']}"):
+                        continue
                     await asyncio.to_thread(_rooms.mark_card_sent, c.get("id"))
                 except Exception:
                     log.warning("карточка комнаты %s не ушла", c.get("id"))
-                    break
             # PASS 17.C: заявки на правку хоста. Карточка БЕЗ кнопок — апрув идёт командой
             # на хосте (hostagent apply <id>), которую её процесс подделать не может.
             for op in await asyncio.to_thread(hostops.unnotified):
                 try:
-                    await bot.send_message(OWNER_ID, hostops.card_text(op))
+                    if not await _owner_send(bot, hostops.card_text(op),
+                                             custody_key=f"owner-card:host:{op['id']}"):
+                        continue
                     await asyncio.to_thread(hostops.mark_notified, op["id"])
                 except Exception:
                     log.warning("карточка правки хоста %s не ушла", op.get("id"))
-                    break
         except Exception:
             log.exception("вотчер предложений упал")
         await asyncio.sleep(10)
@@ -1746,10 +1861,17 @@ async def on_proposal_button(cq: CallbackQuery) -> None:
         return
     if action == "ok":
         r = await asyncio.to_thread(panel.proposal_apply, pid)
-        verdict = "✅ Смёржено — она перезапустится на новом коде." if r.get("ok") else f"⚠️ {r.get('msg')}"
+        # Слова — по прочитанной заявке на перезапуск, а не по самому факту merge:
+        # merge доказан, перезапуск — только если его заявка действительно записалась.
+        if not r.get("ok"):
+            verdict = f"Не смёржено: {r.get('msg')}"
+        elif r.get("restart_requested"):
+            verdict = "Смёржено — заявка на перезапуск записана."
+        else:
+            verdict = "Смёржено — заявку на перезапуск записать не удалось, перезапусти вручную."
     else:
         r = await asyncio.to_thread(panel.proposal_reject, pid, "")
-        verdict = "❌ Отклонено — причина ушла ей в дневник." if r.get("ok") else f"⚠️ {r.get('msg')}"
+        verdict = "Отклонено — причина ушла ей в дневник." if r.get("ok") else f"Не отклонено: {r.get('msg')}"
     try:
         await cq.message.edit_text((cq.message.text or "") + f"\n\n{verdict}")
     except Exception:
@@ -1762,27 +1884,41 @@ def _exit_process() -> None:  # вынесено для тестов
 
 
 async def _check_restart_signal(bot: Bot) -> bool:
-    """Один тик: если praxis попросила (agent.tool_restart_mailbot записал файл-флаг) --
-    вычитать причину, снести флаг, предупредить владельца, выйти. -> True если вышли (тестам)."""
+    """Claim a restart request before publishing its durable owner notification."""
+    from core import events as core_events, file_state
+
     flag = agent.RESTART_MAILBOT_FLAG
-    if not await asyncio.to_thread(flag.exists):
+    claim = flag.with_name(flag.name + ".processing")
+
+    def record_request() -> str | None:
+        with file_state.locked(flag.with_name(flag.name + ".lock")):
+            if not claim.is_file():
+                try:
+                    flag.replace(claim)
+                except FileNotFoundError:
+                    return None
+                file_state.sync_directory(flag.parent)
+            reason = claim.read_text(encoding="utf-8")
+            stamp = claim.stat()
+            identity = hashlib.sha256(f"{stamp.st_ino}:{stamp.st_mtime_ns}:{reason}".encode()).hexdigest()
+            if not core_events.emit(
+                    "deployment_notice", "mailroom_bot.restart",
+                    notification_text.deployment_payload(reason, phase="mailbot_restart"),
+                    dedup_key=notification_text.deployment_key("mailbot_restart", identity)):
+                return None
+            claim.unlink()
+            try:
+                file_state.sync_directory(flag.parent)
+            except OSError:
+                # The event is already durable. Finish the requested exit;
+                # any reappearing claim will carry the same delivery key.
+                log.warning("mailbot restart claim unlink is not yet durable", exc_info=True)
+            return reason
+
+    reason = await asyncio.to_thread(record_request)
+    if reason is None:
         return False
-    reason = ""
-    try:
-        reason = await asyncio.to_thread(flag.read_text, encoding="utf-8")
-    except Exception:
-        pass
-    try:
-        await asyncio.to_thread(flag.unlink)
-    except Exception:
-        pass
     log.warning("RESTART signal from praxis: %s", reason.strip() or "без причины")
-    try:
-        await bot.send_message(
-            OWNER_ID, f"\U0001F501 Mailbot перезапускается по сигналу от Praxis: "
-                      f"{reason.strip() or 'без причины'}")
-    except Exception:
-        log.warning("уведомление о рестарте mailbot не ушло")
     _exit_process()
     return True
 
@@ -1798,25 +1934,20 @@ async def _watch_restart_signal(bot: Bot) -> None:
         await asyncio.sleep(5)
 
 
+async def _poll_once() -> list[dict]:
+    msgs = await asyncio.to_thread(mailer.fetch, FETCH_LIMIT, False)
+    added = await asyncio.to_thread(mailroom.ingest, msgs)
+    await asyncio.to_thread(mailroom.ensure_notifications)
+    if added:
+        log.info("poll: новых писем %d", len(added))
+    return added
+
+
 async def _poll(bot: Bot) -> None:
-    """Токен-free тик: тянем IMAP, заводим новые письма, пушим Егору. Модель тут НЕ зовётся."""
+    """Токен-free тик: IMAP → mailbox → durable events. Модель здесь не зовётся."""
     while True:
         try:
-            msgs = await asyncio.to_thread(mailer.fetch, FETCH_LIMIT, False)
-            added = await asyncio.to_thread(mailroom.ingest, msgs)
-            for e in added:
-                body = (e.get("body", "") or "")[:200]
-                try:
-                    await bot.send_message(
-                        OWNER_ID,
-                        f"📬 Новое письмо `{e['hash']}`\nОт: {e['from']}\nТема: {e['subject']}\n\n{body}",
-                    )
-                except Exception:
-                    # напр. «chat not found» — Егор ещё не нажал Start у бота. Письмо уже в ящике,
-                    # не роняем уведомления по остальным письмам пачки.
-                    log.warning("уведомление по %s не ушло (нажал ли Егор Start у бота?)", e.get("hash"))
-            if added:
-                log.info("poll: новых писем %d", len(added))
+            await _poll_once()
         except Exception:
             log.exception("poll-тик упал")
         await asyncio.sleep(POLL_SEC)

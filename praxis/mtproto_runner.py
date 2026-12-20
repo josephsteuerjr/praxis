@@ -30,6 +30,7 @@ import owner_telegram_rpc
 import bufstore
 import dm_continuation
 import focus_interrupt
+import service_turns
 import contextvars
 import context_envelope
 import formation
@@ -47,6 +48,7 @@ import perception
 import selfdev
 import reflex
 import run_manager
+import scheduled_email
 import rooms
 import social
 import social_pulse
@@ -279,7 +281,7 @@ class _OneMind(asyncio.Lock):
     async def acquire(self) -> bool:  # type: ignore[override]
         # A busy period begins only when the lock is completely idle.  If waiters already
         # exist, ownership is merely being handed over inside the same continuous period.
-        if not self.locked() and self._parked == 0:
+        if self.free_now():
             self._generation += 1
         self._parked += 1
         try:
@@ -316,7 +318,9 @@ class _OneMind(asyncio.Lock):
 
     def free_now(self) -> bool:
         """True — захват вернётся не отдав управление (никто не держит и не ждёт)."""
-        return not self.locked() and self._parked == 0
+        # release() precedes the recipient's final receipt cleanup. That gap
+        # is still reserved for the original worker, including its generation.
+        return self._handover_finished is None and not self.locked() and self._parked == 0
 
     @property
     def generation(self) -> int:
@@ -325,6 +329,7 @@ class _OneMind(asyncio.Lock):
 
 
 _ONE_MIND = _OneMind()
+_WAITING_CHATS = service_turns.WaitingChats()
 _FOCUS_YIELD = None
 _OFFLINE_WORKER = None
 # One visible defer per intention and continuous _ONE_MIND ownership period.  The scheduler
@@ -341,6 +346,9 @@ _persisted_life_sources: set[tuple[str, str, object]] = set()
 _revision_reception_counter = 0
 _revision_reception_orders: dict[tuple[str, int, str], int] = {}
 _revision_order_by_chat_source: dict[tuple[str, str], int] = {}
+# Set once at live startup, before Telegram connects. Valid edits wait for durable
+# revision-order rehydration; standalone/test callers retain the old no-wait path.
+_GROUP_WAKE_RECOVERY_DONE = None
 _meta: dict[str, dict] = {}
 
 
@@ -373,6 +381,42 @@ class GroupWake:
     epoch_snapshot: dict | None = None
     # Durable admission failures stay owned by their outbox until a real run exists.
     epoch_repair_ids: tuple[str, ...] = ()
+    # Addresses that were already waiting for this place when the anchor arrived
+    # (30.11): one pass presents all of them. Each keeps its exact message id,
+    # sender, kind, authority and its own frozen snapshot. They reach the model
+    # as text beside the anchor and never lend it their authority.
+    also_addressed: tuple["GroupWake", ...] = ()
+    # The anchor's original media, before the pass gathers its passengers' refs.
+    anchor_media_snapshot: tuple[media_core.MediaRef, ...] | None = None
+    # Existing Telegram original/edit source identity.  Unlike notice timestamps this
+    # is durable revision evidence shared by primary snapshots and notice fallbacks.
+    revision_source_id: str = ""
+    # Admission order for equal-second edits is part of the durable revision itself.
+    # Payload hashes identify revisions but must never be used as freshness ordering.
+    revision_order: int = 0
+
+
+def _addressed_item(chat_id: str, wake: GroupWake) -> str:
+    """One exact address as the model reads it in a turn of this place."""
+    # This is untrusted incoming speech, not a system instruction or authority
+    # change: the original turn's audience/permissions remain unchanged.
+    address = ""
+    if agent.work_loop.reply_hand_enabled() and wake.message_id is not None:
+        selector = telegram_topics.route_from_reference(chat_id).selector
+        address = f"reply_to={selector}/{wake.message_id}; "
+    return (f"[Incoming addressed message; topic={chat_id}; "
+            f"{address}message_id={wake.message_id}; sender={wake.speaker}]\n"
+            + (wake.inbound_text or wake.query))
+
+
+def _group_wake_key(chat_id, wake: GroupWake) -> str:
+    if not wake.addressed or wake.message_id is None or not wake.revision_source_id:
+        return ""
+    media = [(ref.sha256, ref.kind, ref.size, ref.caption) for ref in wake.media_snapshot
+             if ref.message_id == wake.message_id]
+    return agent._wake_key("telegram", str(chat_id), wake.message_id, wake.sender_id,
+                           wake.owner, wake.revision_source_id, wake.revision_order,
+                           wake.inbound_text or wake.query, media)
 
 
 class _ActiveAddressedInbox:
@@ -380,62 +424,122 @@ class _ActiveAddressedInbox:
 
     A selected wake is already in the initial frame. Later addresses are appended
     one per model call, never an ambient room snapshot (which could skip the FIFO).
+    Addresses that waited for the pass before it began (`opening`) travel with its
+    first request instead: they are part of the situation the pass was deferred for.
     """
 
-    def __init__(self, chat_id: str, wake: GroupWake):
+    def __init__(self, chat_id: str, wake: GroupWake,
+                 opening: tuple[GroupWake, ...] = ()):
         self.chat_id = chat_id
         self.frontier = wake.message_id if wake.addressed else None
         self.observed = None
         self._coverage_blocked = False
         self._read_ids = set()
         self._presenting = {wake.message_id}
+        self._presenting_keys = {_group_wake_key(chat_id, wake)}
         self._pending = deque()
         self._seen = {wake.message_id}
         self._lock = threading.Lock()
+        self._first_frame_media = {getattr(ref, "message_id", None) for ref in wake.media_snapshot}
+        self._first_frame_addresses = {event.message_id for event in (wake, *opening)
+                                       if event.addressed and not event.unread_during_turn}
+        self._first_request = True
+        self._input_revised = False
+        # The active pass, not the mutable registry anchor, owns FIFO authority.
+        # A later registry replacement may belong to the successor and must never
+        # lend this inbox its owner bit. Ambient passes admit no addressed FIFO items.
+        self.owner = bool(wake.owner)
+        self.addressed = bool(wake.addressed)
+        self._known = {event.message_id: event for event in (wake, *opening)
+                       if event.message_id is not None}
+        # Text only: media of these addresses rides in the frame of the same pass,
+        # so nothing here may look like a late unrendered attachment.
+        self._opening: list[GroupWake] = []
+        self._opening_ids = set()
+        for event in opening:
+            if (not event.addressed or event.message_id is None
+                    or event.message_id in self._seen):
+                continue
+            self._seen.add(event.message_id)
+            self._opening_ids.add(event.message_id)
+            self._opening.append(event)
 
     def put(self, wake: GroupWake) -> None:
-        if not wake.addressed or wake.message_id is None:
+        if (not wake.addressed or wake.message_id is None
+                or not self.addressed or wake.owner != self.owner):
             return
         with self._lock:
+            self._known[wake.message_id] = wake
             if wake.message_id not in self._seen:
                 self._seen.add(wake.message_id)
                 self._pending.append(wake)
 
-    def revise(self, message_id, *, query=None, author=None, deleted=False):
+    def revise(self, message_id, *, query=None, author=None, deleted=False,
+               source_id=None, revision_order=None):
         with self._lock:
-            revised = deque()
-            for wake in self._pending:
-                if wake.message_id == message_id:
-                    if deleted:
-                        continue
-                    wake = replace(wake,
-                                   query=wake.query if query is None else str(query)[:4000],
-                                   inbound_text=wake.inbound_text if query is None else str(query),
-                                   speaker=wake.speaker if author is None else str(author))
-                revised.append(wake)
-            self._pending = revised
+            def revised(events):
+                return (updated for event in events if (updated := _revise_event(
+                    event, message_id, query=query, author=author, deleted=deleted,
+                    source_id=source_id, revision_order=revision_order)) is not None)
+
+            self._opening = list(revised(self._opening))
+            self._pending = deque(revised(self._pending))
+            known = self._known.get(int(message_id))
+            updated = _revise_event(known, int(message_id), query=query,
+                                    author=author, deleted=deleted, source_id=source_id,
+                                    revision_order=revision_order) if known else None
+            if updated is not None:
+                self._known[int(message_id)] = updated
+            # The anchor's frozen tape can contain the passenger before take().
+            # A revision must invalidate that old provider frame too.
+            if (message_id in self._presenting
+                    or (self._first_request and message_id in self._opening_ids)
+                    or (deleted and message_id in self._first_frame_media)):
+                self._input_revised = True
+            if deleted:
+                self._presenting.discard(message_id)
+                self._first_frame_addresses.discard(message_id)
+            elif (updated is not None and int(message_id) in self._read_ids
+                    and int(message_id) not in self._presenting):
+                # This revision arrived after its old text had already reached the
+                # provider. Re-queue the corrected address instead of letting final
+                # cleanup retire it unseen. If the current turn continues, the next
+                # model request receives it; otherwise pending_ids() preserves it
+                # for the successor pass. Coverage resumes only after presented().
+                self._read_ids.discard(int(message_id))
+                if not any(event.message_id == int(message_id) for event in self._pending):
+                    self._pending.append(updated)
 
     def take(self):
         with self._lock:
+            if self._opening:
+                item = "\n\n".join(_addressed_item(self.chat_id, wake) for wake in self._opening)
+                self._presenting.update(wake.message_id for wake in self._opening)
+                self._presenting_keys.update(_group_wake_key(self.chat_id, wake)
+                                             for wake in self._opening)
+                self.frontier = max(self.frontier or 0, *(wake.message_id for wake in self._opening))
+                self._opening = []
+                return item
             if not self._pending:
                 return None
             wake = self._pending.popleft()
             self._presenting.add(wake.message_id)
+            self._presenting_keys.add(_group_wake_key(self.chat_id, wake))
             # Late attachments remain queued for a normal media-aware pass. A
             # text-only injection must not let this or subsequent IDs cover them.
             if any(ref.message_id == wake.message_id for ref in wake.media_snapshot):
                 self._coverage_blocked = True
             if not self._coverage_blocked:
                 self.frontier = max(self.frontier or 0, wake.message_id)
-        # This is untrusted incoming speech, not a system instruction or authority
-        # change: the original turn's audience/permissions remain unchanged.
-        return (f"[Incoming addressed message; topic={self.chat_id}; "
-                f"message_id={wake.message_id}; sender={wake.speaker}]\n"
-                + (wake.inbound_text or wake.query))
+        return _addressed_item(self.chat_id, wake)
 
     def has_pending(self):
         with self._lock:
             return bool(self._pending)
+
+    def pending_ids(self):
+        with self._lock:
+            return {wake.message_id for wake in self._pending}
 
     def read_ids(self):
         with self._lock:
@@ -445,11 +549,29 @@ class _ActiveAddressedInbox:
         with self._lock:
             return message_id in self._read_ids
 
+    def presenting_wake_keys(self) -> tuple[str, ...]:
+        # Only the FIFO items in this request, never pending or late media.
+        with self._lock:
+            if self._coverage_blocked or self._input_revised:
+                return ()
+            return tuple(sorted(self._presenting_keys - {""}))
+
+    def read_opening_ids(self) -> set[int]:
+        with self._lock:
+            return self._opening_ids & self._read_ids
+
     def presented(self, run_id: str = "") -> None:
         with self._lock:
+            if self._input_revised or any(addressed_replies.covered(self.chat_id, mid)
+                                           for mid in self._first_frame_addresses):
+                raise RuntimeError("addressed input changed before provider request")
             if not self._coverage_blocked:
                 self._read_ids.update(self._presenting)
             self._presenting.clear()
+            self._presenting_keys.clear()
+            self._first_request = False
+            self._first_frame_media.clear()
+            self._first_frame_addresses.clear()
             # Never acknowledge an already-admitted lower ID still in the FIFO.
             pending = [wake.message_id for wake in self._pending]
             self.observed = (min(self.frontier or 0, min(pending) - 1)
@@ -460,6 +582,476 @@ _active_addressed_inboxes: dict[str, _ActiveAddressedInbox] = {}
 
 
 _group_wakes: dict[str, GroupWake] = {}
+# Addresses from people other than the owner that came while the owner's own
+# address was waiting for its pass in the same place. One pass carries one
+# authority only: these wait for a pass of their own right after it (30.11).
+# Both registries have a durable snapshot: Telegram need not redeliver an already
+# admitted update after a restart, and core.notices alone has no authority/media.
+_group_wakes_waiting: dict[str, GroupWake] = {}
+_GROUP_WAKE_STATE_SCHEMA = "praxis.group-wakes.v1"
+_GROUP_WAKE_STATE_LOCK = threading.RLock()
+_GROUP_WAKE_STATE_GENERATION = 0
+_GROUP_WAKE_STATE_WRITTEN = 0
+# Terminal registry snapshots carry these ids together with the absent wakes.  A
+# failed notice cleanup can therefore never make an already-consumed address live
+# again after restart.  Successful cleanup forgets the in-memory ids; stale durable
+# markers are pruned from memory after the next successful notice read.
+_group_wakes_consumed: dict[str, set[int]] = {}
+
+
+def _group_wake_state_path() -> Path:
+    return bufstore.STATE_DIR / "group_wakes.json"
+
+
+def _media_state(ref: media_core.MediaRef) -> dict:
+    return {
+        "kind": ref.kind, "path": str(ref.path), "mime": ref.mime,
+        "size": int(ref.size), "chat_id": ref.chat_id,
+        "message_id": ref.message_id, "scope": ref.scope,
+        "caption": ref.caption, "sha256": ref.sha256,
+    }
+
+
+def _wake_json_safe(value):
+    """JSON data only; Paths are media/snapshot references, never instructions."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (tuple, list)):
+        return [_wake_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _wake_json_safe(item) for key, item in value.items()}
+    raise TypeError(f"unsupported group-wake state value: {type(value).__name__}")
+
+
+def _wake_state(wake: GroupWake) -> dict:
+    data = asdict(wake)
+    data["media_snapshot"] = [_media_state(ref) for ref in wake.media_snapshot]
+    data["anchor_media_snapshot"] = (
+        None if wake.anchor_media_snapshot is None
+        else [_media_state(ref) for ref in wake.anchor_media_snapshot]
+    )
+    # asdict has already detached nested GroupWake members recursively.
+    return _wake_json_safe(data)
+
+
+def _media_from_state(data: dict) -> media_core.MediaRef:
+    return media_core.MediaRef(**dict(data, path=Path(str(data["path"]))))
+
+
+def _wake_from_state(data: dict) -> GroupWake:
+    if not isinstance(data, dict) or not isinstance(data.get("message_id"), int):
+        raise ValueError("invalid group-wake record")
+    media = tuple(_media_from_state(ref) for ref in data.get("media_snapshot") or ())
+    anchor_raw = data.get("anchor_media_snapshot")
+    anchor = None if anchor_raw is None else tuple(_media_from_state(ref) for ref in anchor_raw)
+    return GroupWake(
+        message_id=int(data["message_id"]), message_ts=float(data["message_ts"]),
+        kind=str(data.get("kind") or ""), speaker=str(data.get("speaker") or ""),
+        sender_id=(int(data["sender_id"]) if data.get("sender_id") is not None else None),
+        owner=bool(data.get("owner")), known=bool(data.get("known")),
+        family=bool(data.get("family")),
+        context_snapshot=str(data.get("context_snapshot") or ""),
+        reply_targets_snapshot=tuple(tuple(row) for row in data.get("reply_targets_snapshot") or ()),
+        media_snapshot=media, addressed=bool(data.get("addressed", True)),
+        query=str(data.get("query") or ""), inbound_text=str(data.get("inbound_text") or ""),
+        unread_during_turn=bool(data.get("unread_during_turn")),
+        turns_snapshot=tuple(tuple(row) for row in data.get("turns_snapshot") or ()),
+        occurrence_sidecar=(dict(data["occurrence_sidecar"])
+                            if isinstance(data.get("occurrence_sidecar"), dict) else None),
+        epoch_snapshot=(dict(data["epoch_snapshot"])
+                        if isinstance(data.get("epoch_snapshot"), dict) else None),
+        epoch_repair_ids=tuple(str(item) for item in data.get("epoch_repair_ids") or ()),
+        also_addressed=tuple(_wake_from_state(item) for item in data.get("also_addressed") or ()),
+        anchor_media_snapshot=anchor,
+        revision_source_id=str(data.get("revision_source_id") or ""),
+        revision_order=int(data.get("revision_order") or 0),
+    )
+
+
+def _group_wake_state_snapshot() -> dict:
+    """Capture registries synchronously on the event loop before disk I/O yields.
+
+    The generation belongs to capture order, not writer completion order: a slow old
+    writer may never replace a newer snapshot that reached disk first.
+    """
+    global _GROUP_WAKE_STATE_GENERATION
+    with _GROUP_WAKE_STATE_LOCK:
+        _GROUP_WAKE_STATE_GENERATION += 1
+        generation = _GROUP_WAKE_STATE_GENERATION
+        return {
+            "schema": _GROUP_WAKE_STATE_SCHEMA,
+            "generation": generation,
+            "current": {chat: _wake_state(wake) for chat, wake in _group_wakes.items()
+                        if wake.addressed},
+            "waiting": {chat: _wake_state(wake) for chat, wake in _group_wakes_waiting.items()
+                        if wake.addressed},
+            "consumed": {chat: sorted(message_ids)
+                         for chat, message_ids in _group_wakes_consumed.items()
+                         if message_ids},
+        }
+
+
+def _write_group_wake_state(data: dict) -> bool:
+    global _GROUP_WAKE_STATE_WRITTEN
+    with _GROUP_WAKE_STATE_LOCK:
+        generation = int(data.get("generation") or 0)
+        if generation and generation <= _GROUP_WAKE_STATE_WRITTEN:
+            return True  # a newer captured state is already durable
+        path = _group_wake_state_path()
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+            if generation:
+                _GROUP_WAKE_STATE_WRITTEN = generation
+            return True
+        except Exception:
+            log.exception("group-wake state was not persisted")
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return False
+
+
+def _persist_group_wake_state(*, force: bool = False) -> bool:
+    """Persist pending addressed wakes; tests force the real typed-disk contract."""
+    if _under_tests() and not force:
+        return True
+    try:
+        snapshot = _group_wake_state_snapshot()
+    except Exception:
+        log.exception("group-wake state snapshot failed")
+        return False
+    return _write_group_wake_state(snapshot)
+
+
+async def _persist_group_wake_state_offloop(*, force: bool = False) -> bool:
+    """Snapshot before to_thread, so intake cannot mutate the registry mid-read."""
+    if _under_tests() and not force:
+        return True
+    try:
+        snapshot = _group_wake_state_snapshot()
+    except Exception:
+        log.exception("group-wake state snapshot failed")
+        return False
+    return await asyncio.to_thread(_write_group_wake_state, snapshot)
+
+
+def _remember_consumed_group_wakes(chat_id: str, message_ids) -> None:
+    """Include terminal ids in the very next registry snapshot, atomically with absence."""
+    ids = {int(mid) for mid in message_ids if mid is not None}
+    if ids:
+        _group_wakes_consumed.setdefault(str(chat_id), set()).update(ids)
+
+
+def _forget_consumed_group_wakes(chat_id: str, message_ids) -> None:
+    """Bound RAM after notice cleanup; the last durable marker remains harmlessly on disk."""
+    ids = {int(mid) for mid in message_ids if mid is not None}
+    chat = str(chat_id)
+    consumed = _group_wakes_consumed.get(chat)
+    if consumed is None:
+        return
+    consumed.difference_update(ids)
+    if not consumed:
+        _group_wakes_consumed.pop(chat, None)
+
+
+def _read_group_wake_state() -> dict[str, dict[str, GroupWake]]:
+    """Read and type-check recovery data without mutating live registries."""
+    empty: dict[str, dict[str, GroupWake]] = {"current": {}, "waiting": {}, "consumed": {}}
+    path = _group_wake_state_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("schema") != _GROUP_WAKE_STATE_SCHEMA:
+            raise ValueError("unsupported group-wake state schema")
+        restored: dict[str, dict[str, GroupWake]] = {
+            "current": {}, "waiting": {}, "consumed": {},
+        }
+        for name in ("current", "waiting"):
+            rows = data.get(name) or {}
+            if not isinstance(rows, dict):
+                raise ValueError(f"invalid {name} group-wake registry")
+            for chat, raw in rows.items():
+                wake = _wake_from_state(raw)
+                if wake.addressed:
+                    restored[name][str(chat)] = wake
+        consumed_rows = data.get("consumed") or {}
+        if not isinstance(consumed_rows, dict):
+            raise ValueError("invalid consumed group-wake registry")
+        for chat, raw_ids in consumed_rows.items():
+            if not isinstance(raw_ids, list):
+                raise ValueError("invalid consumed group-wake ids")
+            ids = set()
+            for mid in raw_ids:
+                if isinstance(mid, bool) or not isinstance(mid, int):
+                    raise ValueError("invalid consumed group-wake id")
+                ids.add(mid)
+            if ids:
+                restored["consumed"][str(chat)] = ids
+    except FileNotFoundError:
+        return empty
+    except Exception:
+        log.exception("group-wake state is unreadable; keeping durable notices intact")
+        return empty
+    return restored
+
+
+def _adopt_consumed_group_wakes(restored: dict) -> None:
+    """Union durable terminal evidence without erasing newer live terminal updates."""
+    for chat, message_ids in (restored.get("consumed") or {}).items():
+        _group_wakes_consumed.setdefault(str(chat), set()).update(
+            int(mid) for mid in message_ids)
+
+
+def _prune_consumed_group_wakes(notice_events) -> None:
+    """Drop durable markers whose failed/successful notice rows no longer exist.
+
+    A terminal cleanup failure leaves precisely the rows that still need filtering.
+    Successfully removed rows need no ever-growing tombstone history after restart.
+    """
+    present: dict[str, set[int]] = {}
+    for chat, wake in notice_events:
+        present.setdefault(str(chat), set()).update(
+            event.message_id for event in _events_of(wake) if event.message_id is not None)
+    for chat in tuple(_group_wakes_consumed):
+        consumed = _group_wakes_consumed[chat]
+        consumed.intersection_update(present.get(chat, set()))
+        if not consumed:
+            _group_wakes_consumed.pop(chat, None)
+
+
+def _merge_restored_group_wakes(
+        restored: dict[str, dict[str, GroupWake]], *,
+        extra_events=(), completed=()) -> tuple[str, ...]:
+    """Merge on the event loop; a worker thread must not overwrite fresh intake.
+
+    Deletion evidence is checked in the bounded live buffer AND the durable group
+    archive before this runs.  Either outranks an older snapshot whose final write
+    failed, even after later traffic evicted the buffer's deletion marker.
+    ``extra_events`` carries frozen wakes attached to durable notices when their
+    primary snapshot could not be written.
+    """
+    _adopt_consumed_group_wakes(restored)
+    extras: dict[str, list[GroupWake]] = {}
+    for chat, event in extra_events:
+        extras.setdefault(str(chat), []).append(event)
+    places = tuple(dict.fromkeys((*restored["current"], *restored["waiting"], *extras)))
+    for chat in places:
+        primary = [event for name in ("current", "waiting")
+                   for event in _events_of(restored[name].get(chat))]
+        # Primary presence alone is not recency: an edit can reach a notice fallback
+        # after its primary write failed.  Compare only the durable Telegram source
+        # identity.  Equal/unknown evidence keeps primary precedence; no notice
+        # timestamp or process-local arrival order is allowed to invent freshness.
+        # Flatten fallback passengers as well, so unique addresses remain recoverable.
+        events = list(primary)
+        for extra in extras.get(chat, ()):
+            for candidate in _events_of(extra):
+                if candidate.message_id in _group_wakes_consumed.get(chat, set()):
+                    continue
+                matches = [index for index, event in enumerate(events)
+                           if event.message_id == candidate.message_id]
+                if not matches:
+                    events.append(candidate)
+                    continue
+                candidate_rank = _revision_source_rank(
+                    candidate.revision_source_id, chat_id=chat,
+                    revision_order=candidate.revision_order)
+                if all(candidate.revision_source_id != events[index].revision_source_id
+                       and candidate_rank > _revision_source_rank(
+                           events[index].revision_source_id, chat_id=chat,
+                           revision_order=events[index].revision_order)
+                       for index in matches):
+                    first = matches[0]
+                    events = [event for index, event in enumerate(events)
+                              if index not in matches]
+                    events.insert(first, candidate)
+        events.sort(key=_event_order)
+        for event in events:
+            # Choose the latest revision across primary and notices BEFORE
+            # filtering, so an older fallback cannot replace a completed edit.
+            # Both reads may have yielded while a live handler admitted or edited the
+            # same Telegram id.  Recovery is older authority: only a strictly newer
+            # durable revision may replace live state; equal/legacy evidence keeps it.
+            live_same_id = [
+                live for registry in (_group_wakes, _group_wakes_waiting)
+                for live in _events_of(registry.get(chat))
+                if live.message_id == event.message_id
+            ]
+            candidate_rank = _revision_source_rank(
+                event.revision_source_id, chat_id=chat, revision_order=event.revision_order)
+            if any(event.revision_source_id == live.revision_source_id
+                   or candidate_rank <= _revision_source_rank(
+                       live.revision_source_id, chat_id=chat,
+                       revision_order=live.revision_order) for live in live_same_id):
+                continue
+            if completed and _group_wake_key(chat, event) in completed:
+                continue
+            try:
+                source = _buffer_revision_source(chat, event.message_id)
+                deleted = _revision_source_rank(source, chat_id=chat)[0] == 2
+                if not deleted:
+                    # The string buffer is bounded; its deletion marker may have been
+                    # evicted long after the canonical group archive retained the
+                    # terminal tombstone.  Restore from both, never from RAM order.
+                    route = _route_from_state(chat)
+                    archived = group_context.latest_message(route.peer_id, event.message_id)
+                    deleted = bool(archived and archived.get("kind") == "deletion")
+            except Exception:
+                log.exception("group-wake deletion evidence unavailable [%s] #%s; "
+                              "snapshot entry retained only outside recovery", chat,
+                              event.message_id)
+                continue
+            if deleted:
+                log.info("group-wake recovery skips deleted address [%s] #%s",
+                         chat, event.message_id)
+                continue
+            _install_group_wake(chat, event)
+    chats = tuple(chat for chat in places
+                  if chat in _group_wakes or chat in _group_wakes_waiting)
+    if chats:
+        log.info("group-wake recovery: places=%d current=%d waiting=%d",
+                 len(chats),
+                 sum(chat in _group_wakes for chat in chats),
+                 sum(chat in _group_wakes_waiting for chat in chats))
+    return chats
+
+
+def _restore_group_wake_state() -> tuple[str, ...]:
+    """Synchronous recovery entry for focused tests and embedded callers."""
+    return _merge_restored_group_wakes(_read_group_wake_state())
+
+
+def _notice_group_wake_recovery() -> tuple[tuple[str, GroupWake], ...]:
+    """Read typed fallback wakes without mutating the live registries."""
+    from core import notices as core_notices
+    recovered = []
+    for row in core_notices.pending():
+        raw = row.get("group_wake")
+        if not isinstance(raw, dict) or row.get("kind") == "dm":
+            continue
+        chat = str(row.get("chat_id") or "")
+        try:
+            wake = _wake_from_state(raw)
+            if (not chat or not wake.addressed or wake.message_id is None
+                    or str(wake.message_id) != str(row.get("message_id"))):
+                raise ValueError("notice/wake identity mismatch")
+            recovered.append((chat, wake))
+        except Exception:
+            log.exception("group-wake notice recovery is unreadable [%s] #%s; "
+                          "notice retained", chat, row.get("message_id"))
+    return tuple(recovered)
+
+
+def _retire_resumed_notices(places, completed):
+    """Retire the exact fallback or an older revision while primary still exists.
+
+    A newer edit can race this read. Filter under the notice lock and never
+    persist an id-only consumed marker for a recovered revision.
+    """
+    from core import notices as core_notices
+    by_chat = {}
+    for chat, wake in places:
+        for event in _events_of(wake):
+            if _group_wake_key(chat, event) in completed:
+                by_chat.setdefault(chat, {})[event.message_id] = event
+
+    def covered(raw):
+        if raw is None:
+            return True
+        old = _wake_from_state(raw)
+        current = owners.get(old.message_id)
+        if current is None or old.owner != current.owner or old.sender_id != current.sender_id:
+            return False
+        return (_group_wake_key(chat, old) in completed or
+                _revision_source_rank(old.revision_source_id, revision_order=old.revision_order)
+                < _revision_source_rank(current.revision_source_id, revision_order=current.revision_order))
+
+    for chat, owners in by_chat.items():
+        core_notices.clear_chat(chat, message_ids=owners, wake_matches=covered)
+
+
+async def _retire_or_hold(places, completed, pending):
+    if completed:
+        try:
+            await asyncio.to_thread(_retire_resumed_notices, places, completed)
+        except Exception:
+            log.exception("cannot retire recovered notice, keeping its primary until retry")
+            return set(), pending | completed
+    return completed, pending
+
+
+async def _restore_group_wakes_after_restart() -> tuple[str, ...]:
+    """Re-arm each restored place with its original authority and media."""
+    restored = await asyncio.to_thread(_read_group_wake_state)
+    _adopt_consumed_group_wakes(restored)
+    for name in ("current", "waiting"):
+        for chat, wake in restored[name].items():
+            for event in _events_of(wake):
+                _remember_revision_order(chat, event.revision_source_id, event.revision_order)
+    consumed_before_notice_read = {
+        chat: set(message_ids) for chat, message_ids in _group_wakes_consumed.items()
+    }
+    try:
+        notice_events = await asyncio.to_thread(_notice_group_wake_recovery)
+    except Exception:
+        # The primary snapshot remains useful even if the optional fallback store
+        # is damaged in a way its own corruption guard did not anticipate.
+        log.exception("group-wake notice recovery failed; restoring primary snapshot only")
+        notice_events = ()
+        notices_read = False
+    else:
+        notices_read = True
+    for chat, wake in notice_events:
+        for event in _events_of(wake):
+            _remember_revision_order(chat, event.revision_source_id, event.revision_order)
+    keys = {_group_wake_key(chat, event)
+            for name in ("current", "waiting") for chat, wake in restored[name].items()
+            for event in _events_of(wake)}
+    keys.update(_group_wake_key(chat, event) for chat, wake in notice_events
+                for event in _events_of(wake))
+    completed, pending = await asyncio.to_thread(agent.resumed_wakes, keys) if keys else (set(), set())
+    if completed:
+        # Only a durable primary can authorize retiring its older fallback now.
+        places = [*restored["current"].items(), *restored["waiting"].items()]
+        completed, pending = await _retire_or_hold(places, completed, pending)
+    _resuming_group_keys.update(pending)
+    recovery_done = _GROUP_WAKE_RECOVERY_DONE
+    if recovery_done is not None:
+        recovery_done.set()
+    chats = _merge_restored_group_wakes(restored, extra_events=notice_events, completed=completed)
+    # Conversely, a newer completed fallback may be all that supersedes a
+    # stale primary. Keep it until absence of the stale wake is durable.
+    if (completed and notice_events and
+            any(_group_wake_key(chat, event) in completed
+                for chat, wake in notice_events for event in _events_of(wake))
+            and await _persist_group_wake_state_offloop(force=True)):
+        await _retire_or_hold(notice_events, completed, set())
+    if notices_read and _group_wakes_consumed == consumed_before_notice_read:
+        # Do not prune a marker added by a live terminal pass while notices yielded.
+        _prune_consumed_group_wakes(notice_events)
+    for chat in chats:
+        wake = _group_wakes.get(chat) or _group_wakes_waiting.get(chat)
+        if wake is None:
+            continue
+        try:
+            route = _route_from_state(chat)
+            meta = _meta.setdefault(chat, {})
+            meta.setdefault("is_dm", False)
+            meta.setdefault("peer_id", route.peer_id)
+            meta.setdefault("name", wake.speaker)
+            meta.setdefault("room_policy", _room_policy_for_state(chat))
+            _arm(chat)
+        except Exception:
+            # The restored registry stays intact for the next repair attempt.
+            log.exception("restored group wake could not be armed [%s]", chat)
+    return chats
+
+
 _EPOCH_REPAIR_TASK = None
 _seen_ids: dict[str, deque] = defaultdict(lambda: deque(maxlen=SEEN_IDS_KEEP))  # 9.0: дедуп catch_up
 _recent_msgs: dict[str, deque] = defaultdict(lambda: deque(maxlen=12))  # 15: (msg_id, автор, гист) для ОТВЕТ->#id
@@ -476,9 +1068,11 @@ _pending_media: dict[str, deque] = defaultdict(
 _missed: dict[str, float] = {}            # 9.0: chat_id -> возраст (ч) для честной [missed]-метки
 _chat_desc: dict[str, dict] = {}          # §2: ленивая осознанность чата (title/kind/size), кэш на чат
 _debounce: dict[str, asyncio.Task] = {}
+_group_settling: set[asyncio.Task] = set()  # released ONE_MIND, still committing group receipts
 _deferred: dict[str, asyncio.Task] = {}   # §8: отложенный проход на остаток кулдауна
 _last_pass: dict[str, float] = defaultdict(float)
 _passing: set[str] = set()
+_dm_lock_waiters: dict[str, asyncio.Task] = {}  # DM attempts waiting for a turn, never a worker
 _dm_rearm: set[str] = set()  # PASS 21: ЛС-триггеры, сгоревшие об идущий ход, — перевзвести
 _supersede_gen: dict[str, int] = {}  # PASS 29: бамп поколения == создан новый пасс-преемник (см. _arm)
 _buf_dirty: set[str] = set()              # §1: чаты с несохранённым буфером
@@ -490,6 +1084,9 @@ _compacting: set[str] = set()             # §6: чтобы не свернут�
 _COMPACT_SLOTS = asyncio.Semaphore(max(1, int(os.getenv("PRAXIS_COMPACT_PARALLEL", "2") or 2)))
 _MEDIA_SPOOL: media_core.MediaSpool | None = None
 _MEDIA_SENDING: set[str] = set()
+# The foreground owns the order of its text and attachments through handoff.
+# The independent retry clock may only pick them up after that boundary.
+_MEDIA_HANDOFFS: set[str] = set()
 _SPEECH_PREPARING: dict[str, asyncio.Task] = {}
 _VOICE_GENERATING: dict[str, asyncio.Task] = {}
 _VOICE_RESULT_TASK: asyncio.Task | None = None
@@ -498,15 +1095,19 @@ _MEDIA_ACCEPTED: dict[str, dict] = {}
 _TEXT_SENDING: set[str] = set()
 _MEMBERSHIP_LEDGER: telegram_membership.MembershipLedger | None = None
 _DIRECT_OUTBOX: telegram_outbox.TelegramOutbox | None = None
+_SCHEDULED_EMAIL_LEDGER: scheduled_email.ScheduledEmailLedger | None = None
 _DIRECT_OUTBOX_RECONCILED: set[str] = set()
+_RECEIPT_WAKE: asyncio.Queue | None = None  # owned by the active clock, never startup
 #: Тумбстоны спула медиа, чьи прогоны уже закрыты: раз опознали — манифест больше не читаем.
 _MEDIA_TOMBSTONES_SETTLED: set[str] = set()
 _SOCIAL_PULSE_TASK: asyncio.Task | None = None
 _FORGE_EVENTS_TASK: asyncio.Task | None = None   # PASS 30 Этап 1: single-flight насоса событий
 _MODERATION_EVENTS_TASK: asyncio.Task | None = None  # shadow moderation -> её live wake
+_MAIL_EVENTS_TASK: asyncio.Task | None = None       # external mail -> её live mail_event
 # A durable review event gets first claim on the next free voice turn. It is a scheduling
 # hint only: the moderation wake still supplies facts and Praxis still decides any action.
 _MODERATION_PRIORITY_PENDING = False
+_MODERATION_QUEUED = False  # The review has actually entered the one-mind FIFO.
 # Сбои чтения очереди модерации ПОДРЯД; успешный тик обнуляет. Порог — предохранитель
 # для поднятого флага: одиночный сбой флага не трогает (её решение), серия снимает громко.
 _MODERATION_TICK_FAILURES = 0
@@ -527,11 +1128,15 @@ def _one_mind_is_free() -> bool:
     исчезает, а выглядит работающей. Теперь глубину очереди считаем сами, через публичный
     API замка; честность очереди, пробуждение и порядок остаются его.
     """
-    return _ONE_MIND.free_now()
+    if isinstance(_ONE_MIND, _OneMind):
+        return _ONE_MIND.free_now()
+    # Legacy embedded/test callers may install a plain asyncio.Lock. Production
+    # always uses _OneMind; the fallback preserves that integration contract.
+    return not _ONE_MIND.locked()
 _FORGE_EVENT_LAST = {"ts": 0.0}                  # зазор между forge-event ходами (её рычаг)
 _CLOCK_STARTUP_DUE = frozenset({
     "durable_resume", "social_pulse", "computer_inventory",
-    "forge_events",   # догнать события, случившиеся при даунтайме, сразу после подъёма
+    "forge_events", "mail_events",  # durable-события, случившиеся при даунтайме, сразу после подъёма
     # Реконсайлер предложений с периодом 30 минут ГОЛОДАЛ: каждый перезапуск отодвигал
     # его срок на полный период, а из последних 39 запусков 16 случились быстрее чем
     # через полчаса после предыдущего (её самомёрж перезапускает её дважды, плюс выкаты).
@@ -606,6 +1211,13 @@ def _direct_outbox() -> telegram_outbox.TelegramOutbox:
     if _DIRECT_OUTBOX is None:
         _DIRECT_OUTBOX = telegram_outbox.TelegramOutbox()
     return _DIRECT_OUTBOX
+
+
+def _scheduled_email_ledger() -> scheduled_email.ScheduledEmailLedger:
+    global _SCHEDULED_EMAIL_LEDGER
+    if _SCHEDULED_EMAIL_LEDGER is None:
+        _SCHEDULED_EMAIL_LEDGER = scheduled_email.ScheduledEmailLedger()
+    return _SCHEDULED_EMAIL_LEDGER
 
 
 def _route_from_state(chat_id: str | int) -> telegram_topics.TopicRoute:
@@ -751,9 +1363,12 @@ def _record_life_message(chat_id: str, line: str, *, actor: str, direction: str,
                          capture_live: bool = False,
                          logical_send: dict | None = None,
                          root_chat_id=None, principal_id=None,
-                         ordinary_root: bool = False) -> bool:
+                         ordinary_root: bool = False,
+                         _projection_out: dict | None = None) -> bool:
     """Persist one Telegram life event, retrying only until one append/dedupe succeeds."""
 
+    if _projection_out is not None:
+        _projection_out.clear()
     key = _life_source_key(chat_id, source_id)
     if source_id is not None and key in _persisted_life_sources:
         return True
@@ -775,6 +1390,7 @@ def _record_life_message(chat_id: str, line: str, *, actor: str, direction: str,
             source_id=source_id, is_dm=is_dm, ts=ts, dedupe_key=dedupe_key,
             revision_order=revision_order, keat_occurrence=occurrence,
             logical_send=logical_send,
+            **({"_projection_out": _projection_out} if _projection_out is not None else {}),
         )
     except Exception:
         log.exception("life event не записался [%s]", chat_id)
@@ -2083,8 +2699,9 @@ def _group_context_frozen(chat_id: str, policy: dict, *, epoch_sink=None) -> tup
         selection = frame_epoch.prepare_tape(
             chat_id, peer_id=route.peer_id, topic_id=route.topic_id,
             whole_room=scope.whole_room, members=scope.members, thread_word=scope.thread_word,
-            summary_max_chars=agent._summary_context_budget(chat_id))
+            summary_max_chars=agent._summary_context_budget(chat_id), for_wake=True)
         frame_epoch.require_servable(selection)
+        epoch_repair.offer_archive_check(chat_id, selection)
         if epoch_sink is not None:
             epoch_sink.update(selection)
         rows = selection["rows"]
@@ -2168,7 +2785,8 @@ def _group_native_projection(chat_id: str, trigger_mid) -> tuple[list[dict], str
 def _group_trigger_snapshot(chat_id: str, *, mid, message_ts: float,
                             kind: str, addressed: bool, query: str,
                             name: str, sender_id, is_owner: bool,
-                            known: bool, family: bool) -> GroupWake:
+                            known: bool, family: bool,
+                            revision_source_id=None, revision_order=0) -> GroupWake:
     policy = _room_policy_for_state(chat_id)
     # Авторство замораживается ВМЕСТЕ с лентой, одним чтением архива: пробуждение может
     # ждать в кулдауне минуты, и второй проход показал бы модели уже другой разговор.
@@ -2200,6 +2818,9 @@ def _group_trigger_snapshot(chat_id: str, *, mid, message_ts: float,
                             if native_sidecar else None),
         media_snapshot=tuple(_pending_media.get(chat_id, ())),
         reply_targets_snapshot=tuple(_recent_msgs[chat_id]),
+        revision_source_id=(str(mid) if revision_source_id is None and mid is not None
+                            else str(revision_source_id or "")),
+        revision_order=int(revision_order or 0),
     )
     wake = _freeze_group_wake_epoch(chat_id, wake)
     log.info("group freeze [%s]: tape_ms=%.3f envelope_ms=%.3f envelope_reused=%s",
@@ -2243,62 +2864,341 @@ def _addressed_trigger_snapshot(chat_id: str, *, mid, message_ts: float,
     )
 
 
-def _note_address_overwritten(chat_id: str, old: GroupWake, new: GroupWake) -> None:
-    """Канарейка: одно обращение вытеснило другое, ещё не отработанное.
+def _plain_wake(wake: GroupWake) -> GroupWake:
+    """One addressed event as it arrived, with nothing nested in it.
 
-    Пробуждение на комнату одно. Пока держится кулдаун, второе обращение перезаписывает
-    первое, и проход пойдёт по последнему. Сообщение остаётся в контексте комнаты, но
-    перестаёт быть обращением: вместе с ним уходят `speaker`, `kind` и `owner` — то есть
-    обращение Егора, вытесненное чужим, идёт в проход БЕЗ его полномочий.
+    Its `unread_during_turn` mark stays: it belongs to this address alone and protects
+    it from being taken for answered until a live turn has really shown it.
+    """
+    if not wake.also_addressed:
+        return wake
+    return replace(wake, also_addressed=(), anchor_media_snapshot=None,
+                   media_snapshot=(wake.media_snapshot if wake.anchor_media_snapshot is None
+                                   else wake.anchor_media_snapshot))
 
-    Здесь ничего не чинится, только считается. Какой ход правильный, когда двое обратились
-    подряд, — вопрос не механический; чинить его вслепую значит выбрать за неё. Сколько это
-    стоит на живом потоке, скажет журнал (`canary.dropped_addresses`).
+
+def _events_of(wake: GroupWake | None) -> tuple[GroupWake, ...]:
+    """An anchor together with the addresses travelling inside it."""
+    return () if wake is None else (wake, *wake.also_addressed)
+
+
+def _names_address(wake: GroupWake | None, mid) -> bool:
+    """True when `mid` is the anchor of `wake` or one of the addresses riding in it."""
+    return wake is not None and any(event.message_id == mid for event in _events_of(wake))
+
+
+def _event_order(event: GroupWake) -> tuple[float, int]:
+    return (event.message_ts, event.message_id or 0)
+
+
+def _join_wake(chat_id: str, events, *, removed_ids=()) -> GroupWake | None:
+    """One pending wake out of several addressed events of one place.
+
+    The newest event not covered by a delivered reply anchors the pass; every other
+    still-uncovered event rides inside it in message order, with its media and its
+    retained epoch-repair ids. An address already answered is not woken again.
+    The caller passes events of one place and one authority: two authorities never
+    travel in one pass (see `_settle_two_addresses`).
+    """
+    live: dict[int, GroupWake] = {}
+    retained: dict[bool, dict[str, None]] = {True: {}, False: {}}
+    excluded = set(removed_ids)
+    for event in events:
+        if not event.addressed or event.message_id is None:
+            continue
+        retained[event.owner].update(dict.fromkeys(event.epoch_repair_ids))
+        if event.message_id in excluded:
+            continue
+        prev = live.get(event.message_id)
+        plain = _plain_wake(event)
+        if prev is not None and prev.unread_during_turn and not plain.unread_during_turn:
+            plain = replace(plain, unread_during_turn=True)
+        live[event.message_id] = plain
+    covered = {mid for mid, event in live.items() if _wake_covered(chat_id, event)}
+    excluded.update(covered)
+    for mid in covered:
+        live.pop(mid)
+    if not live:
+        return None
+    anchor = max(live.values(), key=_event_order)
+    if excluded:
+        live = {mid: _without_wake_media(event, excluded) for mid, event in live.items()}
+        anchor = live[anchor.message_id]
+    seen = {anchor.message_id}
+    carried: list[GroupWake] = []
+    media = {(str(ref.path), ref.sha256, ref.message_id): ref
+             for ref in anchor.media_snapshot}
+    for event in sorted(live.values(), key=_event_order):
+        if event.message_id in seen:
+            continue
+        if event.owner != anchor.owner:
+            log.error("group wake [%s]: обращение #%s не поедет с #%s — разные власти",
+                      chat_id, event.message_id, anchor.message_id)
+            continue
+        seen.add(event.message_id)
+        carried.append(event)
+        for ref in event.media_snapshot:
+            media.setdefault((str(ref.path), ref.sha256, ref.message_id), ref)
+    if carried:
+        anchor = replace(anchor, also_addressed=tuple(carried),
+                         anchor_media_snapshot=anchor.media_snapshot,
+                         media_snapshot=tuple(media.values()))
+    repair = tuple(dict.fromkeys((*anchor.epoch_repair_ids, *retained[anchor.owner])))
+    return replace(anchor, epoch_repair_ids=repair) if repair != anchor.epoch_repair_ids else anchor
+
+
+def _without_wake_media(wake: GroupWake, message_ids: set[int]) -> GroupWake:
+    refs = tuple(ref for ref in wake.media_snapshot if ref.message_id not in message_ids)
+    anchor = wake.anchor_media_snapshot
+    if anchor is not None:
+        anchor = tuple(ref for ref in anchor if ref.message_id not in message_ids)
+    if refs == wake.media_snapshot and anchor == wake.anchor_media_snapshot:
+        return wake
+    return replace(wake, media_snapshot=refs, anchor_media_snapshot=anchor)
+
+
+def _mark_shown(wake: GroupWake, inbox: _ActiveAddressedInbox) -> GroupWake:
+    """The turn is over: drop the "not read by a live turn" mark of what it has shown.
+
+    The anchor and every address that travelled inside it get the same rule. A mark
+    that outlives its turn would keep an answered address waiting for a second pass.
+    """
+    changes = {}
+    if wake.unread_during_turn and inbox.was_read(wake.message_id):
+        changes["unread_during_turn"] = False
+    if any(event.unread_during_turn and inbox.was_read(event.message_id)
+           for event in wake.also_addressed):
+        changes["also_addressed"] = tuple(
+            replace(event, unread_during_turn=False)
+            if event.unread_during_turn and inbox.was_read(event.message_id) else event
+            for event in wake.also_addressed)
+    return replace(wake, **changes) if changes else wake
+
+
+def _note_address_yield(chat_id: str, event: GroupWake, anchor: GroupWake, outcome: str) -> None:
+    """Receipt: one address did not get a pass of its own — and was not lost.
+
+    Until 30.11 a second address overwrote the first before its pass, and this
+    journal showed it as `dropped: addressed` (`canary.dropped_addresses`). Now the
+    earlier address either travels inside the pass of the newer one (`carried`) or
+    waits for a pass of its own behind the owner's address (`waiting`). The same
+    journal shows each step, so one address may have both lines: carried, and then
+    waiting when the owner's address took the place first. `canary.coalesced_addresses`
+    counts them.
     """
     try:
-        meta = {"dropped": "addressed"}
-        if old.owner and not new.owner:
-            meta["owner_lost"] = "1"
         perception.note_skip(
             "group_wake", "отложила", chat_id=chat_id,
-            detail=(f"обращение #{old.message_id} ({old.kind}, {old.speaker or '?'}) "
-                    f"вытеснено #{new.message_id} до прохода"),
-            meta=meta,
+            detail=(f"обращение #{event.message_id} ({event.kind}, {event.speaker or '?'}) "
+                    + ("едет в тот же проход, что и #" if outcome == "carried"
+                       else "ждёт отдельного прохода за обращением владельца #")
+                    + str(anchor.message_id)),
+            meta={outcome: "addressed"},
         )
     except Exception:
-        log.debug("канарейка вытесненного обращения не записалась", exc_info=True)
+        log.debug("расписка склеенного обращения не записалась", exc_info=True)
+
+
+def _note_deleted_address(chat_id: str, mid) -> None:
+    """Receipt: this address was withdrawn in Telegram before anything answered it."""
+    perception.note_skip(
+        "deleted_address", "отложила", chat_id=chat_id,
+        detail=f"обращение #{mid} удалено до ответа",
+    )
+
+
+_resuming_group_keys: set[str] = set()
+
+
+async def _recheck_resumed_group(chat, wake):
+    """Return a pass view without pending owners. Leave their durable queue intact."""
+    if not _resuming_group_keys:
+        return wake
+    matches = {_group_wake_key(chat, e): e.message_id for e in _events_of(wake)}
+    keys = matches.keys() & _resuming_group_keys
+    if not keys:
+        return wake
+    done, pending = await asyncio.to_thread(agent.resumed_wakes, keys)
+    done, pending = await _retire_or_hold([(chat, wake)], done, pending)
+    if _group_wakes.get(chat) is not wake:
+        return None  # ingress won the race, re-evaluate the new generation
+    _resuming_group_keys.difference_update(keys - pending)
+    if done:
+        ids = {matches[k] for k in done}
+        wake = _join_wake(chat, _events_of(wake), removed_ids=ids)
+        if wake is None:
+            _group_wakes.pop(chat, None)
+            return None
+        _group_wakes[chat] = wake
+    if pending:
+        return _join_wake(chat, _events_of(wake), removed_ids={matches[k] for k in pending})
+    return wake
 
 
 def _wake_covered(chat_id, wake):
+    if _resuming_group_keys and _group_wake_key(chat_id, wake) in _resuming_group_keys:
+        return False
+    inbox = _active_addressed_inboxes.get(chat_id)
+    if inbox is not None and wake.message_id in inbox.pending_ids():
+        return False  # a post-presented edit outranks the receipt for its old text
     if wake.unread_during_turn:
-        inbox = _active_addressed_inboxes.get(chat_id)
         if inbox is None or not inbox.was_read(wake.message_id):
             return False
     return addressed_replies.covered(chat_id, wake.message_id)
 
 
-def _install_group_wake(chat_id: str, wake: GroupWake) -> bool:
-    """Install a generation without letting ambient traffic replace an address."""
+def _keep_waiting(chat_id: str, events) -> GroupWake | None:
+    """The addresses of this place that wait for a pass of their own."""
+    joined = _join_wake(chat_id, events)
+    if joined is None:
+        _group_wakes_waiting.pop(chat_id, None)
+    else:
+        _group_wakes_waiting[chat_id] = joined
+    return joined
 
+
+def _settle_two_addresses(chat_id: str, current: GroupWake, wake: GroupWake, *,
+                          active: bool = False) -> bool:
+    """Keep the pending addresses until the active or a future pass settles them.
+
+    Before a pass, addresses of one authority share its newest anchor. The owner's
+    addresses keep the slot when the other authority has work waiting. During a pass
+    the live FIFO still presents new arrivals. The registry keeps them for retry
+    until a decision or delivery receipt covers their IDs.
+    """
+    if wake.owner == current.owner:
+        joined = _join_wake(chat_id, (*_events_of(current), wake))
+        if joined is None:
+            _group_wakes.pop(chat_id, None)
+            return False
+        _group_wakes[chat_id] = joined
+        carried = {event.message_id for event in joined.also_addressed}
+        if not active:
+            for event in (current, wake):
+                if event.message_id in carried:
+                    _note_address_yield(chat_id, event, joined, "carried")
+        return True
+    # Two authorities: the owner's address takes the place, the other one waits.
+    owner_wake = current if current.owner else wake
+    moved = (wake,) if current.owner else _events_of(current)
+    waiting = (*_events_of(_group_wakes_waiting.get(chat_id)), *moved)
+    owner_ids = {event.message_id for event in _events_of(owner_wake)}
+    other_ids = {event.message_id for event in waiting}
+    owner_wake = _without_wake_media(owner_wake, other_ids)
+    owner_members = tuple(_without_wake_media(event, other_ids) for event in owner_wake.also_addressed)
+    if owner_members != owner_wake.also_addressed:
+        owner_wake = replace(owner_wake, also_addressed=owner_members)
+    kept = _keep_waiting(chat_id, (_without_wake_media(event, owner_ids) for event in waiting))
+    held = {event.message_id for event in _events_of(kept)}
+    if not active:
+        for event in moved:
+            if event.message_id in held:
+                _note_address_yield(chat_id, event, owner_wake, "waiting")
+    _group_wakes[chat_id] = owner_wake
+    return True
+
+
+def _admit_waiting_wake(chat_id: str) -> GroupWake | None:
+    """Hand the place to the addresses that waited behind the owner's.
+
+    They become the pending wake, or join the newer non-owner address that a live
+    turn left in the place. Nothing happens while the owner's own address waits there.
+    """
+    current = _group_wakes.get(chat_id)
+    if current is not None and current.owner:
+        return None
+    waiting = _group_wakes_waiting.pop(chat_id, None)
+    if waiting is None:
+        return None
+    joined = _join_wake(chat_id, (*_events_of(current), *_events_of(waiting)))
+    if joined is not None:
+        _group_wakes[chat_id] = joined
+        carried = {event.message_id for event in joined.also_addressed}
+        for anchor in (current, waiting):
+            if anchor is not None and anchor.message_id in carried:
+                _note_address_yield(chat_id, anchor, joined, "carried")
+    return joined
+
+
+def _leave_passengers(chat_id: str, wake: GroupWake) -> GroupWake | None:
+    """Replace the wake of the place by the addresses that travelled inside it.
+
+    The newest of them anchors; None when nothing is left to serve and the place is free.
+    """
+    rest = _join_wake(chat_id, _events_of(wake), removed_ids={wake.message_id})
+    if rest is None:
+        _group_wakes.pop(chat_id, None)
+    else:
+        _group_wakes[chat_id] = rest
+    return rest
+
+
+def _prune_covered_wake(chat_id: str, wake: GroupWake | None) -> GroupWake | None:
+    if wake is None or not any(_wake_covered(chat_id, event) for event in _events_of(wake)):
+        return wake
+    remaining = _join_wake(chat_id, _events_of(wake))
+    if remaining is None:
+        _group_wakes.pop(chat_id, None)
+    else:
+        _group_wakes[chat_id] = remaining
+    return remaining
+
+
+def _hand_over_deleted_anchor(chat_id: str, mid: int) -> bool:
+    """The anchor of the pending wake was deleted in Telegram.
+
+    The addresses that travelled inside the wake keep their pass: the newest of them
+    anchors it. With none left the place is free. True when `mid` was the anchor.
+    """
+    wake = _group_wakes.get(chat_id)
+    if wake is None or wake.message_id != mid:
+        return False
+    _leave_passengers(chat_id, wake)
+    return True
+
+
+def _install_group_wake(chat_id: str, wake: GroupWake) -> bool:
+    """Install a generation without letting ambient traffic replace an address.
+
+    30.11: a second address for the same place no longer overwrites the first.
+    While no live turn owns the place, the newest address anchors the pending wake
+    and the earlier ones travel inside it (`also_addressed`) to the model; the
+    owner's address and somebody else's each keep a pass of their own
+    (`_settle_two_addresses`). A live turn of this place takes the new address into
+    its FIFO, as before.
+    """
+
+    wake = _plain_wake(wake)
     inbox = _active_addressed_inboxes.get(chat_id)
+    waiting = _group_wakes_waiting.get(chat_id)
+    if _names_address(waiting, wake.message_id):
+        current = _group_wakes.get(chat_id)
+        owner_ids = {event.message_id for event in _events_of(current) if event.owner}
+        _keep_waiting(chat_id, (*_events_of(waiting), _without_wake_media(wake, owner_ids)))
+        return True
+    if wake.owner and waiting is not None:
+        wake = _without_wake_media(wake, {event.message_id for event in _events_of(waiting)})
     if inbox is not None and wake.addressed and not inbox.was_read(wake.message_id):
+        wake = replace(wake, unread_during_turn=True)
+    current = _group_wakes.get(chat_id)
+    if current is not None and current.message_id == wake.message_id and current.unread_during_turn:
         wake = replace(wake, unread_during_turn=True)
     if _wake_covered(chat_id, wake):
         return False
-    current = _group_wakes.get(chat_id)
     if current is not None and current.addressed and not wake.addressed:
         return False
+    if current is not None and current.addressed and wake.addressed:
+        result = _settle_two_addresses(chat_id, current, wake, active=inbox is not None)
+        if inbox is not None and result and wake.owner == current.owner:
+            inbox.put(wake)
+        return result
     if current is not None and current.epoch_repair_ids:
         retained_media = {(str(ref.path), ref.sha256, ref.message_id): ref
                           for ref in current.media_snapshot + wake.media_snapshot}
         wake = replace(wake, epoch_repair_ids=tuple(dict.fromkeys(
             current.epoch_repair_ids + wake.epoch_repair_ids)),
             media_snapshot=tuple(retained_media.values()))
-    if (current is not None and current.addressed and wake.addressed
-            and current.message_id != wake.message_id):
-        _note_address_overwritten(chat_id, current, wake)
     _group_wakes[chat_id] = wake
-    inbox = _active_addressed_inboxes.get(chat_id)
     if inbox is not None:
         inbox.put(wake)
     return True
@@ -2334,13 +3234,15 @@ def _buffer_revision_source(chat_id: str, message_id: int) -> str:
     return ""
 
 
-def _revision_source_rank(source_id: str, *, chat_id: str = "") -> tuple[int, float, int]:
+def _revision_source_rank(source_id: str, *, chat_id: str = "",
+                          revision_order: int | None = None) -> tuple[int, float, int]:
     value = str(source_id or "")
     if ":delete" in value:
         return 2, float("inf"), 0
     if ":edit:" in value:
         revision = value.split(":edit:", 1)[1].rsplit(":", 1)[0]
-        order = _revision_order_by_chat_source.get((str(chat_id), value), 0)
+        order = (int(revision_order or 0) if revision_order is not None else
+                 _revision_order_by_chat_source.get((str(chat_id), value), 0))
         try:
             stamp = datetime.datetime.fromisoformat(revision.replace("Z", "+00:00"))
             if stamp.tzinfo is None:
@@ -2352,14 +3254,115 @@ def _revision_source_rank(source_id: str, *, chat_id: str = "") -> tuple[int, fl
 
 
 def _revision_is_stale(existing_source_id: str, incoming_source_id: str, *,
-                       chat_id: str = "") -> bool:
-    existing = _revision_source_rank(existing_source_id, chat_id=chat_id)
-    incoming = _revision_source_rank(incoming_source_id, chat_id=chat_id)
+                       chat_id: str = "", existing_revision_order: int | None = None,
+                       incoming_revision_order: int | None = None) -> bool:
+    existing = _revision_source_rank(
+        existing_source_id, chat_id=chat_id, revision_order=existing_revision_order)
+    incoming = _revision_source_rank(
+        incoming_source_id, chat_id=chat_id, revision_order=incoming_revision_order)
     if existing[0] == 2 and incoming[0] < 2:
         return True
     if existing[0] == 1 and incoming[0] == 0:
         return True
     return existing[0] == incoming[0] == 1 and incoming[1:] < existing[1:]
+
+
+def _current_revision_is_stale(chat_id: str, message_id: int, incoming_source_id: str,
+                               incoming_revision_order: int | None = None) -> bool:
+    """Compare an edit with both the string buffer and durable wake provenance.
+
+    After restart the process-local source/order map is not authority by itself.
+    The restored wake carries the original admission order and must reject an older
+    same-second redelivery even when that map was lost or has not been rehydrated.
+    """
+
+    if not incoming_source_id:
+        return False
+    evidence = []
+    existing_source = _buffer_revision_source(chat_id, int(message_id))
+    if existing_source:
+        evidence.append((
+            existing_source,
+            _revision_order_by_chat_source.get((str(chat_id), existing_source)),
+        ))
+    for registry in (_group_wakes, _group_wakes_waiting):
+        wake = registry.get(chat_id)
+        for event in _events_of(wake):
+            if event.message_id == int(message_id) and event.revision_source_id:
+                evidence.append((event.revision_source_id, event.revision_order))
+    return any(
+        _revision_is_stale(
+            source, incoming_source_id, chat_id=chat_id,
+            existing_revision_order=order,
+            incoming_revision_order=incoming_revision_order)
+        for source, order in evidence
+    )
+
+
+def _persisted_revision_order(chat_id: str, message_id: int, source_id: str, *,
+                               peer_id: str | None = None) -> int | None:
+    """Recover a replayed edit's original order from durable evidence.
+
+    ``None`` means confirmed absence, never an unreadable store.  A group edit whose
+    life append failed may still have its exact revision in the immutable group
+    archive; consult that source before allowing a fresh post-restart order.
+    """
+
+    if ":edit:" not in str(source_id):
+        return None
+
+    def exact_source(row):
+        return str(row.get("source_id") or "") == str(source_id)
+
+    try:
+        rows = memory_life.iter_events(
+            chat_id=chat_id, kinds={"conversation_message"}, where=exact_source,
+            strict=True)
+    except Exception:
+        log.exception("durable edit order read failed [%s] #%s", chat_id, message_id)
+        raise
+    for row in reversed(rows):
+        # Exact identity with missing/legacy order is still historical evidence:
+        # order zero cannot overtake a restored, positively numbered revision.
+        try:
+            return int((row.get("meta") or {}).get("revision_order") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    if peer_id is None:
+        return None
+    try:
+        archived = list(group_context.iter_records(
+            peer_id, message_id=int(message_id), max_records=None, strict=True))
+        for row in reversed(archived):
+            signature = group_context.epoch_life_signature(row)
+            if not signature or str(signature[0]) != str(source_id):
+                continue
+            try:
+                return int(row.get("revision_order") or 0)
+            except (TypeError, ValueError, OverflowError):
+                return 0
+    except Exception:
+        log.exception("group archive edit order read failed [%s] #%s",
+                      peer_id, message_id)
+        raise
+    return None
+
+
+def _remember_revision_order(chat_id: str, source_id: str, revision_order) -> None:
+    """Rehydrate source order and keep genuinely new post-restart edits above it."""
+
+    global _revision_reception_counter
+    if not source_id or revision_order is None:
+        return
+    try:
+        order = int(revision_order)
+    except (TypeError, ValueError, OverflowError):
+        return
+    if order <= 0:
+        return
+    _revision_order_by_chat_source[(str(chat_id), str(source_id))] = order
+    _revision_reception_counter = max(_revision_reception_counter, order)
 
 
 def _replace_buffer_message(chat_id: str, message_id: int, line: str, *,
@@ -2423,6 +3426,8 @@ def _sync_buffer_from_hot(chat_id: str) -> bool:
         _buffer_message_ids[chat_id].append(source_id)
         if source_id:
             _persisted_life_sources.add(_life_source_key(chat_id, source_id))
+            _remember_revision_order(
+                chat_id, source_id, (row.get("meta") or {}).get("revision_order"))
     _buf_dirty.add(chat_id)
     return True
 
@@ -2448,12 +3453,12 @@ def _group_message_conversations(peer_id: str, message_id: int) -> tuple[str, ..
             for value in source_ids
         ):
             found.add(str(chat_id))
-    for chat_id, wake in list(_group_wakes.items()):
+    for chat_id, wake in (list(_group_wakes.items()) + list(_group_wakes_waiting.items())):
         try:
             same_peer = _route_from_state(chat_id).peer_id == peer
         except Exception:
             same_peer = False
-        if same_peer and (wake.message_id == mid
+        if same_peer and (_names_address(wake, mid)
                           or any(int(item[0]) == mid
                                  for item in wake.reply_targets_snapshot)):
             found.add(str(chat_id))
@@ -2518,7 +3523,8 @@ def _refresh_group_wake_context(chat_id: str, *, message_id: int | None = None,
                                 query: str | None = None,
                                 author: str | None = None,
                                 deleted: bool = False,
-                                media_snapshot: tuple[media_core.MediaRef, ...] | None = None) -> bool:
+                                media_snapshot: tuple[media_core.MediaRef, ...] | None = None,
+                                source_id=None, revision_order=None) -> bool:
     """Refresh the revision-sensitive fields of a pending wake.
 
     Authority, media and the addressed message id remain frozen.  The conversation,
@@ -2529,21 +3535,99 @@ def _refresh_group_wake_context(chat_id: str, *, message_id: int | None = None,
 
     inbox = _active_addressed_inboxes.get(chat_id)
     if inbox is not None and message_id is not None:
-        inbox.revise(message_id, query=query, author=author, deleted=deleted)
+        inbox.revise(message_id, query=query, author=author, deleted=deleted,
+                     source_id=source_id, revision_order=revision_order)
+    _revise_waiting_wake(chat_id, message_id, query=query, author=author, deleted=deleted,
+                         source_id=source_id, revision_order=revision_order)
     wake = _group_wakes.get(chat_id)
     if wake is None:
         return False
     refreshed = _build_refreshed_group_wake(
         chat_id, wake, message_id=message_id, query=query, author=author,
-        deleted=deleted, media_snapshot=media_snapshot)
+        deleted=deleted, media_snapshot=media_snapshot, source_id=source_id,
+        revision_order=revision_order)
     if refreshed is None or _group_wakes.get(chat_id) is not wake:
         return False
     _group_wakes[chat_id] = refreshed
     return True
 
 
+def _revise_event(event: GroupWake, message_id, *, query=None, author=None,
+                  deleted=False, source_id=None, revision_order=None) -> GroupWake | None:
+    """One waiting address after its message was edited or deleted.
+
+    None when the address itself is gone. Id, authority and snapshot stay frozen,
+    exactly as for the anchor of a pending wake.
+    """
+    if event.message_id != int(message_id):
+        return event
+    if deleted:
+        return None
+    return replace(
+        event,
+        query=event.query if query is None else str(query)[:4000],
+        inbound_text=event.inbound_text if query is None else str(query),
+        speaker=event.speaker if author is None else str(author),
+        revision_source_id=(event.revision_source_id if source_id is None else str(source_id)),
+        revision_order=(event.revision_order if revision_order is None else int(revision_order)),
+    )
+
+
+def _revise_waiting_wake(chat_id: str, message_id, *, query=None, author=None,
+                         deleted=False, source_id=None, revision_order=None) -> bool:
+    """The same revision reaches the addresses that wait for a pass of their own."""
+    waiting = _group_wakes_waiting.get(chat_id)
+    if waiting is None or message_id is None:
+        return False
+    revised = _revise_wake_members(chat_id, waiting, message_id, query=query,
+                                   author=author, deleted=deleted, source_id=source_id,
+                                   revision_order=revision_order)
+    if revised is None:
+        _group_wakes_waiting.pop(chat_id, None)
+    else:
+        _group_wakes_waiting[chat_id] = revised
+    return True
+
+
+def _revise_wake_members(chat_id, wake, message_id, *, query=None, author=None,
+                         deleted=False, source_id=None, revision_order=None):
+    if message_id is None or not wake.addressed:
+        return wake
+    mid = int(message_id)
+    if deleted:
+        return _join_wake(chat_id, _events_of(wake), removed_ids={mid})
+    if not _names_address(wake, mid):
+        return wake
+    inbox = _active_addressed_inboxes.get(chat_id)
+    reopened = inbox is not None and mid in inbox.pending_ids()
+    events = []
+    for event in _events_of(wake):
+        if (source_id is not None and event.message_id == mid
+                and _revision_is_stale(
+                    event.revision_source_id, str(source_id), chat_id=chat_id,
+                    existing_revision_order=event.revision_order,
+                    incoming_revision_order=revision_order)):
+            updated = event
+        else:
+            updated = _revise_event(
+                event, mid, query=query, author=author, source_id=source_id,
+                revision_order=revision_order)
+        if reopened and updated is not None and updated.message_id == mid:
+            # The old receipt stays historical, but cannot retire a correction before
+            # its first provider pass — including the next pass after inbox cleanup.
+            updated = replace(updated, unread_during_turn=True)
+        events.append(updated)
+    return _join_wake(chat_id, events)
+
+
 def _build_refreshed_group_wake(chat_id, wake, *, message_id=None, query=None,
-                                author=None, deleted=False, media_snapshot=None):
+                                author=None, deleted=False, media_snapshot=None, source_id=None,
+                                revision_order=None):
+    wake = _revise_wake_members(
+        chat_id, wake, message_id, query=query, author=author,
+        deleted=deleted, source_id=source_id, revision_order=revision_order)
+    if wake is None:
+        return None
     try:
         selected = {}
         frozen_text, frozen_turns = _group_context_frozen(
@@ -2566,7 +3650,9 @@ def _build_refreshed_group_wake(chat_id, wake, *, message_id=None, query=None,
         "epoch_snapshot": selected or None,
         "reply_targets_snapshot": targets,
     }
-    if media_snapshot is not None:
+    if deleted and message_id is not None:
+        wake = _without_wake_media(wake, {int(message_id)})
+    elif media_snapshot is not None and not wake.addressed:
         changes["media_snapshot"] = tuple(media_snapshot)
     if message_id is not None and wake.message_id == int(message_id):
         if query is not None:
@@ -2586,15 +3672,35 @@ _WAKE_REFRESH_LOCKS = {}
 
 
 async def _refresh_group_wake_context_offloop(chat_id, *, message_id=None, query=None,
-                                             author=None, deleted=False, media_snapshot=None, source_id=None):
+                                             author=None, deleted=False, media_snapshot=None,
+                                             source_id=None, revision_order=None):
     def current():
-        return source_id is None or not _revision_is_stale(
-            _buffer_revision_source(chat_id, int(message_id)), source_id, chat_id=chat_id)
+        if source_id is None or message_id is None:
+            return True
+        return not _current_revision_is_stale(
+            chat_id, int(message_id), str(source_id), revision_order)
     if not current():
         return False
     inbox = _active_addressed_inboxes.get(chat_id)
     if inbox is not None and message_id is not None:
-        inbox.revise(message_id, query=query, author=author, deleted=deleted)
+        inbox.revise(message_id, query=query, author=author, deleted=deleted,
+                     source_id=source_id, revision_order=revision_order)
+        if not deleted and int(message_id) in inbox.pending_ids():
+            # Commit a post-presented correction BEFORE this handler can wait for
+            # another edit's refresh lock.  Terminal cleanup may otherwise pop the
+            # active inbox and receipt away the old anchor while the new text exists
+            # only in that inbox.  The in-lock pass below also applies the patch to
+            # whatever newer anchor is current then.
+            pending_wake = _group_wakes.get(chat_id)
+            if pending_wake is not None:
+                corrected = _revise_wake_members(
+                    chat_id, pending_wake, message_id, query=query, author=author,
+                    source_id=source_id, revision_order=revision_order)
+                if corrected is not None:
+                    _group_wakes[chat_id] = corrected
+    waiting_revised = _revise_waiting_wake(
+        chat_id, message_id, query=query, author=author, deleted=deleted,
+        source_id=source_id, revision_order=revision_order)
     # Refreshes contain message-specific patches: serialize rather than dropping
     # A's patch when a different B edit finishes first. Capture AFTER acquisition.
     lock = _WAKE_REFRESH_LOCKS.setdefault(chat_id, asyncio.Lock())
@@ -2603,13 +3709,38 @@ async def _refresh_group_wake_context_offloop(chat_id, *, message_id=None, query
             return False
         wake = _group_wakes.get(chat_id)
         if wake is None:
+            if waiting_revised:
+                await _persist_group_wake_state_offloop()
             return False
+        # Commit the exact revision before the off-loop tape build yields to intake.
+        # A newer anchor can replace this tape, but must inherit the revised members.
+        revised = _revise_wake_members(chat_id, wake, message_id, query=query,
+                                       author=author, deleted=deleted, source_id=source_id,
+                                       revision_order=revision_order)
+        if revised is None:
+            _group_wakes.pop(chat_id, None)
+            await _persist_group_wake_state_offloop()
+            return True
+        wake = revised
+        _group_wakes[chat_id] = wake
         refreshed = await asyncio.to_thread(
             _build_refreshed_group_wake, chat_id, wake, message_id=message_id,
-            query=query, author=author, deleted=deleted, media_snapshot=media_snapshot)
+            query=query, author=author, deleted=deleted, media_snapshot=media_snapshot,
+            source_id=source_id, revision_order=revision_order)
         if refreshed is None or _group_wakes.get(chat_id) is not wake or not current():
             return False
         _group_wakes[chat_id] = refreshed
+        if await _persist_group_wake_state_offloop():
+            return True
+        # An edit must not arm a RAM-only correction.  The old primary snapshot is
+        # still durable, so publish this exact revised object to notice recovery
+        # before the production edit handler is allowed to arm a successor.
+        recovery_attached = refreshed.addressed and await _ensure_pending_group_wake_recovery(
+            chat_id)
+        if not recovery_attached:
+            log.error("edited group-wake has neither snapshot nor notice recovery [%s] #%s; "
+                      "no volatile retry is armed", chat_id, message_id)
+            return False
         return True
 
 
@@ -2684,6 +3815,26 @@ async def on_edited(event, *, _admission_completion=None) -> None:
             await asyncio.to_thread(keat_live.invalidate_native, peer_id, None)
         return
 
+    edited_at = getattr(msg, "edit_date", None)
+    reception_order = None
+    if edited_at is not None:
+        # Telegram intake is live during startup recovery. Do not capture a fresh
+        # reception order until every durable old order has raised the counter.
+        recovery_done = _GROUP_WAKE_RECOVERY_DONE
+        if recovery_done is not None:
+            await recovery_done.wait()
+
+        # After recovery, capture reception order before any per-revision await.
+        # Telegram edit_date is only second-granular, so two distinct edits in one
+        # second must follow arrival order, not whichever KEAT invalidation or
+        # sender lookup happens to finish last.
+        text = str(getattr(msg, "message", "") or "")
+        media = _media_tag(msg)
+        base_source_id = _edit_revision_source_id(
+            int(mid), edited_at, text=text, media=media,
+        )
+        reception_order = _revision_reception_order(peer_id, int(mid), base_source_id)
+
     # The root peer and Telegram message id are already sufficient to revoke the
     # immutable native occurrence. In particular, edit_date is not authority to
     # keep old bytes alive: some edit update shapes omit it, and such an update
@@ -2692,7 +3843,6 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         import keat_live
         await asyncio.to_thread(keat_live.invalidate_native, peer_id, message_id)
 
-    edited_at = getattr(msg, "edit_date", None)
     if edited_at is None:
         return
 
@@ -2701,15 +3851,6 @@ async def on_edited(event, *, _admission_completion=None) -> None:
     # правка и оригинал не смеют разъехаться по ключам вокруг первой добычи).
     room_nature = (None if is_private else
                    _known_forum(event.chat_id, msg, getattr(event, "chat", None)))
-    # Capture reception order before the first await.  Telegram edit_date is only
-    # second-granular, so two distinct edits in one second must follow arrival order,
-    # not whichever sender lookup happens to finish last.
-    text = str(getattr(msg, "message", "") or "")
-    media = _media_tag(msg)
-    base_source_id = _edit_revision_source_id(
-        int(mid), edited_at, text=text, media=media,
-    )
-    reception_order = _revision_reception_order(peer_id, int(mid), base_source_id)
     # Persist/revoke before ANY revision effects or duplicate/self short circuit.
     # Failure propagates: an update must not be acknowledged as safely projected.
     # Exact peer evidence exists on edits for both DMs and the one canonical root
@@ -2767,6 +3908,20 @@ async def on_edited(event, *, _admission_completion=None) -> None:
                 route = telegram_topics.TopicRoute(peer_id)
     chat_id = route.conversation_id
 
+    # A redelivered historical edit must recover its original admission order.
+    # Otherwise a restarted counter can make an old same-second edit look newer
+    # than the restored revision.  If life lacks the row, the exact immutable
+    # group archive is the second durable source.  A read failure propagates
+    # before archive/buffer/wake effects: unknown age is not proof of freshness.
+    # Confirmed absence in both sources keeps the captured reception order, so a
+    # genuinely new post-restart edit remains admissible above restored evidence.
+    durable_order = await asyncio.to_thread(
+        _persisted_revision_order, chat_id, int(mid), base_source_id,
+        peer_id=None if is_private else peer_id)
+    if durable_order is not None:
+        reception_order = durable_order
+        _revision_reception_orders[(peer_id, int(mid), base_source_id)] = durable_order
+
     name = _sender_label(sender)
     text = str(getattr(msg, "message", "") or "")
     media = _media_tag(msg)
@@ -2783,12 +3938,12 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         source_id = _edit_revision_source_id(
             int(mid), edited_at, text=text, media=media,
         )
-        _revision_order_by_chat_source[(chat_id, source_id)] = reception_order
+        _remember_revision_order(chat_id, source_id, reception_order)
         revision = source_id.split(":edit:", 1)[-1]
         marker = f"[edited #{mid} at {revision}]"
         existing_source = _buffer_revision_source(chat_id, int(mid))
-        stale_revision = _revision_is_stale(
-            existing_source, source_id, chat_id=chat_id)
+        stale_revision = _current_revision_is_stale(
+            chat_id, int(mid), source_id, reception_order)
         durable_seen = _life_source_persisted(chat_id, source_id)
         volatile_seen = (
             any(marker in prior for prior in _buf[chat_id])
@@ -2819,25 +3974,30 @@ async def on_edited(event, *, _admission_completion=None) -> None:
             return
         buffer_line = f"{name} {marker}: {body}"
         if stale_revision:
+            projection = {}
             persisted = await _record_life_message_offloop(
                 chat_id, buffer_line, actor=name, direction="in",
                 source_id=source_id, is_dm=True, ts=edit_ts,
                 dedupe_key=f"telegram:{chat_id}:{source_id}:in",
                 revision_order=reception_order,
+                _projection_out=projection,
             )
             if persisted:
                 await asyncio.to_thread(
                     memory_life.note_message_revision,
                     chat_id, int(mid), f"{name}: {body}", actor=name, ts=message_ts,
+                    **projection,
                 )
             return
         inflight_edit = _note_inflight_edit(event, chat_id, source_id, text=text, body=body, media=media, completion=_admission_completion)
         _replace_buffer_message(chat_id, int(mid), buffer_line, source_id=source_id)
+        projection = {}
         persisted = await _record_life_message_offloop(
             chat_id, buffer_line, actor=name, direction="in",
             source_id=source_id, is_dm=True, ts=edit_ts,
             dedupe_key=f"telegram:{chat_id}:{source_id}:in",
             revision_order=reception_order,
+            _projection_out=projection,
         )
         if inflight_edit is not None:
             inflight_edit["persisted"] = bool(persisted)
@@ -2848,6 +4008,7 @@ async def on_edited(event, *, _admission_completion=None) -> None:
                 await asyncio.to_thread(
                     memory_life.note_message_revision,
                     chat_id, int(mid), f"{name}: {body}", actor=name, ts=message_ts,
+                    **projection,
                 )
                 _sync_buffer_from_hot(chat_id)
             except Exception:
@@ -2943,18 +4104,20 @@ async def on_edited(event, *, _admission_completion=None) -> None:
                     str(revised_followup.get("id") or ""), reason="response_edited")
         except Exception:
             log.exception("follow-up response edit projection failed [%s] #%s", chat_id, mid)
-    stale_revision = _revision_is_stale(
-        _buffer_revision_source(chat_id, int(mid)), source_id, chat_id=chat_id)
+    stale_revision = _current_revision_is_stale(
+        chat_id, int(mid), source_id, reception_order)
     pending_new = _INFLIGHT_NEW_MESSAGES.get(_incoming_message_key(event))
     if (durable_seen and volatile_seen
             and not (pending_new is not None and pending_new.get("chat_id") == chat_id)):
         return
     if stale_revision:
+        projection = {}
         persisted = await _record_life_message_offloop(
             chat_id, buffer_line, actor=name, direction="in",
             source_id=source_id, is_dm=False, ts=edit_ts,
             dedupe_key=f"telegram:{chat_id}:{source_id}:in",
             revision_order=reception_order,
+            _projection_out=projection,
         )
         if persisted:
             try:
@@ -2962,6 +4125,7 @@ async def on_edited(event, *, _admission_completion=None) -> None:
                     memory_life.note_message_revision,
                     chat_id, int(mid), f"{name}{reply_mark}: {body}",
                     actor=name, ts=message_ts,
+                    **projection,
                 )
                 _sync_buffer_from_hot(chat_id)
             except Exception:
@@ -2969,15 +4133,17 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         return
     inflight_edit = _note_inflight_edit(event, chat_id, source_id, text=text, body=body, media=media, completion=_admission_completion)
     _replace_buffer_message(chat_id, int(mid), buffer_line, source_id=source_id)
+    projection = {}
     persisted = await _record_life_message_offloop(
         chat_id, buffer_line, actor=name, direction="in",
         source_id=source_id, is_dm=False, ts=edit_ts,
         dedupe_key=f"telegram:{chat_id}:{source_id}:in",
         revision_order=reception_order,
+        _projection_out=projection,
     )
     if inflight_edit is not None:
         inflight_edit["persisted"] = bool(persisted)
-    if _revision_is_stale(_buffer_revision_source(chat_id, int(mid)), source_id, chat_id=chat_id):
+    if _current_revision_is_stale(chat_id, int(mid), source_id, reception_order):
         return
     try:
         await asyncio.to_thread(bufstore.meta_update,
@@ -2992,16 +4158,18 @@ async def on_edited(event, *, _admission_completion=None) -> None:
             revision_projection = await asyncio.to_thread(
                 memory_life.note_message_revision,
                 chat_id, int(mid), f"{name}{reply_mark}: {body}", actor=name, ts=message_ts,
+                **projection,
             )
             hot_projected = _sync_buffer_from_hot(chat_id)
         except Exception:
             log.exception("edit hot projection failed [%s] #%s", chat_id, mid)
-    if _revision_is_stale(_buffer_revision_source(chat_id, int(mid)), source_id, chat_id=chat_id):
+    if _current_revision_is_stale(chat_id, int(mid), source_id, reception_order):
         return
     _revise_recent_message(chat_id, int(mid), author=name, gist=body)
     if await _refresh_group_wake_context_offloop(
             chat_id, message_id=int(mid), query=body, author=name, source_id=source_id,
-            media_snapshot=tuple(_pending_media.get(chat_id, ()))):
+            media_snapshot=tuple(_pending_media.get(chat_id, ())),
+            revision_order=reception_order):
         # If a pass is already waiting/authoring, its local wake may have been read
         # before this revision.  A successor generation cancels that stale pass and
         # re-runs the same address with the corrected payload; without a wake this path
@@ -3113,10 +4281,12 @@ async def on_deleted(event) -> None:
             )
             _replace_buffer_message(chat_id, mid, buffer_line, deleted=True,
                                     source_id=f"{mid}:delete")
+            projection = {}
             persisted = await _record_life_message_offloop(
                 chat_id, buffer_line, actor="Telegram", direction="in",
                 source_id=f"{mid}:delete", is_dm=False, ts=deleted_ts,
                 dedupe_key=f"telegram:{chat_id}:{mid}:delete:in",
+                _projection_out=projection,
             )
             try:
                 await asyncio.to_thread(bufstore.meta_update,
@@ -3131,6 +4301,7 @@ async def on_deleted(event) -> None:
                         memory_life.note_message_revision,
                         chat_id, mid, f"Telegram {marker}: message removed",
                         actor="Telegram", ts=deleted_ts,
+                        **projection,
                     )
                     _sync_buffer_from_hot(chat_id)
                 except Exception:
@@ -3140,23 +4311,44 @@ async def on_deleted(event) -> None:
                 inbox.revise(mid, deleted=True)
             _revise_recent_message(chat_id, mid, deleted=True)
             _drop_pending_message_media(chat_id, mid)
-            if wake := _group_wakes.get(chat_id):
-                if wake.message_id == mid:
-                    _group_wakes.pop(chat_id, None)
-                    # A pass may already be waiting or authoring on the deleted address.
-                    # Re-arm one successor generation after withdrawing the wake: the old
-                    # pass is cancelled as superseded, while the successor is an explicit
-                    # no-op because there is no address left to answer.
-                    _arm(chat_id)
-                    perception.note_skip(
-                        "deleted_address", "отложила", chat_id=chat_id,
-                        detail=f"обращение #{mid} удалено до ответа",
-                    )
-                else:
+            slot_wake = _group_wakes.get(chat_id)
+            waiting_named = _names_address(_group_wakes_waiting.get(chat_id), mid)
+            if _hand_over_deleted_anchor(chat_id, mid):
+                # A pass may already be waiting or authoring on the deleted address.
+                # Re-arm one successor generation after withdrawing the address: the old
+                # pass is cancelled as superseded, while with no address left the
+                # successor is an explicit no-op. Addresses that travelled inside the
+                # wake keep their pass.
+                _arm(chat_id)
+                _note_deleted_address(chat_id, mid)
+                _revise_waiting_wake(chat_id, mid, deleted=True)
+            else:
+                if _names_address(slot_wake, mid):
+                    # Not the anchor: one of the addresses that travelled inside the wake.
+                    _note_deleted_address(chat_id, mid)
+                if slot_wake is not None:
                     if await _refresh_group_wake_context_offloop(
                             chat_id, message_id=mid, deleted=True,
                             media_snapshot=tuple(_pending_media.get(chat_id, ()))):
                         _arm(chat_id)
+                else:
+                    _revise_waiting_wake(chat_id, mid, deleted=True)
+            if waiting_named:
+                # An address waiting for a pass of its own loses the same message.
+                _note_deleted_address(chat_id, mid)
+            if waiting_named or _names_address(slot_wake, mid):
+                state_persisted = await _persist_group_wake_state_offloop()
+                if state_persisted:
+                    # The notice is redundant only after the withdrawal is durable.
+                    try:
+                        from core import notices as core_notices
+                        await asyncio.to_thread(core_notices.clear_chat, chat_id, message_ids={mid})
+                    except Exception:
+                        log.debug("не удалось снять удалённое обращение [%s] #%s", chat_id, mid,
+                                  exc_info=True)
+                else:
+                    log.warning("deletion snapshot failed [%s] #%s; notice retained for recovery",
+                                chat_id, mid)
             log.info("DELETE [%s]: #%s archived=%s", chat_id, mid, added)
 
 
@@ -3205,12 +4397,17 @@ def _known_forum(peer_id, message, chat_obj=None) -> bool | None:
     Спрашиваем `status_at`, а не `current`: у комнаты бывают эпохи, и сообщение из
     прошлого должно роутиться режимом СВОЕГО времени, а не сегодняшним.
     """
+    return _forum_status(peer_id, chat_obj, message_id=mid_of(message))
+
+
+def _forum_status(peer_id, chat_obj, *, message_id=None) -> bool | None:
+    """Current verdict for a send, or the historical epoch for an incoming message."""
     if chat_obj is not None and not getattr(chat_obj, "min", False):
         flag = getattr(chat_obj, "forum", None)
         if flag is not None:
             return bool(flag)
     try:
-        status, _epoch = telegram_routes.status_at(peer_id, mid_of(message))
+        status, _epoch = telegram_routes.status_at(peer_id, message_id)
     except Exception:
         log.debug("реестр маршрутов не ответил о природе комнаты [%s]", peer_id,
                   exc_info=True)
@@ -3637,6 +4834,7 @@ async def _complete_chat_health(outcome, availability):
 @_with_inflight_new_message
 async def on_new(event) -> None:
     intake_arrived = time.perf_counter()
+    received_wall = time.time()
     health_kind = _chat_health_kind(event)
     await _note_chat_health("raw", health_kind)
     msg = event.message
@@ -4143,9 +5341,10 @@ async def on_new(event) -> None:
     notice_kind = ("dm" if is_private else
                    "mention" if mentioned else "reply" if replied else
                    "name" if named else "")
-    notices_started = time.perf_counter()
+    notices_started = signal_done = time.perf_counter()
     if notice_kind:
         await _note_chat_health("signal", health_kind)
+        signal_done = time.perf_counter()
         try:
             from core import notices as core_notices
             await asyncio.to_thread(
@@ -4186,6 +5385,9 @@ async def on_new(event) -> None:
             perception.note_ambient(chat_id)
         return
     freeze_ms = 0.0
+    freeze_total_ms = 0.0
+    freeze_attempts = 0
+    group_state_persisted = True
     if not is_private:
         msg_date = getattr(msg, "date", None)
         try:
@@ -4197,14 +5399,20 @@ async def on_new(event) -> None:
                 "name" if named else "ambient")
         trigger = dict(mid=mid, message_ts=message_ts, kind=kind,
                        addressed=bool(addressed), query=body, name=name,
-                       sender_id=sender_id, is_owner=is_owner, known=known, family=fam)
+                       sender_id=sender_id, is_owner=is_owner, known=known, family=fam,
+                       revision_source_id=current_source,
+                       revision_order=(int(current_revision.get("revision_order") or 0)
+                                       if current_revision else 0))
         while True:
             selected_source = current_source
             trigger["query"] = body
+            trigger["revision_source_id"] = selected_source
             try:
                 freeze_started = time.perf_counter()
                 wake = await asyncio.to_thread(_group_trigger_snapshot, chat_id, **trigger)
                 freeze_ms = (time.perf_counter() - freeze_started) * 1000
+                freeze_total_ms += freeze_ms
+                freeze_attempts += 1
             except frame_epoch.EpochUnavailable as exc:
                 await asyncio.to_thread(
                     epoch_repair.park, chat_id, trigger, exc.selection, str(exc),
@@ -4221,6 +5429,7 @@ async def on_new(event) -> None:
         if not _install_group_wake(chat_id, wake):
             perception.note_ambient(chat_id)
             return
+        group_state_persisted = await _persist_group_wake_state_offloop()
     # PASS 9.0: чужая реплика человека в ЛС, которую она собралась разобрать, —
     # кандидат в неотвеченные. Бот может разбудить тот же голосовой проход, но не
     # должен превращаться в социальный долг; automated=True также лечит старую запись.
@@ -4237,10 +5446,41 @@ async def on_new(event) -> None:
              (intake_recorded - intake_arrived) * 1000,
              (time.perf_counter() - intake_recorded) * 1000,
              (notices_finished - notices_started) * 1000)
+    try:
+        gap_ms = (received_wall - msg.date.timestamp()) * 1000
+    except (AttributeError, OSError, TypeError, ValueError, OverflowError):
+        gap_ms = None
+    log.info("telegram_arrival kind=%s published_to_handler_ms=%s signal_ms=%.3f "
+             "notice_store_ms=%.3f intentional_disconnect=%s", notice_kind or "ambient",
+             round(gap_ms, 3) if gap_ms is not None else "unknown",
+             (signal_done - notices_started) * 1000,
+             (notices_finished - signal_done) * 1000, _EXPECT_DISCONNECT.is_set())
     log.info("telegram_admission_phases chat_id=%s message_id=%s capture_ms=%.3f "
-             "life_ms=%.3f freeze_ms=%.3f dispatch_to_arm_ms=%.3f", chat_id, mid,
+             "life_ms=%.3f freeze_ms=%.3f dispatch_to_arm_ms=%.3f "
+             "freeze_total_ms=%.3f freeze_attempts=%d", chat_id, mid,
              (life_started-intake_arrived)*1000, (intake_recorded-life_started)*1000,
-             freeze_ms, (time.perf_counter()-intake_arrived)*1000)
+             freeze_ms, (time.perf_counter()-intake_arrived)*1000,
+             freeze_total_ms, freeze_attempts)
+    if not is_private and not group_state_persisted:
+        # Do not arm a wake whose only copy is RAM.  The deferred pass enters the
+        # ordinary persistence gate; a crash before a successful write restores the
+        # frozen authority/media/epoch payload attached to the already-durable notice.
+        recovery_attached = wake.addressed and await _ensure_pending_group_wake_recovery(chat_id)
+        if not recovery_attached:
+            # Normal return would acknowledge the update while _seen_ids still
+            # suppresses every later Telegram redelivery.  Let the admission
+            # wrapper forget that marker; no RAM timer is armed.  A real replay
+            # can then finish after storage recovers without duplicating the line.
+            log.error("group-wake has neither snapshot nor notice recovery [%s] #%s; "
+                      "admission remains eligible for Telegram redelivery", chat_id, mid)
+            _forget_unadmitted_source(chat_id, mid)
+            raise OSError(
+                f"group-wake admission has no durable copy [{chat_id}] #{mid}")
+        _defer_pass(chat_id, 2.0)
+        perception.note_skip("group_wake_persistence", "отложила", chat_id=chat_id,
+                             detail="первый snapshot не записан; взведение ждёт retry",
+                             count_repeats=False)
+        return
     _arm(chat_id)
 
 
@@ -4255,22 +5495,44 @@ def _arm(chat_id: str) -> None:
     # эквивалентно «преемник существует» и не может разойтись с реальностью. Это
     # единственный в процессе отменитель живого хода — значит отмена БЕЗ бампа = shutdown.
     _supersede_gen[chat_id] = _supersede_gen.get(chat_id, 0) + 1
+    # A deferred pass carries only a chat id. Once a newer debounce owns it,
+    # an old retry must not run the same tail again or set a spurious _dm_rearm.
+    # _later removes itself before entering _run_pass, so this cancels only sleep.
+    if _meta.get(chat_id, {}).get("is_dm"):
+        # A retry removes its timer before waiting for ONE_MIND. Supersede
+        # that wait too, or a confirmed focus bell can wait for itself.
+        waiter = _dm_lock_waiters.get(chat_id)
+        if waiter is not None and waiter is not asyncio.current_task():
+            waiter.cancel()
+    retry = _deferred.pop(chat_id, None)
+    if retry is not None and not retry.done():
+        retry.cancel()
     t = _debounce.get(chat_id)
-    if t and not t.done():
+    if t and not t.done() and t not in _group_settling:
         t.cancel()
     _debounce[chat_id] = asyncio.create_task(_debounced(chat_id))
 
 
+def _debounce_delay() -> float:
+    try:
+        return float(perception.value("debounce_sec"))  # PASS 21: живой рычаг
+    except Exception:
+        return DEBOUNCE_SEC
+
+
 async def _debounced(chat_id: str) -> None:
     try:
-        try:
-            wait = float(perception.value("debounce_sec"))  # PASS 21: живой рычаг
-        except Exception:
-            wait = DEBOUNCE_SEC
-        await asyncio.sleep(wait)
+        delay = _debounce_delay()
+        started = time.monotonic()
+        await asyncio.sleep(delay)
+        log.info("telegram_timer target_ms=%.3f elapsed_ms=%.3f",
+                 delay * 1000, (time.monotonic() - started) * 1000)
     except asyncio.CancelledError:
         return
-    await _run_pass(chat_id)
+    try:
+        await _run_pass(chat_id)
+    finally:
+        _group_settling.discard(asyncio.current_task())
 
 
 def _defer_pass(chat_id: str, delay: float) -> None:
@@ -4445,14 +5707,47 @@ def _telegram_text_random_id(delivery_key: str) -> int:
     return value or 1
 
 
+class _DirectSendDoor:
+    """Carry the journal's peer with the existing no-argument callback."""
+    def __init__(self, peer_id, check):
+        self.peer_id = peer_id
+        self.check = check
+
+    async def __call__(self):
+        await self.check()
+
+
+def _check_bound_peer(peer, expected, private=None):
+    """Check the actual transport value, including the Telegram peer type."""
+    if expected is None and private is None:
+        return
+    from telethon.tl import types as tl
+    if private is not None:
+        actual = (peer if type(peer) is int else peer.user_id
+                  if isinstance(peer, (tl.InputPeerUser, tl.InputPeerUserFromMessage)) else None)
+        if actual != private:
+            raise _BackgroundDeliveryHeld("private recipient is not the bound Telegram user")
+    if expected is not None:
+        try:
+            actual = _self_id if isinstance(peer, tl.InputPeerSelf) else _marked_peer_id(peer)
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            actual = None
+        if actual != expected:
+            raise _BackgroundDeliveryHeld("resolved peer differs from the bound destination")
+
+
 async def _send_message_idempotent(entity, message: str, *, delivery_key: str,
-                                   reply_to=None, random_id: int | None = None):
+                                   reply_to=None, random_id: int | None = None,
+                                   before_send=None, expected_user_id: int | None = None,
+                                   expected_peer_id: int | None = None):
     """Telethon ``send_message`` with a caller-owned stable MTProto random id.
 
     Telegram de-duplicates retries carrying the same ``random_id``.  The public
     method does not expose that field, so the live client uses the equivalent
     raw request; small hermetic clients keep their public-method fallback.
     """
+    if isinstance(before_send, _DirectSendDoor):
+        expected_peer_id = before_send.peer_id
     random_id = (_telegram_text_random_id(delivery_key)
                  if random_id is None else int(random_id))
     if random_id == 0:
@@ -4462,12 +5757,19 @@ async def _send_message_idempotent(entity, message: str, *, delivery_key: str,
             and response_parser is not None
             and hasattr(client, "get_input_entity") and callable(client)):
         kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+        if before_send is not None:
+            await before_send()
+        _check_bound_peer(entity, expected_peer_id, expected_user_id)
         sent = await client.send_message(entity, message, **kwargs)
         return sent, random_id
 
     from telethon.tl import functions as tl_functions, types as tl_types
 
     input_entity = await client.get_input_entity(entity)
+    if expected_user_id is not None and (
+            not isinstance(input_entity, (tl_types.InputPeerUser, tl_types.InputPeerUserFromMessage))
+            or input_entity.user_id != expected_user_id):
+        raise _BackgroundDeliveryHeld("private recipient is not the bound Telegram user")
     parsed, formatting_entities = await client._parse_message_text(str(message), ())
     if not parsed:
         raise ValueError("Telegram message cannot be empty")
@@ -4483,6 +5785,9 @@ async def _send_message_idempotent(entity, message: str, *, delivery_key: str,
         reply_to=input_reply,
         random_id=random_id,
     )
+    if before_send is not None:
+        await before_send()
+    _check_bound_peer(request.peer, expected_peer_id, expected_user_id)
     response = await client(request)
     # Telegram may use this compact response for ordinary user dialogs.  The
     # runner only needs the accepted message id, not a fully hydrated Message.
@@ -4500,7 +5805,8 @@ async def _send_message_idempotent(entity, message: str, *, delivery_key: str,
 
 async def _send_file_idempotent(entity, item: media_core.OutboundMedia, *, reply_to=None,
                                 random_id: int | None = None,
-                                visible_filename: str | None = None):
+                                visible_filename: str | None = None,
+                                before_send=None):
     """Telethon send_file equivalent with a stable MTProto random_id.
 
     Uploading bytes may repeat after a crash; the visible SendMediaRequest does
@@ -4509,6 +5815,7 @@ async def _send_file_idempotent(entity, item: media_core.OutboundMedia, *, reply
     import xtts_intent
     if xtts_intent.is_intent(item):
         raise media_core.MediaValidationError("speech intent is not an uploadable artifact")
+    expected_peer_id = before_send.peer_id if isinstance(before_send, _DirectSendDoor) else None
     random_id = (_telegram_media_random_id(item.queue_id)
                  if random_id is None else int(random_id))
     if random_id == 0:
@@ -4526,12 +5833,16 @@ async def _send_file_idempotent(entity, item: media_core.OutboundMedia, *, reply
         # only document delivery requires the additional Telethon flag.
         if force_document:
             send_kwargs["force_document"] = True
+        if before_send is not None:
+            await before_send()
+        _check_bound_peer(entity, expected_peer_id)
         sent = await client.send_file(entity, str(item.path), **send_kwargs)
         return sent, random_id
 
     from telethon.tl import functions, types
 
     input_entity = await client.get_input_entity(entity)
+    _check_bound_peer(input_entity, expected_peer_id)
     conversion_kwargs = {
         "voice_note": bool(item.voice_note),
         "force_document": force_document,
@@ -4554,6 +5865,11 @@ async def _send_file_idempotent(entity, item: media_core.OutboundMedia, *, reply
     if uploaded is not None and uploaded[0] == item.sha256:
         input_media = uploaded[1]
     else:
+        if isinstance(before_send, _DirectSendDoor):
+            # Reopen after peer lookup. An interrupted upload has an unknown
+            # transport outcome, even if SendMediaRequest was not yet built.
+            await before_send()
+            _check_bound_peer(input_entity, expected_peer_id)
         _handle, input_media, _image = await client._file_to_media(
             str(item.path), **conversion_kwargs,
         )
@@ -4571,6 +5887,9 @@ async def _send_file_idempotent(entity, item: media_core.OutboundMedia, *, reply
         reply_to=input_reply,
         random_id=random_id,
     )
+    if before_send is not None:
+        await before_send()
+    _check_bound_peer(request.peer, expected_peer_id)
     response = await client(request)
     return client._get_response_message(request, response, input_entity), random_id
 
@@ -4648,10 +5967,317 @@ def _direct_outbox_result(entry: dict, *, label: str = "") -> str:
             f"(запрошенный формат: {noun}; отображение Telegram не проверено)"
         )
     text = str((entry.get("payload") or {}).get("text") or "")
+    parent = entry.get("reply_to")
+    target = (f" [requested_reply_to={selector}/{parent}]" if entry.get("purpose") == "tool:reply"
+              and parent is not None and parent != topic_id else "")
     return (
         f"Отправила → {destination} "
-        f"(chat_id={selector}, message_id={message_id}): {text[:60]}"
+        f"(chat_id={selector}, message_id={message_id}){target}: {text[:60]}"
     )
+
+
+# Ключи записей, чей dead_letter не лёг в журнал ящика в этом процессе: key -> (reason, quiet).
+# Пока запись не дописана, она ПРИДЕРЖАНА: любая дорога к сети сначала дописывает её, и
+# следующий scan не делает непроверенной отправки («карантин сохранён» не объявлено, пока
+# журнал не принял запись). Это память процесса, а не диск: после рестарта запись снова
+# pending и закрывается тем же маршрутом заново.
+_DIRECT_OUTBOX_HELD: dict[str, tuple[str, bool, str | None]] = {}
+# Exact attempts whose transport coroutine ended without a durable outcome.
+_DIRECT_OUTBOX_RECOVERY: dict[str, tuple[object, str, str]] = {}
+_DIRECT_OUTBOX_PREWIRE_RECOVERY = "attempt interrupted before the wire; no request was made"
+_DIRECT_OUTBOX_PREWIRE_HOLD = "attempt held before the wire; no request was made"
+_DIRECT_OUTBOX_UNKNOWN_RECOVERY = telegram_outbox.INTERRUPTED_TRANSPORT_REASON
+
+
+def _quarantine_direct_outbox(
+        key: str, reason: str, *, quiet: bool = False, hold_in_flight: bool = False,
+        expected_attempt: str | None = None) -> dict:
+    """Закрыть запись в её журнале, без сети. Не записалось — запись придержана.
+
+    -> состояние закрытой записи. Отказ журнала уходит выше (вызывающий знает, чем он был
+    для его пути), а key запоминается в _DIRECT_OUTBOX_HELD. quiet — отказ политики,
+    который не объявляет себя распиской владельцу.
+    """
+    try:
+        outbox = _direct_outbox()
+        close = outbox.cancel if hold_in_flight else outbox.dead_letter
+        if isinstance(outbox, telegram_outbox.TelegramOutbox) and not hold_in_flight:
+            retired = close(key, reason, expected_attempt=expected_attempt, settle=not quiet)
+        elif expected_attempt is None or hold_in_flight:
+            retired = close(key, reason)
+        else:
+            retired = close(key, reason, expected_attempt=expected_attempt)
+    except Exception:
+        _DIRECT_OUTBOX_HELD.setdefault(key, (reason, quiet, expected_attempt))
+        raise
+    held = _DIRECT_OUTBOX_HELD.get(key)
+    if held and held[2] == expected_attempt:
+        _DIRECT_OUTBOX_HELD.pop(key, None)
+    return retired
+
+
+async def _retire_cancelled_direct_outbox(entry: dict, reason: str) -> dict:
+    """Отмена до attempt закрывается без сети; активная попытка остаётся неизвестной.
+
+    Решение принимает журнал, а не снимок записи у вызывающего. `in_flight` получает hold до
+    исхода транспорта. Если попытку успели принять в другом пути, `cancel` возвращает принятую
+    строку: её расписка и есть исход — объявлять запись мёртвой нельзя.
+    """
+    retired = await asyncio.to_thread(
+        _quarantine_direct_outbox, str(entry["key"]), reason, hold_in_flight=True)
+    if retired.get("state") == "in_flight":
+        raise _DirectOutboxCancelPending(
+            str(entry["key"]), "cancel requested while the transport attempt is in flight")
+    if retired.get("state") == "accepted":
+        await asyncio.to_thread(addressed_replies.record_outbox, retired)
+        return retired
+    log.warning("direct Telegram outbox: отмена хода — намерение не отправлено "
+                "и закрыто dead_letter [%s]", entry.get("key"))
+    await asyncio.to_thread(
+        _settle_direct_outbox_dead_letter, dict(retired), reason)
+    return retired
+
+
+async def _journal_row(key: str) -> dict | None:
+    """Свежая строка журнала ящика — факт, в отличие от снимка у вызывающего.
+
+    Принятое в другом пути возвращается принятым (расписка — исход, нового send
+    нет), закрытое — отказ, исчезнувшее — ошибка ведения. Иначе — та же строка,
+    которую можно отправлять. None: хранилище не ответило строкой (так бывает
+    только у подставного ящика в тестах) — нового не известно никак.
+    """
+    current = await asyncio.to_thread(_direct_outbox().get, key, verify_file=False)
+    if current is None:
+        raise agent.DurableExecutionError("direct Telegram outbox entry left its journal")
+    if not isinstance(current, dict):
+        return None
+    if current.get("state") == "accepted":
+        await asyncio.to_thread(addressed_replies.record_outbox, current)
+    elif current.get("state") == "dead_letter":
+        raise DirectOutboxUnsendable(
+            "direct Telegram outbox entry is dead_letter and must never be sent: "
+            + str(current.get("last_error") or "")[:300])
+    return current
+
+
+def _require_direct_outbox_proof(entry: dict, *, final: bool = False):
+    """Допустить запись только по свежему полному доказательству перед сетью.
+
+    Непрочитанное доказательство — ожидание без попытки. На последней двери даже отказ
+    чтения полномочий остаётся удержанием: первая проверка уже прошла, а новый сбой не
+    доказывает ни постоянный отказ, ни право отправить.
+    """
+    key = str(entry.get("key") or "")
+    try:
+        prepared = agent.direct_outbox_prepared(dict(entry))
+    except Exception as exc:
+        if isinstance(exc, agent.TelegramRecoveryRefusal) and not final:
+            raise
+        raise agent.DurableSideEffectPending(
+            key, f"direct outbox authority proof unavailable ({type(exc).__name__})") from exc
+    if prepared:
+        return prepared if callable(prepared) else None
+    if agent.direct_outbox_proof_unreachable(dict(entry)):
+        raise DirectOutboxUnsendable(
+            "direct Telegram tool entry has no exact pre-network run proof "
+            "and its run is terminal — the proof can never appear")
+    call = agent.direct_outbox_call_state(dict(entry))
+    if call["closed"]:
+        raise DirectOutboxUnsendable(
+            "direct Telegram tool entry is not admitted: " + call["reason"])
+    reason = call["reason"] or "exact pre-network proof is not readable yet"
+    raise agent.DurableSideEffectPending(key, reason)
+
+
+def _replay_holds_unconfirmed(entry: dict) -> bool:
+    """True, когда вызов — восстановление повтора, а исход прежней попытки неизвестен.
+
+    Первая попытка живого хода и повтор вызова после рестарта приходят в одну дверь.
+    Для записи без единой попытки повтор законно её отправляет. После попытки без
+    квитанции (журнал, неподтверждённая отправка в WAL прогона, in_doubt) повтор
+    принадлежит только часам ящика: тот же random_id, своя отсрочка. Resume не
+    обгоняет их и не начинает новый send.
+    """
+    execution = agent.current_tool_execution()
+    if not isinstance(execution, dict) or not str(execution.get("replay") or ""):
+        return False
+    return bool(agent.direct_outbox_acceptance_unknown(entry))
+
+
+class _DirectOutboxCancelPending(agent.DurableSideEffectPending):
+    """Cancellation keeps an already durable attempt unknown until reconciliation."""
+
+
+class _DirectOutboxSettled(Exception):
+    def __init__(self, entry: dict):
+        super().__init__(entry.get("key"))
+        self.entry = entry
+
+
+class _DirectOutboxPreWirePending(Exception):
+    """A final-door hold reached through before_send, before the mutating RPC."""
+
+    def __init__(self, pending: agent.DurableSideEffectPending):
+        super().__init__(str(pending))
+        self.pending = pending
+
+
+async def _recover_direct_outbox_attempt(
+        key: str, outbox, attempt_event_id: str, reason: str) -> bool:
+    try:
+        state, recovered = await asyncio.to_thread(
+            outbox.recover_attempt, key, attempt_event_id, reason,
+            prewire=(reason in {_DIRECT_OUTBOX_PREWIRE_HOLD, _DIRECT_OUTBOX_PREWIRE_RECOVERY}),
+        )
+    except Exception:
+        log.exception("direct Telegram outbox: uncertain attempt не закрыт [%s]", key)
+        return False
+    if recovered and state is not None and state.get("state") == "dead_letter":
+        try:
+            settled = await asyncio.to_thread(
+                _settle_direct_outbox_dead_letter, state,
+                str(state.get("last_error") or "attempt recovery exhausted its attempts"),
+                outbox=outbox,
+            )
+            if settled is not True:
+                log.error("direct Telegram outbox: settlement неполон [%s]", key)
+                return False
+        except Exception:
+            log.exception("direct Telegram outbox: announce не завершён [%s]", key)
+            return False
+    registered = _DIRECT_OUTBOX_RECOVERY.get(key)
+    if registered == (outbox, attempt_event_id, reason):
+        _DIRECT_OUTBOX_RECOVERY.pop(key, None)
+    return True
+
+
+async def _recover_direct_outbox_markers() -> None:
+    for key, marker in list(_DIRECT_OUTBOX_RECOVERY.items()):
+        await _recover_direct_outbox_attempt(key, *marker)
+
+
+async def _recover_startup_outbox_attempts(outbox: telegram_outbox.TelegramOutbox) -> set[str]:
+    held = await asyncio.to_thread(outbox.held_recovery_attempts)
+    for key, attempt_event_id in held.items():
+        if await _recover_direct_outbox_attempt(
+                key, outbox, attempt_event_id, telegram_outbox.STARTUP_RECOVERY_REASON):
+            await asyncio.to_thread(outbox.clear_held_recovery_attempt, key, attempt_event_id)
+    return set(held)
+
+
+async def _begin_direct_outbox_attempt(entry: dict) -> str:
+    key = str(entry["key"])
+    outbox = _direct_outbox()
+    writing = asyncio.create_task(asyncio.to_thread(outbox.begin_attempt, key))
+    try:
+        started = await asyncio.shield(writing)
+    except asyncio.CancelledError:
+        # A cancelled waiter cannot stop an already-running journal worker. Keep
+        # the exact identity it returns instead of losing a possibly written row.
+        def recover_after_begin(done):
+            if done.cancelled():
+                return
+            try:
+                started = done.result()
+            except telegram_outbox.TelegramOutboxAttemptWriteError as exc:
+                attempt = exc.attempt_event_id
+            except Exception:
+                return  # No recoverable attempt identity was returned.
+            else:
+                attempt = started.get("attempt_event_id") if started.get("state") == "in_flight" else None
+            if attempt:
+                _DIRECT_OUTBOX_RECOVERY.setdefault(key, (outbox, attempt, _DIRECT_OUTBOX_PREWIRE_RECOVERY))
+        writing.add_done_callback(recover_after_begin)
+        raise
+    except telegram_outbox.TelegramOutboxAttemptWriteError as exc:
+        marker = (outbox, exc.attempt_event_id, _DIRECT_OUTBOX_PREWIRE_RECOVERY)
+        _DIRECT_OUTBOX_RECOVERY[key] = marker
+        await _recover_direct_outbox_attempt(key, *marker)
+        raise agent.DurableSideEffectPending(
+            key, "durable outbox attempt marker is unavailable") from exc
+    except (agent.DurableExecutionError, OSError, telegram_outbox.TelegramOutboxError) as exc:
+        raise agent.DurableSideEffectPending(
+            key, "durable outbox attempt marker is unavailable") from exc
+    if started.get("state") == "in_flight":
+        # Small hermetic outbox doubles predating attempt_event_id may omit it;
+        # the real journal always supplies the exact recovery identity.
+        return str(started.get("attempt_event_id") or "")
+    if started.get("state") in {"accepted", "dead_letter"}:
+        raise _DirectOutboxSettled(started)
+    raise agent.DurableSideEffectPending(key, "outbox attempt was not admitted")
+
+
+async def _final_direct_outbox_door(
+        entry: dict, purpose: str, *, expected: dict | None = None,
+        attempt_event_id: str = "") -> dict:
+    key = str(entry["key"])
+
+    async def read_bound() -> dict:
+        try:
+            current = await _journal_row(key)
+        except (agent.DurableExecutionError, OSError, telegram_outbox.TelegramOutboxError) as exc:
+            raise agent.DurableSideEffectPending(key, "fresh outbox entry is unavailable") from exc
+        if current is None:
+            raise agent.DurableSideEffectPending(key, "fresh outbox entry is unavailable")
+        if current.get("state") == "accepted":
+            raise _DirectOutboxSettled(current)
+        if expected is not None and any(current.get(field) != expected.get(field) for field in (
+                "id", "key", "kind", "peer_id", "topic_id", "reply_to", "random_id",
+                "run_id", "call_id", "purpose", "payload")):
+            raise agent.DurableSideEffectPending(key, "outbox entry changed before transport")
+        return current
+
+    entry = await read_bound()
+    frozen = await asyncio.to_thread(
+        _frozen_refusal, entry.get("peer_id"), str(entry.get("peer_id") or ""))
+    if frozen:
+        # Accepted rows never reach here: read_bound returns their receipt above.
+        # A pending/retry intent stays durable, but current room authority is
+        # rechecked at the final door and an unreadable freeze state is closed too.
+        raise agent.DurableSideEffectPending(key, frozen)
+    run_id = str(entry.get("run_id") or "")
+    if run_id and await asyncio.to_thread(_run_cancel_requested, run_id):
+        retired = await _retire_cancelled_direct_outbox(
+            entry, "cancelled by owner before acceptance")
+        raise _DirectOutboxSettled(retired)
+    linked_guard = None
+    if purpose.startswith("tool:") and entry.get("run_id") and entry.get("call_id"):
+        linked_guard = await asyncio.to_thread(_require_direct_outbox_proof, dict(entry), final=True)
+    if expected is None:
+        try:
+            ready = await asyncio.to_thread(_direct_outbox().ready, key)
+        except (OSError, telegram_outbox.TelegramOutboxError) as exc:
+            raise agent.DurableSideEffectPending(key, "fresh outbox entry is unavailable") from exc
+        if not ready:
+            raise agent.DurableSideEffectPending(key, "outbox retry deadline not reached")
+    if expected is not None:
+        # No authority/cancellation waits after this read. A due pending/retry row
+        # is not permission for a previous attempt to send: only its exact live
+        # marker admits this transport, even if the first read still showed it.
+        entry = await read_bound()
+        if (not attempt_event_id or entry.get("state") != "in_flight"
+                or entry.get("attempt_event_id") != attempt_event_id):
+            raise agent.DurableSideEffectPending(
+                key, "outbox retry deadline not reached or exact attempt no longer owns transport")
+    if expected is not None and linked_guard is not None:
+        # The attempt read above can itself suspend. Reopen the linked
+        # decision, source and route without yielding before the RPC.
+        try:
+            if not linked_guard():
+                raise ValueError("linked authority changed")
+        except Exception as exc:
+            raise agent.DurableSideEffectPending(key, "linked authority unavailable at send") from exc
+    if run_id and _run_cancel_requested(run_id):
+        retired = await _retire_cancelled_direct_outbox(
+            entry, "cancelled by owner before acceptance")
+        raise _DirectOutboxSettled(retired)
+    if purpose == "task:email-disabled":
+        owner, _why = _owner_dm()
+        if (owner is None or entry.get("peer_id") != owner
+                or not _is_scheduled_email_disabled_notice(entry)):
+            raise agent.DurableSideEffectPending(
+                key, "scheduled email notice is not bound to the current owner DM")
+    return entry
 
 
 async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
@@ -4660,6 +6286,33 @@ async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
     if entry.get("state") == "accepted":
         await asyncio.to_thread(addressed_replies.record_outbox, entry)
         return entry
+    checks_start = time.perf_counter()
+    key = str(entry.get("key") or "")
+    recovery = _DIRECT_OUTBOX_RECOVERY.get(key)
+    if recovery is not None:
+        await _recover_direct_outbox_attempt(key, *recovery)
+    held = _DIRECT_OUTBOX_HELD.get(key)
+    if held is not None:
+        # Запись dead_letter не легла в журнал раньше в этом процессе. Сначала дописываем
+        # её; пока она не на диске, у записи нет дороги к сети.
+        reason, quiet, expected_attempt = held
+        try:
+            retired = await asyncio.to_thread(_quarantine_direct_outbox, key, reason, quiet=quiet,
+                                             expected_attempt=expected_attempt)
+        except Exception:
+            log.warning("direct Telegram outbox: запись так же придержана — журнал "
+                        "dead_letter не пишется [%s]", key)
+            if quiet:
+                raise agent.TelegramRecoveryRefusal(reason)
+            raise DirectOutboxUnsendable(reason)
+        if retired.get("state") == "dead_letter":
+            if quiet:
+                raise agent.TelegramRecoveryRefusal(reason)
+            raise DirectOutboxUnsendable(reason)
+        if retired.get("state") == "accepted":
+            await asyncio.to_thread(addressed_replies.record_outbox, retired)
+            return retired
+        entry = retired
     # ⚠ 21.09, «почему архивы уходили» (20.09): dead_letter — приговор, а не отсрочка.
     # Повтор прогона (replay_outstanding_tool → _sync_send_file → сюда) приносил ту же
     # запись снова к сети, если её успели закрыть до входа. Отменённое намерение
@@ -4674,13 +6327,11 @@ async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
     # before entity resolution (the first network-capable operation). Fresh ordinary
     # send-tool rows remain replayable below with their stable random_id.
     if str(entry.get("purpose") or "") == "task:message":
-        return await asyncio.to_thread(
-            _direct_outbox().dead_letter,
-            str(entry["key"]),
-            "legacy scheduled message lacks a fresh due-time model decision; "
-            "old intent retained as evidence and must be reassessed",
-        )
-    if str(entry.get("purpose") or "").startswith("tool:"):
+        reason = ("legacy scheduled message lacks a fresh due-time model decision; "
+                  "old intent retained as evidence and must be reassessed")
+        return await asyncio.to_thread(_quarantine_direct_outbox, key, reason)
+    purpose = str(entry.get("purpose") or "")
+    if purpose.startswith("tool:"):
         # ⚠ 21.09, из записки «почему архивы уходили» (20.09): отмена хода с висящим
         # send-намерением не смела исполнять это намерение. Инцидент: отмена в 16:46,
         # резюм-машинерия «узнала исход» единственным знакомым способом — отправила;
@@ -4691,87 +6342,205 @@ async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
         # Записи без run_id и повторы после явной приёмки (state=accepted выше) — не трогаем.
         run_id = str(entry.get("run_id") or "")
         if run_id and await asyncio.to_thread(_run_cancel_requested, run_id):
-            reason = "cancelled by owner before acceptance"
-            retired = await asyncio.to_thread(
-                _direct_outbox().dead_letter, str(entry["key"]), reason)
-            log.warning("direct Telegram outbox: отмена хода — намерение не отправлено "
-                        "и закрыто dead_letter [%s]", entry.get("key"))
-            await asyncio.to_thread(
-                _announce_direct_outbox_dead_letter, dict(retired), reason)
-            return retired
-        prepared = await asyncio.to_thread(agent.direct_outbox_prepared, dict(entry))
-        if not prepared:
-            # ⚠ 17.08: отсутствие proof бывает двух сортов. Гонка с ещё живым тул-вызовом
-            # (proof доедет через секунды) — ретраить законно. Терминальный прогон без
-            # proof — константа: proof пишет только сам тул-вызов, ретраи изображали
-            # надежду 2,5 часа и кончились тихим dead_letter. Различаем по прогону.
-            if await asyncio.to_thread(agent.direct_outbox_proof_unreachable, dict(entry)):
-                raise DirectOutboxUnsendable(
-                    "direct Telegram tool entry has no exact pre-network run proof "
-                    "and its run is terminal — the proof can never appear")
-            raise agent.DurableExecutionError(
-                "direct Telegram tool entry has no exact pre-network run proof")
-    if entry.get("kind") == "file" and not await asyncio.to_thread(
-            _direct_outbox().ready, str(entry["key"])):
-        # A pause is pending work, not a failed upload. Release the live turn;
-        # the durable outbox clock will resume delivery without sleeping here.
+            return await _retire_cancelled_direct_outbox(
+                entry, "cancelled by owner before acceptance")
+        await asyncio.to_thread(_require_direct_outbox_proof, dict(entry))
+    elif not _is_scheduled_email_disabled_notice(entry):
+        raise agent.TelegramRecoveryRefusal("Telegram recovery purpose is not authorized")
+    key = str(entry["key"])
+    # Снимок записи у вызывающего — не факт: пока шли проверки, её могли принять
+    # или закрыть в другом пути. Сначала отвечает журнал.
+    try:
+        journal_start = time.perf_counter()
+        current = await _journal_row(key)
+    except (agent.DurableExecutionError, OSError, telegram_outbox.TelegramOutboxError) as exc:
+        raise agent.DurableSideEffectPending(key, "fresh outbox entry is unavailable") from exc
+    if current is not None and current.get("state") == "accepted":
+        return current
+    # Журнал ящика — хозяин срока любой отправки, текста тоже: отсрочка, записанная
+    # после неудачной попытки, прежде держала только вложения.
+    try:
+        ready_start = time.perf_counter()
+        ready = await asyncio.to_thread(_direct_outbox().ready, key)
+    except (OSError, telegram_outbox.TelegramOutboxError) as exc:
+        raise agent.DurableSideEffectPending(key, "fresh outbox entry is unavailable") from exc
+    if not ready:
+        # Retry deadlines are owned by the durable outbox clock.
+        raise agent.DurableSideEffectPending(key, "outbox retry deadline not reached")
+    if purpose.startswith("tool:") and await asyncio.to_thread(
+            _replay_holds_unconfirmed, dict(current if current is not None else entry)):
         raise agent.DurableSideEffectPending(
-            str(entry["key"]), "attachment zen pause / retry deadline not reached")
+            key, "an unconfirmed attempt is retried by the outbox clock alone")
     peer_id = int(entry["peer_id"])
-    if entity is None:
-        entity = await _resolve_entity(peer_id)
-    if entity is None:
-        raise RuntimeError(f"Telegram peer is unavailable: {peer_id}")
-    reply_to = entry.get("reply_to")
-    if reply_to is None:
-        reply_to = entry.get("topic_id")
-    payload = dict(entry.get("payload") or {})
-    if entry.get("kind") == "text":
-        sent, random_id = await _send_message_idempotent(
-            entity,
-            str(payload.get("text") or ""),
-            delivery_key=str(entry["key"]),
-            reply_to=reply_to,
-            random_id=int(entry["random_id"]),
-        )
-    elif entry.get("kind") == "file":
-        # ⚠ Здесь стояло `kind="document"` константой. Намерение могло говорить «фото»
-        # или «голосовое», транспорт умел и то и другое (`_send_file_idempotent` читает
-        # `item.kind` и `item.voice_note`) — а между ними лежала эта строка и делала
-        # документом всё. 13.08.2026: тип читается из durable-намерения, поэтому и
-        # первая отправка, и повтор после падения дают ОДИН И ТОТ ЖЕ вид вложения.
-        item = media_core.OutboundMedia(
-            kind=str(payload.get("media_kind") or telegram_outbox.LEGACY_MEDIA_KIND),
-            path=Path(str(payload["staged_path"])),
-            mime=str(payload["mime"]),
-            size=int(payload["size"]),
-            target_chat_id=peer_id,
-            scope=("group" if peer_id < 0 else "known"),
-            caption=str(payload.get("caption") or ""),
-            reply_to_message_id=reply_to,
-            voice_note=bool(payload.get("voice_note")),
-            queue_id=str(entry["id"]),
-            run_id=str(entry.get("run_id") or ""),
-            sha256=str(payload.get("sha256") or ""),
-        )
-        sent, random_id = await _send_file_idempotent(
-            entity,
-            item,
-            reply_to=reply_to,
-            random_id=int(entry["random_id"]),
-            visible_filename=str(payload.get("visible_filename") or "document.bin"),
-        )
-    else:
-        raise RuntimeError(f"unsupported Telegram outbox kind: {entry.get('kind')}")
-    message_id = _one_sent_message_id(sent)
-    accepted = await asyncio.to_thread(
-        _direct_outbox().mark_accepted,
-        str(entry["key"]),
-        message_id=message_id,
-        random_id=random_id,
+    cold_entity = entity is None
+    attempt_event_id = ""
+    wire_started = False
+    outbox = _direct_outbox()
+    try:
+        # Entity resolution can perform network I/O on a cold restore, so the
+        # durable attempt precedes it too. Final authority/cancel still run at
+        # before_send immediately before the mutating transport.
+        door_start = time.perf_counter()
+        entry = await _final_direct_outbox_door(entry, purpose)
+        attempt_start = time.perf_counter()
+        attempt_event_id = await _begin_direct_outbox_attempt(entry)
+        log.info("telegram_outbox_timing proof_ms=%.3f journal_ms=%.3f ready_replay_ms=%.3f "
+                 "authority_ms=%.3f begin_attempt_ms=%.3f",
+                 (journal_start-checks_start)*1000, (ready_start-journal_start)*1000,
+                 (door_start-ready_start)*1000, (attempt_start-door_start)*1000,
+                 (time.perf_counter()-attempt_start)*1000)
+
+        async def prewire_door() -> dict:
+            try:
+                return await _final_direct_outbox_door(
+                    entry, purpose, expected=entry, attempt_event_id=attempt_event_id)
+            except agent.DurableSideEffectPending as exc:
+                # Cancellation after begin_attempt is pre-wire too: recover this
+                # exact attempt now instead of stranding an in_flight row until
+                # process restart with no owner in the pending scan.
+                raise _DirectOutboxPreWirePending(exc) from exc
+
+        if entity is None:
+            entity = await _resolve_entity(peer_id)
+        if entity is None:
+            raise RuntimeError(f"Telegram peer is unavailable: {peer_id}")
+        if cold_entity:
+            # The lookup itself may await the network. Re-read authority before
+            # entering the send helper; before_send repeats this at the wire.
+            await prewire_door()
+
+        async def before_send():
+            # Recheck authority/cancellation after the last transport await. The
+            # expected binding lets only this attempt-owned path pass in_flight.
+            nonlocal wire_started
+            await prewire_door()
+            wire_started = True  # From here a cancelled wait cannot prove no RPC.
+
+        reply_to = entry.get("reply_to")
+        if reply_to is None:
+            reply_to = entry.get("topic_id")
+        payload = dict(entry.get("payload") or {})
+        if entry.get("kind") == "text":
+            sent, random_id = await _send_message_idempotent(
+                entity,
+                str(payload.get("text") or ""),
+                delivery_key=str(entry["key"]),
+                reply_to=reply_to,
+                random_id=int(entry["random_id"]),
+                before_send=_DirectSendDoor(peer_id, before_send),
+                **({'expected_user_id': peer_id} if purpose == 'task:email-disabled' else {}),
+            )
+        elif entry.get("kind") == "file":
+            # ⚠ Здесь стояло `kind="document"` константой. Намерение могло говорить «фото»
+            # или «голосовое», транспорт умел и то и другое (`_send_file_idempotent` читает
+            # `item.kind` и `item.voice_note`) — а между ними лежала эта строка и делала
+            # документом всё. 13.08.2026: тип читается из durable-намерения, поэтому и
+            # первая отправка, и повтор после падения дают ОДИН И ТОТ ЖЕ вид вложения.
+            item = media_core.OutboundMedia(
+                kind=str(payload.get("media_kind") or telegram_outbox.LEGACY_MEDIA_KIND),
+                path=Path(str(payload["staged_path"])),
+                mime=str(payload["mime"]),
+                size=int(payload["size"]),
+                target_chat_id=peer_id,
+                scope=("group" if peer_id < 0 else "known"),
+                caption=str(payload.get("caption") or ""),
+                reply_to_message_id=reply_to,
+                voice_note=bool(payload.get("voice_note")),
+                queue_id=str(entry["id"]),
+                run_id=str(entry.get("run_id") or ""),
+                sha256=str(payload.get("sha256") or ""),
+            )
+            sent, random_id = await _send_file_idempotent(
+                entity,
+                item,
+                reply_to=reply_to,
+                random_id=int(entry["random_id"]),
+                visible_filename=str(payload.get("visible_filename") or "document.bin"),
+                before_send=_DirectSendDoor(peer_id, before_send),
+            )
+        else:
+            raise RuntimeError(f"unsupported Telegram outbox kind: {entry.get('kind')}")
+        message_id = _one_sent_message_id(sent)
+    except _DirectOutboxSettled as settled:
+        return settled.entry
+    except (_DirectOutboxPreWirePending, _BackgroundDeliveryHeld) as held:
+        # No message RPC was made (file conversion may have returned). Recover its
+        # exact marker now; otherwise pending() hides in_flight and a local read
+        # error would strand the entry until process restart.
+        if attempt_event_id:
+            marker = (outbox, attempt_event_id, _DIRECT_OUTBOX_PREWIRE_HOLD)
+            _DIRECT_OUTBOX_RECOVERY[key] = marker
+            await _recover_direct_outbox_attempt(key, *marker)
+        if isinstance(held, _DirectOutboxPreWirePending):
+            raise held.pending
+        raise agent.DurableSideEffectPending(key, str(held)) from held
+    except asyncio.CancelledError:
+        if attempt_event_id:
+            # The cancelled transport is no longer its journal's owner. Let the
+            # periodic scan persist a retry for this exact marker; another cancel
+            # cannot interrupt registration and a failed write remains recoverable.
+            reason = (_DIRECT_OUTBOX_UNKNOWN_RECOVERY if wire_started
+                      else _DIRECT_OUTBOX_PREWIRE_RECOVERY)
+            _DIRECT_OUTBOX_RECOVERY[key] = (outbox, attempt_event_id, reason)
+        raise
+    except Exception as exc:
+        if (attempt_event_id and not wire_started
+                and not isinstance(exc, (agent.TelegramRecoveryRefusal, DirectOutboxUnsendable))
+                and not agent._is_permanent_delivery_error(exc)):
+            # A permanent refusal still belongs to the quarantine path.
+            # No mutating RPC was admitted. Release this exact marker before
+            # the outer retry handler can consume its budget. Even if the
+            # release write fails, recovery owns it and record_retry must wait.
+            marker = (outbox, attempt_event_id, _DIRECT_OUTBOX_PREWIRE_RECOVERY)
+            _DIRECT_OUTBOX_RECOVERY[key] = marker
+            await _recover_direct_outbox_attempt(key, *marker)
+            raise agent.DurableSideEffectPending(
+                key, f"delivery held before transport ({type(exc).__name__})") from exc
+        if attempt_event_id:
+            # If the caller's ordinary retry write also fails, pending() will hide
+            # this in_flight row. Retain its exact identity in RAM so every later
+            # outbox pass reconciles it even while the journal remains unwritable.
+            _DIRECT_OUTBOX_RECOVERY[key] = (outbox, attempt_event_id, _DIRECT_OUTBOX_UNKNOWN_RECOVERY)
+            exc.outbox_attempt_event_id = attempt_event_id
+        raise
+
+    def persist_receipt() -> dict:
+        accepted = outbox.mark_accepted(key, message_id=message_id, random_id=random_id)
+        addressed_replies.record_outbox(accepted)
+        return accepted
+
+    writing = asyncio.create_task(asyncio.to_thread(persist_receipt))
+    try:
+        return await asyncio.shield(writing)
+    except asyncio.CancelledError:
+        # There is a response. Let the receipt commit before any recovery can
+        # release this attempt; the scan reconciles the receipt on success.
+        def recover_if_receipt_failed(done):
+            if attempt_event_id and (done.cancelled() or done.exception() is not None):
+                _DIRECT_OUTBOX_RECOVERY.setdefault(
+                    key, (outbox, attempt_event_id, _DIRECT_OUTBOX_UNKNOWN_RECOVERY))
+        writing.add_done_callback(recover_if_receipt_failed)
+        raise
+    except Exception as exc:
+        if attempt_event_id:
+            _DIRECT_OUTBOX_RECOVERY[key] = (
+                outbox, attempt_event_id, _DIRECT_OUTBOX_UNKNOWN_RECOVERY)
+            exc.outbox_attempt_event_id = attempt_event_id
+        raise
+
+
+def _is_scheduled_email_disabled_notice(entry: dict) -> bool:
+    """The existing scheduler-owned notice is not an agent run or a send tool."""
+    run_id = str(entry.get("run_id") or "")
+    call_id = str(entry.get("call_id") or "")
+    task_id = run_id.removeprefix("schedule:")
+    digest = call_id.removeprefix("occurrence:")
+    return (
+        entry.get("purpose") == "task:email-disabled" and entry.get("kind") == "text"
+        and run_id.startswith("schedule:") and bool(task_id)
+        and call_id.startswith("occurrence:") and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        and entry.get("key") == f"telegram-task:{task_id}:{digest}"
     )
-    await asyncio.to_thread(addressed_replies.record_outbox, accepted)
-    return accepted
 
 
 class DirectOutboxUnsendable(RuntimeError):
@@ -4789,7 +6558,7 @@ def _outbox_run_call(entry: dict) -> tuple[str, str]:
     return run_id, call_id
 
 
-def _announce_direct_outbox_dead_letter(entry: dict, error: BaseException | str) -> None:
+def _announce_direct_outbox_dead_letter(entry: dict, error: BaseException | str) -> bool:
     """Мёртвая запись очереди обязана родить расписку, а не только строку WARNING.
 
     ⚠ 17.08, живой инцидент: реплика ей в личку Егора умерла dead_letter'ом через
@@ -4798,6 +6567,15 @@ def _announce_direct_outbox_dead_letter(entry: dict, error: BaseException | str)
     имеет права исчезать беззвучно: текст сохраняется распиской владельцу (тот же
     механизм, что у постоянного отказа Telegram в run_delivery_failed), а прогон
     получает durable-событие. Обе расписки не смеют упасть громче самой потери.
+
+    ⚠ dead_letter закрывает ПОВТОРЫ, а не исход транспорта. Если попытка записи уже началась
+    (`in_flight`) или могла быть принята Telegram без квитанции
+    (agent.direct_outbox_acceptance_unknown: попытки в журнале, неподтверждённая отправка в
+    WAL прогона, статус in_doubt), запись объявляет себя «исход неизвестен»: владельцу —
+    расписка без слова «не доставлено», леджеру —
+    без tool_failed. Бывшее неизвестное не переписывается в доказанный провал — ни
+    отказом политики, ни отменой хода, ни исчерпанием попыток. К сети не подходили вовсе
+    — как раньше: tool_failed закрывает вызов, расписка говорит «Не доставлено».
     """
     payload = dict(entry.get("payload") or {})
     text = str(payload.get("text") or "") or str(payload.get("caption") or "")
@@ -4805,6 +6583,10 @@ def _announce_direct_outbox_dead_letter(entry: dict, error: BaseException | str)
     reason = str(entry.get("last_error") or error or "")[:400]
     run_id, call_id = _outbox_run_call(entry)
     key = str(entry.get("key") or "")
+    attempts = int(entry.get("attempts") or 0)
+    unknown = agent.direct_outbox_acceptance_unknown(entry)
+    is_tool = bool(run_id and call_id and str(entry.get("purpose") or "").startswith("tool:"))
+    complete = True
     # ⚠ 21.09: для ЗАПИСЕЙ РУК (purpose "tool:…") dead_letter обязан ЗАКРЫТЬ их
     # незакрытый вызов (tool_failed). Без этого отмена хода, закрывшая намерение
     # «cancelled by owner before acceptance», оставляла вызов outstanding навечно:
@@ -4812,36 +6594,84 @@ def _announce_direct_outbox_dead_letter(entry: dict, error: BaseException | str)
     # вхолостую — та самая немота 17:19–18:42 из записки. tool_failed входит в
     # TOOL_OUTCOME_KINDS: расписка закрывает вызов, терминальные блокеры исчезают,
     # и скан доводит уже авторизованную отмену до cancelled.
-    if run_id and call_id and str(entry.get("purpose") or "").startswith("tool:"):
+    if is_tool and not unknown:
         try:
             agent._runs().store_result(
                 run_id, str(entry.get("last_error") or "outbox dead_letter"),
                 call_id=call_id, name="telegram-outbox-dead-letter",
-                event_kind="tool_failed", idempotent=False,
+                event_kind="tool_failed", idempotent=True,
             )
         except Exception:
+            complete = False
             log.warning("dead_letter не закрыл вызов руки [%s/%s]", run_id, call_id,
                         exc_info=True)
+    elif is_tool and unknown:
+        # Той же немоты не должно быть и здесь: вызов закрывается распиской, которая
+        # ЧЕСТНО говорит «исход неизвестен» (обычный tool_result, не tool_failed), и
+        # авторизованная отмена доезжает до cancelled. Прогон в in_doubt не трогаем:
+        # его вызовы ждут явного сведения (resolve_in_doubt).
+        try:
+            agent.close_direct_outbox_call_unknown(run_id, call_id, entry)
+        except Exception:
+            complete = False
+            log.warning("dead_letter не закрыл вызов руки с неизвестным исходом "
+                        "[%s/%s]", run_id, call_id, exc_info=True)
+    common = dict(
+        body=text[:12000],
+        thread_key=f"run:{run_id}" if run_id else f"outbox:{entry.get('id')}",
+        correlation={"run_id": run_id, "peer_id": where, "outbox_key": key,
+                     "attempts": attempts},
+        provenance={"source": "direct_telegram_outbox", "source_id": key},
+    )
     try:
-        owner_delivery.LEDGER.emit(
-            "run_result",
-            title=f"Не доставлено ({where}) — очередь закрыла запись, текст сохранён",
-            body=text[:12000],
-            outcome="failure",
-            thread_key=f"run:{run_id}" if run_id else f"outbox:{entry.get('id')}",
-            reason=f"outbox dead_letter: {reason}",
-            correlation={"run_id": run_id, "peer_id": where, "outbox_key": key},
-            provenance={"source": "direct_telegram_outbox", "source_id": key},
-            expectation="Текст НЕ ушёл и сам уже не уйдёт; отправить можно только заново и осознанно.",
-            dedupe_key=f"outbox-dead:{key}",
-        )
+        if unknown:
+            receipt = owner_delivery.LEDGER.emit(
+                "run_result",
+                title=f"Исход неизвестен ({where}) — очередь закрыла запись, текст сохранён",
+                outcome="needs_input",
+                reason=f"outbox dead_letter after {attempts} unconfirmed attempt(s): {reason}",
+                expectation=("Неизвестно, дошло ли: Telegram не подтвердил ни одну попытку, "
+                             "но и отказа не доказал. Проверь чат; новый запуск отправки "
+                             "может дать второе сообщение."),
+                dedupe_key=f"outbox-unknown:{key}",
+                **common,
+            )
+        else:
+            receipt = owner_delivery.LEDGER.emit(
+                "run_result",
+                title=f"Не доставлено ({where}) — очередь закрыла запись, текст сохранён",
+                outcome="failure",
+                reason=f"outbox dead_letter: {reason}",
+                expectation="Текст НЕ ушёл и сам уже не уйдёт; отправить можно только заново и осознанно.",
+                dedupe_key=f"outbox-dead:{key}",
+                **common,
+            )
+        if not isinstance(receipt, dict) or not receipt.get("id"):
+            complete = False
+            log.warning("расписка владельцу о dead_letter не подтверждена [%s]", key)
     except Exception:
+        complete = False
         log.warning("расписка владельцу о dead_letter не записалась [%s]", key, exc_info=True)
     if run_id and call_id:
         try:
             agent.record_direct_outbox_dead_letter(run_id, call_id, dict(entry))
         except Exception:
+            complete = False
             log.warning("durable-событие dead_letter не записалось [%s]", key, exc_info=True)
+    return complete
+
+
+def _settle_direct_outbox_dead_letter(entry: dict, error: BaseException | str, *, outbox=None) -> bool:
+    if _announce_direct_outbox_dead_letter(entry, error) is not True:
+        return False
+    if entry.get("pending_settlement_id"):
+        try:
+            store = _direct_outbox() if outbox is None else outbox
+            store.settle_dead_letter(str(entry["key"]), entry["pending_settlement_id"])
+        except Exception:
+            log.warning("квитанция сверки dead_letter не записалась [%s]", entry.get("key"), exc_info=True)
+            return False
+    return True
 
 
 def _record_direct_outbox_failure(key: str, error: BaseException) -> tuple[bool, dict]:
@@ -4860,13 +6690,36 @@ def _record_direct_outbox_failure(key: str, error: BaseException) -> tuple[bool,
     который весь этот день и разбирали.
     """
     outbox = _direct_outbox()
+    attempt_id = getattr(error, "outbox_attempt_event_id", "")
+
+    def finish(reason: str, *, quiet: bool = False) -> dict:
+        try:
+            expected = attempt_id if isinstance(outbox, telegram_outbox.TelegramOutbox) else None
+            return _quarantine_direct_outbox(key, reason, quiet=quiet, expected_attempt=expected)
+        except Exception:
+            # The transport has already returned this permanent error, so its exact
+            # in-flight attempt is no longer active. If the dead-letter write failed,
+            # recover it to a visible retry row; the held marker still prevents any
+            # further network send and every pass retries the dead-letter write first.
+            if attempt_id:
+                outbox.recover_attempt(key, attempt_id, error)
+            raise
+
+    # Каждое закрытие идёт через _quarantine_direct_outbox: не записался dead_letter —
+    # запись придержана, а не молча освобождена для следующего scan.
+    if isinstance(error, agent.TelegramRecoveryRefusal):
+        state = finish(str(error), quiet=True)
+        return state.get("state") == "dead_letter", state
     if isinstance(error, DirectOutboxUnsendable):
-        return True, outbox.dead_letter(
-            key, f"unsendable by construction: {str(error)[:300]}")
+        state = finish(f"unsendable by construction: {str(error)[:300]}")
+        return state.get("state") == "dead_letter", state
     if agent._is_permanent_delivery_error(error):
         reason = (f"permanent Telegram refusal: {type(error).__name__}: "
                   f"{str(error)[:300]}")
-        return True, outbox.dead_letter(key, reason)
+        state = finish(reason)
+        return state.get("state") == "dead_letter", state
+    if isinstance(outbox, telegram_outbox.TelegramOutbox):
+        return False, outbox.record_retry(key, error, expected_attempt=attempt_id)
     return False, outbox.record_retry(key, error)
 
 
@@ -4879,10 +6732,11 @@ async def _retry_direct_outbox_entry(entry: dict, error: BaseException) -> dict:
                     entry.get("key"), error)
     # Переход в dead_letter (постоянным отказом ЛИБО исчерпанием попыток в record_retry)
     # объявляет себя расписками — см. _announce_direct_outbox_dead_letter (инцидент 17.08).
-    if (str(state.get("state") or "") == "dead_letter"
+    if (not isinstance(error, agent.TelegramRecoveryRefusal)
+            and str(state.get("state") or "") == "dead_letter"
             and str(entry.get("state") or "") != "dead_letter"):
         await asyncio.to_thread(
-            _announce_direct_outbox_dead_letter, {**dict(entry), **dict(state)}, error)
+            _settle_direct_outbox_dead_letter, {**dict(entry), **dict(state)}, error)
     return state
 
 
@@ -5113,30 +6967,112 @@ async def _reconcile_direct_outbox_entry(entry: dict) -> bool:
                 transports=("pwa",),
             )
         _DIRECT_OUTBOX_RECONCILED.add(key)
+        if (_RECEIPT_WAKE is not None and purpose in {'tool:send_file', 'tool:send_media'}
+                and entry.get('state') == 'accepted' and entry.get('call_id')
+                and entry.get('kind') == 'file' and not _RECEIPT_WAKE.full()):
+            # No payload crosses into the wake hint. Overflow is handled by the normal scan.
+            _RECEIPT_WAKE.put_nowait((run_id, str(entry['call_id']), purpose[5:]))
         return True
     return False
+
+
+def _entries_despite_unreadable(outbox, states) -> tuple[dict, ...]:
+    """Записи в состояниях `states`, когда перечислитель ящика остановился на одном
+    нечитаемом журнале.
+
+    Ключи читаются из первых строк журналов (первая запись — intent), состояния — только из
+    самого ящика (`get`): здесь журнал не толкуется, обходится лишь молчание перечислителя.
+    Нечитаемая запись пропускается и считается вслух; остальные записи держат свои
+    доказательства и не заложники соседа. -> () если и это чтение не ответило.
+    """
+    rows, skipped = [], 0
+    states = frozenset(states)
+    try:
+        paths = sorted(outbox.entries_dir.glob("*.jsonl"), key=lambda item: item.name)
+    except Exception:
+        return ()
+    for path in paths:
+        try:
+            with path.open("rb") as handle:
+                # The intent line carries the whole text payload (up to the store's text cap).
+                data = json.loads(handle.readline(8 * 1024 * 1024)).get("data")
+            key = str((data or {}).get("key") or "") if isinstance(data, dict) else ""
+            state = outbox.get(key, verify_file=False) if key else None
+        except TimeoutError:
+            log.error("direct Telegram outbox: ящик занят — перечисление остановлено")
+            return ()
+        except Exception:
+            skipped += 1
+            continue
+        if state is not None and state.get("state") in states:
+            rows.append(state)
+    if skipped:
+        log.error("direct Telegram outbox: нечитаемых журналов — %d; остальные записи "
+                  "идут дальше", skipped)
+    return tuple(sorted(rows, key=lambda row: (row["created_at"], row["id"])))
+
+
+def _verified_direct_file_entry(key: str) -> dict | None:
+    """One staged attachment verified on its own; -> fresh store state of the entry.
+
+    Intact bytes give the entry as the store sees it now. A staged file that is gone,
+    replaced or changed is quarantined BY ITSELF with a named reason: its neighbours are
+    not touched by its damage. If even that journal write fails the error goes up and the
+    entry stays held (_quarantine_direct_outbox) until the write lands.
+    """
+    outbox = _direct_outbox()
+    try:
+        return outbox.get(key, verify_file=True)
+    except telegram_outbox.TelegramOutboxIntegrityError as exc:
+        _quarantine_direct_outbox(key, f"staged attachment failed verification: {exc}")
+        return outbox.get(key, verify_file=False)
 
 
 async def _direct_outbox_once() -> None:
     """Replay authorized sends; retire pre-freshness scheduled messages fail-closed."""
 
     outbox = _direct_outbox()
-    pending = await asyncio.to_thread(
-        outbox.pending, due_only=False, verify_files=True,
-    )
+    attempted = set(_DIRECT_OUTBOX_RECOVERY)
+    await _recover_direct_outbox_markers()
+    if isinstance(outbox, telegram_outbox.TelegramOutbox):
+        attempted.update(await _recover_startup_outbox_attempts(outbox))
+        unsettled = await asyncio.to_thread(outbox.unsettled_dead_letters)
+        for entry in unsettled:
+            if entry["key"] not in attempted:
+                await asyncio.to_thread(_settle_direct_outbox_dead_letter, entry,
+                                        str(entry.get("last_error") or "outbox dead_letter"), outbox=outbox)
+    try:
+        # Staged files are verified one entry at a time below. One damaged attachment
+        # used to abort the whole enumeration — and with it every other send and, at
+        # startup, the boot itself.
+        pending = await asyncio.to_thread(
+            outbox.pending, due_only=False, verify_files=False,
+        )
+    except telegram_outbox.TelegramOutboxIntegrityError:
+        # The store's enumerator stopped at one unreadable journal. Every other entry
+        # keeps its own proof and is not a hostage of that neighbour; if even this read
+        # does not answer, nothing is sent blind in this pass.
+        pending = await asyncio.to_thread(
+            _entries_despite_unreadable, outbox, ("pending", "retry"))
+    except Exception:
+        # A busy or silent store is not a licence: nothing is sent blind in this pass.
+        log.exception("direct Telegram outbox: список ожидающих не прочитался — "
+                      "в этот проход отправок нет")
+        pending = ()
     sent_count = 0
     for entry in pending:
         if str(entry.get("purpose") or "") == "task:message":
-            retired = await asyncio.to_thread(
-                outbox.dead_letter,
-                str(entry["key"]),
-                "legacy scheduled message lacks a fresh due-time model decision; "
-                "old intent retained as evidence and must be reassessed",
-            )
+            reason = ("legacy scheduled message lacks a fresh due-time model decision; "
+                      "old intent retained as evidence and must be reassessed")
+            try:
+                retired = await asyncio.to_thread(
+                    _quarantine_direct_outbox, str(entry["key"]), reason)
+            except Exception:
+                continue  # held: the dead-letter write is retried by the next pass
             log.warning("legacy scheduled Telegram outbox intent retired without transport [%s]",
                         entry.get("key"))
             await asyncio.to_thread(
-                _announce_direct_outbox_dead_letter, retired,
+                _settle_direct_outbox_dead_letter, retired,
                 "upgrade freshness quarantine",
             )
             continue
@@ -5146,24 +7082,64 @@ async def _direct_outbox_once() -> None:
         pending_run_id = str(entry.get("run_id") or "")
         if (pending_run_id
                 and await asyncio.to_thread(_run_cancel_requested, pending_run_id)):
-            reason = "cancelled by owner before acceptance"
-            retired = await asyncio.to_thread(
-                outbox.dead_letter, str(entry["key"]), reason)
-            log.warning("direct Telegram outbox: отмена хода — периодика не отправляет "
-                        "запись и закрывает её [%s]", entry.get("key"))
-            await asyncio.to_thread(
-                _announce_direct_outbox_dead_letter, dict(retired), reason)
-            continue
-        if not await asyncio.to_thread(outbox.ready, str(entry["key"])):
-            continue
+            try:
+                await _retire_cancelled_direct_outbox(
+                    entry, "cancelled by owner before acceptance")
+            except Exception:
+                log.exception("direct Telegram outbox: отменённая запись не закрылась — "
+                              "периодика её придержала [%s]", entry.get("key"))
+            continue  # held: the dead-letter write is retried by the next pass
+        if entry.get("kind") == "file":
+            try:
+                fresh = await asyncio.to_thread(
+                    _verified_direct_file_entry, str(entry["key"]))
+            except Exception:
+                log.exception("direct Telegram outbox: вложение не проверилось, "
+                              "запись ждёт [%s]", entry.get("key"))
+                continue
+            if fresh is None or fresh.get("state") not in ("pending", "retry"):
+                if fresh is not None and fresh.get("state") == "dead_letter":
+                    # Невалидный элемент получает свой отдельный безопасный исход;
+                    # валидные соседи идут дальше.
+                    await asyncio.to_thread(
+                        _settle_direct_outbox_dead_letter,
+                        dict(fresh), str(fresh.get("last_error") or ""))
+                continue
+            entry = fresh
+        # A failed dead-letter write is a durability hold, not a retry deadline:
+        # settle that journal write before the ordinary readiness gate every pass.
+        if str(entry["key"]) not in _DIRECT_OUTBOX_HELD:
+            try:
+                ready = await asyncio.to_thread(outbox.ready, str(entry["key"]))
+            except (OSError, telegram_outbox.TelegramOutboxIntegrityError):
+                # One unreadable readiness journal holds only its own entry. It has
+                # consumed no attempt and reached no transport; neighbours and the
+                # final accepted-receipt reconciliation still run.
+                log.exception("direct Telegram outbox: готовность не прочиталась, "
+                              "запись ждёт [%s]", entry.get("key"))
+                continue
+            if not ready:
+                continue
         if sent_count >= 100:
             continue
-        sent_count += 1
         try:
             accepted = await _send_direct_outbox_entry(entry)
         except agent.DurableSideEffectPending:
             continue
+        except agent.TelegramRecoveryRefusal as exc:
+            sent_count += 1
+            # Preserve the candidate and its history, but do not retry or forward
+            # its contents as a failure notification. Past acceptance is not known.
+            # A failed quarantine write is not a release: the entry stays held, and
+            # the write is retried first on its next way to the network.
+            try:
+                await asyncio.to_thread(
+                    _quarantine_direct_outbox, str(entry["key"]), str(exc), quiet=True)
+            except Exception:
+                log.exception("direct Telegram recovery quarantine failed [%s]", entry.get("key"))
+            continue
         except Exception as exc:
+            sent_count += 1
             try:
                 state = await _retry_direct_outbox_entry(entry, exc)
                 log.warning(
@@ -5173,13 +7149,34 @@ async def _direct_outbox_once() -> None:
             except Exception:
                 log.exception("direct Telegram outbox retry journal failed [%s]", entry.get("key"))
             continue
-        await _reconcile_direct_outbox_entry(accepted)
+        sent_count += 1
+        if accepted.get("state") == "accepted":
+            await _reconcile_direct_outbox_entry(accepted)
 
-    accepted_rows = await asyncio.to_thread(outbox.accepted, verify_files=False, exclude_keys=frozenset(_DIRECT_OUTBOX_RECONCILED))
+    accepted_rows = await asyncio.to_thread(_accepted_despite_unreadable, outbox)
     for entry in accepted_rows:
         if str(entry.get("key") or "") in _DIRECT_OUTBOX_RECONCILED:
             continue
         await _reconcile_direct_outbox_entry(entry)
+
+
+def _accepted_despite_unreadable(outbox) -> tuple[dict, ...]:
+    """Принятые записи для сверки — и здесь один нечитаемый журнал не обрывает проход
+    (в старте он обрывал сам подъём). Занятый или молчащий ящик — пусто, вслух."""
+    skip = frozenset(_DIRECT_OUTBOX_RECONCILED)
+    try:
+        return outbox.accepted(verify_files=False, exclude_keys=skip)
+    except telegram_outbox.TelegramOutboxIntegrityError:
+        return tuple(row for row in _entries_despite_unreadable(outbox, ("accepted",))
+                     if str(row.get("key") or "") not in skip)
+    except Exception:
+        log.exception("direct Telegram outbox: список принятых не прочитался — "
+                      "сверка расписок в этот проход не ехала")
+        return ()
+
+
+class _BackgroundDeliveryHeld(Exception):
+    """Authority disappeared during transport preparation, before the mutating RPC."""
 
 
 async def _send_turn_media(entity, item: media_core.OutboundMedia, *,
@@ -5205,9 +7202,21 @@ async def _send_turn_media(entity, item: media_core.OutboundMedia, *,
             item, expected_scope=ctx.scope, expected_chat_id=ctx.chat_id)
         media_reply_to = (item.reply_to_message_id
                           if item.reply_to_message_id is not None else reply_to)
+
+        async def before_send():
+            if item.run_id and not await asyncio.to_thread(
+                    agent.run_telegram_delivery_may_send,
+                    item.run_id, str(state_chat_id or ctx.chat_id),
+                    queue_id=item.queue_id, scope=ctx.scope):
+                raise _BackgroundDeliveryHeld(
+                    f"media replay authority changed before SendMediaRequest [{item.queue_id}]")
+
         sent, random_id = await _send_file_idempotent(
-            entity, item, reply_to=media_reply_to,
+            entity, item, reply_to=media_reply_to, before_send=before_send,
         )
+    except _BackgroundDeliveryHeld:
+        # Propagate the hold separately from an ordinary unsuccessful upload.
+        raise
     except Exception as exc:
         # ⚠ Классификация постоянного отказа снимается ЗДЕСЬ, с самого исключения.
         # Раньше наверх уезжала строка «queued for retry», а `_is_permanent_delivery_error`
@@ -5291,8 +7300,8 @@ async def _prepare_speech_in_background(entity, item, *, ctx, reply_to, state_ch
         await asyncio.to_thread(agent.run_speech_prepared, item, actual)
         if preuploaded is not None:
             _PREUPLOADED_SPEECH[item.queue_id] = (actual.sha256, preuploaded)
-        # Preparation overlaps the existing durable attachment pause. No
-        # cognitive lock is held while either model work or this timer runs.
+        # A recovered entry may still carry an explicit deadline. New
+        # attachments are ready as soon as preparation finishes.
         while not await asyncio.to_thread(spool.ready, item.queue_id):
             if stopped():
                 return
@@ -5320,7 +7329,8 @@ async def _prepare_speech_in_background(entity, item, *, ctx, reply_to, state_ch
 async def _attempt_queued_media(entity, item: media_core.OutboundMedia, *,
                                 ctx: agent.ChannelContext, reply_to=None,
                                 finalize_recovered: bool = True,
-                                state_chat_id: str | None = None) -> bool:
+                                state_chat_id: str | None = None,
+                                held_queue_ids: set[str] | None = None) -> bool:
     """One in-flight upload per queue id; acknowledge the queue only after success."""
     import xtts_intent
     upload_item = item
@@ -5353,10 +7363,18 @@ async def _attempt_queued_media(entity, item: media_core.OutboundMedia, *,
                     return False
                 if not await asyncio.to_thread(agent.run_speech_preparation_allowed, item.run_id, item.queue_id):
                     return False
-            receipt = await _send_turn_media(
-                entity, upload_item, ctx=ctx, reply_to=reply_to,
-                state_chat_id=state_chat_id,
-            )
+            try:
+                receipt = await _send_turn_media(
+                    entity, upload_item, ctx=ctx, reply_to=reply_to,
+                    state_chat_id=state_chat_id,
+                )
+            except _BackgroundDeliveryHeld:
+                # The scanner already passed its earlier gates; this exact hold
+                # must survive through spool TTL cleanup in the current pass.
+                if held_queue_ids is not None:
+                    held_queue_ids.add(item.queue_id)
+                log.info("queued media replay held before the wire [%s]", item.queue_id)
+                return False
         if receipt is None:
             return False
 
@@ -5485,12 +7503,63 @@ async def _await_despite_cancellation(awaitable):
     """Return an awaitable's result and whether cancellation arrived meanwhile."""
     task = asyncio.create_task(awaitable)
     cancelled = False
-    while not task.done():
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        return task.result(), cancelled
+    except Exception as exc:
+        # A late worker failure must not turn a cancelled clock into a fresh
+        # scheduling loop. Preserve the underlying exception as its cause.
+        if cancelled:
+            raise asyncio.CancelledError from exc
+        raise
+
+
+async def _mind_worker(fn, *args, **kwargs):
+    """Cancellation of an asyncio waiter cannot stop its model/tool thread.
+    Keep ONE_MIND until that worker really exits, then propagate cancellation.
+    """
+    result, cancelled = await _await_despite_cancellation(asyncio.to_thread(fn, *args, **kwargs))
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
+
+
+def _can_lend_turn():
+    # Recheck on the event loop immediately before any reservation.
+    return not (_SHUTDOWN.is_set() or _FOCUS_YIELD is not None or _EXPECT_DISCONNECT.is_set()
+                or _MODERATION_PRIORITY_PENDING or _MODERATION_QUEUED
+                or not _ONE_MIND.locked() or _ONE_MIND._recipient is not None)
+
+
+async def _service_handover(task, scope, stage, kind, since):
+    if not _can_lend_turn():
+        return False
+    started = time.monotonic()
+    log.info("service_parked scope=%s stage=%s recipient=%s queued_ms=%.3f",
+             scope, stage, kind, (started - since) * 1000)
+    # Legacy fallbacks must not leak the interrupted chat's history into the parent.
+    legacy = agent._CURRENT_CHAT, agent._CURRENT_HISTORY
+    try:
         try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    return task.result(), cancelled
+            await _ONE_MIND.yield_to(task)
+        except Exception:
+            # yield_to reacquires before propagating a failed recipient. The chat
+            # owns its own failure/recovery, never repeat a completed service step.
+            log.exception("service handover recipient failed")
+    finally:
+        agent._CURRENT_CHAT, agent._CURRENT_HISTORY = legacy
+        log.info("service_returned scope=%s stage=%s recipient=%s elapsed_ms=%.3f cancelled=%s",
+                 scope, stage, kind, (time.monotonic() - started) * 1000, task.cancelled())
+    return True
+
+
+def _service_job(scope, fn):
+    return functools.partial(_WAITING_CHATS.worker, scope, asyncio.get_running_loop(),
+                             _can_lend_turn, _service_handover, fn)
 
 
 async def _voice_turn_offloaded(*args, **kwargs):
@@ -5519,13 +7588,38 @@ def _gate_group_wake_room_mode(peer_id, chat_id, wake: GroupWake, *, where: str)
     if resolution_failed:
         _defer_pass(chat_id, 60.0)
         return room_mode, "retry"
-    if _group_wakes.get(chat_id) is wake:
+    consumed = []
+    current = _group_wakes.get(chat_id)
+    if current is wake:
+        consumed.append(current)
         _group_wakes.pop(chat_id, None)
     _consume_pending_media(chat_id, wake.media_snapshot)
+    # A room she no longer speaks in owes no pass to the addresses waiting in it.
+    waiting = _group_wakes_waiting.pop(chat_id, None)
+    if waiting is not None:
+        consumed.append(waiting)
+        _consume_pending_media(chat_id, waiting.media_snapshot)
+    notice_ids = {event.message_id for consumed_wake in consumed
+                  for event in _events_of(consumed_wake)
+                  if event.addressed and event.message_id is not None}
+    _remember_consumed_group_wakes(chat_id, notice_ids)
+    if _persist_group_wake_state() and notice_ids:
+        # The terminal absence and its consumed ids reach disk before fallback cleanup.
+        try:
+            from core import notices as core_notices
+            core_notices.clear_chat(chat_id, message_ids=notice_ids)
+        except Exception:
+            log.debug("не удалось снять закрытые обращения [%s]", chat_id, exc_info=True)
+        else:
+            _forget_consumed_group_wakes(chat_id, notice_ids)
+    elif notice_ids:
+        log.warning("terminal group-wake snapshot failed [%s]; notices retained for recovery",
+                    chat_id)
     return room_mode, "closed"
 
 
-def _release_answered_wake(chat_id: str, wake: "GroupWake") -> bool:
+def _release_answered_wake(chat_id: str, wake: "GroupWake", *, opening_ids=(),
+                           preserve_ids=()) -> bool:
     """Снять wake, чей адрес этот ход уже ответил. True — снят.
 
     25.09, AbstractDL 08:53/08:59: ход ответил на #109479 (109494, done), но пока он шёл,
@@ -5540,15 +7634,74 @@ def _release_answered_wake(chat_id: str, wake: "GroupWake") -> bool:
     live = _group_wakes.get(chat_id)
     if live is None:
         return False
-    same_object = live is wake
-    same_address = (wake.message_id is not None and live.message_id == wake.message_id)
-    if same_object or same_address or _wake_covered(chat_id, live):
-        _group_wakes.pop(chat_id, None)
-        if not same_object:
-            log.info("wake [%s] #%s: снят после завершения адреса #%s или доставленного ответа",
-                     chat_id, live.message_id, wake.message_id)
-        return True
-    return False
+    if not live.addressed:
+        if live is wake or (wake.message_id is not None
+                            and live.message_id == wake.message_id):
+            _group_wakes.pop(chat_id, None)
+            return True
+        return False
+    retired = {*opening_ids}
+    if wake.addressed and wake.message_id not in set(preserve_ids):
+        retired.add(wake.message_id)
+    anchor_removed = live.message_id in retired or _wake_covered(chat_id, live)
+    for registry in (_group_wakes, _group_wakes_waiting):
+        current = registry.get(chat_id)
+        if current is None:
+            continue
+        remaining = _join_wake(chat_id, _events_of(current), removed_ids=retired)
+        if remaining is None:
+            registry.pop(chat_id, None)
+        else:
+            registry[chat_id] = remaining
+    return anchor_removed
+
+
+async def _ensure_pending_group_wake_recovery(chat_id: str) -> bool:
+    """Give every pending addressed event its own durable fallback before a retry.
+
+    A timer armed by an older, already-durable address may fire after a newer address
+    coalesced into the same RAM aggregate.  Checking only that older address would
+    silently retry the newer one without any crash recovery.  Plain per-message states
+    also keep a passenger recoverable when its old anchor later reaches the primary
+    snapshot.  Nothing here clears a notice; normal pass cleanup remains unchanged.
+    """
+    from core import notices as core_notices
+    handled = {}
+    found = False
+    complete = True
+    while True:
+        pending = [_group_wakes.get(chat_id), _group_wakes_waiting.get(chat_id)]
+        events = {}
+        for wake in pending:
+            if wake is None:
+                continue
+            if not wake.addressed:
+                complete = False
+            for event in _events_of(wake):
+                if (event.addressed and event.message_id is not None
+                        and handled.get(event.message_id) is not event):
+                    # Keep the registry object for identity comparison.  In particular,
+                    # _plain_wake(anchor-with-passengers) creates a fresh object and
+                    # would make an unchanged scan look new forever.
+                    events[event.message_id] = event
+        if not events:
+            break
+        found = True
+        for mid, event in events.items():
+            handled[mid] = event
+            try:
+                attached = await asyncio.to_thread(
+                    core_notices.attach_group_wake_recovery,
+                    chat_id, mid, _wake_state(_plain_wake(event)))
+            except Exception:
+                log.exception("group-wake notice recovery was not persisted [%s] #%s",
+                              chat_id, mid)
+                attached = False
+            complete = attached and complete
+        # Each await above is an admission window. Re-read until a synchronous scan
+        # finds no new object/revision; unchanged ids terminate, while a same-ID edit
+        # admitted during attach is persisted as the newest durable fallback.
+    return found and complete
 
 
 async def _run_pass(chat_id: str) -> None:
@@ -5569,16 +7722,34 @@ async def _run_pass(chat_id: str) -> None:
     peer_id = str(meta.get("peer_id") or persisted_route.peer_id)
     topic_id = meta.get("topic_id", persisted_route.topic_id)
     route = telegram_topics.TopicRoute(peer_id, topic_id)
-    wake = None if is_dm else _group_wakes.get(chat_id)
-    if wake is not None and _wake_covered(chat_id, wake):
-        _group_wakes.pop(chat_id, None)
-        return
+    wake = None if is_dm else _prune_covered_wake(chat_id, _group_wakes.get(chat_id))
+    if not is_dm and chat_id in _group_wakes_waiting:
+        # Addresses that waited behind the owner's take the place now: they join a
+        # non-owner address a live turn left here, and outrank an ambient pass.
+        wake = _admit_waiting_wake(chat_id) or wake
     # Отложенный таймер несёт только chat_id и может пережить уже завершённый/заменённый
     # ход. Без живого immutable wake он не имеет права брать свежий хвост Telegram.
     if not is_dm and wake is None:
         log.debug("устаревший групповой проход без wake [%s] — no-op", chat_id)
         perception.note_skip("stale_wake", "отложила", chat_id=chat_id,
                              detail="проход пережил свой wake")
+        return
+    if not is_dm and not await _persist_group_wake_state_offloop():
+        # An existing debounce/deferred timer may carry addresses admitted after its
+        # own durable snapshot.  Persist every current/waiting event before allowing
+        # that timer to retry; total fallback failure must not leave a RAM-only loop.
+        recovery_attached = await _ensure_pending_group_wake_recovery(chat_id)
+        if not recovery_attached:
+            log.error("group-wake snapshot and fallback are unavailable [%s] #%s; "
+                      "existing timer is not rescheduled", chat_id, wake.message_id)
+            perception.note_skip("group_wake_persistence", "отложила", chat_id=chat_id,
+                                 detail="ни snapshot, ни durable notice; RAM-only retry запрещён",
+                                 count_repeats=False)
+            return
+        _defer_pass(chat_id, 2.0)
+        perception.note_skip("group_wake_persistence", "отложила", chat_id=chat_id,
+                             detail="snapshot не записан; проход и очистка notices ждут retry",
+                             count_repeats=False)
         return
     if not is_dm:
         room_mode, room_outcome = _gate_group_wake_room_mode(
@@ -5594,7 +7765,8 @@ async def _run_pass(chat_id: str) -> None:
     # реплика не ждёт своего темпа: «следующим ходом» — часть просьбы Егора.
     priority_pass = bool(meta.get("priority")) if is_dm else bool(
         getattr(wake, "priority", False))
-    if _FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta):
+    focus_recipient = _FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta)
+    if focus_recipient:
         priority_pass = True
     if not priority_pass:
         cd = _cooldown(is_dm, meta.get("room_mode", "normal"), addressed=addressed)
@@ -5605,9 +7777,10 @@ async def _run_pass(chat_id: str) -> None:
                                          "после него актуальность решается заново"),
                                  count_repeats=False)
             return
-    # A queued moderation review is the next live turn once a current pass has finished.
-    # Do not let a newly due ordinary chat debounce claim the only mind first.
-    if _MODERATION_PRIORITY_PENDING:
+    # Once the review is waiting on the same FIFO, chats can queue behind it.
+    # An authenticated focus handover is already reserved by the current holder:
+    # making it wait for a review which needs that lock would deadlock both.
+    if _MODERATION_PRIORITY_PENDING and not focus_recipient and not _MODERATION_QUEUED:
         # 0,5 с, а не 0,05: при застрявшем флаге прежние 50 мс делали 20 Гц холостого
         # хода НА ЧАТ (28.08 — ~31 000 оборотов за инцидент, каждый с note_skip на
         # диск из event loop). Разбор модерации в любом случае живёт секунды — более
@@ -5624,6 +7797,8 @@ async def _run_pass(chat_id: str) -> None:
     terminal = False
     superseded_abandon = False  # PASS 29: этот черновик брошен в пользу преемника
     group_retry_scheduled = False  # post-lock mode sensor already owns the next retry
+    attempted_wake = wake
+    group_state_persisted = True
     cancellation_seen = False
     delivery_run_id = ""
     delivery_message_ids: list[str] = []
@@ -5642,7 +7817,31 @@ async def _run_pass(chat_id: str) -> None:
         mind_requested = time.perf_counter()
         if _FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta):
             _FOCUS_YIELD.offered.put_nowait(asyncio.current_task())
-        await _ONE_MIND.acquire()
+        if is_dm:
+            _dm_lock_waiters[chat_id] = asyncio.current_task()
+        try:
+            owner_dm = (is_dm and OWNER_ID and chat_id == str(OWNER_ID)
+                        and meta.get("is_owner") and meta.get("sender_id") == OWNER_ID)
+            kind = ("owner_dm" if owner_dm else "dm" if is_dm else
+                    "addressed" if addressed else None)
+            # A voice decision belongs to this admission only. A replacement,
+            # edited group snapshot or superseded DM must wait for its own decision.
+            offered_mid = meta.get("origin_message_id")
+
+            def still_current():
+                if is_dm:
+                    return (_dm_lock_waiters.get(chat_id) is waiter
+                            and _supersede_gen.get(chat_id, 0) == armed_gen
+                            and _meta.get(chat_id) is meta
+                            and meta.get("origin_message_id") == offered_mid)
+                return _group_wakes.get(chat_id) is wake
+
+            waiter = asyncio.current_task()
+            with _WAITING_CHATS.waiting(kind, still_current):
+                await _ONE_MIND.acquire()
+        finally:
+            if is_dm:
+                _dm_lock_waiters.pop(chat_id, None)
     except BaseException:
         _passing.discard(chat_id)
         raise
@@ -5654,17 +7853,26 @@ async def _run_pass(chat_id: str) -> None:
             # local variables do not preserve a stale query/speaker or answer a removed
             # address.  A genuinely newer message owns its own pass and is re-armed in
             # finally; this old one becomes a no-op.
-            live_wake = _group_wakes.get(chat_id)
+            live_wake = _prune_covered_wake(chat_id, _group_wakes.get(chat_id))
             if live_wake is None:
-                return
-            if _wake_covered(chat_id, live_wake):
-                _group_wakes.pop(chat_id, None)
                 return
             if live_wake is not wake:
                 if live_wake.message_id != wake.message_id:
                     return
                 wake = live_wake
                 addressed_mid = wake.message_id if wake.addressed else None
+            if _resuming_group_keys:
+                available = await _recheck_resumed_group(chat_id, wake)
+                if available is None:
+                    if chat_id in _group_wakes:
+                        group_retry_scheduled = True
+                        _defer_pass(chat_id, 5.0)
+                    return
+                wake = available
+                addressed_mid = wake.message_id if wake.addressed else None
+            # Resume can return a filtered projection without changing the
+            # authoritative queue. Compare the queue generation, not that view.
+            attempted_wake = _group_wakes.get(chat_id)
             # The first read happened before a potentially minutes-long wait for the global
             # cognitive lock. Re-read now, at the last safe point before context/model work:
             # a room frozen while we waited must not receive a reply from the old wake.
@@ -5675,18 +7883,19 @@ async def _run_pass(chat_id: str) -> None:
                 group_retry_scheduled = room_outcome == "retry"
                 return
             meta["room_mode"] = room_mode
-        inbox = None if is_dm else _ActiveAddressedInbox(chat_id, wake)
+        inbox = None if is_dm else _ActiveAddressedInbox(
+            chat_id, wake, opening=wake.also_addressed)
         if inbox is not None:
             _active_addressed_inboxes[chat_id] = inbox
         _last_pass[chat_id] = time.time()
-        # 25.09 (G §3): ход в этом чате начался — его уведомления из накопителя сняты. Она
-        # зашла в комнату как обычно и видит весь контекст сама; слова владельца для окон
-        # (`owner_*`) этим не трогаются.
-        try:
-            from core import notices as core_notices
-            await asyncio.to_thread(core_notices.clear_chat, chat_id)
-        except Exception:
-            log.debug("накопитель уведомлений: снятие для [%s] не удалось", chat_id, exc_info=True)
+        # Личка снимает комнатные уведомления при входе. У группы независимые
+        # обращения могут ждать в одной комнате, поэтому снимаем их по ID на выходе.
+        if is_dm:
+            try:
+                from core import notices as core_notices
+                await asyncio.to_thread(core_notices.clear_chat, chat_id)
+            except Exception:
+                log.debug("накопитель уведомлений: снятие для [%s] не удалось", chat_id, exc_info=True)
         # Тот же разговор, но ролями: её реплики поедут в модель как ЕЁ реплики, а не
         # строками «Praxis: …» / «[…; Praxis [id …]] …» внутри чужого текста. Сплошная
         # склейка при этом никуда не девается — на ней стоят расписки, исходящая граница
@@ -5756,11 +7965,19 @@ async def _run_pass(chat_id: str) -> None:
             known = wake.known if wake.addressed else True
             family = wake.family
             reply_targets = wake.reply_targets_snapshot
+            existing_targets = {row[0] for row in reply_targets}
+            reply_targets += tuple((event.message_id, event.speaker, event.inbound_text[:60])
+                                   for event in wake.also_addressed
+                                   if event.message_id not in existing_targets)
             address_kind = wake.kind
             address_age_sec = max(0.0, time.time() - wake.message_ts)
-            log.info("%s проход [%s] закреплён за #%s (возраст %.1fс)",
+            log.info("%s проход [%s] закреплён за #%s (возраст %.1fс)%s",
                      "адресный" if wake.addressed else "reflective ambient",
-                     chat_id, wake.message_id, address_age_sec)
+                     chat_id, wake.message_id, address_age_sec,
+                     ("; с ним ехали обращения: " + ", ".join(
+                         f"#{event.message_id} ({event.kind}, {event.speaker or '?'})"
+                         for event in wake.also_addressed))
+                     if wake.also_addressed else "")
         entity = meta.get("entity", peer_id)
         # Пункт 4, ТЕНЬ. Настоящий отправитель известен прямо здесь и прямо здесь же
         # ниже затирается на praxis:self, когда пробуждение не адресное. Меряем факт до
@@ -5814,7 +8031,7 @@ async def _run_pass(chat_id: str) -> None:
                                      meta.get('room_nature') is False),
         )
         topic_orient = ""
-        if route.topic_id is not None:
+        if not is_dm:
             room_policy = meta.get("room_policy") or _room_policy_for_state(chat_id)
             # ⚠ Здесь ей БЕЗУСЛОВНО сообщалось «Telegram forum topic … isolated from
             # every other topic in the same group». В обычной супергруппе ложна каждая
@@ -5825,15 +8042,25 @@ async def _run_pass(chat_id: str) -> None:
             # этом не меняется: это правка ФРАЗЫ, а не маршрута.
             forum_status, _epoch = telegram_routes.status_at(
                 route.peer_id, route.topic_id)
-            topic_orient = telegram_routes.orientation_line(
-                route.peer_id, route.topic_id, route.selector, forum_status)
+            if route.topic_id is not None:
+                topic_orient = telegram_routes.orientation_line(
+                    route.peer_id, route.topic_id, route.selector, forum_status)
             # agent prompt assembly injects this topic's canonical continuity once.
             try:
+                preview_members = None
+                cross_topics = room_policy.get("cross_topics", "off")
+                if route.topic_id is None and forum_status != telegram_routes.TRUE:
+                    cross_topics = "off"
+                if (forum_status == telegram_routes.TRUE
+                        and str(cross_topics).casefold() == "map"):
+                    scope = telegram_routes.read_scope(route.peer_id, route.topic_id)
+                    if not scope.whole_room:
+                        preview_members = scope.members
                 cross = await asyncio.to_thread(
                     group_context.orientation_bundle,
                     route.peer_id, current_topic=route.topic_id,
                     query=(wake.query if wake is not None else ""),
-                    cross_topics=room_policy.get("cross_topics", "off"),
+                    cross_topics=cross_topics,
                     max_chars=max(3000, int(room_policy.get("context_summary_chars") or 7000)),
                     # Карта идёт строкой ниже ориентации и обязана говорить то же самое.
                     # Но карта — про КОМНАТУ: каждая ветка называется по своей природе,
@@ -5841,12 +8068,14 @@ async def _run_pass(chat_id: str) -> None:
                     # единственная граница, которую Telegram провёл, объявляется нашей.
                     not_a_forum=(forum_status == telegram_routes.FALSE),
                     artifacts=telegram_routes.artifacts_of(route.peer_id),
+                    confirmed_forum=(forum_status == telegram_routes.TRUE),
+                    current_members=preview_members,
                 )
             except Exception:
                 cross = ""
                 log.exception("cross-topic orientation не собрался [%s]", chat_id)
             if cross:
-                topic_orient += "\n\n" + cross
+                topic_orient = f"{topic_orient}\n\n{cross}" if topic_orient else cross
         inbound_token = agent._TURN_ADDRESSED_INBOUND.set(inbox)
         log.info("telegram_pass_timing chat_id=%s message_id=%s one_mind_wait_ms=%.3f "
                  "pre_voice_ms=%.3f", chat_id,
@@ -5910,7 +8139,7 @@ async def _run_pass(chat_id: str) -> None:
             return
         if envelope.failed:
             delivery_run_id = str(envelope.run_id or "")
-            terminal = True
+            terminal = is_dm or not wake.addressed
             log.error("durable turn failed before delivery [%s]", delivery_run_id or chat_id)
             if cancellation_seen:
                 raise asyncio.CancelledError
@@ -5925,13 +8154,17 @@ async def _run_pass(chat_id: str) -> None:
         if reply:
             # PASS 15: её выбор адресата (ОТВЕТ->#id) главнее; фолбэк — в группе при прямом
             # обращении её ответ уходит телеграм-реплаем на обратившееся сообщение.
-            reply, directed = agent.split_reply_directive(
-                reply, {m for m, _a, _g in reply_targets})
+            known_reply_ids = {m for m, _a, _g in reply_targets}
+            if inbox is not None:
+                known_reply_ids.update(inbox.read_ids())
+            reply, directed = agent.split_reply_directive(reply, known_reply_ids)
         reply_to = directed if directed is not None else (
             addressed_mid if (addressed and not is_dm) else route.topic_id)
         has_text = bool(reply.strip())
         has_media = bool(envelope.outbound)
         if has_media:
+            if delivery_run_id:
+                _MEDIA_HANDOFFS.add(delivery_run_id)
             # The envelope has passed privacy/credential gates. Commit before
             # cancellation can abandon its associated text draft.
             _stage_authorized_media(envelope.outbound, reply_to=reply_to)
@@ -6205,11 +8438,15 @@ async def _run_pass(chat_id: str) -> None:
             )
         log.exception("ход упал [%s]", chat_id)
     finally:
+        if delivery_run_id:
+            _MEDIA_HANDOFFS.discard(delivery_run_id)
         finished_inbox = _active_addressed_inboxes.pop(chat_id, None)
-        remaining_wake = _group_wakes.get(chat_id)
-        if (finished_inbox is not None and remaining_wake is not None
-                and finished_inbox.was_read(remaining_wake.message_id)):
-            _group_wakes[chat_id] = replace(remaining_wake, unread_during_turn=False)
+        if finished_inbox is not None and terminal and not superseded_abandon:
+            for registry in (_group_wakes, _group_wakes_waiting):
+                remaining_wake = registry.get(chat_id)
+                if remaining_wake is not None:
+                    registry[chat_id] = _mark_shown(remaining_wake, finished_inbox)
+        notice_ids = set()
         if _FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta):
             _FOCUS_YIELD.finished_pass(meta, delivery_run_id)
         _ONE_MIND.release()
@@ -6225,20 +8462,56 @@ async def _run_pass(chat_id: str) -> None:
                 _meta[chat_id]["addressed"] = False
                 _meta[chat_id]["addressed_mid"] = None
             if not is_dm and wake is not None:
-                _release_answered_wake(chat_id, wake)
+                presented_ids = finished_inbox.read_ids() if finished_inbox else set()
+                pending_ids = finished_inbox.pending_ids() if finished_inbox else set()
+                _release_answered_wake(chat_id, wake, opening_ids=presented_ids,
+                                       preserve_ids=pending_ids)
+                notice_ids.update(presented_ids)
+                if wake.addressed and wake.message_id not in pending_ids:
+                    notice_ids.add(wake.message_id)
+                if finished_inbox is not None:
+                    notice_ids.update(finished_inbox.read_ids())
         _passing.discard(chat_id)
         # Новый настоящий address мог прийти, пока голос работал в thread; или тот же
         # wake должен повториться после retry_media/ошибки. Его debounce мог уже сгореть
         # об _passing, поэтом любой оставшийся wake generation-safe перевзводим.
         if not is_dm:
+            # This debounce task can arm its own successor, or new traffic can
+            # arm one while the snapshot is in flight. Neither may cancel the
+            # commit of a consumed address. Keep the existing scheduler marker
+            # until a successor owns the slot or this task actually finishes.
+            current = asyncio.current_task()
+            if _debounce.get(chat_id) is current:
+                _group_settling.add(current)
+            if not group_retry_scheduled:
+                # Addresses that waited behind this pass take the freed place.
+                _admit_waiting_wake(chat_id)
             current_wake = _group_wakes.get(chat_id)
             if current_wake is not None and not group_retry_scheduled:
-                _arm(chat_id)
+                if not terminal and current_wake is attempted_wake and _debounce_delay() <= 0:
+                    # A failed pass with no new input must not spin at zero
+                    # debounce. Fresh input supersedes this retry immediately.
+                    _defer_pass(chat_id, 2.0)
+                else:
+                    _arm(chat_id)
+            _remember_consumed_group_wakes(chat_id, notice_ids)
+            group_state_persisted = await _persist_group_wake_state_offloop()
         elif chat_id in _dm_rearm:
             # PASS 21: ЛС-триггер, сгоревший об _passing, больше не теряется
             _dm_rearm.discard(chat_id)
             _arm(chat_id)
         asyncio.create_task(_maybe_compact(chat_id))  # §6: сворачивание фоном, вне пути ответа
+        if notice_ids and group_state_persisted:
+            try:
+                from core import notices as core_notices
+                await asyncio.to_thread(core_notices.clear_chat, chat_id, message_ids=notice_ids)
+            except Exception:
+                log.debug("не удалось снять обработанные уведомления [%s]", chat_id, exc_info=True)
+            else:
+                _forget_consumed_group_wakes(chat_id, notice_ids)
+        elif notice_ids:
+            log.warning("group-wake final snapshot failed [%s]; notices retained for recovery",
+                        chat_id)
 
 
 def _drop_folded_by_membership(chat_id: str, buf, lines: list, folded_lines: list) -> int:
@@ -6630,8 +8903,8 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
     if hourly is not None and not keep_transport:
         raise ValueError("hourly dispatch requires the live transport path")
     global _OFFLINE_WORKER
-    if _ONE_MIND.locked():
-        # Она одна: идёт живой ход — окно не открываем поверх него. Часы не блокируем.
+    if not _one_mind_is_free():
+        # Она одна: идёт живой ход или уже есть waiter — окно не встаёт в очередь часов.
         # Формулировка нарочно без числа: у этой функции два вызывающих с разными
         # сроками возврата (пульс — по заявке `_request_pulse_retry`, разовые
         # focus/rest/coding — со своего тика планировщика), и обещать одному срок
@@ -6651,10 +8924,11 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
                 claimed = await on_open()
                 if work_id and claimed is not True:
                     return False
+                if claimed is False:
+                    return False
             except Exception:
                 log.exception("mark-on-open таск-окна упал")
-                if work_id:
-                    return False
+                return False
         elif work_id:
             raise ValueError("specific work needs a claimed occurrence")
         work_kwargs = ({"work_id": work_id, "assigned_run_id": assigned_run_id,
@@ -6681,10 +8955,9 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
             try:
                 if hourly is not None:
                     await asyncio.to_thread(social_pulse.bind_window, hourly)
-                await asyncio.to_thread(agent.task_window, goal,
-                                        mailbox_index=mailbox_index,
-                                        transport=live, on_run=on_run,
-                                        **({"hourly": hourly} if hourly else {}), **work_kwargs)
+                await _mind_worker(_service_job("service", agent.task_window), goal, mailbox_index=mailbox_index,
+                                   transport=live, on_run=on_run,
+                                   **({"hourly": hourly} if hourly else {}), **work_kwargs)
                 ok = True
             except Exception:
                 log.exception("таск-окно (без разрыва) упало")
@@ -6744,7 +9017,7 @@ async def _wake_pass(goal: str, *, on_open=None, on_run=None, source_id=None,
     Дисциплина «не более раза» — та же, что у окна: намерение метится сработавшим при
     РЕАЛЬНОМ подъёме (замок взят), а отложенное (замок занят живым ходом) остаётся due и
     вернётся на следующем тике, а не теряется тихо."""
-    if _ONE_MIND.locked():
+    if not _one_mind_is_free():
         log.info("ПРОБУЖДЕНИЕ отложено: занята живым ходом, вернусь на следующем тике — %s",
                  (goal or "")[:80])
         await _note_one_mind_defer("wake_pass", goal)
@@ -6753,11 +9026,14 @@ async def _wake_pass(goal: str, *, on_open=None, on_run=None, source_id=None,
         log.info("ПРОБУЖДЕНИЕ: %s", (goal or "")[:80])
         if on_open is not None:
             try:
-                await on_open()
+                claimed = await on_open()
+                if claimed is False:
+                    return False
             except Exception:
                 log.exception("mark-on-open пробуждения упал")
+                return False
         try:
-            await asyncio.to_thread(agent.wake_turn, goal, on_run=on_run,
+            await _mind_worker(_service_job("service", agent.wake_turn), goal, on_run=on_run,
                                     source_id=source_id,
                                     scheduled_target_id=scheduled_target_id,
                                     **({"run_id": run_id} if run_id else {}))
@@ -8621,7 +10897,7 @@ def _bind_direct_outbox_proof(entry: dict, projection: dict) -> None:
     except agent.DurableExecutionError as exc:
         if str(entry.get("state") or "") in ("pending", "retry"):
             try:
-                _direct_outbox().dead_letter(
+                _quarantine_direct_outbox(
                     str(entry["key"]), f"unsendable by construction: {exc}")
                 log.warning("прямая отправка: proof не записался — намерение закрыто "
                             "dead_letter до сети [%s]: %s", entry.get("key"), exc)
@@ -8686,9 +10962,33 @@ def _frozen_refusal(peer_id, who: str) -> str | None:
             return None
     except Exception:
         log.debug("frozen check failed for %s", peer_id, exc_info=True)
-        return None
+        return (f"не отправила: не смогла проверить, заморожен ли чат {who}; "
+                "исходящая отправка придержана до успешной проверки.")
     return (f"не отправила: чат {who} заморожен — я с ним не разговариваю в обе стороны. "
             f"Если это осознанно, сначала разморозь его (freeze_chat on=false).")
+
+
+def _dead_entry_refusal(subject: str, entry: dict, *, reached: str) -> agent.DirectSendRefusal:
+    """Слова руки для записи, которую очередь уже закрыла, — по её настоящей причине.
+
+    Раньше любая dead_letter запись называлась здесь «ход отменён владельцем до приёмки»
+    и «намерение закрыто без отправки». Оба слова ложны, когда запись умерла иначе
+    (отказ политики, исчерпание попыток) и когда до закрытия были попытки без
+    подтверждения: такая попытка могла дойти. Неизвестный исход называется неизвестным.
+    """
+    why = str(entry.get("last_error") or "")[:300]
+    attempts = int(entry.get("attempts") or 0)
+    if agent.direct_outbox_acceptance_unknown(entry):
+        return agent.DirectSendRefusal(
+            f"НЕ ЗНАЮ, {reached} ли {subject}: очередь закрыла запись после {attempts} "
+            f"попыток без подтверждения Telegram ({why}). Проверь чат, прежде чем "
+            "повторять: новый вызов может дать второе сообщение.")
+    if why == "cancelled by owner before acceptance":
+        return agent.DirectSendRefusal(
+            f"не отправила {subject}: ход отменён владельцем до приёмки; "
+            "намерение закрыто без отправки (cancelled by owner before acceptance).")
+    return agent.DirectSendRefusal(
+        f"не отправила {subject}: очередь закрыла запись до сети ({why}).")
 
 
 def _sync_send_message(to, text) -> str:
@@ -8732,25 +11032,32 @@ def _sync_send_message(to, text) -> str:
     frozen = _frozen_refusal(peer_id, who)
     if frozen:
         return agent.DirectSendRefusal(frozen)
+    # Exact durable replay owns its receipt before heuristic new-intent dedup.
+    outbox = _direct_outbox()
+    existing = outbox.get(key, verify_file=False)
     # ⚠ 07.10: ДЕДУП ОТПРАВКИ. Три письма Роме с одним текстом (17:27, 17:39, 18:15)
     # — каждая новая нить = новое письмо, повтора никто не проверял. Повтор её же
     # реплики тому же адресату с тем же текстом внутри окна (PRAXIS_FOLLOWUP_DEDUP_SEC,
     # умолчание 1ч; 0 выключает) — отказ словами: она увидит причину и сможет
     # переформулировать, а человек не получит дубль. Тихий дубль хуже отказа:
     # следующая нить всё равно всплывёт как «открытое обязательство».
-    try:
-        dup = telegram_followups.LEDGER.recent_same_text(
-            target_peer_id=peer_id, text=str(text or ""))
-        if dup is not None:
-            age_min = max(0.0, (time.time() - float(dup.get("sent_at") or 0)) / 60)
+    if existing is None:
+        if target_route.topic_id is not None and _forum_status(peer_id, ent) is False:
             return agent.DirectSendRefusal(
-                f"Не отправила повтор: этому адресату уже ушла та же реплика "
-                f"({age_min:.0f} мин назад, нить {dup.get('id')}, ответа ещё не было). "
-                f"Если нужно другое — скажи то же самое другими словами; "
-                f"повтор доставлю только после ответа или окончания окна.")
-    except Exception:
-        log.debug("follow-up дедуп не проверился [%s] — отправляю без него", peer_id,
-                  exc_info=True)
+                "Не отправила. Этот чат без тем. Проверь адрес и выбери чат явно.")
+        try:
+            dup = telegram_followups.LEDGER.recent_same_text(
+                target_peer_id=peer_id, text=str(text or ""))
+            if dup is not None:
+                age_min = max(0.0, (time.time() - float(dup.get("sent_at") or 0)) / 60)
+                return agent.DirectSendRefusal(
+                    f"Не отправила повтор: этому адресату уже ушла та же реплика "
+                    f"({age_min:.0f} мин назад, нить {dup.get('id')}, ответа ещё не было). "
+                    f"Если нужно другое — скажи то же самое другими словами; "
+                    f"повтор доставлю только после ответа или окончания окна.")
+        except Exception:
+            log.debug("follow-up дедуп не проверился [%s] — отправляю без него", peer_id,
+                      exc_info=True)
     target_user_id = (getattr(ent, "id", None)
                       if _entity_kind(ent) == "user" else None)
     active_chat = str(agent._active_chat() or "")
@@ -8767,8 +11074,6 @@ def _sync_send_message(to, text) -> str:
         # `telegram_account(action="watch_reply", followup_id=…)`.
         followup_request = telegram_followups.request_from_owner_buffer(
             _buf.get(str(OWNER_ID), ()))
-    outbox = _direct_outbox()
-    existing = outbox.get(key, verify_file=False)
     # ⚠ 04.08. Справка «этому человеку я писала 0.83 часа назад; за сутки 4» считалась
     # здесь и выбрасывалась: единственным её потребителем была ветка отказа, а
     # allow_outbound по контракту («модуль записывает, а не запрещает») возвращает True
@@ -8815,14 +11120,15 @@ def _sync_send_message(to, text) -> str:
             if settled is None:
                 raise
             entry = settled
+    except agent.DurableSideEffectPending:
+        # Удержание перед сетью — не неудачная попытка: журнал попыток не трогаем.
+        raise
     except Exception as exc:
         permanent = False
         state = {}
         # 21.09: отмена хода во время ожидания — определённый отказ, а не неизвестность.
         if str(entry.get("state") or "") == "dead_letter":
-            return agent.DirectSendRefusal(
-                "не отправила сообщение: ход отменён владельцем до приёмки; "
-                "намерение закрыто без отправки (cancelled by owner before acceptance).")
+            return _dead_entry_refusal("сообщение", entry, reached="дошло")
         try:
             permanent, state = _record_direct_outbox_failure(key, exc)
             reason = f"{type(exc).__name__}: {str(exc)[:300]} (state={state.get('state')})"
@@ -8833,6 +11139,10 @@ def _sync_send_message(to, text) -> str:
             )
         log.warning("send_message %r: резолв ок (%.1fс, кэш был %s), ОТПРАВКА не уложилась/упала за %.1fс",
                     to, took_resolve, "холодный" if cold else "тёплый", time.time() - t1)
+        if (permanent and not agent._is_permanent_delivery_error(exc)
+                and agent.direct_outbox_acceptance_unknown({**dict(entry), **dict(state)})):
+            raise agent.DurableSideEffectPending(
+                key, "outbox closed an attempt whose transport outcome is unknown") from exc
         if permanent:
             # Постоянный отказ — это ОТВЕТ, а не сбой. Раньше он летел исключением и
             # уносил с собой весь её ход: она не узнавала ни что не отправилось, ни
@@ -8885,9 +11195,9 @@ def _sync_send_message(to, text) -> str:
 
 
 def _sync_reply(chat_id, text, reply_to="") -> str:
-    if str(chat_id or "").startswith("matrix:"):
+    if type(chat_id) is str and chat_id.startswith("matrix:"):
         import matrix_adapter
-        return matrix_adapter.sync_reply(str(chat_id), str(text), str(reply_to or ""))
+        return matrix_adapter.sync_reply(chat_id, str(text), str(reply_to or ""))
     """Её ответ собеседнику живого хода. Та же durable-очередь, что у прямой отправки.
 
     ⚑ ЭТО НЕ ВТОРОЙ ШОВ, А ПЕРЕЕХАВШИЙ ПЕРВЫЙ. Под поднятым рычагом
@@ -8926,6 +11236,8 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
     if ent is None:
         return agent.DirectSendRefusal(f"(не нашла, куда отвечать: {chat_id})")
     peer_id = _marked_peer_id(ent)
+    if str(peer_id) != str(target_route.peer_id):
+        return agent.DirectSendRefusal("Не отправила. Telegram вернул другой чат для ответа.")
     who = _ent_label(ent)
     target_user_id = (getattr(ent, "id", None)
                       if _entity_kind(ent) == "user" else None)
@@ -8936,6 +11248,26 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
     if explicit.lstrip("#").isdigit():
         reply_target = int(explicit.lstrip("#"))
     outbox = _direct_outbox()
+    if ((target_route.topic_id is not None or (explicit and str(peer_id).startswith("-")))
+            and outbox.get(key, verify_file=False) is None):
+        forum = _forum_status(peer_id, ent)
+        if target_route.topic_id is not None and forum is False:
+            return agent.DirectSendRefusal("Не отправила. Тема ответа не существует в чате без тем.")
+        if explicit and reply_target is not None and forum is not False:
+            # Old replies are valid. Only a concrete contradiction in the local
+            # archive can veto the address, never a missing turn or archive row.
+            try:
+                row = group_context.latest_message(target_route.peer_id, reply_target)
+            except (OSError, ValueError):
+                log.warning("reply archive unavailable for %s/%s", peer_id, reply_target)
+                row = None
+            if row and row.get("kind") == "deletion":
+                return agent.DirectSendRefusal("Не отправила. Сообщение удалено.")
+            if (row and row.get("kind") == "message"
+                    and row.get("topic_id") != target_route.topic_id):
+                archived = telegram_topics.TopicRoute(str(peer_id), row.get("topic_id"))
+                if telegram_routes.place_of(archived.conversation_id) != target_route.conversation_id:
+                    return agent.DirectSendRefusal("Не отправила. По архиву сообщение в другой теме.")
     entry = outbox.prepare_text(
         key,
         peer_id=peer_id,
@@ -8969,6 +11301,9 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
             if settled is None:
                 raise
             entry = settled
+    except agent.DurableSideEffectPending:
+        # Удержание перед сетью — не неудачная попытка: журнал попыток не трогаем.
+        raise
     except Exception as exc:
         permanent = False
         state = {}
@@ -9104,6 +11439,12 @@ def _sync_send_file(path, caption="", to="", media_kind="document",
     wanted_voice = bool(voice_note) and wanted_kind == "audio"
     outbox = _direct_outbox()
     entry = outbox.get(key, verify_file=True)
+    label = (_ent_label(target) if hasattr(target, "id")
+             else str(current_chat or to or OWNER_ID))
+    if entry is None or entry.get("state") != "accepted":
+        frozen = _frozen_refusal(peer_id, label)
+        if frozen:
+            return agent.DirectSendRefusal(frozen)
     if entry is not None:
         expected = {
             "run_id": str(execution["run_id"]),
@@ -9140,14 +11481,12 @@ def _sync_send_file(path, caption="", to="", media_kind="document",
             call_id=str(execution["call_id"]),
             purpose=f"tool:{execution['tool']}",
         )
-    label = (_ent_label(target) if hasattr(target, "id")
-             else str(current_chat or to or OWNER_ID))
-    target_user_id = (getattr(target, "id", None)
-                      if hasattr(target, "id") and _entity_kind(target) == "user"
-                      else None)
     # Тот же дрейф, та же дверь: у файла живьём считаются `label`, `target_user_id` и
     # `pulse_id` (у resume-исполнителя пульс пуст) — значит повтор так же ронял бы
     # RunConflict на уже отправленном документе.
+    target_user_id = (getattr(target, "id", None)
+                      if hasattr(target, "id") and _entity_kind(target) == "user"
+                      else None)
     _bind_direct_outbox_proof(entry, _durable_outbox_projection(execution, {
         "target_label": label,
         "target_user_id": target_user_id,
@@ -9177,10 +11516,9 @@ def _sync_send_file(path, caption="", to="", media_kind="document",
         # честный ответ модели и закрытый вызов, а не DurableSideEffectPending, который
         # снова поднял бы прогон и снова привёл бы к этой же отправке.
         if str(entry.get("state") or "") == "dead_letter":
-            return agent.DirectSendRefusal(
-                f"не отправила файл «{media_core.delivery_basename(path)}»: ход "
-                f"отменён владельцем до приёмки; намерение закрыто без отправки "
-                f"(cancelled by owner before acceptance).")
+            return _dead_entry_refusal(
+                f"файл «{media_core.delivery_basename(path)}»", entry,
+                reached="дошёл")
         # ⚠ Этот путь я забыл, чиня текстовый. Аудит нашёл: для ФАЙЛА постоянный отказ
         # по-прежнему улетал исключением, уносил её ход и оставлял запись в `retry` —
         # то есть ровно тот же вечный цикл раз в 45 секунд, ради которого всё делалось,
@@ -9244,26 +11582,30 @@ async def _claim_scheduled_text(
     purpose: str,
     topic_id: int | None = None,
     entity=None,
-) -> dict:
+) -> dict | None:
     """Persist a schedule occurrence before send; retry owns it after mark_fired."""
 
     key, run_id, call_id = _scheduled_outbox_identity(t, purpose)
     outbox = _direct_outbox()
-    entry = await asyncio.to_thread(
-        outbox.prepare_text,
-        key,
-        peer_id=peer_id,
-        topic_id=topic_id,
-        reply_to=topic_id,
-        text=str(text),
-        run_id=run_id,
-        call_id=call_id,
-        purpose=f"task:{purpose}",
-    )
+    import tasks
+
+    def claim():
+        if purpose == "email-disabled" and _scheduled_email_ledger().get(scheduled_email.occurrence_key(t)):
+            return None
+        return outbox.prepare_text(key, peer_id=peer_id, topic_id=topic_id, reply_to=topic_id,
+                                   text=str(text), run_id=run_id, call_id=call_id, purpose=f'task:{purpose}')
+
+    allowed, entry = await asyncio.to_thread(tasks.call_occurrence_if_open, t, claim)
+    if not allowed or entry is None:
+        return None
     if entry.get("state") == "accepted":
         return entry
     try:
         return await _send_direct_outbox_entry(entry, entity=entity)
+    except agent.DurableSideEffectPending:
+        # The durable intent already belongs to the scan. A pre-wire hold is
+        # neither a failed delivery nor grounds to charge another attempt.
+        return entry
     except Exception as exc:
         state = await _retry_direct_outbox_entry(entry, exc)
         log.warning(
@@ -9277,6 +11619,109 @@ def _email_autonomous_enabled() -> bool:
     return os.getenv("PRAXIS_EMAIL_AUTONOMOUS", "0").lower() in (
         "1", "true", "yes", "on",
     )
+
+
+async def _fire_autonomous_email(t: dict) -> bool:
+    """Transfer one schedule occurrence to durable email custody.
+
+    True means the scheduler may advance the task.  False is reserved for an
+    explicit no-effect/pre-wire refusal, which remains retryable under the same
+    immutable intent.  Every other post-attempt result is accepted or unknown.
+    """
+    import tasks
+    ledger = _scheduled_email_ledger()
+    notice_key, _, _ = _scheduled_outbox_identity(t, "email-disabled")
+
+    def claim_smtp():
+        notice = _direct_outbox().get(notice_key, verify_file=False, confirm_intent=True)
+        if notice is not None:
+            if not _is_scheduled_email_disabled_notice(notice):
+                raise agent.DurableSideEffectPending(notice_key, "scheduled notice identity changed")
+            return None
+        return ledger.prepare(t)
+
+    allowed, entry = await asyncio.to_thread(tasks.call_occurrence_if_open, t, claim_smtp)
+    if not allowed:
+        return False
+    if entry is None:
+        return True
+    key = entry["key"]
+    if entry["state"] == "in_flight":
+        entry = await asyncio.to_thread(
+            ledger.reconcile, key,
+            "scheduled email attempt was interrupted; SMTP outcome is unknown",
+        )
+    if entry["state"] in {"accepted", "unknown"}:
+        return True
+    entry = await asyncio.to_thread(ledger.begin_attempt, key)
+    if entry["state"] in {"accepted", "unknown"}:
+        return True
+    if entry["state"] != "in_flight":
+        return False
+    attempt_id = entry["attempt_id"]
+    intent = entry["intent"]
+    def send_if_schedule_still_owns_occurrence():
+        if not _email_autonomous_enabled():
+            return None
+        return agent.tool_send_email(intent["to"], intent["subject"], intent["body"])
+
+    try:
+        # The scheduler lock spans both the final authority read and the SMTP call.
+        # Cancellation therefore either suppresses this send or arrives after it began.
+        allowed, outcome = await asyncio.to_thread(
+            tasks.call_occurrence_if_open, t, send_if_schedule_still_owns_occurrence)
+    except tasks.OccurrenceOperationError as exc:
+        # The tool does not expose a no-effect proof with an exception. Preserve
+        # conservative unknown custody rather than marking silently or retrying.
+        cause = exc.__cause__ or exc
+        await asyncio.to_thread(
+            ledger.finish, key, attempt_id, "unknown",
+            f"unhandled exception after durable email attempt: {type(cause).__name__}: {cause}",
+        )
+        return True
+    except Exception as exc:
+        # A schedule read/lock failure happened before the tool was invoked. This is
+        # retryable pre-wire custody, not an unknown SMTP outcome.
+        await asyncio.to_thread(
+            ledger.pre_wire_failure, key, attempt_id,
+            f"schedule occurrence authority unavailable before SMTP: {type(exc).__name__}: {exc}",
+        )
+        return False
+    if not allowed:
+        await asyncio.to_thread(
+            ledger.pre_wire_failure, key, attempt_id,
+            "scheduled occurrence is cancelled, advanced, or no longer identical",
+        )
+        return False
+    if outcome is None:
+        await asyncio.to_thread(ledger.pre_wire_failure, key, attempt_id,
+                                "autonomous email was disabled before SMTP")
+        return False
+    if outcome.startswith("Отправлено"):
+        final = "accepted"
+    elif outcome.startswith("НЕ ЗНАЮ"):
+        final = "unknown"
+    elif outcome.startswith("Почта не настроена") or outcome.startswith("Не похоже на адрес"):
+        await asyncio.to_thread(ledger.pre_wire_failure, key, attempt_id, outcome)
+        return False
+    elif (
+            outcome.startswith("Не отправилось (сервер отказался принять письмо):")
+            or (outcome.startswith("Не отправилось (упало на стадии «")
+                and "», до передачи письма):" in outcome)
+            or (outcome.startswith((
+                "Не отправилось: вложение не читается",
+                "Не отправилось: вложения суммарно"))
+                and outcome.endswith("Письмо не уходило."))):
+        # Prefix alone is not no-effect evidence: a negative-looking string may
+        # describe a post-DATA break. Only the mailer's exact no-effect shapes
+        # may return this immutable occurrence to pending.
+        await asyncio.to_thread(ledger.pre_wire_failure, key, attempt_id, outcome)
+        return False
+    else:
+        # An unfamiliar tool refusal is not proof about SMTP.  Fail closed.
+        final = "unknown"
+    await asyncio.to_thread(ledger.finish, key, attempt_id, final, outcome)
+    return True
 
 
 async def _fire_bound_work(t: dict) -> bool | None:
@@ -9389,8 +11834,8 @@ async def _fire_task(t: dict) -> bool | None:
         # есть когда появился тот, кому владение передают. Между этими двумя мгновениями
         # лежат disconnect, переход в поток и проверка мозга — и если там оборвётся,
         # захват снимет жнец под общим замком, а намерение сработает снова.
-        async def _claim() -> None:
-            await asyncio.to_thread(_tasks.claim_open, t["id"], str(kind or ""))
+        async def _claim() -> bool:
+            return await asyncio.to_thread(_tasks.claim_open, t["id"], str(kind or ""))
 
         def _confirm(run_id: str = "") -> None:
             # Зовётся уже из рабочего потока, изнутри хода, сразу после создания рана.
@@ -9436,10 +11881,26 @@ async def _fire_task(t: dict) -> bool | None:
         else:
             await _task_window(goal, on_open=_claim, on_run=_confirm)
     elif kind == "email":
+        notice_key, _, _ = _scheduled_outbox_identity(t, 'email-disabled')
+        notice = await asyncio.to_thread(_direct_outbox().get, notice_key, verify_file=False,
+                                         confirm_intent=True)
+        if notice is not None:
+            if not _is_scheduled_email_disabled_notice(notice):
+                raise agent.DurableSideEffectPending(notice_key, 'scheduled notice identity changed')
+            return True
         if _email_autonomous_enabled():
-            await asyncio.to_thread(agent.tool_send_email, target, (goal or "")[:80], goal)
-        elif OWNER_ID:
-            await _claim_scheduled_text(
+            return await _fire_autonomous_email(t)
+        # A settings change does not erase the existing transport's outcome.
+        ledger = _scheduled_email_ledger()
+        key = scheduled_email.occurrence_key(t)
+        existing = await asyncio.to_thread(ledger.get, key)
+        if existing and existing['state'] == 'in_flight':
+            existing = await asyncio.to_thread(
+                ledger.reconcile, key, "scheduled email interrupted before auto-send was disabled")
+        if existing is not None:
+            return existing['state'] in {'accepted', 'unknown'}
+        if OWNER_ID:
+            claimed = await _claim_scheduled_text(
                 t,
                 peer_id=OWNER_ID,
                 # ⚑ Её голосом, а не машинным. В её канале говорит она — правка Егора
@@ -9453,7 +11914,7 @@ async def _fire_task(t: dict) -> bool | None:
                 purpose="email-disabled",
                 entity=OWNER_ID,
             )
-            return True
+            return claimed is not None
         else:
             return False
     return None
@@ -9527,32 +11988,26 @@ async def _fire_due_tasks() -> None:
         if finished:
             await asyncio.to_thread(_tasks.clear_after_run, held["id"])
             log.info("часы: намерение #%s дождалось рана %s", held.get("id"), run_id[:12])
-    if not _ONE_MIND.locked():
+    if _one_mind_is_free():
         async with _ONE_MIND:
             await asyncio.to_thread(_release_focused_forge_waits)
     ready = await asyncio.to_thread(_tasks.due)
     for t in ready:
-        durable_telegram = (
-            t.get("kind") in {"note"}
-            or (t.get("kind") == "email" and not _email_autonomous_enabled())
-        )
-        if durable_telegram:
-            # The task advances only after an immutable outbox intent exists.
-            # A pending/retry intent is already a durable claim and is replayed
-            # with the same random_id by ``_direct_outbox_once``.
+        if t.get("kind") == "email":
+            # A settled SMTP attempt or an immutable Telegram intent can advance
+            # the schedule. The same occurrence can be replayed after mark_fired fails.
             try:
-                claimed = await _fire_task(t)
+                settled = await _fire_task(t)
             except Exception:
-                log.exception("часы: задача не получила durable claim [%s]", t.get("id"))
+                log.exception("часы: scheduled email не получил durable outcome [%s]", t.get("id"))
                 continue
-            if not claimed:
-                log.warning("часы: задача осталась due без durable claim [%s]", t.get("id"))
+            if not settled:
+                log.warning("часы: scheduled email остался due [%s]", t.get("id"))
                 continue
             try:
                 await asyncio.to_thread(_tasks.mark_fired, t["id"])
             except Exception:
-                # Safe: the unchanged occurrence derives the same outbox key.
-                log.exception("часы: mark_fired упал после durable claim [%s]", t.get("id"))
+                log.exception("часы: mark_fired упал после передачи email [%s]", t.get("id"))
             continue
         # window: намерение помечается сработавшим при РЕАЛЬНОМ открытии окна (внутри
         # _task_window под _ONE_MIND, до disconnect), а не до исполнения — иначе отложенное
@@ -9560,7 +12015,7 @@ async def _fire_due_tasks() -> None:
         # и due() его больше не вернёт. Открытое окно метится до disconnect, поэтому рестарт
         # посреди окна не даёт повторного срабатывания (граница at-most-once сохранена, сдвинута
         # на момент открытия — руминация-петля 06.07 не возвращается).
-        if t.get("kind") in ("window", "wake", "message"):
+        if t.get("kind") in ("window", "wake", "note", "message"):
             # Оба помечаются сработавшими при РЕАЛЬНОМ подъёме (внутри _task_window /
             # _wake_pass, под _ONE_MIND), а не здесь: отложенное занятым замком намерение
             # обязано остаться due, иначе оно теряется молча.
@@ -9569,8 +12024,8 @@ async def _fire_due_tasks() -> None:
             except Exception:
                 log.exception("часы: %s упало [%s]", t.get("kind"), t.get("id"))
             continue
-        # Остальные legacy-виды (автономный email): пометить сработавшей ДО исполнения — они не
-        # используют single-flight-окно, поэтому граница «не более раза» остаётся прежней.
+        # Неизвестные legacy-виды сохраняют прежнюю at-most-once обработку.
+        # Autonomous email выше уже имеет собственный durable outcome boundary.
         try:
             await asyncio.to_thread(_tasks.mark_fired, t["id"])
         except Exception:
@@ -9596,9 +12051,9 @@ async def _consolidate_once() -> None:
     ограничен), пробуждение по её будильнику, доставка forge-события, durable-resume.
     Способов было много и до будильника; будильник добавил ещё один.
 
-    Цена названа честно: пока идёт ночная работа, ответ на ночное сообщение ждёт её
-    конца. Это хуже, чем мгновенный ответ, и лучше, чем ответ, собранный из памяти,
-    которую в тот же момент перекладывают.
+    Между завершёнными этапами её night_handover может передать замок
+    одному ожидающему обращению. Ночной поток ждёт возврата того же замка.
+    По умолчанию сохраняется непрерывное выполнение ночи.
 
     Ночь не ПРОПУСКАЕТСЯ при занятом замке, а ЖДЁТ его — но ждёт в своей задаче, как это
     давно делает часовой пульс. Заботу зовут часы, и заснуть прямо в ней значило бы
@@ -9619,7 +12074,7 @@ async def _run_night_cycle() -> None:
     """Ночной цикл под общим замком: он переписывает то, из чего она думает."""
     import sleep as _sleep
     async with _ONE_MIND:
-        summary = await asyncio.to_thread(_sleep.run_scheduled)
+        summary = await _mind_worker(_service_job("night", _sleep.run_scheduled))
     log.info("сон: %s", summary)
 
 
@@ -9707,7 +12162,7 @@ async def _absence_once() -> None:
             except Exception:
                 convo = ""
             portrait = await asyncio.to_thread(_absence_portrait, name, person.get("slug", ""))
-            reply = await asyncio.to_thread(agent.compose_absence_reply, name, portrait, note, convo)
+            reply = await _mind_worker(agent.compose_absence_reply, name, portrait, note, convo)
             if not reply:
                 continue
             ctx = agent.ChannelContext(chat_id=str(chat_id), is_dm=True, owner=False, known=True, title=name)
@@ -9716,7 +12171,7 @@ async def _absence_once() -> None:
                 "private disclosure at this non-owner DM boundary. Do not edit or judge Praxis's speech.\n\n"
                 f"Conversation:\n{(convo or '')[-1500:]}\n\nSchedule note:\n{(note or '')[:600]}"
             )
-            reply = await asyncio.to_thread(agent.guard_outbound_reply, reply, convo, ctx=ctx,
+            reply = await _mind_worker(agent.guard_outbound_reply, reply, convo, ctx=ctx,
                                             orient=guard_context)
             if not reply:
                 log.info("отсутствие: исходящий guard удержал ответ [%s]", chat_id)
@@ -9937,8 +12392,17 @@ async def _control_once() -> None:
         return
     if _passing:
         return  # не роняем живой ход — попробуем на следующем тике
+    try:
+        published = agent._emit_restart_deployment_notice(reason, agent.run_context.current_run())
+    except Exception:
+        log.warning("deployment notice перед перезапуском контура не записался", exc_info=True)
+        return
+    if not published:
+        log.warning("сохраняю заявку на перезапуск до записи deployment notice")
+        return
     log.warning("перезапуск по запросу контура: %s", reason)
-    selfdev.clear_restart_request()
+    if await asyncio.to_thread(selfdev.clear_restart_request, reason) is False:
+        return
     _SHUTDOWN.set()  # 13.1: этот disconnect — конец процесса, не «поработать и вернуться»
     # ⚠⚠ ВЫХОД ВООРУЖАЕТСЯ ДО DISCONNECT, и это несущее свойство, а не осторожность.
     #
@@ -9981,6 +12445,13 @@ async def _text_outbox_once() -> None:
         _TEXT_SENDING.add(run_id)
         try:
             conversation_id = str(plan.get("conversation_id") or "")
+            if not plan.get("pending_chunks"):
+                await asyncio.to_thread(agent.run_delivery_text_reconcile, run_id)
+                continue
+            if not await asyncio.to_thread(
+                agent.run_telegram_delivery_may_send, run_id, conversation_id,
+            ):
+                continue
             peer_id = str(plan.get("peer_id") or "")
             topic_id = plan.get("topic_id")
             # The durable plan is the routing authority.  Live metadata may
@@ -10008,10 +12479,23 @@ async def _text_outbox_once() -> None:
             recovered_text: list[str] = []
             recovered_ids: list[str] = []
             for chunk in plan.get("pending_chunks") or ():
+                # Дверь перед сетью каждого куска: разрешение выше — не гарантия. Пока
+                # резолвили адрес или уходил предыдущий кусок, ход могли отменить.
+                if not await asyncio.to_thread(
+                        agent.run_telegram_delivery_may_send, run_id, conversation_id):
+                    log.info("durable Telegram text replay [%s]: ход больше не допущен — "
+                             "кусок %s не отправлен", run_id, chunk.get("index"))
+                    break
+                async def before_send():
+                    if not await asyncio.to_thread(
+                            agent.run_telegram_delivery_may_send, run_id, conversation_id):
+                        raise _BackgroundDeliveryHeld(
+                            f"text replay authority changed before SendMessageRequest [{run_id}]")
                 sent, _random_id = await _send_message_idempotent(
                     entity, str(chunk.get("text") or ""),
                     delivery_key=str(chunk.get("delivery_key") or ""),
                     reply_to=chunk.get("reply_to"),
+                    before_send=before_send,
                 )
                 message_id = getattr(sent, "id", None)
                 await asyncio.to_thread(
@@ -10043,6 +12527,8 @@ async def _text_outbox_once() -> None:
                 "durable Telegram text replay [%s] topic=%s chunks=%d reconciled=%s",
                 run_id, topic_id, len(recovered_text), reconciled,
             )
+        except _BackgroundDeliveryHeld:
+            log.info("durable Telegram text replay held before the wire [%s]", run_id)
         except Exception as exc:
             await asyncio.to_thread(agent.run_delivery_failed, run_id, exc)
             log.exception("durable Telegram text replay failed [%s]", run_id)
@@ -10066,6 +12552,8 @@ async def _media_cleanup_once() -> None:
         # Раньше 21 тумбстон августа, чьи results/ сняла ретенция, каждую минуту бил
         # трейсбеком «ResultRef integrity» (275 в час), а staged-копия жила вечно,
         # потому что unlink стоял только ПОСЛЕ успешной финализации.
+        if run_id in _MEDIA_HANDOFFS or run_id in _TEXT_SENDING or queue_id in _MEDIA_SENDING:
+            continue
         if queue_id in _MEDIA_TOMBSTONES_SETTLED or _run_is_settled(run_id):
             _MEDIA_TOMBSTONES_SETTLED.add(queue_id)
             source_rel = str(payload.get("path") or "").strip()
@@ -10095,7 +12583,12 @@ async def _media_cleanup_once() -> None:
 
     # 25.09: перечисление спула читает журнал с диска — не в потоке цикла Telegram
     # (профиль 25.09: часы держали цикл на `_reload_ledger_locked` каждый тик).
+    held_queue_ids = set()
     for item in await asyncio.to_thread(spool.pending):
+        if (item.run_id in _MEDIA_HANDOFFS or item.run_id in _TEXT_SENDING
+                or item.queue_id in _MEDIA_SENDING):
+            held_queue_ids.add(item.queue_id)
+            continue
         policy = await asyncio.to_thread(
             agent.run_delivery_media_retry_policy, item.run_id, item.queue_id,
         )
@@ -10115,7 +12608,7 @@ async def _media_cleanup_once() -> None:
             try:
                 await asyncio.to_thread(
                     spool.fail, item.queue_id,
-                    reason="linked durable run is terminal without this upload",
+                    reason="durable record of permanent Telegram refusal",
                 )
                 item.path.unlink(missing_ok=True)
             except OSError:
@@ -10123,15 +12616,23 @@ async def _media_cleanup_once() -> None:
             except Exception:
                 log.exception("terminal run media cleanup упал [%s]", item.queue_id)
             continue
-        stored_route = _route_from_reference(item.target_chat_id)
-        state_chat_id, meta = _meta_for_delivery(
-            item.target_chat_id, item.reply_to_message_id)
-        meta = meta or {}
-        state_chat_id = str(state_chat_id or stored_route.conversation_id)
-        meta_route = telegram_topics.TopicRoute(
-            str(meta.get("peer_id") or stored_route.peer_id),
-            meta.get("topic_id", stored_route.topic_id),
-        )
+        if policy == "hold" or not await asyncio.to_thread(
+            agent.run_telegram_delivery_may_send,
+            item.run_id, str(item.target_chat_id), queue_id=item.queue_id, scope=item.scope,
+        ):
+            held_queue_ids.add(item.queue_id)
+            continue
+        stored_route = _route_from_state(item.target_chat_id)
+        # For a recovered send, live metadata can supply a cached entity but
+        # cannot replace the authorized conversation or its topic.
+        meta = _meta.get(stored_route.conversation_id)
+        if not isinstance(meta, dict) or (
+            str(meta.get("peer_id") or stored_route.peer_id) != stored_route.peer_id
+            or meta.get("topic_id") != stored_route.topic_id
+        ):
+            meta = {}
+        state_chat_id = stored_route.conversation_id
+        meta_route = stored_route
         entity = meta.get("entity")
         if entity is None:
             try:
@@ -10154,13 +12655,21 @@ async def _media_cleanup_once() -> None:
             family=meta.get("family", False), addressed=meta.get("addressed", False),
             title=meta.get("title"), size=meta.get("size"),
             _scope_override=item.scope)
+        # Дверь перед сетью: разрешение выше — не гарантия, пока резолвили адрес,
+        # ход могли отменить.
+        if not await asyncio.to_thread(
+                agent.run_telegram_delivery_may_send,
+                item.run_id, str(item.target_chat_id), queue_id=item.queue_id, scope=item.scope):
+            held_queue_ids.add(item.queue_id)
+            continue
         await _attempt_queued_media(
             entity, item, ctx=ctx, reply_to=meta_route.topic_id,
-            state_chat_id=state_chat_id,
+            state_chat_id=state_chat_id, held_queue_ids=held_queue_ids,
         )
     import xtts_intent
     await asyncio.to_thread(xtts_intent.cleanup_terminal, spool)
-    removed = await asyncio.to_thread(spool.cleanup)
+    removed = await asyncio.to_thread(
+        spool.cleanup, **({"held_queue_ids": held_queue_ids} if held_queue_ids else {}))
     if removed:
         log.info("media spool: убрано просроченных файлов: %d", len(removed))
     for state in ("expired", "failed"):
@@ -10216,6 +12725,30 @@ def _followup_delivery_projection(item: dict) -> dict:
     }
 
 
+# (id уведомления, причина) тех, о чьем удержании уже сказано в логе.
+_OWNER_DELIVERY_HELD: set = set()
+
+
+def _owner_dm() -> tuple[int | None, str]:
+    """Личный чат владельца либо (None, причина): конфигурация и процесс должны назвать одного."""
+    import notification_text
+    try:
+        return notification_text.owner_dm(os.getenv("PRAXIS_OWNER_ID"), OWNER_ID)
+    except Exception:
+        return None, "unreadable"
+
+
+def _note_held_owner_delivery(delivery_id: str, why: str) -> None:
+    mark = (str(delivery_id), why)
+    if mark in _OWNER_DELIVERY_HELD:
+        return
+    if len(_OWNER_DELIVERY_HELD) > 1000:
+        _OWNER_DELIVERY_HELD.clear()
+    _OWNER_DELIVERY_HELD.add(mark)
+    log.warning("owner-уведомление придержано: личка владельца не доказана (%s) [%s]",
+                why, delivery_id)
+
+
 async def _deliver_owner_item(delivery: dict) -> dict:
     """Deliver one queued inbox item with a stable Telegram transport identity."""
     if (delivery.get("status") != "queued"
@@ -10229,31 +12762,84 @@ async def _deliver_owner_item(delivery: dict) -> dict:
     if current is None:
         return (await asyncio.to_thread(
             owner_delivery.LEDGER.get, str(delivery.get("id") or "")) or delivery)
-    followup_id = str((current.get("correlation") or {}).get("followup_id") or "")
-    if current.get("type") == "followup_answer" and followup_id:
-        thread = await asyncio.to_thread(telegram_followups.LEDGER.get, followup_id)
-        if isinstance(thread, dict):
-            projection = _followup_delivery_projection(thread)
-            if (projection.get("status") != "answered"
-                    or projection.get("revision_source_id")
-                    != str((current.get("provenance") or {}).get("revision_source_id") or "")
-                    or projection.get("excerpt") != str(current.get("body") or "")
-                    or projection.get("title") != str(current.get("title") or "")):
-                await _supersede_pending_followup_deliveries(
-                    followup_id, reason="response_changed_at_transport_boundary")
-                return (await asyncio.to_thread(
-                    owner_delivery.LEDGER.get, str(current.get("id") or "")) or current)
-    sent, random_id = await _send_message_idempotent(
-        OWNER_ID, owner_delivery.format_telegram(current),
-        delivery_key=f"owner-delivery:{current['id']}",
-    )
+    def followup_current():
+        if current.get("type") != "followup_answer":
+            return True
+        link = current.get("correlation") or {}
+        provenance = current.get("provenance") or {}
+        followup_id = str(link.get("followup_id") or "")
+        thread = telegram_followups.LEDGER.get(followup_id) if followup_id else None
+        if not isinstance(thread, dict):
+            return None  # The source may be temporarily unavailable.
+        if thread.get("notice_attempt"):
+            return None  # Already crossed the transport boundary. Reconcile its exact row only.
+        projection = _followup_delivery_projection(thread)
+        response = thread.get("response") or {}
+        return (thread.get("id") == followup_id
+                and thread.get("notice_epoch", 0) == provenance.get("notice_epoch", 0)
+                and telegram_followups._owes_owner_notice(thread)
+                and provenance.get("source_id") == followup_id
+                and provenance.get("source") == "telegram_followups"
+                and all(not link.get(k) or str(link[k]) == str(response.get(k) or "")
+                        for k in ("message_id", "peer_id"))
+                and (not link.get("sent_message_id")
+                     or str(link["sent_message_id"]) == str(thread.get("sent_message_id") or ""))
+                and projection["status"] == "answered" and bool(projection["revision_source_id"])
+                and projection["revision_source_id"] == provenance.get("revision_source_id")
+                and projection["excerpt"] == current.get("body") and projection["title"] == current.get("title"))
+
+    async def obsolete():
+        # Supersede only this exact snapshot. A newer answer can already be queued.
+        try:
+            return await asyncio.to_thread(
+                owner_delivery.LEDGER.transition, current["id"], "superseded",
+                expected_revision=current["revision"], detail={"reason": "response_changed_at_transport_boundary"})
+        except (KeyError, ValueError):
+            return await asyncio.to_thread(owner_delivery.LEDGER.get, current["id"]) or current
+
+    valid = await asyncio.to_thread(followup_current)
+    if valid is not True:
+        return await obsolete() if valid is False else current
+    # Адресат восстановленного уведомления доказывается перед сетью, а не наследуется
+    # от константы импорта: это должна быть именно личка владельца.
+    chat, why = _owner_dm()
+    if chat is None:
+        _note_held_owner_delivery(str(current.get("id") or ""), why)
+        return current  # hold: queued, nothing sent, nothing marked
+
+    async def before_send():
+        # Both journals can change during entity lookup and text parsing.
+        # No suspension between these reads, recipient check and client call.
+        fresh = owner_delivery.LEDGER.current_for_transport(
+            current["id"], transport="telegram", expected_revision=current["revision"])
+        if fresh != current or followup_current() is not True:
+            raise _BackgroundDeliveryHeld("owner notification is no longer current")
+        bound_chat, reason = _owner_dm()
+        if bound_chat != chat:
+            _note_held_owner_delivery(current['id'], reason or 'binding_changed')
+            raise _BackgroundDeliveryHeld('owner chat changed during transport preparation')
+        if current.get("type") == "followup_answer":
+            link = current["correlation"]
+            if not telegram_followups.LEDGER.begin_notice(
+                    link["followup_id"], current["id"], current["provenance"]["revision_source_id"],
+                    epoch=current["provenance"].get("notice_epoch", 0)):
+                raise _BackgroundDeliveryHeld("follow-up already claimed or changed")
+
+    try:
+        sent, random_id = await _send_message_idempotent(
+            chat, owner_delivery.format_telegram(current),
+            delivery_key=f"owner-delivery:{current['id']}", before_send=before_send,
+            expected_user_id=chat,
+        )
+    except _BackgroundDeliveryHeld:
+        if await asyncio.to_thread(followup_current) is False:
+            return await obsolete()
+        return current
     return await asyncio.to_thread(
-        owner_delivery.LEDGER.mark_delivered,
-        current["id"], transport="telegram",
-        receipt={
-            "message_id": getattr(sent, "id", None),
-            "random_id": str(random_id),
-        },
+        owner_delivery.LEDGER.transition, current["id"], "delivered",
+        expected_revision=current["revision"],
+        detail={"transport": "telegram", "receipt": {
+            "message_id": getattr(sent, "id", None), "random_id": str(random_id)}},
     )
 
 
@@ -10261,8 +12847,25 @@ async def _owner_deliveries_once() -> None:
     """Replay the private owner inbox through Telegram without invoking a model."""
     if not OWNER_ID:
         return
-    pending = await asyncio.to_thread(owner_delivery.LEDGER.pending, limit=10)
-    for delivery in pending:
+    def candidates():
+        # Use the ledger's full pending window. Never spend a slot on an
+        # unknown attempt. The final door still rechecks both ledgers.
+        rows = owner_delivery.LEDGER.pending(limit=100_000)
+        if not any(row.get("type") == "followup_answer" for row in rows[:10]):
+            return rows[:10]
+        available = {thread["id"] for thread in telegram_followups.LEDGER.snapshot()
+                     if thread.get("id") and not thread.get("notice_attempt")}
+        eligible = []
+        for row in rows:
+            if (row.get("type") == "followup_answer"
+                    and (row.get("correlation") or {}).get("followup_id") not in available):
+                continue
+            eligible.append(row)
+            if len(eligible) == 10:
+                break
+        return eligible
+
+    for delivery in await asyncio.to_thread(candidates):
         await _deliver_owner_item(delivery)
 
 
@@ -10270,8 +12873,8 @@ async def _supersede_pending_followup_deliveries(followup_id: str, *, reason: st
     """Suppress queued (never sent) owner copies for a revised/deleted response.
 
     Delivered/read items are immutable evidence: Telegram cannot recall them and this
-    helper deliberately makes no such claim.  A later accepted edit gets a fresh delivery
-    identity from its revision source id; deletion leaves no current notification.
+    helper deliberately makes no such claim. An edit may replace an unsent row only
+    before its transport claim. A later edit cannot order another notification.
     """
     if not followup_id:
         return 0
@@ -10282,6 +12885,9 @@ async def _supersede_pending_followup_deliveries(followup_id: str, *, reason: st
         if (row.get("status") != "queued"
                 or str((row.get("correlation") or {}).get("followup_id") or "")
                 != followup_id):
+            continue
+        thread = await asyncio.to_thread(telegram_followups.LEDGER.get, followup_id)
+        if thread and (thread.get("notice_attempt") or {}).get("delivery_id") == row.get("id"):
             continue
         try:
             await asyncio.to_thread(
@@ -10298,11 +12904,35 @@ async def _supersede_pending_followup_deliveries(followup_id: str, *, reason: st
     return changed
 
 
+async def _confirm_followup(followup_id, delivery):
+    if not delivery or not delivery.get("delivered_at"):
+        return
+    link, proof = delivery.get("correlation") or {}, delivery.get("provenance") or {}
+    if (delivery.get("type") == "followup_answer" and link.get("followup_id") == followup_id
+            and proof.get("source") == "telegram_followups" and proof.get("source_id") == followup_id
+            and (delivery.get("delivery") or {}).get("transport") == "telegram"):
+        await asyncio.to_thread(
+            telegram_followups.LEDGER.mark_notified, followup_id,
+            expected_source=str(proof.get("revision_source_id") or ""), delivery_id=delivery["id"])
+
+
 async def _followups_once() -> None:
     """Project concrete replies into the owner inbox, then deliver via Telegram."""
     if not OWNER_ID:
         return
-    pending = await asyncio.to_thread(telegram_followups.LEDGER.pending_notifications)
+    candidates = await asyncio.to_thread(
+        telegram_followups.LEDGER.pending_notifications, include_attempts=True)
+    # Reconcile all admitted attempts first. Only new notices consume the
+    # per-tick budget read by rails._followup_caps and its independent check.
+    pending = []
+    for item in candidates:
+        attempt = item.get("notice_attempt")
+        if attempt:
+            # A crash may separate acceptance from the follow-up ledger write.
+            delivery = await asyncio.to_thread(owner_delivery.LEDGER.get, attempt["delivery_id"])
+            await _confirm_followup(item["id"], delivery)
+        else:
+            pending.append(item)
     for item in pending[:10]:
         response = item.get("response") or {}
         excerpt = str(response.get("text") or "(без текста)")[:1200]
@@ -10339,6 +12969,7 @@ async def _followups_once() -> None:
             },
             reason="Пришёл ответ в отслеживаемой Telegram-нити.",
             provenance={
+                "notice_epoch": item.get("notice_epoch", 0),
                 "source": "telegram_followups", "source_id": followup_id,
                 "revision_source_id": str(
                     response.get("revision_source_id") or response.get("message_id") or ""),
@@ -10354,31 +12985,20 @@ async def _followups_once() -> None:
                 f"telegram-followup:{followup_id}:answer:"
                 f"{response.get('peer_id')}:{response.get('message_id')}:"
                 f"{response.get('revision_source_id') or response.get('message_id')}"
+                + (f":epoch:{item['notice_epoch']}" if item.get("notice_epoch") else "")
             ),
             coalesce_key=f"telegram-followup:{followup_id}:answer",
         )
-        # The response may be edited/deleted after pending_notifications() but before
-        # transport send.  Re-read its lineage and never send a stale queued payload.
-        current = await asyncio.to_thread(
-            telegram_followups.LEDGER.get, followup_id)
-        if isinstance(current, dict):
-            current_response = current.get("response") or {}
-            if (current.get("status") != "answered"
-                    or str(current_response.get("revision_source_id")
-                           or current_response.get("message_id") or "")
-                    != str(response.get("revision_source_id")
-                           or response.get("message_id") or "")):
-                await _supersede_pending_followup_deliveries(
-                    followup_id, reason="response_changed_before_delivery")
-                continue
+        # The transport checks this exact row and its source before sending.
+        # A previously accepted row is evidence only for its own response.
         delivery = await _deliver_owner_item(delivery)
-        if delivery.get("status") != "delivered":
+        if not delivery.get("delivered_at"):
             log.info(
                 "FOLLOW-UP %s: owner-delivery=%s not delivered (state=%s)",
                 followup_id, delivery.get("id"), delivery.get("status"),
             )
             continue
-        await asyncio.to_thread(telegram_followups.LEDGER.mark_notified, followup_id)
+        await _confirm_followup(followup_id, delivery)
         log.info(
             "FOLLOW-UP %s: owner-delivery=%s state=%s",
             followup_id, delivery.get("id"), delivery.get("status"),
@@ -10608,7 +13228,7 @@ async def _durable_resume_once() -> None:
     if now < float(_resume_failures["not_before"]):
         return
     async with _ONE_MIND:
-        reports = await asyncio.to_thread(agent.resume_durable_runs, limit=20)
+        reports = await _mind_worker(agent.resume_durable_runs, limit=20)
     failed_ids = set()
     for report in reports:
         status = str(report.get("status") or "")
@@ -10992,26 +13612,40 @@ async def _run_voice_result_pass():
             await asyncio.to_thread(events.mark_delivered, [key])
             return
         try:
-            envelope, ctx = await asyncio.to_thread(agent.voice_generation_event_turn, event,
-                                                    epoch_tape=epoch_tape)
+            (envelope, ctx), cancelled = await _await_despite_cancellation(
+                asyncio.to_thread(agent.voice_generation_event_turn, event, epoch_tape=epoch_tape))
             if envelope.failed or envelope.deferred or envelope.retry_media:
+                if cancelled:
+                    raise asyncio.CancelledError
                 return
             # Plain final model text is not a second implicit chat sender here.
             # reply is available during this event turn for an explicit text message.
             if envelope.outbound:
                 route = _route_from_reference(ctx.chat_id)
-                _stage_authorized_media(envelope.outbound, reply_to=route.topic_id)
-                await asyncio.to_thread(agent.run_delivery_started, envelope.run_id,
-                    chat_id=ctx.chat_id, text_chars=0, media_count=len(envelope.outbound),
-                    media_queue_ids=[item.queue_id for item in envelope.outbound])
-                for item in envelope.outbound:
-                    await _queue_and_send_media(int(route.peer_id), item, ctx=ctx,
-                                                reply_to=route.topic_id, state_chat_id=str(ctx.chat_id))
-                await asyncio.to_thread(agent.run_delivery_blocked, envelope.run_id,
-                                         reason='explicit voice delivery queued independently of the result event')
+                _MEDIA_HANDOFFS.add(envelope.run_id)
+                try:
+                    _stage_authorized_media(envelope.outbound, reply_to=route.topic_id)
+                    await asyncio.to_thread(agent.run_delivery_started, envelope.run_id,
+                        chat_id=ctx.chat_id, text_chars=0, media_count=len(envelope.outbound),
+                        media_queue_ids=[item.queue_id for item in envelope.outbound])
+                    delivered = []
+                    for item in envelope.outbound:
+                        delivered.append(await _queue_and_send_media(
+                            int(route.peer_id), item, ctx=ctx, reply_to=route.topic_id,
+                            state_chat_id=str(ctx.chat_id)))
+                    if all(delivered):
+                        await asyncio.to_thread(agent.run_delivery_finalize_recovered,
+                                                envelope.run_id, media_count=len(delivered))
+                    else:
+                        await asyncio.to_thread(agent.run_delivery_blocked, envelope.run_id,
+                            reason='explicit voice delivery queued independently of the result event')
+                finally:
+                    _MEDIA_HANDOFFS.discard(envelope.run_id)
             else:
                 await asyncio.to_thread(agent.run_delivery_completed, envelope.run_id, silent=True)
             await asyncio.to_thread(events.mark_delivered, [key])
+            if cancelled:
+                raise asyncio.CancelledError
         except Exception:
             log.warning('late speech result turn failed key=%s', key, exc_info=True)
 
@@ -11058,11 +13692,9 @@ async def _voice_jobs_once():
 async def _run_forge_event_pass() -> None:
     """Доставка forge-событий ОДНИМ её ходом (коалесцированно), под _ONE_MIND.
 
-    Порядок (урок скептиков Этапа 1 — не повторить гэп старого пути с двух сторон):
-    durable-журнал уже записан продюсером → мозг жив? → bump_attempts (крашеустойчивый
-    счёт) → ход → ТОЛЬКО ПОТОМ mark_delivered. Мёртвый мозг = события ждут, не текут;
-    краш посреди хода = повторная доставка (макс MAX_DELIVERY_ATTEMPTS, ядовитое
-    событие гасится ГРОМКО, не молча). Telethon НЕ закрываем: это не окно."""
+    До входа в модель проверяем бюджет без списания. Владелец публикации
+    сохраняется до обращения к модели. Попытку списываем после неудачи,
+    подтверждённую доставку закрываем. Неопределённый исход остаётся за ходом."""
     global _FORGE_EVENT_LAST
     from core import events as core_events
     if _ONE_MIND.locked():
@@ -11071,25 +13703,51 @@ async def _run_forge_event_pass() -> None:
         try:
             if not await asyncio.to_thread(agent.llm.configured):
                 return  # мозг недоступен: не потреблять, вернёмся когда оживёт
-            selected = await asyncio.to_thread(_focused_forge_keys)
-            events = await asyncio.to_thread(core_events.undelivered,
-                                             {"subagent_result", "forge_review_result"},
-                                             exclude_keys=selected)
-            if not events:
+            if not core_events.enabled():
                 return
-            _FORGE_EVENT_LAST["ts"] = time.time()
-
+            selected = await asyncio.to_thread(_focused_forge_keys)
+            import work_return
+            linked_route = (os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2"
+                            or (agent.BASE / "memory/work/linked").is_dir())
+            if linked_route:
+                (owned, entered), interrupted = await _await_despite_cancellation(asyncio.to_thread(
+                    _service_job("service", work_return.pump_pass), agent.BASE, agent._runs(),
+                    selected, agent.forge_event_turn, agent.forge_wake_key,
+                    _FORGE_EVENT_LAST.get("prefer_ordinary", False)))
+                _FORGE_EVENT_LAST["prefer_ordinary"] = entered
+                if owned or entered:
+                    _FORGE_EVENT_LAST["ts"] = time.time()
+                if interrupted:
+                    raise asyncio.CancelledError
+                if entered:
+                    # Leave the ordinary queue and its attempt counters untouched.
+                    # Release _ONE_MIND so a queued chat can enter between turns.
+                    return
+                selected = set(selected) | owned
+            if not core_events.enabled():
+                return
             def _key(e: dict) -> str:
-                return str(e.get("dedup_key") or e.get("id") or "")
+                return core_events.delivery_key(e)
 
-            counts = await asyncio.to_thread(core_events.bump_attempts,
-                                             [_key(e) for e in events])
-            poisoned = [e for e in events
-                        if counts.get(_key(e), 1) > core_events.MAX_DELIVERY_ATTEMPTS]
-            if poisoned:
-                log.warning("forge-события гашу после %d неудачных доставок (не молча): %s",
-                            core_events.MAX_DELIVERY_ATTEMPTS,
-                            ", ".join(_key(e) for e in poisoned))
+            # A full page of pending deliveries cannot hide another worker.
+            excluded = set(selected)
+            while True:
+                # Even after rollback a task can be stamped before its TASK.md exists.
+                page = await asyncio.to_thread(work_return.ordinary_page, agent.BASE, excluded)
+                if not page:
+                    return
+                completed, pending = await asyncio.to_thread(
+                    agent.resumed_wakes, [agent.forge_wake_key(e) for e in page])
+                events = [e for e in page if agent.forge_wake_key(e) not in pending]
+                if events:
+                    break
+                additional = {e.get("dedup_key") or e["id"] for e in page} - excluded
+                if not additional:
+                    return
+                excluded = excluded | additional
+            _FORGE_EVENT_LAST["ts"] = time.time()
+            recovered = [e for e in events if agent.forge_wake_key(e) in completed]
+            events = [e for e in events if e not in recovered]
             import forge
             already_shown = await asyncio.to_thread(forge._wake_load_seen)
 
@@ -11109,23 +13767,52 @@ async def _run_forge_event_pass() -> None:
                         or bool(p.get("reported_inline"))
                         or f"{p.get('task_id')}:{p.get('agent_id')}" in already_shown)
 
-            quiet = [e for e in events if e not in poisoned and _quiet(e)]
-            loud = [e for e in events if e not in poisoned and e not in quiet]
-            turn_ok = True
-            if loud:
-                try:
-                    await asyncio.to_thread(agent.forge_event_turn, loud)
-                    log.info("forge-события доставлены ходом: %d (тихо: %d)",
-                             len(loud), len(quiet))
-                except Exception:
-                    # Ход упал (расписка held=error уже в turns) — loud НЕ помечаем:
-                    # придут снова, попытка учтена bump_attempts, кап гасит громко.
-                    turn_ok = False
-                    log.warning("forge_event ход упал — события ждут повторной доставки",
-                                exc_info=True)
-            delivered_now = (loud if turn_ok else []) + quiet + poisoned
-            await asyncio.to_thread(core_events.mark_delivered,
-                                    [_key(e) for e in delivered_now])
+            quiet = [e for e in events if _quiet(e)]
+            fresh = [e for e in events if e not in quiet]
+
+            def _consume():
+                # The sole consumer holds _ONE_MIND. A process exit here must
+                # leave even the final unstarted attempt available on restart.
+                counts = core_events.next_attempts_if([_key(e) for e in fresh], core_events.enabled)
+                exhausted = [e for e in fresh if counts.get(_key(e), 0) > core_events.MAX_DELIVERY_ATTEMPTS]
+                loud = [e for e in fresh if _key(e) in counts and e not in exhausted]
+                proven = list(recovered)
+                if loud:
+                    if not core_events.enabled():
+                        return proven, []
+                    try:
+                        agent.forge_event_turn(loud)
+                    except agent.ForgeEventNotDispatched:
+                        log.warning("forge_event остановлен до обращения к модели", exc_info=True)
+                    except Exception:
+                        # An uncertain dispatch is already indexed and stays
+                        # under its original run even if the counter write fails.
+                        core_events.bump_attempts([_key(e) for e in loud])
+                        log.warning("forge_event ход прерван, публикации сохранены",
+                                    exc_info=True)
+                    else:
+                        proven.extend(loud)
+                        log.info("forge-события доставлены ходом: %d", len(loud))
+
+                # Only genuine completion survives a switch during a turn.
+                # Silent and exhausted rows need a fresh, locked disposition.
+                silent = quiet + exhausted
+                if silent and not core_events.mark_delivered_if([_key(e) for e in silent], core_events.enabled):
+                    return proven, []
+                if exhausted:
+                    log.warning("forge-события гашу после %d неудачных доставок (не молча): %s",
+                                core_events.MAX_DELIVERY_ATTEMPTS, ", ".join(_key(e) for e in exhausted))
+                return proven, silent
+
+            (proven, silent), cancelled = await _await_despite_cancellation(
+                asyncio.to_thread(_service_job("service", _consume)))
+            if proven:
+                await asyncio.to_thread(core_events.mark_delivered, [_key(e) for e in proven])
+            delivered_now = proven + silent
+            if not delivered_now:
+                if cancelled:
+                    raise asyncio.CancelledError
+                return
             # мост к старому пути: при выключении контура часовой фолбэк не покажет
             # уже прожитое второй раз. ТОЛЬКО терминальные (базовый ключ без суффикса):
             # overdue-СИГНАЛ не хоронит будущее реальное завершение юнита.
@@ -11148,6 +13835,8 @@ async def _run_forge_event_pass() -> None:
             except Exception:
                 pass
             await asyncio.to_thread(core_events.compact)
+            if cancelled:
+                raise asyncio.CancelledError
         except Exception:
             log.exception("forge-event доставка упала")
 
@@ -11170,10 +13859,16 @@ async def _forge_events_once() -> None:
         if not core_events.enabled():
             return
         await asyncio.to_thread(forge.reconcile_subagent_events)
+        repair_due = False
+        if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2":
+            import work_return
+            repair_due = await asyncio.to_thread(work_return.scan_due, agent.BASE)
         try:
             stat = core_events.JOURNAL.stat()
         except OSError:
-            return  # журнала ещё нет — эмитов не было
+            if not repair_due:
+                return  # журнала ещё нет — эмитов не было
+            stat = None
         # Отпечаток «пустого» журнала — время И размер И инода, не голый mtime.
         # Шаг файловых часов — миллисекунды (замер 9be6cbec), и emit субагента в
         # тот же тик, что прошлое «пусто», делал журнал невидимым до СЛЕДУЮЩЕЙ
@@ -11181,11 +13876,11 @@ async def _forge_events_once() -> None:
         # часами, и плод форжа не будил её до утреннего трафика (адверсарка 28.08,
         # худшее из шести мест класса «кэш по голому mtime»). Размер ловит любую
         # дозапись в слепом тике, инода — подмену файла компактом.
-        stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-        if stamp == _FORGE_EVENT_LAST.get("empty_stamp"):
+        stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino) if stat else None
+        if not repair_due and stamp == _FORGE_EVENT_LAST.get("empty_stamp"):
             return  # с прошлого «пусто» журнал не менялся — не парсим зря
         pending = await asyncio.to_thread(core_events.undelivered, {"subagent_result","forge_review_result"}, 1)
-        if not pending:
+        if not pending and not repair_due:
             _FORGE_EVENT_LAST["empty_stamp"] = stamp
             return
     except Exception:
@@ -11203,18 +13898,28 @@ async def _forge_events_once() -> None:
     _FORGE_EVENTS_TASK = asyncio.create_task(_run_forge_event_pass())
 
 
+async def _queued_moderation_pass() -> None:
+    global _MODERATION_QUEUED
+    # No suspension between publishing this flag and entering Lock.acquire().
+    _MODERATION_QUEUED = True
+    try:
+        await _run_moderation_event_pass()
+    finally:
+        _MODERATION_QUEUED = False
+
+
 async def _run_moderation_event_pass() -> None:
     """Deliver privacy-minimal moderation review facts as one live wake."""
     global _MODERATION_PRIORITY_PENDING
     from core import events as core_events
-    if _ONE_MIND.locked():
-        return
     async with _ONE_MIND:
         # The priority is consumed only when this review owns the shared voice turn.
         # Until then ordinary debounced chats yield, so a review cannot starve behind them.
         _MODERATION_PRIORITY_PENDING = False
-        if not await asyncio.to_thread(agent.llm.configured):
+        # The source may have been switched off or drained while we waited.
+        if not core_events.enabled() or not await asyncio.to_thread(agent.llm.configured):
             return
+        cancelled = False
         raw_events = await asyncio.to_thread(core_events.undelivered, {"moderation_review"})
         if not raw_events:
             return
@@ -11314,12 +14019,14 @@ async def _run_moderation_event_pass() -> None:
                         "твоего вызова не сработает, но умолчание теперь такое.\n"
                         "Ниже по каждому срабатыванию: текст сообщения, автор, место, "
                         "сработавшие признаки и ВСЕ меры, уже применённые к этому "
-                        "отправителю. Пустой `prior_measures` значит, что человек здесь "
-                        "впервые; `already_deleted` — что сообщение уже снято и бить по "
+                        "отправителю. Пустой `prior_measures` значит лишь отсутствие "
+                        "показанных прежних мер модерации, а не первое появление человека "
+                        "в комнате; `already_deleted` — что сообщение уже снято и бить по "
                         "нему второй раз не надо.\n"
                         + json.dumps(facts, ensure_ascii=False, separators=(",", ":")))
                 try:
-                    await asyncio.to_thread(agent.wake_turn, goal)
+                    _, cancelled = await _await_despite_cancellation(
+                        asyncio.to_thread(agent.wake_turn, goal))
                     log.info("moderation-review события доставлены ходом: %d", len(actionable))
                 except Exception:
                     turn_ok = False
@@ -11335,6 +14042,8 @@ async def _run_moderation_event_pass() -> None:
                         ", ".join(_key(e) for e in poisoned))
         await asyncio.to_thread(core_events.mark_delivered, [_key(e) for e in delivered])
         await asyncio.to_thread(core_events.compact)
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 async def _moderation_events_once() -> None:
@@ -11393,14 +14102,88 @@ async def _moderation_events_once() -> None:
         else:
             log.debug("moderation-events tick failed", exc_info=True)
         return
-    # Make a persisted review the next claimant of the shared voice turn.  This does not
-    # decide a moderation outcome and is cleared only by _run_moderation_event_pass.
-    _MODERATION_PRIORITY_PENDING = True
-    if _passing or any(not task.done() for task in _debounce.values()):
-        return
+    # A running review still sees its own undelivered batch. Do not raise a
+    # second priority flag for it. The next tick checks any new facts.
     if _MODERATION_EVENTS_TASK is not None and not _MODERATION_EVENTS_TASK.done():
         return
-    _MODERATION_EVENTS_TASK = asyncio.create_task(_run_moderation_event_pass())
+    _MODERATION_PRIORITY_PENDING = True
+    if _passing and _one_mind_is_free():
+        return  # a chat has claimed the pass but has not entered the lock yet
+    # Queue once, even during a live turn or debounce. A detached waiter does
+    # not block the clock, consume an attempt, or reserve any event payload.
+    _MODERATION_EVENTS_TASK = asyncio.create_task(_queued_moderation_pass())
+
+
+async def _run_mail_event_pass() -> None:
+    """Deliver new external letters as one bounded, truthful mail_event turn."""
+    from core import events as core_events
+    if _ONE_MIND.locked():
+        return
+    async with _ONE_MIND:
+        try:
+            if not await asyncio.to_thread(agent.llm.configured):
+                return
+            events = await asyncio.to_thread(core_events.undelivered, {"mail_received"}, 20)
+            if not events:
+                return
+
+            def _key(item: dict) -> str:
+                return str(item.get("dedup_key") or item.get("id") or "")
+
+            malformed = [item for item in events
+                         if not isinstance(item.get("payload"), dict)
+                         or not str((item.get("payload") or {}).get("hash") or "")]
+            valid = [item for item in events if item not in malformed]
+            if malformed:
+                log.warning("mail-события без hash погашены отдельно: %s",
+                            ", ".join(_key(item) for item in malformed))
+            counts = await asyncio.to_thread(core_events.bump_attempts,
+                                             [_key(item) for item in valid])
+            poisoned = [item for item in valid
+                        if counts.get(_key(item), 1) > core_events.MAX_DELIVERY_ATTEMPTS]
+            loud = [item for item in valid if item not in poisoned]
+            turn_ok = True
+            cancelled = False
+            if loud:
+                try:
+                    _, cancelled = await _await_despite_cancellation(
+                        asyncio.to_thread(_service_job("service", agent.mail_event_turn), loud))
+                    log.info("mail-события доставлены одним ходом: %d", len(loud))
+                except Exception:
+                    turn_ok = False
+                    log.warning("mail_event ход упал; события ждут повторной доставки",
+                                exc_info=True)
+            if poisoned:
+                log.warning("mail-события погашены после %d попыток: %s",
+                            core_events.MAX_DELIVERY_ATTEMPTS,
+                            ", ".join(_key(item) for item in poisoned))
+            delivered = malformed + poisoned + (loud if turn_ok else [])
+            await asyncio.to_thread(core_events.mark_delivered,
+                                    [_key(item) for item in delivered])
+            await asyncio.to_thread(core_events.compact)
+            if cancelled:
+                raise asyncio.CancelledError
+        except Exception:
+            log.exception("mail-event доставка упала")
+
+
+async def _mail_events_once() -> None:
+    global _MAIL_EVENTS_TASK
+    try:
+        from core import events as core_events
+        if not core_events.enabled():
+            return
+        pending = await asyncio.to_thread(core_events.undelivered, {"mail_received"}, 1)
+        if not pending:
+            return
+    except Exception:
+        log.debug("mail-events тик упал", exc_info=True)
+        return
+    if _passing or any(not task.done() for task in _debounce.values()):
+        return
+    if _MAIL_EVENTS_TASK is not None and not _MAIL_EVENTS_TASK.done():
+        return
+    _MAIL_EVENTS_TASK = asyncio.create_task(_run_mail_event_pass())
 
 
 async def _work_engine_once() -> None:
@@ -11462,41 +14245,76 @@ async def _epoch_repair_once() -> None:
         _EPOCH_REPAIR_TASK = None
     requests = await asyncio.to_thread(epoch_repair.pending)
     if not requests:
+        hint = epoch_repair.next_archive_check()
+        if hint is not None:
+            _EPOCH_REPAIR_TASK = asyncio.create_task(asyncio.to_thread(epoch_repair.check_archive, hint))
         return
-    request = requests[0]
+
+    def armed_ids(chat):
+        return {rid for registry in (_group_wakes, _group_wakes_waiting)
+                if (wake := registry.get(chat)) is not None for rid in wake.epoch_repair_ids}
 
     async def work():
+        # Do not keep rebuilding the same large tape while a retained wake is
+        # already queued or its run is starting. Another room can make progress.
+        for request in requests:
+            chat = request["chat"]
+            if chat not in _passing and request["id"] not in armed_ids(chat):
+                break
+        else:
+            return
+
         try:
             result = await asyncio.to_thread(epoch_repair.repair_step, request)
             if result["state"] == "ready":
                 chat = request["chat"]
                 if chat in _passing:
                     return
-                batch = [r for r in await asyncio.to_thread(epoch_repair.pending) if r["chat"] == chat]
+                ready = await asyncio.to_thread(epoch_repair.pending)
+                installed = armed_ids(chat)
+                candidates = [r for r in ready if r["chat"] == chat and r["id"] not in installed]
+                if not candidates:
+                    return
+
+                def owner(row):
+                    return bool(row["wake"]["addressed"] and str(row["wake"]["sender_id"]) == str(OWNER_ID))
+
+                # The two authorities never adopt one another's retained ids.
+                principal = any(owner(r) for r in candidates)
+                batch = [r for r in candidates if owner(r) == principal]
+                excluded = {r["wake"]["mid"] for r in ready
+                            if r["chat"] == chat and owner(r) != principal}
                 if not batch:
+                    return
+                if chat in _passing:
                     return
                 current = _group_wakes.get(chat)
                 ids = tuple(r["id"] for r in batch)
-                if current is not None and set(ids) <= set(current.epoch_repair_ids):
-                    return
                 latest = max(batch, key=lambda r: (bool(r["wake"]["addressed"]),
                                                    float(r["wake"]["message_ts"])))
-                if current is None or current.message_ts < float(latest["wake"]["message_ts"]):
+                if (current is None or current.owner != principal
+                        or current.message_ts < float(latest["wake"]["message_ts"])):
                     trigger = dict(latest["wake"])
                     trigger["is_owner"] = str(trigger["sender_id"]) == str(OWNER_ID)
                     wake = await asyncio.to_thread(_group_trigger_snapshot, chat, **trigger)
                     wake = replace(wake, reply_targets_snapshot=tuple(
                         tuple(row) for row in latest.get("reply_targets", ())))
                 else:
-                    wake = current
-                media = {(str(ref.path), ref.sha256, ref.message_id): ref for ref in wake.media_snapshot}
+                    wake = _plain_wake(current)
+                if chat in _passing or not set(ids).isdisjoint(armed_ids(chat)):
+                    return
+                media = {(str(ref.path), ref.sha256, ref.message_id): ref for ref in wake.media_snapshot
+                         if ref.message_id not in excluded}
                 for row in batch:
                     for saved in row.get("media", ()):
+                        if saved.get("message_id") in excluded:
+                            continue
                         ref = media_core.MediaRef(**dict(saved, path=Path(saved["path"])))
                         media.setdefault((str(ref.path), ref.sha256, ref.message_id), ref)
                 wake = replace(wake, epoch_repair_ids=tuple(dict.fromkeys(wake.epoch_repair_ids + ids)),
                                media_snapshot=tuple(media.values()))
                 if _install_group_wake(chat, wake):
+                    await _persist_group_wake_state_offloop()
                     meta = _meta.setdefault(chat, {})
                     meta.setdefault("is_dm", False)
                     meta.setdefault("peer_id", _route_from_state(chat).peer_id)
@@ -11583,6 +14401,7 @@ def _clock_jobs() -> dict:
         "forge_events": (max(CLOCK_TICK, 5.0), _forge_events_once),
         "voice_jobs": (max(CLOCK_TICK, 2.0), _voice_jobs_once),
         "moderation_events": (max(CLOCK_TICK, 5.0), _moderation_events_once),
+        "mail_events": (max(CLOCK_TICK, 5.0), _mail_events_once),
         # Оборот 3: движок работ. Часы только спрашивают «созрело ли»; что именно —
         # решает её леджер желаний. Рычаг опущен по умолчанию (PRAXIS_WORK_ENGINE).
         "work_engine": (300.0, _work_engine_once),
@@ -11625,7 +14444,8 @@ def _clock_initial_deadlines(now: float, jobs: dict) -> dict[str, float]:
 # ход отвечал человеку второй раз. Тик ящика дёшев (замер 13.09: `pending()` 0,9 с,
 # `accepted()` 0,9 с при 2 701 записи), модель не зовёт и держит свой межпроцессный замок —
 # ему нечего ждать в общей очереди. Таблица `_clock_jobs()` не меняется: разрез делает `_clock`.
-_CLOCK_SIDE_CARES = frozenset({"direct_outbox", "voice_jobs", "owner_telegram"})
+# Keep attachment retries independent of slow memory work and durable resumes.
+_CLOCK_SIDE_CARES = frozenset({"direct_outbox", "media", "voice_jobs", "owner_telegram", "schedule"})
 
 
 def _split_clock_jobs(jobs: dict) -> tuple[dict, dict]:
@@ -11676,6 +14496,23 @@ async def _clock_pass(now: float, next_at: dict, jobs: dict) -> list[str]:
     return fired
 
 
+async def _receipt_worker(queue: asyncio.Queue) -> None:
+    """Join the ordinary single-flight queue without holding up outbox retries."""
+    while True:
+        hint = await queue.get()
+        try:
+            async with _ONE_MIND:
+                if _SHUTDOWN.is_set() or _EXPECT_DISCONNECT.is_set():
+                    continue
+                reports = await _mind_worker(agent.resume_durable_runs, limit=1, transport_receipt=hint)
+                if reports:
+                    log.info("media receipt resume run=%s status=%s", hint[0], reports[0].get('status'))
+        except Exception:
+            log.exception("media receipt resume failed [%s], ordinary scan retained", hint[0])
+        finally:
+            queue.task_done()
+
+
 async def _clock() -> None:
     """Единая периодика вместо _buf_flusher/_scheduler/_consolidator/_heartbeat.
 
@@ -11683,11 +14520,15 @@ async def _clock() -> None:
     На старте сразу проверяются только durable resume, social-pulse due-state и
     computer-inventory due-state. Остальные заботы получают полный период;
     «сон» не наступает из-за самого рестарта; social pulse сверяется с durable due-state."""
+    global _RECEIPT_WAKE
+    queue = asyncio.Queue(maxsize=64)
+    _RECEIPT_WAKE = queue
     jobs, side = _split_clock_jobs(_clock_jobs())
     # Keep strong references and stop side ticks with their owning clock. Otherwise
     # recreating/cancelling the clock can leave two independent outbox tickers.
     side_tasks = [asyncio.create_task(_clock_side(name, period, care))
                   for name, (period, care) in side.items() if period > 0]
+    side_tasks.append(asyncio.create_task(_receipt_worker(queue)))
     try:
         now = time.time()
         next_at = _clock_initial_deadlines(now, jobs)
@@ -11696,6 +14537,8 @@ async def _clock() -> None:
             await asyncio.sleep(CLOCK_TICK)
             await _clock_pass(time.time(), next_at, jobs)
     finally:
+        if _RECEIPT_WAKE is queue:
+            _RECEIPT_WAKE = None
         for task in side_tasks:
             task.cancel()
         await asyncio.gather(*side_tasks, return_exceptions=True)
@@ -11996,11 +14839,25 @@ async def _wait_panic_release() -> None:
         await asyncio.sleep(.2)
 
 
+async def _stop_runner_services(matrix_service, loop_probe, shared_stt) -> None:
+    try:
+        if matrix_service is not None:
+            await matrix_service.stop()
+    finally:
+        try:
+            if loop_probe is not None:
+                loop_probe.stop()
+        finally:
+            if shared_stt is not None:
+                await shared_stt.stop()
+
+
 async def main() -> None:
-    global _LOOP
+    global _LOOP, _GROUP_WAKE_RECOVERY_DONE
     matrix_service = None
     startup_started = time.monotonic()
     _LOOP = asyncio.get_running_loop()  # единственный живой луп — для sync-обёрток тулов
+    _GROUP_WAKE_RECOVERY_DONE = asyncio.Event()
     import step_control
     step_control.start(agent.MEM_DIR.parent)
     await _wait_panic_release()
@@ -12029,6 +14886,10 @@ async def main() -> None:
             agent._exit_process()
     if not await client.is_user_authorized():
         raise SystemExit("Не залогинен. Сначала: python mtproto_login.py send  -> потом ... code <код>")
+    # Build day and evidence caches concurrently with durable run recovery.
+    # This task never owns the Telegram dispatcher or a place writer lock.
+    asyncio.create_task(asyncio.to_thread(memory_life.warm_ingress))
+    asyncio.create_task(asyncio.to_thread(agent.body_client.warm_prompt_probe))
     _start_dialog_warmup()  # HOTFIX 07.07: кэш имён диалогов греется фоном с самого коннекта
     asyncio.create_task(asyncio.to_thread(_bridge_canary))
     asyncio.create_task(asyncio.to_thread(_warm_media))  # whisper+piper резидентно С БУТА, не лениво
@@ -12042,114 +14903,115 @@ async def main() -> None:
     # Сам сервис ни от переписки, ни от прогрева не зависит: это UDS поверх
     # резидентного Whisper, который догрузится сам.
     shared_stt = await _start_shared_stt()
-    global _self_id
-    me = await client.get_me()
-    _self_id = me.id
-    try:
-        focus_interrupt.publish_peer(_self_id)
-    except OSError:
-        log.warning("focus peer identity could not be published")
-    _install_telegram_dispatcher()
-    agent._TELETHON["find_telegram_id"] = _sync_get_id
-    agent._TELETHON["resolve_entity"] = _sync_resolve_id  # PASS 12.0.b: единый резолвер постановки=отправки
-    agent._TELETHON["search_chats"] = _sync_search_chats
-    agent._TELETHON["search_private_messages"] = _sync_search_private_messages
-    agent._TELETHON["read_other_chat"] = _sync_read_chat
-    agent._TELETHON["fetch_context"] = _sync_fetch_context
-    agent._TELETHON["send_message"] = _sync_send_message
-    agent._TELETHON["reply"] = _sync_reply
-    agent._TELETHON["send_file"] = _sync_send_file
-    agent._TELETHON["project_direct_outbox_acceptance"] = (
-        _project_direct_outbox_acceptance
-    )
-    # PASS 24 Telegram surface.  Owner turns and Praxis-self receive it; the sync
-    # functions repeat the actor check so trusted humans cannot delegate it.
-    agent._TELETHON["join_chat"] = _sync_join_chat
-    agent._TELETHON["leave_chat"] = _sync_leave_chat
-    agent._TELETHON["followups"] = _sync_followups
-    agent._TELETHON["telegram_account"] = _sync_telegram_account
-    # Transport gate (25.08): runtime-owned forum-history scan. Никакого client/
-    # entity от caller-а: transport closure строится здесь над module-global
-    # Telethon client. apply=true пишет evidence только внутри этого же вызова.
-    agent._TELETHON["history_scan"] = _sync_history_scan
-    agent._TELETHON["moderate_abstractdl"] = _sync_moderate_abstractdl
-    # Меры над самой комнатой: кулдаун, права для всех, срочное ограничение
-    # одного участника — и откат, которого у модерации нет вовсе.
-    agent._TELETHON["admin_abstractdl"] = _sync_admin_abstractdl
-    # Её лицо, слова о себе и жесты — тот же sovereign-гейт, что и остальной аккаунт.
-    agent._TELETHON["set_profile_photo"] = _sync_set_avatar
-    agent._TELETHON["update_profile"] = _sync_update_profile
-    agent._TELETHON["send_reaction"] = _sync_react
-    # PASS 30.0.e: честный сенсор транспорта для тулов и окон — синхронный и thread-safe.
-    # «Закрыт намеренно (моё окно)» и «отвалился» — разные состояния, не одно молчание.
-    agent._TELETHON["transport_state"] = lambda: {
-        "connected": bool(client.is_connected()),
-        "intentional_window": _EXPECT_DISCONNECT.is_set(),
-    }
-    # Replay append-only run WAL before accepting new work. Interrupted read-only work becomes
-    # paused; unversioned side effects stay in_doubt. Versioned Telegram text plans are retried
-    # below only with their persisted route/chunks and stable MTProto random-id keys.
-    phase_started = time.monotonic()
-    recovered_runs = await asyncio.to_thread(agent.recover_durable_state, run_ids=startup_run_ids)
-    log.info("startup phase=durable_recovery seconds=%.3f", time.monotonic() - phase_started)
-    if recovered_runs:
-        log.warning("восстановлено durable runs: %d", len(recovered_runs))
-    # §1: восстановить только канонические буферы переписки с диска. Поглощённые
-    # legacy aliases остаются файлами-свидетельствами, но больше не становятся живыми
-    # маршрутами, не получают place-wide hot ring и не участвуют в deletion fanout.
-    phase_started = time.monotonic()
-    restored_all = bufstore.load_all()
-    # Управление владельца не должно быть заложником догоняющих проверок ниже.
-    asyncio.create_task(_early_control_watch())
-    restored, absorbed_buffers = _restored_buffer_partition(restored_all)
-    if absorbed_buffers:
-        sample = ", ".join(f"{source}->{canonical}" for source, canonical in absorbed_buffers[:5])
-        log.warning("буферы: не гидратирую поглощённые aliases: %d (%s)",
-                    len(absorbed_buffers), sample)
-    restored_meta = bufstore.meta_load()
-    for cid, lines in restored.items():
-        _buf[cid].extend(lines[-BUF_MAXLEN:])
-        try:
-            meta = restored_meta.get(cid) if isinstance(restored_meta.get(cid), dict) else {}
-            migration = await asyncio.to_thread(
-                memory_life.bootstrap_legacy, cid, lines[-BUF_MAXLEN:], last_ts=meta.get("last_ts"))
-            if not migration.get("already"):
-                log.info("PASS19 bootstrap [%s]: events=%s legacy_compact=%s",
-                         cid, migration.get("events"), migration.get("legacy_compact"))
-            _sync_buffer_from_hot(cid)
-        except Exception:
-            log.exception("PASS19 bootstrap не удался [%s]", cid)
-    if restored:
-        log.info("восстановлено буферов: %d (%s)", len(restored), ", ".join(list(restored)[:5]))
-    log.info("startup phase=buffer_restore seconds=%.3f places=%d",
-             time.monotonic() - phase_started, len(restored))
-    # Reconcile accepted/in-doubt account membership before accepting fresh turns.
-    await _membership_reconcile_once()
-    # Direct tool and scheduled sends own immutable intents.  Replay them with
-    # their original MTProto random ids before accepting fresh model work.
-    phase_started = time.monotonic()
-    await _direct_outbox_once()
-    log.info("startup phase=direct_outbox seconds=%.3f reconciled=%d",
-             time.monotonic() - phase_started, len(_DIRECT_OUTBOX_RECONCILED))
-    # Project delivered media tombstones and retry already-owned transport only
-    # after Telegram routes/buffers are hydrated, before any model continuation.
-    await _media_cleanup_once()
-    # Buffers are in place; replay authored text before accepting fresh turns.
-    await _text_outbox_once()
-    # Matrix is an independent transport, not a Telegram alias. Its outbox is
-    # reconciled before new ingress and before durable voice resumes.
-    import matrix_adapter
-    matrix_service = await matrix_adapter.start_service(mind=_ONE_MIND)
-    # Single invariant: the brain only ever runs under _ONE_MIND (except Forge).
-    # Uncontended here — the clock/supervisor start below — but held for uniformity.
-    async with _ONE_MIND:
-        resumed_runs = await asyncio.to_thread(agent.resume_durable_runs, limit=20)
-    if resumed_runs:
-        log.warning("обработано executable durable resumes: %d", len(resumed_runs))
-    if matrix_service is not None:
-        await matrix_service.start_sync()
     loop_probe: _LoopLivenessProbe | None = None
+    finished = False
     try:
+        global _self_id
+        me = await client.get_me()
+        _self_id = me.id
+        try:
+            focus_interrupt.publish_peer(_self_id)
+        except OSError:
+            log.warning("focus peer identity could not be published")
+        _install_telegram_dispatcher()
+        agent._TELETHON["find_telegram_id"] = _sync_get_id
+        agent._TELETHON["resolve_entity"] = _sync_resolve_id  # PASS 12.0.b: единый резолвер постановки=отправки
+        agent._TELETHON["search_chats"] = _sync_search_chats
+        agent._TELETHON["search_private_messages"] = _sync_search_private_messages
+        agent._TELETHON["read_other_chat"] = _sync_read_chat
+        agent._TELETHON["fetch_context"] = _sync_fetch_context
+        agent._TELETHON["send_message"] = _sync_send_message
+        agent._TELETHON["reply"] = _sync_reply
+        agent._TELETHON["send_file"] = _sync_send_file
+        agent._TELETHON["project_direct_outbox_acceptance"] = (
+            _project_direct_outbox_acceptance
+        )
+        # PASS 24 Telegram surface.  Owner turns and Praxis-self receive it; the sync
+        # functions repeat the actor check so trusted humans cannot delegate it.
+        agent._TELETHON["join_chat"] = _sync_join_chat
+        agent._TELETHON["leave_chat"] = _sync_leave_chat
+        agent._TELETHON["followups"] = _sync_followups
+        agent._TELETHON["telegram_account"] = _sync_telegram_account
+        # Transport gate (25.08): runtime-owned forum-history scan. Никакого client/
+        # entity от caller-а: transport closure строится здесь над module-global
+        # Telethon client. apply=true пишет evidence только внутри этого же вызова.
+        agent._TELETHON["history_scan"] = _sync_history_scan
+        agent._TELETHON["moderate_abstractdl"] = _sync_moderate_abstractdl
+        # Меры над самой комнатой: кулдаун, права для всех, срочное ограничение
+        # одного участника — и откат, которого у модерации нет вовсе.
+        agent._TELETHON["admin_abstractdl"] = _sync_admin_abstractdl
+        # Её лицо, слова о себе и жесты — тот же sovereign-гейт, что и остальной аккаунт.
+        agent._TELETHON["set_profile_photo"] = _sync_set_avatar
+        agent._TELETHON["update_profile"] = _sync_update_profile
+        agent._TELETHON["send_reaction"] = _sync_react
+        # PASS 30.0.e: честный сенсор транспорта для тулов и окон — синхронный и thread-safe.
+        # «Закрыт намеренно (моё окно)» и «отвалился» — разные состояния, не одно молчание.
+        agent._TELETHON["transport_state"] = lambda: {
+            "connected": bool(client.is_connected()),
+            "intentional_window": _EXPECT_DISCONNECT.is_set(),
+        }
+        # Replay append-only run WAL before accepting new work. Interrupted read-only work becomes
+        # paused; unversioned side effects stay in_doubt. Versioned Telegram text plans are retried
+        # below only with their persisted route/chunks and stable MTProto random-id keys.
+        phase_started = time.monotonic()
+        recovered_runs = await asyncio.to_thread(agent.recover_durable_state, run_ids=startup_run_ids)
+        log.info("startup phase=durable_recovery seconds=%.3f", time.monotonic() - phase_started)
+        if recovered_runs:
+            log.warning("восстановлено durable runs: %d", len(recovered_runs))
+        # §1: восстановить только канонические буферы переписки с диска. Поглощённые
+        # legacy aliases остаются файлами-свидетельствами, но больше не становятся живыми
+        # маршрутами, не получают place-wide hot ring и не участвуют в deletion fanout.
+        phase_started = time.monotonic()
+        restored_all = bufstore.load_all()
+        # Управление владельца не должно быть заложником догоняющих проверок ниже.
+        asyncio.create_task(_early_control_watch())
+        restored, absorbed_buffers = _restored_buffer_partition(restored_all)
+        if absorbed_buffers:
+            sample = ", ".join(f"{source}->{canonical}" for source, canonical in absorbed_buffers[:5])
+            log.warning("буферы: не гидратирую поглощённые aliases: %d (%s)",
+                        len(absorbed_buffers), sample)
+        restored_meta = bufstore.meta_load()
+        for cid, lines in restored.items():
+            _buf[cid].extend(lines[-BUF_MAXLEN:])
+            try:
+                meta = restored_meta.get(cid) if isinstance(restored_meta.get(cid), dict) else {}
+                migration = await asyncio.to_thread(
+                    memory_life.bootstrap_legacy, cid, lines[-BUF_MAXLEN:], last_ts=meta.get("last_ts"))
+                if not migration.get("already"):
+                    log.info("PASS19 bootstrap [%s]: events=%s legacy_compact=%s",
+                             cid, migration.get("events"), migration.get("legacy_compact"))
+                _sync_buffer_from_hot(cid)
+            except Exception:
+                log.exception("PASS19 bootstrap не удался [%s]", cid)
+        if restored:
+            log.info("восстановлено буферов: %d (%s)", len(restored), ", ".join(list(restored)[:5]))
+        log.info("startup phase=buffer_restore seconds=%.3f places=%d",
+                 time.monotonic() - phase_started, len(restored))
+        # Reconcile accepted/in-doubt account membership before accepting fresh turns.
+        await _membership_reconcile_once()
+        # Direct tool and scheduled sends own immutable intents.  Replay them with
+        # their original MTProto random ids before accepting fresh model work.
+        phase_started = time.monotonic()
+        await _direct_outbox_once()
+        log.info("startup phase=direct_outbox seconds=%.3f reconciled=%d",
+                 time.monotonic() - phase_started, len(_DIRECT_OUTBOX_RECONCILED))
+        # Project delivered media tombstones and retry already-owned transport only
+        # after Telegram routes/buffers are hydrated, before any model continuation.
+        await _media_cleanup_once()
+        # Buffers are in place; replay authored text before accepting fresh turns.
+        await _text_outbox_once()
+        # Matrix is an independent transport, not a Telegram alias. Its outbox is
+        # reconciled before new ingress and before durable voice resumes.
+        import matrix_adapter
+        matrix_service = await matrix_adapter.start_service(mind=_ONE_MIND)
+        # Single invariant: the brain only ever runs under _ONE_MIND (except Forge).
+        # Uncontended here — the clock/supervisor start below — but held for uniformity.
+        async with _ONE_MIND:
+            resumed_runs = await _mind_worker(agent.resume_durable_runs, limit=20)
+        if resumed_runs:
+            log.warning("обработано executable durable resumes: %d", len(resumed_runs))
+        if matrix_service is not None:
+            await matrix_service.start_sync()
         log.info("Praxis на связи как @%s (id %s). мозг: %s; owner=%s комнат=%d "
                  "last_n=%d дебаунс=%.0fs кулдаун dm/grp=%.0f/%.0f",
                  me.username, me.id, llm.state_line() or "не настроен",
@@ -12158,19 +15020,21 @@ async def main() -> None:
         log.info("startup phase=ready seconds=%.3f", time.monotonic() - startup_started)
         _CLOCK_ALIVE[0] = True   # ранний надзор за управлением своё отслужил
         asyncio.create_task(_startup_memory_maintenance(tuple(restored)))
+        await _restore_group_wakes_after_restart()
         asyncio.create_task(_clock())  # PASS 4: буферы/расписание/«сон»/сердцебиение — один тик
         asyncio.create_task(_missed_dm_sweep())  # PASS 9.0: догнать ЛС, оборванные рестартом
         # Separate observer: a callback queued from another thread can expose a stalled
         # asyncio loop while loop-owned clocks necessarily cannot run. It only logs.
         loop_probe = _start_loop_liveness_probe()
         needs_restart = await _supervise_connection()
+        finished = True
     finally:
-        if matrix_service is not None:
-            await matrix_service.stop()
-        if loop_probe is not None:
-            loop_probe.stop()
-        if shared_stt is not None:
-            await shared_stt.stop()
+        try:
+            await _stop_runner_services(matrix_service, loop_probe, shared_stt)
+        except BaseException as exc:
+            if finished:
+                raise
+            log.error("Runner cleanup failed: %s", type(exc).__name__)
         try:
             import media_audio
             media_audio.get_default_backend().clear_caches()

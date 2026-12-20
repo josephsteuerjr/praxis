@@ -12,11 +12,32 @@ from pathlib import Path
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+
+def read_settlement(path: Path, nonce: str, pid: int) -> dict | None:
+    """Read the helper's bounded, regular settlement record; never wait on a pipe."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            data = handle.read(16385)
+        if len(data) > 16384:
+            return None
+        row = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (isinstance(row, dict) and row.get('settled') is True
+            and row.get('nonce') == nonce and type(row.get('subreaper_pid')) is int
+            and row['subreaper_pid'] == pid and type(row.get('exit_code')) is int):
+        return row
+    return None
 
 
 def group_live(pgid: int) -> bool | None:
@@ -119,6 +140,14 @@ class CommandProcess:
         self._deferred=bool(kwargs.pop('defer_start',False))
         custody_directory=kwargs.pop('custody_directory',None)
         parent_lifeline=bool(kwargs.pop('parent_lifeline',False))
+        launch_deadline=kwargs.pop('launch_deadline',None)
+        if launch_deadline is not None and not (self._deferred and sys.platform.startswith('linux')):
+            raise ValueError('Launch deadline requires deferred Linux custody')
+        child_uid=kwargs.pop('child_uid',None)
+        child_gid=kwargs.pop('child_gid',None)
+        child_env=kwargs.pop('child_env',None)
+        execution_channel=bool(kwargs.pop('execution_channel',False))
+        external_runner=bool(kwargs.pop('external_runner',False))
         self._keep_custody=custody_directory is not None
         if self._job:
             kwargs['creationflags'] = kwargs.get('creationflags', 0) | 0x4  # CREATE_SUSPENDED
@@ -134,10 +163,21 @@ class CommandProcess:
                     self._custody=Path(custody_directory)
                     self._custody.mkdir(mode=0o700)
                 self._nonce=secrets.token_hex(24)
+                if child_uid is not None or child_gid is not None:
+                    if os.geteuid()!=0 or type(child_uid) is not int or type(child_gid) is not int \
+                            or child_uid<=0 or child_gid<0:
+                        raise OSError('Unprivileged command identity requires root and numeric uid/gid')
+                if execution_channel and child_uid is None:
+                    raise OSError('Execution evidence requires an unprivileged command identity')
+                if external_runner and not execution_channel:
+                    raise OSError('External runner requires an execution evidence channel')
                 request={'command':command,'shell':bool(kwargs.pop('shell',False)),
                          'executable':kwargs.pop('executable',None),'nonce':self._nonce,
                          'deferred':self._deferred,'parent_pid':os.getpid(),
-                         'parent_lifeline':parent_lifeline}
+                         'parent_lifeline':parent_lifeline,'child_uid':child_uid,
+                         'child_gid':child_gid,'child_env':child_env,
+                         'execution_channel':execution_channel,'external_runner':external_runner,
+                         'launch_deadline':launch_deadline}
                 (self._custody/'request.json').write_text(json.dumps(request))
                 os.chmod(self._custody/'request.json',0o600)
                 command=[sys.executable,'-B',str(Path(__file__).with_name('command_child.py')),str(self._custody)]
@@ -165,7 +205,7 @@ class CommandProcess:
                 time.sleep(.01)
 
     def admit(self):
-        """Caller has durably recorded this exact helper/job identity."""
+        """Caller has published this exact helper/job identity before admission."""
         with self._lock:
             if not self._deferred:return
             if self._leader_exited():raise OSError('command custodian exited before admission')
@@ -192,11 +232,10 @@ class CommandProcess:
             if self.returncode is not None:return self.returncode
             if self._leader_exited() and self._live() is False:
                 if self._custody:
-                    try:receipt=json.loads((self._custody/'settled.json').read_text())
-                    except (OSError,ValueError):return None
-                    if receipt.get('nonce')!=self._nonce or receipt.get('settled') is not True:return None
+                    receipt = read_settlement(self._custody / 'settled.json', self._nonce, self.pid)
+                    if receipt is None:return None
                     self._proc.wait()
-                    self.returncode=int(receipt['exit_code'])
+                    self.returncode=receipt['exit_code']
                     if not self._keep_custody:shutil.rmtree(self._custody)
                     self._custody=None
                     return self.returncode

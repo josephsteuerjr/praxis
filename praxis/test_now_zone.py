@@ -117,7 +117,8 @@ PARAGRAPH = ("Он сказал, что архитектура памяти об
 # слово «DeepSeek» из ленты — им она и ответила. Число перемерено, а не обещано.
 # 718 -> 736 и 1944 -> 1962, 15.11.2026: подпись «повод этого хода: » (+18) у счётчика ленты —
 # она прочла «1 сообщение от 1 человека» как описание всего блока текущего сообщения.
-PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 736, 1190, 1962, 968
+# 14.12. Сигнал обращения и область выборки ожидающих ответа реплик с переносом (+86).
+PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 822, 1190, 2048, 968
 # Третье слагаемое живёт константой рядом с остальными, а не выводится в тесте: если гуттер
 # реплики однажды подорожает, это обязано краснить именно здесь.
 PRICE_REPLY = 2
@@ -1959,8 +1960,9 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
                          history=[{"role": "user", "content": "x%d" % i} for i in range(140)],
                          speaker="Пётр")
         zone = zone_of(seen["tail"])
-        feed = next(l for l in zone.split(chr(10)) if l.startswith("  лента"))
-        working = next(l for l in zone.split(chr(10)) if l.startswith("  в работе"))
+        # У обоих слотов бывают продолжения с отступом 12 пробелов.
+        feed, working = (re.search(r"^  " + label + r".*(?:\n {12}.*)*", zone, re.M).group()
+                         for label in ("лента", "в работе"))
         self.assertIn("тиров", working)
         self.assertNotIn("тиров", feed, "полнота разговора снова меряется тирами")
         self.assertNotIn("разговора доставлено", working)
@@ -1970,8 +1972,45 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
         seen = self.turn(ctx=self.group(), speaker="Пётр")
         working = next(l for l in zone_of(seen["tail"]).split(chr(10))
                        if l.startswith("  в работе"))
-        self.assertIn("нет адресной активной нити", working)
+        self.assertIn("ожидающие ответа реплики", working)
+        self.assertIn("задачи Forge здесь не учитываются", zone_of(seen["tail"]))
 
+
+
+class ContextChoice(ZoneBase):
+    def test_address_signal_is_separate_from_private_delivery(self):
+        for owner in (False, True):
+            for signal in (False, True):
+                ctx = self.owner_dm(owner=owner, addressed=signal, reply_targets=((7, "А", "x"),))
+                seen = self.turn(ctx=ctx, extra_system=agent._presence_frame(ctx))
+                self.assertIn("writing directly to you", str(seen["system"]))
+                zone = zone_of(seen["tail"])
+                self.assertIn("в личке пишут мне", zone)
+                self.assertNotIn("прямого обращения ко мне нет", zone)
+                self.assertEqual((ctx.owner, ctx.addressed), (owner, signal))
+
+    def test_group_signal_does_not_invent_a_mention(self):
+        for signal in (False, True):
+            ctx = self.group(addressed=signal, address_message_id=None)
+            seen = self.turn(ctx=ctx, extra_system=agent._presence_frame(ctx))
+            zone = zone_of(seen["tail"])
+            self.assertNotIn("в личке пишут мне", zone)
+            self.assertIn("есть сигнал обращения" if signal else "явный сигнал обращения", zone)
+            self.assertNotIn("explicitly @mentioned", str(seen["system"]))
+
+    def test_alarm_has_no_reply_target_and_no_obligation(self):
+        seen = self.turn(ctx=self.own_run(), user="сверить статус", speaker=None,
+                         extra_system=agent._wake_frame("connected"))
+        prompt = str(seen["system"])
+        self.assertIn("Decide separately whether to report status", prompt)
+        self.assertIn("creates no obligation to start a job", prompt)
+        self.assertIn("task/run IDs", prompt)
+        self.assertIn("before starting another", prompt)
+        zone = zone_of(seen["tail"])
+        self.assertIn("нет адресата для reply", zone)
+        self.assertNotIn("ничего никуда не отправляет", zone)
+        self.assertNotIn("в личке пишут мне", zone)
+        self.assertNotIn("reply", [x.get("name") for x in seen["tools"]])
 
 
 if __name__ == "__main__":

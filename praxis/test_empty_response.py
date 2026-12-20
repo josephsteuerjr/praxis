@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import json
 import types
 import unittest
 from pathlib import Path
@@ -211,6 +212,151 @@ class ATornStreamIsNotEmptiness(unittest.TestCase):
     def test_both_kinds_still_earn_a_cross_framework_fallback(self):
         self.assertTrue(llm._fallbackable(llm.EmptyResponseError("пусто")))
         self.assertTrue(llm._fallbackable(llm.TornStreamError("оборвано")))
+
+
+class ExplicitStreamTermination(unittest.TestCase):
+    def test_forge_accepts_only_an_explicit_complete_openai_tool_turn(self):
+        good = _tool_call('inspect', '{"target":"source"}')
+        incomplete = _tool_call('inspect', '')
+        with llm.bind_provider_admission(lambda *_: None):
+            for block, finish in ((good, 'stop'), (incomplete, 'tool_calls')):
+                with self.subTest(finish=finish), self.assertRaises(llm.TornStreamError):
+                    _call_oai([_chunk(tool_calls=[block]), _chunk(finish=finish)])
+            result = _call_oai([_chunk(tool_calls=[good]), _chunk(finish='tool_calls')])
+            self.assertEqual(result.stop_reason, 'tool_use')
+
+    def test_openai_eof_preserves_text_and_valid_tool_arguments_without_admitting_them(self):
+        tool = _tool_call("inspect", '{"target":"source"}')
+        for frames, expected in (
+                ([_chunk(content="unfinished answer")], {"type": "text", "text": "unfinished answer"}),
+                ([_chunk(tool_calls=[tool])], {"type": "tool_use", "name": "inspect",
+                                              "id": "call_1", "input": {"target": "source"}})):
+            with self.subTest(expected=expected):
+                with self.assertRaises(llm.TornStreamError) as caught:
+                    _call_oai(frames)
+                self.assertEqual(caught.exception.partial.stop_reason, "error")
+                self.assertEqual(caught.exception.partial.blocks, [expected])
+
+    def test_openai_reasoning_only_eof_is_not_empty(self):
+        frame = _chunk()
+        frame.choices[0].delta.reasoning_content = "private provider output"
+        with self.assertRaises(llm.TornStreamError) as caught:
+            _call_oai([frame])
+        partial = caught.exception.partial
+        self.assertTrue(partial.provider_observation["hidden_output_received"])
+        self.assertEqual(partial.text, "")
+        self.assertEqual(partial.blocks, [])
+
+    def test_openai_output_after_the_final_choice_is_not_admitted(self):
+        tool = _tool_call("inspect", '{"target":"source"}')
+        with self.assertRaises(llm.TornStreamError) as caught:
+            _call_oai([_chunk(content="answer", finish="stop"), _chunk(tool_calls=[tool])])
+        self.assertEqual(caught.exception.partial.blocks[-1]["id"], "call_1")
+
+    def test_openai_does_not_dispatch_a_stream_with_a_changed_call_identity(self):
+        first = _tool_call("inspect", '{"target":')
+        changed = _tool_call("other", '"source"}')
+        changed.id = "call_changed"
+        with llm.bind_provider_admission(lambda *_: None), self.assertRaises(llm.TornStreamError):
+            _call_oai([_chunk(tool_calls=[first]), _chunk(tool_calls=[changed], finish="tool_calls")])
+
+    def test_typed_relay_terminal_keeps_the_already_started_openai_stream(self):
+        terminal = _chunk(content="relay diagnostic")
+        terminal.relay_terminal = {"code": llm.QuotaExhaustedError.code}
+        tool = _tool_call("inspect", '{"target":')
+        with self.assertRaises(llm.QuotaExhaustedError) as stopped:
+            _call_oai([_chunk(content="already received", tool_calls=[tool]), terminal])
+        self.assertEqual(stopped.exception.partial.text, "already received")
+        self.assertEqual(stopped.exception.partial.blocks[-1]["id"], "call_1")
+
+    def test_openai_admits_a_complete_tool_turn_and_preserves_a_filter_stop(self):
+        tool = _tool_call("inspect", '{"target":"source"}')
+        for reason, expected in (("tool_calls", "tool_use"), ("content_filter", "content_filter")):
+            with self.subTest(reason=reason):
+                out = _call_oai([_chunk(tool_calls=[tool]), _chunk(finish=reason)])
+                self.assertEqual(out.stop_reason, expected)
+
+    def test_error_after_signed_thinking_carries_the_provider_block(self):
+        thinking = {"type": "thinking", "thinking": "draft reasoning", "signature": "fixture-signature"}
+        resp = _anth(content=[types.SimpleNamespace(**thinking)], stop="error")
+        with self.assertRaises(llm.TornStreamError) as caught:
+            llm._call_anthropic(FakeAnthropic(resp), "k3.1-pro", system="s", messages=[],
+                                tools=[], max_tokens=100, thinking=0)
+        self.assertEqual(caught.exception.partial.blocks, [thinking])
+        self.assertEqual(caught.exception.partial.text, "")
+
+    def test_anthropic_eof_before_message_stop_is_torn_even_with_a_stop_reason(self):
+        block = {"type": "tool_use", "id": "fixture-tool", "name": "inspect", "input": {"target": "source"}}
+        self.assertEqual(self._run_anthropic_stream(block, "tool_use", closed=False), (True, [block]))
+        self.assertEqual(self._run_anthropic_stream(block, "tool_use", closed=True), ("tool_use", [block]))
+
+    def test_anthropic_message_stop_does_not_close_an_unfinished_tool_block(self):
+        block = {"type": "tool_use", "id": "fixture-tool", "name": "inspect", "input": {"target": "source"}}
+        self.assertEqual(self._run_anthropic_stream(
+            block, "tool_use", closed=True, block_closed=False,
+        ), (True, [block]))
+
+    def test_anthropic_wire_error_after_thinking_preserves_partial(self):
+        block = {"type": "thinking", "thinking": "draft reasoning", "signature": "fixture-signature"}
+        actual = self._run_anthropic_stream(block, "end_turn", closed=False, wire_error=True)
+        self.assertEqual(actual, (True, [block]))
+
+    @staticmethod
+    def _run_anthropic_stream(block, stop, **options):
+        # Discovery of other suites can install a fake SDK in this interpreter.
+        import subprocess
+        import sys
+
+        script = """
+import json
+import sys
+from unittest import mock
+import llm
+from test_empty_response import ExplicitStreamTermination
+block, stop, options = json.loads(sys.argv[1])
+with mock.patch('socket.socket.connect', side_effect=AssertionError('network forbidden')):
+    try:
+        response = ExplicitStreamTermination._anthropic_stream(block, stop, **options)
+    except llm.TornStreamError as exc:
+        result = True, exc.partial.blocks
+    else:
+        result = response.stop_reason, response.blocks
+print(json.dumps(result, ensure_ascii=True))
+"""
+        run = subprocess.run([sys.executable, "-c", script, json.dumps([block, stop, options])],
+                             capture_output=True, text=True, timeout=30)
+        if run.returncode:
+            raise AssertionError(run.stderr)
+        return tuple(json.loads(run.stdout.splitlines()[-1]))
+
+    @staticmethod
+    def _anthropic_stream(block, stop, *, closed, wire_error=False, block_closed=True):
+        import anthropic
+        import httpx
+
+        model = "k3.1-pro"
+        frames = [
+            {"type": "message_start", "message": {"type": "message", "id": "fixture-message",
+             "role": "assistant", "model": model, "content": [], "stop_reason": None,
+             "stop_sequence": None, "usage": {"input_tokens": 4, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+             "usage": {"output_tokens": 8}},
+        ]
+        if not block_closed:
+            frames.pop(2)
+        if closed:
+            frames.append({"type": "message_stop"})
+        if wire_error:
+            frames.append({"type": "error", "error": {"type": "overloaded_error", "message": "fixture overload"}})
+        sse = "".join(f"event: {row['type']}\ndata: {json.dumps(row)}\n\n" for row in frames)
+        transport = httpx.MockTransport(lambda _request: httpx.Response(
+            200, text=sse, headers={"Content-Type": "text/event-stream"}))
+        with httpx.Client(transport=transport) as http, anthropic.Anthropic(
+                api_key="fixture-key", base_url="https://fixture.invalid", http_client=http) as cli:
+            return llm._call_anthropic(cli, model, system="s", messages=[], tools=[],
+                                       max_tokens=100, thinking=0)
 
 
 class TheRetryNeverGoesOverWhatWasAlreadySaid(unittest.TestCase):

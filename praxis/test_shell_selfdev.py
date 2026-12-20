@@ -29,6 +29,7 @@ import memory_index as mi  # noqa: E402
 import people as pe  # noqa: E402
 import selfgit  # noqa: E402
 import agent  # noqa: E402
+from core import events as core_events  # noqa: E402
 
 
 def _git(tmp: Path, *args: str):
@@ -38,6 +39,9 @@ def _git(tmp: Path, *args: str):
 class Base(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="praxis_sd_"))
+        self._event_paths = (core_events.JOURNAL, core_events.DELIVERED)
+        core_events.JOURNAL = self.tmp / "core_events.jsonl"
+        core_events.DELIVERED = self.tmp / "core_events_delivered.json"
         mem = self.tmp / "memory"
         soul = self.tmp / "soul"
         for d in (mem / "people", mem / "journal", mem / "rooms", mem / ".vectors",
@@ -75,6 +79,7 @@ class Base(unittest.TestCase):
         mi.embed = lambda t: (_ for _ in ()).throw(ConnectionError("no ollama"))
 
     def tearDown(self) -> None:
+        core_events.JOURNAL, core_events.DELIVERED = self._event_paths
         for module, k, val in reversed(self._orig):
             setattr(module, k, val)
         shutil.rmtree(self.tmp, ignore_errors=True)

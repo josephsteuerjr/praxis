@@ -193,11 +193,12 @@ class RunnerHealthTests(unittest.IsolatedAsyncioTestCase):
         import ast
         import asyncio
         import logging
+        import time
         from types import SimpleNamespace
         from unittest.mock import Mock
         source = Path('mtproto_runner.py').read_text()
         tree = ast.parse(source)
-        self.env = dict(asyncio=asyncio, perception=perception, OWNER_ID=42,
+        self.env = dict(asyncio=asyncio, time=time, perception=perception, OWNER_ID=42,
                         log=logging.getLogger('chat-health-test'))
         wanted = {'_chat_health_kind', '_note_chat_health', '_complete_chat_health'}
         nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))

@@ -20,8 +20,10 @@
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +32,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("PRAXIS_TEST", "1")
 
+# Import once during test discovery: agent initializes the child PYTHONPATH
+# for this checkout, which is process wiring, not a per-test environment change.
+import agent  # noqa: E402
 import forge  # noqa: E402
 import selfdev  # noqa: E402
 
@@ -43,18 +48,30 @@ class UncommittedWorkIsWork(unittest.TestCase):
 
     def _git(self, dirty: bool):
         def fake(*args):
-            if args[:2] == ("-C", str(self.worktree)) and args[2] == "status":
+            if "status" in args[:2]:
                 return SimpleNamespace(returncode=0,
                                        stdout=" M agent.py\n" if dirty else "",
                                        stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         return fake
 
-    def test_a_dirty_worktree_reads_as_live_work(self):
-        with (
+    def _seams(self, fake, *, git_patcher=True):
+        """Вся работа с Git заменена фейком; привязка worktree считается подтверждённой."""
+        stack = contextlib.ExitStack()
+        link = {"worktree": self.worktree, "admin": self.root / ".git" / "worktrees" / "66f6346b",
+                "index": self.root / ".git" / "worktrees" / "66f6346b" / "index"}
+        for patcher in (
             patch.object(selfdev, "worktree_path", return_value=self.worktree),
-            patch.object(selfdev, "_git", side_effect=self._git(dirty=True)),
+            patch.object(selfdev, "_proposal_linkage", return_value=link),
+            patch.object(selfdev, "_worktree_git", side_effect=fake),
         ):
+            stack.enter_context(patcher)
+        if git_patcher:
+            stack.enter_context(patch.object(selfdev, "_git", side_effect=fake))
+        return stack
+
+    def test_a_dirty_worktree_reads_as_live_work(self):
+        with self._seams(self._git(dirty=True)):
             self.assertTrue(selfdev.worktree_has_work("66f6346b"))
 
     def _removals(self, *, dirty: bool):
@@ -69,10 +86,7 @@ class UncommittedWorkIsWork(unittest.TestCase):
 
     def test_the_automatic_tidier_refuses_to_remove_it(self):
         removed, fake = self._removals(dirty=True)
-        with (
-            patch.object(selfdev, "worktree_path", return_value=self.worktree),
-            patch.object(selfdev, "_git", side_effect=fake),
-        ):
+        with self._seams(fake):
             self.assertFalse(selfdev._cleanup("66f6346b", drop_branch=True,
                                               spare_live_work=True))
         self.assertEqual(removed, [], "дерево с правками снесено — это потеря кода")
@@ -84,22 +98,94 @@ class UncommittedWorkIsWork(unittest.TestCase):
         дерево, а в том, кто распорядился — человек или расписание.
         """
         removed, fake = self._removals(dirty=True)
-        with (
-            patch.object(selfdev, "worktree_path", return_value=self.worktree),
-            patch.object(selfdev, "_git", side_effect=fake),
-        ):
+        with self._seams(fake):
             self.assertTrue(selfdev._cleanup("66f6346b", drop_branch=True))
         self.assertEqual(len(removed), 1)
 
+    def test_an_unconfirmed_registration_is_never_handed_to_git(self):
+        """Git читал бы регистрацию worktree: пока она не подтверждена, дерева не касаемся."""
+        unconfirmed = selfdev._Boundary("привязка worktree предложения не подтверждена")
+        for decision in ({"drop_branch": True}, {"drop_branch": True, "spare_live_work": True}):
+            with self.subTest(decision=decision), contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(selfdev, "worktree_path", return_value=self.worktree))
+                stack.enter_context(patch.object(selfdev, "_proposal_linkage", side_effect=unconfirmed))
+                git = stack.enter_context(patch.object(selfdev, "_git"))
+                self.assertFalse(selfdev._cleanup("66f6346b", **decision))
+                git.assert_not_called()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(selfdev, "worktree_path", return_value=self.worktree))
+            stack.enter_context(patch.object(selfdev, "_proposal_linkage", side_effect=unconfirmed))
+            git = stack.enter_context(patch.object(selfdev, "_git"))
+            self.assertEqual(selfdev._worktree_state("66f6346b"), "unknown")
+            self.assertTrue(selfdev.worktree_has_work("66f6346b"))
+            git.assert_not_called()
+
     def test_a_clean_shell_is_still_tidied_by_the_reaper(self):
         removed, fake = self._removals(dirty=False)
-        with (
-            patch.object(selfdev, "worktree_path", return_value=self.worktree),
-            patch.object(selfdev, "_git", side_effect=fake),
-        ):
+        with self._seams(fake, git_patcher=False), \
+                patch.object(selfdev, "_git", side_effect=fake) as git:
             self.assertTrue(selfdev._cleanup("dead0001", drop_branch=True,
                                              spare_live_work=True))
         self.assertEqual(len(removed), 1)
+        self.assertNotIn("--force", removed[0])
+        self.assertNotIn(("worktree", "prune"), [call.args for call in git.call_args_list])
+
+    def test_missing_shell_does_not_prune_other_worktrees(self):
+        missing = self.root / "missing-worktree"
+        with (
+            patch.object(selfdev, "worktree_path", return_value=missing),
+            patch.object(selfdev, "_git", side_effect=self._git(dirty=False)) as git,
+        ):
+            self.assertTrue(selfdev._cleanup("dead0001", drop_branch=False,
+                                             spare_live_work=True))
+        git.assert_not_called()
+
+    def test_failed_status_preserves_worktree_branch_and_building_record(self):
+        for failure in (SimpleNamespace(returncode=128, stdout=""),
+                        subprocess.TimeoutExpired(["git", "status"], 1),
+                        PermissionError("status unavailable")):
+            with self.subTest(failure=failure):
+                def fake_git(*args):
+                    # The status probe goes through the verified admin directory.
+                    self.assertEqual(args[1:], ("status", "--porcelain", "--untracked-files=all"))
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+
+                with (
+                    patch.object(selfdev, "worktree_path", return_value=self.worktree),
+                    patch.object(selfdev, "_proposal_linkage", return_value={"worktree": self.worktree}),
+                    patch.object(selfdev, "_worktree_git", side_effect=fake_git),
+                    patch.object(selfdev, "_reconcile_verification_runtimes"),
+                    patch.object(selfdev, "_main_branch", return_value="master"),
+                    patch.object(selfdev, "_proposals_at_work", return_value=frozenset()),
+                    patch.object(selfdev, "_load", return_value=[
+                        {"id": "66f6346b", "status": "building"}]),
+                    patch.object(selfdev, "_update") as update,
+                    patch.object(selfdev, "_journal"),
+                ):
+                    self.assertFalse(selfdev._cleanup("66f6346b", drop_branch=True,
+                                                      spare_live_work=True))
+                    result = selfdev.reconcile()
+                self.assertEqual((result["closed"], result["spared"]), (0, 1))
+                update.assert_not_called()
+                self.assertTrue(self.worktree.is_dir())
+
+    def test_automatic_cleanup_keeps_branch_when_git_declines_removal(self):
+        def fake_git(*args):
+            if "status" in args[:2]:
+                return SimpleNamespace(returncode=0, stdout="")
+            self.assertEqual(args, ("worktree", "remove", str(self.worktree)))
+            return SimpleNamespace(returncode=1, stdout="")
+
+        with (
+            patch.object(selfdev, "worktree_path", return_value=self.worktree),
+            patch.object(selfdev, "_proposal_linkage", return_value={"worktree": self.worktree}),
+            patch.object(selfdev, "_worktree_git", side_effect=fake_git),
+            patch.object(selfdev, "_git", side_effect=fake_git),
+        ):
+            self.assertFalse(selfdev._cleanup("66f6346b", drop_branch=True,
+                                              spare_live_work=True))
 
 
 class TheForgeKnowsWhoIsInTheTree(unittest.TestCase):
@@ -199,13 +285,11 @@ class TheInstrumentShowsCodingTasks(unittest.TestCase):
         self.assertIn("агентов 1/2", rows[0])
 
     def test_active_runs_answer_names_coding_tasks_too(self):
-        import agent
         with patch.object(forge, "live_tasks_brief", return_value=["code-x [active] …"]):
             line = agent._coding_tasks_line()
         self.assertIn("code-x", line)
 
     def test_a_blind_instrument_says_so_instead_of_printing_zero(self):
-        import agent
         with patch.object(forge, "live_tasks_brief", side_effect=RuntimeError("нет")):
             line = agent._coding_tasks_line()
         self.assertIn("про прибор", line)

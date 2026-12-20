@@ -69,6 +69,69 @@ class EpochSources(unittest.TestCase):
     def text(selected):
         return '\n'.join(row['line'] for row in selected['rows'])
 
+    def test_group_wake_carries_rendered_receipts_not_other_topic_archive(self):
+        def narrow(**kw):
+            return fe.prepare_tape(ROOM, peer_id=ROOM, topic_id=10, **kw)
+
+        narrow()
+        for mid in range(500, 530):
+            self.add(mid, 'other topic ' + str(mid), topic=20)
+        self.add(600, 'visible unjoined source', topic=10)
+        full = narrow()
+        self.assertEqual(len(full['residuals']), 31)
+        self.assertEqual(len(full['rows']), 1)
+        route = mock.Mock(peer_id=ROOM, topic_id=10)
+        scope = mock.Mock(whole_room=False, members=None, thread_word=None)
+        selected = {}
+        with mock.patch.object(runner, '_route_from_state', return_value=route), \
+             mock.patch.object(telegram_routes, 'read_scope', return_value=scope), \
+             mock.patch.object(agent, '_summary_context_budget', return_value=7000):
+            text, turns = runner._group_context_frozen(ROOM, {}, epoch_sink=selected)
+        self.assertIn('visible unjoined source', text)
+        self.assertNotIn('other topic', text)
+        self.assertEqual(len(selected['residuals']), 1)
+        self.assertEqual(selected['residuals'][0], full['residuals'][-1])
+        self.assertEqual({k:v for k,v in full.items() if k != 'residuals'},
+                         {k:v for k,v in selected.items() if k != 'residuals'})
+        self.assertEqual(fe.load(ROOM)['tape']['residuals'], full['residuals'])
+        wake = runner.GroupWake(600, 1.0, 'test', 'Alice', 2, False, True, False,
+                                text, (), (), turns_snapshot=turns, epoch_snapshot=selected)
+        payload = json.dumps(runner._wake_state(wake))
+        self.assertNotIn('other topic', payload)
+        restored = runner._wake_from_state(json.loads(payload))
+        self.assertEqual(restored.context_snapshot, text)
+        self.assertEqual(restored.epoch_snapshot, json.loads(json.dumps(selected)))
+        fe.reset()
+        gc._KEY_CACHE.clear()
+        self.assertEqual(narrow(), full)
+        self.assertEqual(len(self.prepare()['rows']), 31)
+        self.assertEqual(len(self.prepare()['rows']), 31)
+        self.assertEqual(len(restored.epoch_snapshot['rows']), 1)
+
+    def test_pending_wake_keeps_late_join_and_full_archive_on_disk(self):
+        def narrow():
+            return fe.prepare_tape(ROOM, peer_id=ROOM, topic_id=10, for_wake=True)
+
+        narrow()
+        self.add(221, 'hidden original', topic=20)
+        self.add(221, 'hidden edit', topic=20, edited_at='2026-10-20T00:01:00Z')
+        self.add(222, 'visible', topic=10)
+        frozen = narrow()
+        self.life('late', '222', 'Alice: visible')
+        refreshed = narrow()
+        self.assertEqual(len(refreshed['rows']), 1)
+        self.assertEqual(len(frozen['rows']), 1)
+        self.assertEqual(len(fe.load(ROOM)['tape']['residuals']), 3)
+        frozen['rows'][0]['line'] = 'changed'
+        frozen['residuals'][0]['row']['text'] = 'changed'
+        self.assertEqual(narrow(), refreshed)
+        fe.reset()
+        expanded = self.prepare()
+        self.assertIn('hidden edit', self.text(expanded))
+        self.assertIn('hidden original', self.text(expanded))
+        self.assertEqual(self.text(expanded).count('Alice: visible'), 1)
+        self.assertEqual(self.prepare()['rows'], expanded['rows'])
+
     def test_exact_coverage_ghost_residual_and_absent_hot(self):
         self.add(1, 'covered')
         self.add(2, 'archive-only', origin='backfill')

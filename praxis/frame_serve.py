@@ -89,10 +89,15 @@ def enabled(ctx) -> bool:
 
 
 @contextmanager
-def bind(*, system, ctx, dynamic):
+def bind(*, system, ctx, dynamic, k=None):
     # Retain current context for revalidation at EACH call; nested/off turns must
     # mask the outer binding. No source reads or copying in the default path.
-    value = (system, ctx, dynamic) if enabled(ctx) else None
+    value = None
+    if enabled(ctx):
+        try:
+            value = (system, ctx, dynamic, frame_shadow._zone_k(ctx) if k is None else k)
+        except Exception:
+            pass
     token = _BOUND.set(value)
     coverage_token = _COVERAGE.set(None)
     try:
@@ -118,11 +123,11 @@ def select(*, system, messages, tools):
                'status': 'fallback', 'resume_variant': 'live'}
     # Ordinary DM and root-group frames are reciprocal with KEAT selection:
     # neither may produce a mixed request (new system plus legacy tape).
-    _, bound_ctx, _ = bound
+    _, bound_ctx, _, _ = bound
     if _ordinary_dm(bound_ctx) or _root_group(bound_ctx):
         receipt['keat_required'] = True
     try:
-        _, ctx, dynamic = bound
+        _, ctx, dynamic, k = bound
         if not isinstance(dynamic, str):
             raise ValueError('unsupported transport')
         # Reuse the measure envelope's fresh source selector, never prepare(),
@@ -133,13 +138,13 @@ def select(*, system, messages, tools):
         voice = frame_shadow._read(frame_shadow.BASE / 'soul' / 'VOICE.md')
         if not soul.strip() or not voice.strip():
             raise ValueError('missing constitution')
-        expected_k = frame_shadow._zone_k()
+        expected_k = k
         if not expected_k.startswith(soul + '\n\n---\n' + voice):
             raise ValueError('constitution changed before assembly')
         coverage = {}
         candidate = frame_measure.assemble(
             ctx=copy.deepcopy(ctx), live_sections=[], messages=[], coverage=coverage,
-            tools=copy.deepcopy(tools if tools is not None else []))
+            tools=copy.deepcopy(tools if tools is not None else []), k=expected_k)
         if not candidate['system'].startswith(expected_k + frame_shadow._SEP_E):
             raise ValueError('constitution changed during assembly')
         selected = candidate['system'] + dynamic + (

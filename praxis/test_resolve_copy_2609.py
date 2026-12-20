@@ -63,6 +63,7 @@ def _chain(depth: int) -> dict:
         compacts[C(k)] = {
             "chat_id": "-100777", "source_event_ids": [E(k)],
             "source_compact_ids": [C(k - 1)] if k else [],
+            "tier": 1, "depth": k + 1,
             "event_count": k + 1, "first_ts": "2026-09-26T00:00:00Z", "last_ts": ts,
         }
     return {"events": events, "compacts": compacts, "places": {},

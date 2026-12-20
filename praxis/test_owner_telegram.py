@@ -15,6 +15,8 @@ import owner_telegram_rpc as rpc
 from owner_telegram_service import OwnerTelegram, serve
 from owner_telegram_tools import NAMES, TOOLS
 from owner_telegram_wakes import WakeStore
+from run_context import RunContext
+from run_manager import RunManager
 
 
 class Client:
@@ -73,8 +75,20 @@ class OwnerTelegramTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.enterContext(patch.dict(os.environ, PRAXIS_BASE=str(self.root)))
+        self.manager = RunManager(self.root)
+        self.run = RunContext.create(kind="task_window", goal="synthetic owner test",
+                                     principal_id="praxis:self", scope="owner")
+        self.manager.create(self.run, "synthetic invocation")
+        self.manager.transition(self.run.run_id, "running")
         self.client = Client(42)
         self.service = OwnerTelegram(self.client, 42, self.root / "state", self.root / "media")
+
+    def grant(self, method, args, call="tool-example"):
+        rid = self.run.run_id
+        self.manager.start_tool(rid, call, method, args, side_effect=True)
+        return self.enterContext(rpc.authorize(self.manager, dict(run_id=rid, call_id=call),
+                                               method, args, args))
 
     async def test_rejects_another_authenticated_account(self):
         self.client.account = 21
@@ -88,14 +102,14 @@ class OwnerTelegramTests(unittest.IsolatedAsyncioTestCase):
         native = Client(75)
         await native.connect()
         await self.service.initialize()
-        call = {"run_id": "run-example", "call_id": "tool-example"}
         args = {"chat": "me", "text": "synthetic message"}
-        first = await self.service.handle("yegor_send", args, call)
+        first = await self.service.handle("yegor_send", args, self.grant("yegor_send", args))
         self.assertEqual(first["receipt"]["account"], 42)
         self.assertEqual(first["receipt"]["chat"], 42)
         self.assertEqual(first["receipt"]["message_id"], 51)
         replacement = OwnerTelegram(Client(42), 42, self.root / "state", self.root / "media")
         await replacement.initialize()
+        call = self.grant("yegor_send", args)
         second = await replacement.handle("yegor_send", args, call)
         self.assertEqual(first, second)
         self.assertEqual(replacement.client.calls, [])
@@ -108,9 +122,8 @@ class OwnerTelegramTests(unittest.IsolatedAsyncioTestCase):
         await self.service.initialize()
         query = await self.service.handle("yegor_mtproto", {"action": "search", "query": "GetConfig"}, {})
         self.assertEqual(query["status"], "ok")
-        result = await self.service.handle("yegor_mtproto", {
-            "action": "call", "request": "functions.help.GetConfigRequest",
-        }, {})
+        args = {"action": "call", "request": "functions.help.GetConfigRequest"}
+        result = await self.service.handle("yegor_mtproto", args, self.grant("yegor_mtproto", args))
         self.assertEqual(result["receipt"]["status"], "ok")
         self.assertEqual(result["receipt"]["result"]["synthetic_account"], 42)
 
@@ -121,16 +134,47 @@ class OwnerTelegramTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kind=kind):
                 path = self.service.media / filename
                 path.write_bytes(b"synthetic payload")
-                result = await self.service.handle("yegor_media", {
-                    "action": "send", "chat": "me", "path": str(path), "kind": kind,
-                    "voice": kind == "audio",
-                }, {"run_id": "run-media", "call_id": kind})
+                args = {"action": "send", "chat": "me", "path": str(path), "kind": kind,
+                        "voice": kind == "audio"}
+                result = await self.service.handle("yegor_media", args, self.grant("yegor_media", args, kind))
                 self.assertEqual(result["receipt"]["media_kind"], kind)
                 self.assertEqual(self.client.conversion["as_image"], kind == "photo")
                 self.assertEqual(self.client.calls[-1].media.file.name, filename)
                 if kind == "audio":
                     self.assertEqual(self.client.conversion["mime_type"], "audio/ogg")
                     self.assertTrue(self.client.conversion["voice_note"])
+
+    async def test_active_call_is_single_use_and_late_delivery_is_refused(self):
+        await self.service.initialize()
+        args = {"chat": "me", "text": "synthetic"}
+        call = self.grant("yegor_send", args)
+        status = await self.service.handle("yegor_send", args, call)
+        self.assertEqual(status["status"], "ok")
+        duplicate = await self.service.handle("yegor_send", args, call)
+        self.assertEqual(duplicate["status"], "refused")
+        async with self.service.delivery:
+            queued = asyncio.create_task(self.service.handle(
+                "yegor_send", args, self.grant("yegor_send", args, "queued")))
+            await asyncio.sleep(0)
+            self.assertFalse(queued.done())
+            self.manager.request_pause(self.run.run_id, actor="owner")
+        self.assertEqual((await queued)["status"], "refused")
+        self.assertEqual(len(self.client.calls), 1)
+
+    @unittest.skipUnless(os.name == "posix", "Linux owner service")
+    async def test_two_consumers_cannot_claim_one_live_invocation(self):
+        args = {"chat": "42", "text": "synthetic"}
+        method = "yegor_send"
+        identity = self.grant(method, args)
+        one, two = [rpc.Invocation(identity, method, args) for _ in range(2)]
+        def claim(request):
+            try:
+                return request.check(consume=True)
+            except rpc.Refused:
+                return "refused"
+        result = await asyncio.gather(asyncio.to_thread(claim, one), asyncio.to_thread(claim, two))
+        self.assertCountEqual(result, ["praxis:self", "refused"])
+        self.assertEqual(self.client.calls, [])
 
     async def test_topic_overrides_chat_and_global_rules(self):
         await self.service.initialize()
@@ -159,10 +203,28 @@ class OwnerTelegramTests(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(0.01)
             with patch.dict(os.environ, {"PRAXIS_OWNER_TELEGRAM_SOCKET": str(path)}):
-                result = await asyncio.to_thread(rpc.run_tool_script, "yegor_send",
-                                                 {"chat": "me", "text": "synthetic socket message"},
-                                                 {"run_id": "run-test", "call_id": "tool-test"})
+                args = {"chat": "me", "text": "synthetic socket message"}
+                grant = self.grant("yegor_send", args)
+                # An older client sends the unversioned name. Even presenting
+                # a valid grant must not let it enter the new protocol.
+                reader, writer = await asyncio.open_unix_connection(path)
+                try:
+                    writer.write(rpc.encode_frame(dict(id="old", method="yegor_send",
+                                                       arguments=args, execution=grant)))
+                    await writer.drain()
+                    size = rpc.frame_size(await reader.readexactly(rpc.HEADER.size))
+                    reply = rpc.decode_payload(await reader.readexactly(size))
+                    self.assertEqual(reply["result"]["status"], "refused")
+                    self.assertFalse(self.client.calls)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                result = await asyncio.to_thread(rpc.run_tool_script, "yegor_send", args, grant)
+                late = await asyncio.to_thread(rpc.run_tool_script, "yegor_send", args,
+                    {"run_id": self.run.run_id, "call_id": "tool-example"})
             self.assertEqual(result["receipt"]["message_id"], 51)
+            self.assertEqual(late["status"], "refused")
+            self.assertEqual(len(self.client.calls), 1)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

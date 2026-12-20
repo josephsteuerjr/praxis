@@ -1,3 +1,221 @@
+## 20.12.2026 · локальный кандидат продолжения хода Forge
+
+Результат той же работы между вызовами модели добавляется в следующий вход
+активного хода с собственной квитанцией. Исходный пакет, профиль и прежние
+входы сохранены. После ревью a963afaf уточнены проверки старта, принадлежности
+ответа и истории прямых опросов. Явное чтение не требует подписки на уведомление.
+Исправлены восстановление одиночного task_control, пробуждение после сбоя
+и проверка продолжения после одинаковых ответов.
+
+После ревью f59663c5 исправлено восстановление после отказа в завершении.
+Повторные чтения проходят проверку перед отправкой. Сокращённые ответы
+сверяются с сохранёнными байтами инструмента. Несогласованные ключи,
+публикации и события вызова блокируют подтверждение показа.
+
+Состав, прогоны и ограничения зафиксированы в пакете кандидата. Требуется
+независимая проверка точного патча. Живая установка, флаги и рабочие данные
+не менялись. Откат при активном claim с дополнениями не поддерживается.
+Сначала нужно завершить такие ходы.
+
+## 18.12.2026 · локальный кандидат для личного обзора и возврата к делу Forge
+
+Общий Outcome применяется к связанным результатам Forge. После аварии
+Праксис видит состояние доставки отдельно от своего последнего решения.
+Получение, показ, подтверждение публикации и решение записаны раздельно.
+Кандидат подготовлен для независимой проверки. Включение не выполнялось.
+
+В пятнадцатой редакции разделены выход проверочных команд и доказательство
+по связанному отчёту. Показаны версии проверок и границы решения автора.
+Обновлены защита паузы, допуск до загрузки, повторный заказ до отправки,
+очередь и публикация независимого ревью. При переходе нужны согласованные
+версии читателей и писателей. Пилот по-прежнему выключен.
+
+В четырнадцатой редакции Праксис снова видит предел десяти новых
+уведомлений за проход. Сверка уже начатых доставок не расходует
+этот лимит. Два целевых теста пройдены в изолированной копии.
+
+Тринадцатая редакция добавляет сверку после показа и закрытия,
+проверку версий всех запросов критиков и состава при переносе тестов.
+Конфликт файла с каталогом доступен для явного решения. Хвост журнала
+без LF не подтверждает публикацию. Уведомление привязано к первой
+попытке даже при правке во время отправки или сбое записи подтверждения.
+
+Двенадцатая редакция сохраняет решение при сверке закрытого дела.
+Обзор и возврат требуют подтверждения Stop. Исправленный итог после
+показа удерживается до личного выбора. Проверка критика учитывает
+назначение и запрос. Обычный Forge узнаёт погашенную версию после
+сжатия журнала. Сбой после допуска сырого вызова Telegram оставляет
+исход неизвестным. Заказ отчёта учитывает связанные нити.
+
+Одиннадцатая редакция связывает показ результата с полным ответом
+инструмента в запросе к модели. При замене квитанции обычный Forge
+с выключенным пилотом учитывает попытки и доставку по версии публикации.
+После ответа модели статус in_doubt по-прежнему удерживает дело.
+
+Десятая редакция сохраняет неопределённость после допуска текста.
+Координатор восстанавливает отметку с учётом уже обработанных событий.
+Отсутствие проверяется по компонентам пути. Квитанция остановки
+проверки привязана к точным байтам результата.
+
+Девятая редакция блокирует положительный вердикт при незавершённой
+остановке критика и неполной описи исходников. Повреждённую отметку
+публикации можно восстановить по проверенному результату. Сбой
+после допуска загрузки вложения оставляет исход неизвестным.
+
+Восьмая редакция сверяет файлы ревью, остановку проверки и замечания
+критиков. Обрыв после записи результата воркера допускает сверку точных
+байтов. Раннер фиксирует одноразовый допуск перед передачей файла
+и проверяет управление Forge вместе с публикацией Stop. Обоим процессам
+Telegram владельца нужен протокол admit_v3.
+
+Седьмая редакция ограничивает проход Forge одним ходом, различает
+подготовку и начало вызова и обновляет все нити общего ответа.
+Раннер сам выдаёт допуск Telegram владельца с учётом остановки.
+Сервису достаточно чтения общего каталога. Проверка на изолированном
+стенде использует синтетический клиент и два представления каталога.
+
+Шестая редакция исправляет обработку конфликтующей отмены, неполных
+результатов критиков и отправок при изменившемся адресе или состоянии.
+Владельческий Telegram RPC требует согласованной версии обоих процессов.
+
+Во второй редакции потерянный ответ модели требует сверки. Проверка паузы
+охватывает запуск живого и восстановленного инструмента. При выключении
+событий обычного Forge неподтверждённые записи ждут включения источника.
+
+Обзор доступен в собственном ходе Праксис при вызове my_agenda.
+Второй этап требует отдельного включения. Только новая задача с явно
+принятыми целью, границами, критерием и следующим шагом получает карточку.
+За повторным событием остаётся прежний результат. Пауза действует до
+выбранного условия или нового решения. Старое расписание не мигрирует.
+
+## 16.12.2026 — общая память при чтении всей группы
+
+При подготовке группового хода отдельная тема с разрешённым чтением всей
+комнаты учитывает собственную историю и уже общую память этой группы.
+Покрытие архива проверяется по исходным записям обоих мест. Ключи записи,
+журнал привязок и границы чтения отдельных форумных тем остаются прежними.
+
+## 16.12.2026 — очередь свёртки больших групп
+
+У версии с этим изменением свёртка перед публикацией и подбор её источников
+учитывают текущую редакцию Telegram во всём канале. Устаревший дубль остаётся
+в исходном журнале. При включённом ремонте эпох свободный обработчик получает
+задачу на одну предварительную свёртку при 80% бюджета ленты. Явное значение
+`PRAXIS_EPOCH_ARCHIVE_EARLY=0` выключает предварительные задачи. При переполнении
+обращение сохраняется до подтверждённого запуска штатного хода. Предел относится
+к одному представлению ленты, история не обрезается. Новая запись во время
+проверки откладывает свёртку до повторной сверки. Ошибки целостности
+по-прежнему запрещают публикацию.
+
+## 13.12.2026 — поиск ревью Forge и сборка STATE
+
+Для поиска номера ревью используй `coding_review(action="list", task_id=...)`.
+Список помечен `checked=false`. Для проверки выбери `status` с `review_id`.
+Вызов `status` без номера по-прежнему проверяет все снимки и может занять минуты.
+Правила допуска и выбор квитанции для submit сохранены.
+
+Для флага Forge в STATE перечитывается карточка задачи. Если подходящей карточки нет,
+проверяются ещё не показанные изменения upstream. В `substages_ms` доступны `state.forge`,
+`state.loops`, `state.selfdev`, `state.perception`, `state.unanswered`, `state.stress`,
+`state.appetite` и `state.usage`. Формат данных прежний. База кандидата `74efafd1`.
+
+## 13.12.2026 — ускорение подготовки ленты
+
+В этой версии обычный читатель обновляет редакции и архивные связи при дописывании событий.
+На POSIX при кэше дней включена карта зависимостей двух мест. Параметр
+`PRAXIS_VOLATILE_ROOM_GRAPH=0` возвращает полную проверку графа. При сомнении в источниках
+обычный читатель выполняет полную проверку. Публикация свёрток и строгие проверки идут прежним путём.
+Канон остаётся в файлах. Откат кода не требует переноса памяти.
+Контрольная версия до изменения — `6de1bfde6`. Точный выпущенный коммит указан в refs/releases/memory-1312-*.
+
+## 13.12.2026 — Праксис, голос и медиа
+
+Ядро `1186c1babd670b4f7c948a0dfc4c9a788f79cd42`, Mini App и PWA `249c2be02fe689d4de5e5ea01e442efa358a972f`.
+Действуют прежние Whisper и Fish drama-3. Параметры распознавания и явных вызовов `video_read.py`
+доступны в «Система → Речь и видео». Синтетический MP4 прошёл проверку через реле с кадрами и звуком.
+Текущий лимит одного фрагмента 30 секунд. В CODEMAP добавлен пример вызова для локального пути.
+
+Проверки ядра — 89 узких, 8648 в одном шардовом прогоне. Приложение — 29 на Linux, обе сборки
+в браузере. Время готовности 202,447 с. Сверены сервисы, выдача ресурсов, права доступа и профиль.
+Обновление карты не затрагивает собственные навыки, параметры или работающий процесс.
+
+### Локальная запись о проверках 13 декабря
+
+## 13.12.2026 — Разбор роликов в группах и личке
+
+Текущий HEAD на сервере `6de1bfde6b3fa364780492e333037229fdcaeb41`, дерево
+`33977aec91ddc97b8061eb690140107632d2a37d`. Поверх работающего ядра `1186c1ba` добавлены
+только сведения в CODEMAP и STATUS. Проверены 35 тестов без сети и формирование библиотеки
+группы и лички. Пример `video_read.py` виден в обеих. Конфигурация и процесс не менялись.
+
+## 13.12.2026 — Праксис, голос и медиа
+
+Live `1186c1babd670b4f7c948a0dfc4c9a788f79cd42`, tree `ffb0d41f970c164036edea313e7312cfaf6842b1`.
+Установлены оба интерфейса и адаптер desk из `249c2be02fe689d4de5e5ea01e442efa358a972f`.
+Распознавание сохраняет Whisper до выбора режима Astra или «Авто». Видео по запросу получает
+6 кадров и звук по умолчанию. Сохранены активный Fish drama-3 и шесть профилей. Для OpenAI
+доступны 26 демо, выбор действующего голоса реализован для Fish и XTTS.
+
+89 узких проверок, один полный прогон 8 648 тестов в 8 процессах без сети, 29 проверок приложения
+на Linux. Готовность за 202,447 с. Проверены выдача ресурсов Mini App и PWA, доступ, настройки,
+журналы, отсутствие изменений в голосе, окружении и политиках. Откат подготовлен в
+`/opt/praxis-candidates/codex-input-1312`. Повторная установка не требуется.
+
+## 11.12.2026 — bounded last-message preview of neighbouring topics
+
+In `map` mode, a registry-confirmed forum with a resolved current place may append the newest
+eligible message from up to five neighbouring topics. The preview excludes the whole current
+place, respects Telegram deletions, and skips messages already shown in query excerpts. It
+encodes guest fields as JSON, uses the remaining character budget, and counts omitted topics.
+
+## 07.12.2026 — CANDIDATE: forum hot tape follows the selected place
+
+Candidate only, not live. On a registry-proven forum and a non-whole-room selection,
+`frame_epoch.prepare_tape` keeps hot rows of the current place, its explicitly admitted members,
+the thread root and unresolved keys; rows proved to belong to neighbouring topics stay out of the
+rendered tape, never out of canonical memory. Whole-room and unproven rooms retain every row.
+`selected["hot_scope"]` reports shown/unresolved/omitted counts and omitted characters. Summary,
+archive occurrences, events, coverage, fold graph, existing tapes and numeric thresholds are
+unchanged. Exact HEAD and gates belong in the operator handoff; no live rollout by the centre.
+
+## 06.12.2026 — CANDIDATE rework: publication of one place, honest offers book, refresh without leaves
+
+Candidate only, not live: a rework of candidate `7991a7f5` (reviewed head `599100ab`) after the
+independent review. What was run is bound in the rework report (`results/fold.md` of the task
+package); full suites and integration on a fresh live belong to the centre.
+
+- Publication of an authored fold compares, before the write, the sources of ITS OWN place
+  (`publication_drift`): a message or a compact of another room no longer refuses a fold that was
+  already proved; a change of the place itself — an event, a revision of its message, its compact,
+  its binding — still does. A rewritten, replaced or removed file still stops the publication.
+  Journal append requires the same file identity as well as the proved prefix: atomic replacement
+  with identical leading bytes is not an append. Every already-read compact also carries a SHA-256
+  of its complete text into the final drift check, so a late edit outside its metadata cannot pass.
+- The offers book: a missing file is a proven empty book; an unreadable, invalid-UTF-8 or damaged
+  one is an unknown state. The frame says so (`fold_offers_unreadable`), `prepare(offer)` answers
+  `fold_offers_unavailable`, and no write replaces a file that could not be read.
+- Refresh: positions of the group's targets among replacement candidates are computed without
+  the leaves of a compact. A stale group inherited by a long presentable chain costs a
+  generation, not a generation times its leaves; leaves are remembered for the compact asked.
+- Pinned by tests: two consecutive folds keep exact sources and Open Threads; the edit of an
+  early source restores all five expected events (one refresh with the usual call, three steps
+  with `limit=2`, none lost); the narrow variant answers the same with the former index and the
+  former traversal.
+
+## 02.12.2026 — CANDIDATE: explicit fold acceptance and rolling compacts
+
+Candidate only, not live. Base `3eef23cf08556d5a90ea46a8d87efeb7a6bc284b`; exact candidate
+HEAD and final gates are bound in `kimi-fold-offer-accept-0112/HANDOFF.md`. Existing numeric
+thresholds and whole-room behavior are unchanged.
+
+Fold offers now expose `fold` and expected `after`; `memory_compact(action=accept)` remeasures
+the current hot prefix, selects the exact offered amount and returns its predicted remainder.
+A subsequent hot fold may link the previous compact as an exact source plus new events: the old
+file remains immutable history, while the new authored recap replaces it in the current view.
+Historical milestones and open threads are retained, with more detail assigned to recent events.
+Stale or changed previous compacts are refused without discarding the new recap. Targeted and
+related matrix: 279 OK / 2 skips / zero network; no paid provider calls or external messages.
+
 ## 29.11.2026 — AbstractDL edit advisory activated
 
 Merge 3c5d44b2, reviewed tree f36a2837; restart snapshot 8e4dce01.

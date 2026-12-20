@@ -185,7 +185,8 @@ def observe(*, system, messages, tools, critical=False):
                 or _sha([system, messages, tools]) != plan.request_hash):
             return
         with frame_epoch.tape_store_guard(plan.chat):
-            current = (frame_epoch.load(plan.chat) or {}).get('tape')
+            record, _ = frame_epoch._read_for_prepare(plan.chat)
+            current = record.get('tape')
             if (not current or _generation(dict(current, chat=plan.chat)) != plan.generation
                     or _row_hashes(current['rows'][:len(plan.rows)]) != plan.rows):
                 return

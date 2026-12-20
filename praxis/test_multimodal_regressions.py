@@ -12,12 +12,14 @@ import types
 import unittest
 import wave
 from collections import defaultdict, deque
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import agent
 import media
 import media_audio
+import run_manager
 import workshop
 
 
@@ -636,18 +638,21 @@ class TestRunnerRetryRegressions(RegressionBase):
             }
         }
 
+        manager = run_manager.RunManager(self.root)
+        ctx = agent.ChannelContext(chat_id="777", room_id="777", principal_id="777", is_dm=True, owner=True)
+        with patch.object(agent, "_RUN_MANAGER", manager):
+            context = agent._create_durable_run(ctx=ctx, kind="chat_turn", goal="test upload retry",
+                                                conversation="synthetic")
+            item = replace(item, run_id=context.run_id)
+            agent.run_delivery_started(context.run_id, chat_id="777", text_chars=0,
+                                       media_count=1, media_queue_ids=[item.queue_id])
+
         async def exercise():
-            ctx = agent.ChannelContext(chat_id="777", is_dm=True, owner=True)
             first = await runner._queue_and_send_media(777, item, ctx=ctx)
             self.assertFalse(first)
             self.assertEqual(self.spool.pending(), (item,))
             self.assertTrue(item.path.exists())
-            self.assertEqual(attempts, [], "staging must not attempt an early upload")
-            clock.return_value = 1029.999
-            await runner._media_cleanup_once()
-            self.assertEqual(attempts, [], "the entire 30 second pause is mandatory")
-            clock.return_value = 1030.0
-            await runner._media_cleanup_once()
+            self.assertEqual(clock.return_value, 1000.0)
             self.assertEqual(len(attempts), 1)
             self.assertEqual(self.spool.pending(), (item,))
             self.assertTrue(item.path.exists(), "failed upload must remain retryable")
@@ -655,6 +660,7 @@ class TestRunnerRetryRegressions(RegressionBase):
 
         with (
             patch.object(media.time, "time", return_value=1000.0) as clock,
+            patch.object(agent, "_RUN_MANAGER", manager),
             patch.object(runner, "client", FlakyClient()),
             patch.object(runner, "_meta", meta),
             patch.object(runner, "_MEDIA_SENDING", set()),

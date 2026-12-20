@@ -6,6 +6,7 @@ stand. Fixtures live under this source directory and are always removed.
 from __future__ import annotations
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -57,6 +58,178 @@ class Coordination(unittest.TestCase):
         if result is not None:
             forge._atomic_json(d / "result.json", result)
         return d
+
+    def test_worker_starts_only_after_its_own_process_identity_is_published(self):
+        import forge_liveness
+
+        unit = self.unit(status='queued')
+        path = unit / 'request.json'
+        request = forge._read_json(path)
+        request.update(status='starting', supervisor_publication_required=True)
+        forge._atomic_json(path, request)
+        self.assertFalse(forge.worker_control(path)['allowed'])
+        import forge_worker
+        self.assertFalse(forge_worker._publish_result(path, self.tid, {'status': 'stopped'}))
+        self.assertFalse((unit / 'result.json').exists())
+        request.update(status='running', supervisor_pid=os.getpid(), supervisor_started_at='born',
+                       process_identity=forge_liveness.capture(os.getpid()))
+        forge._atomic_json(path, request)
+        self.assertTrue(forge.worker_control(path)['allowed'])
+
+    def test_interrupted_launch_publication_is_requeued_under_the_coordinator_lock(self):
+        unit = self.unit(status='queued')
+        path = unit / 'request.json'
+        request = forge._read_json(path)
+        request.update(status='starting', supervisor_publication_required=True,
+                       created="2026-01-01T00:00:00Z")
+        forge._atomic_json(path, request)
+        with mock.patch.object(forge, 'emit_unit_event') as event:
+            forge.reconcile_subagent_events(force=True)
+        event.assert_not_called()
+        forge.tick_queued(self.tid)
+        self.spawn.assert_called_once()
+        self.assertEqual(forge._read_json(path)['status'], 'running')
+
+    def test_resume_waits_for_selected_stop_settlement(self):
+        unit = self.unit()
+        forge._atomic_json(unit / 'stop.json', {'state': 'pending'})
+        with mock.patch.object(forge, '_writer_ended', return_value=True):
+            outcome = forge.control(self.tid, 'resume', unit.name)
+        self.assertEqual(outcome['status'], 'refused')
+        self.assertIn('Stop has not settled', outcome['reason'])
+
+    def test_windows_resume_checks_the_settled_receipt_without_linux_birth(self):
+        unit = self.unit(result={"status": "stopped"})
+        path = unit / "request.json"
+        request = forge._read_json(path)
+        request.pop("supervisor_started_at")
+        identity = {"pid": 781, "birth": 123.45, "adapter": "psutil-v1"}
+        request["process_identity"] = identity
+        forge._atomic_json(path, request)
+        stop = unit / "stop.json"
+        result = unit / "result.json"
+        forge._atomic_json(stop, {"state": "settled", "process_identity": identity,
+                                 "result_sha256": forge._result_identity(result)})
+        with mock.patch.object(forge, "os", types.SimpleNamespace(name="nt")):
+            self.assertTrue(forge._writer_ended(unit))
+        forge._atomic_json(result, {"status": "error"})
+        with mock.patch.object(forge, "os", types.SimpleNamespace(name="nt")):
+            self.assertFalse(forge._writer_ended(unit))
+
+    def test_windows_stop_settles_exact_exited_supervisor_without_a_result(self):
+        import forge_liveness
+
+        unit = self.unit()
+        path = unit / "request.json"
+        request = forge._read_json(path)
+        request.pop("supervisor_started_at")
+        identity = {"pid": 781, "birth": 123.45, "adapter": "psutil-v1"}
+        request.update(process_identity=identity, supervisor_publication_required=True)
+        forge._atomic_json(path, request)
+        windows = types.SimpleNamespace(**{**vars(forge.os), "name": "nt"})
+        with (mock.patch.object(forge, "os", windows),
+              mock.patch.object(forge_liveness, "windows_process_exited", return_value=True) as exited,
+              mock.patch.object(forge, "_kill_tree", side_effect=AssertionError("absent process"))):
+            forge._stop_agent_branch(self.tid, unit.name)
+            exited.assert_called_once_with(identity)
+            self.assertEqual(forge._read_json(unit / "stop.json")["state"], "settled")
+            self.assertTrue(forge._writer_ended(unit))
+
+    def test_foreground_log_excerpt_keeps_both_ends_without_loading_the_middle(self):
+        path = self.root / "command.log"
+        path.write_bytes(("начало\r\n" + "Ж" * 50_000 + "\r\nконец\r\n").encode())
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("unbounded read")):
+            output = forge._command_log_excerpt(path)
+            self.assertTrue(output.startswith("начало\n"))
+            self.assertIn("полный журнал сохранён", output)
+            self.assertTrue(output.endswith("конец\n"))
+            self.assertLess(len(output), 16000)
+            self.assertEqual(forge._tail(path, 6), "конец\n")
+
+    def test_worker_refuses_a_replaced_directory_at_the_same_address(self):
+        address = self.root / "fixed-address"
+        address.mkdir()
+        task = {**self.task, "root": str(address)}
+        request = {"root": str(address), "checkout_identity": forge._checkout_identity(task)}
+        address.rename(self.root / "former-address")
+        address.mkdir()
+        self.assertIn("identity changed", forge._worker_root_error(task, request))
+
+    def test_large_source_page_keeps_exact_unicode_line_positions(self):
+        address = self.root / "big.txt"
+        first = "x" * (64 * 1024 - 1) + "\r\n"
+        raw = (first + "фраза\u2028" + "final").encode("utf-8")
+        address.write_bytes(raw)
+        exact = hashlib.sha256(raw).hexdigest()
+        page = json.loads(forge._read_page(address, self.root, None, start=2, end=0,
+                                          start_char=0, expected_sha256=exact))
+        self.assertEqual(page["sha256"], exact)
+        self.assertEqual(page["total_lines"], 3)
+        self.assertEqual(page["text"], "фраза\u2028final")
+        self.assertTrue(page["complete"])
+
+    def test_wait_checkpoint_can_be_reinstated_after_replacement_publishes_and_exits(self):
+        from contextlib import closing
+        import forge_runtime
+
+        unit = self.unit()
+        request = forge._read_json(unit / "request.json")
+        child = "agent-deadbeef"
+        with closing(forge_runtime.Journal(unit)) as journal:
+            journal.start(request, {"iteration": 1, "next_boundary": "tool_in_flight",
+                "pending": {"calls": [{"id": "w", "name": "delegate",
+                                       "input": {"action": "wait", "agent_id": child}}],
+                            "next_call": 0}})
+            path = unit / "checkpoint.json"
+            original = path.read_bytes()
+            old_state, binding = forge_runtime.wait_checkpoint(unit, request, child)
+            receipt = {**binding, "wait_launch_id": "replacement", "wait_event_sha256": "a" * 64}
+            forge_runtime.atomic_json(unit / "resume.json", receipt)
+            journal.state.update(generation="interrupted-replacement", previous_generation=old_state["generation"],
+                                 wait_admission={**receipt,
+                                                 "source_ref": journal.payload(original.decode("utf-8"))})
+            journal.event("generation_started")
+            journal.save("tools_ready", "starting")
+            self.assertNotEqual(path.read_bytes(), original)
+            self.assertEqual(forge_runtime.wait_checkpoint(unit, request, child)[1], binding)
+            forge_runtime.restore_unconsumed_wait_checkpoint(unit, binding)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_usage_summary_exposes_pending_spend_after_an_observed_attempt(self):
+        import forge_usage
+
+        scope = {"unit_id": "agent-fixture", "generation": "one", "call_id": "1:model"}
+        forge_usage.record(self.directory, kind="model_start", attempt=0, **scope)
+        forge_usage.record(self.directory, kind="model_result", attempt=0,
+                           usage={"out": 12}, **scope)
+        forge_usage.record(self.directory, kind="model_start", attempt=1, **scope)
+        report = forge_usage.summary(self.directory)
+        self.assertEqual((report["logical_calls"], report["unknown_calls"],
+                          report["observed_output_tokens"]), (1, 1, 12))
+
+    def test_poll_carries_the_request_digest_with_a_terminal_result(self):
+        unit = self.unit(result={'status': 'done', 'result': 'fixture'})
+        poll = forge.agent(self.tid, 'poll', agent_id=unit.name)
+        observed = json.loads(poll.split('\n--- worker log ---\n', 1)[0])
+        self.assertEqual(observed['request_sha256'], hashlib.sha256((unit / 'request.json').read_bytes()).hexdigest())
+
+    def test_python_search_fallback_reports_its_result_cap(self):
+        import forge_search_step
+
+        path = self.root / 'search.txt'
+        path.write_text('fixture\n' * 201, encoding='utf-8')
+        reply = forge_search_step.execute({'root': str(self.root), 'path': str(path),
+                                          'query': 'fixture', 'glob': '', 'skip_dirs': []})
+        self.assertEqual(reply['outcome'], 'partial')
+        self.assertIn('200', reply['content'].splitlines()[0])
+
+    def test_queued_writer_waits_for_a_parent_that_exited_without_handoff(self):
+        parent = self.unit()
+        child = self.unit('agent-bbbbbbbb', parent=parent.name, status='queued')
+        with mock.patch.object(forge, '_writer_ended', side_effect=lambda path: path == parent):
+            forge.tick_queued(self.tid)
+        self.spawn.assert_not_called()
+        self.assertIn('exited before handing off', forge._read_json(child / 'request.json')['queued_reason'])
 
     def test_done_waits_for_exact_coordinator_acceptance_and_revisions(self):
         plan = forge_swarm.create(self.directory, [{"id": "build", "brief": "build"},
@@ -262,7 +435,7 @@ class Coordination(unittest.TestCase):
             if len(calls) == 1:
                 raise PermissionError("synthetic Windows open-reader sharing violation")
             return replace(path, destination)
-        win = types.SimpleNamespace(name="nt", getpid=forge.os.getpid)
+        win = types.SimpleNamespace(name="nt", getpid=forge.os.getpid, fsync=forge.os.fsync)
         with mock.patch.object(forge, "os", win), mock.patch.object(Path, "replace", reader_overlap), \
              mock.patch.object(forge.time, "sleep") as pause:
             forge._atomic_json(target, {"new": True})
@@ -428,6 +601,243 @@ class Coordination(unittest.TestCase):
         self.assertEqual(request["previous_unit_id"], d.name)
         self.assertEqual((d / "result.json").read_bytes(), raw)
         self.assertTrue(json.loads((new / "resume.json").read_text())["old_writer_ended"])
+
+    def test_resume_cancelled_successor_retains_original_checkpoint(self):
+        from contextlib import closing
+        import forge_runtime
+
+        original = self.unit(result={"status": "error", "stop_reason": "empty_response"})
+        original_request = forge._read_json(original / "request.json")
+        initial = {"next_boundary": "model_ready", "iteration": 2, "tools": [], "messages": [
+            {"role": "user", "content": "previous tool already returned"}], "trace": []}
+        with closing(forge_runtime.Journal(original)) as journal:
+            journal.start(original_request, initial)
+            journal.state["trace"].append({"tool": "edit", "input_ref": journal.payload("{}"),
+                "output_ref": journal.payload("write committed once"), "call_id": "edit-1", "at": forge._now()})
+            journal.save("model_ready", "ready")
+        original_bytes = (original / "checkpoint.json").read_bytes()
+        with mock.patch.object(forge, "_pid_alive", return_value=False):
+            first = forge.control(self.tid, "resume", original.name)
+            self.assertEqual(first["status"], "queued", first)
+            successor = original.parent / first["agent_id"]
+            first_resume_bytes = (successor / "resume.json").read_bytes()
+            stop = forge.control(self.tid, "stop", successor.name)
+            self.assertEqual(stop["status"], "settled", stop)
+            self.assertTrue(forge._read_json(successor / "result.json")["never_started"])
+            second = forge.control(self.tid, "resume", successor.name)
+        self.assertEqual(second["status"], "queued", second)
+        destination = original.parent / second["agent_id"]
+        second_request = forge._read_json(destination / "request.json")
+        self.assertEqual(second_request["previous_unit_id"], successor.name)
+        self.assertEqual(Path(second_request["continuation_source"]["unit_dir"]), original)
+        with closing(forge_runtime.Journal(destination)) as journal:
+            state = journal.start(second_request, {"next_boundary": "model_ready", "iteration": 0, "tools": []})
+            self.assertEqual(state["iteration"], 2)
+            self.assertEqual(journal.trace()[0]["output"], "write committed once")
+        self.assertEqual((original / "checkpoint.json").read_bytes(), original_bytes)
+        self.assertEqual((successor / "resume.json").read_bytes(), first_resume_bytes)
+        self.spawn.assert_not_called()
+
+    def test_resume_cancelled_successor_rejects_missing_bound_receipt(self):
+        original = self.unit(result={"status": "error"})
+        info = {"safe": True, "generation": "source-generation", "checkpoint_sha256": "a" * 64}
+        with (mock.patch.object(forge, "_writer_ended", return_value=True),
+              mock.patch("forge_runtime.continuation_info", return_value=info)):
+            first = forge.control(self.tid, "resume", original.name)
+            successor = original.parent / first["agent_id"]
+            self.assertEqual(forge.control(self.tid, "stop", successor.name)["status"], "settled")
+            (successor / "resume.json").unlink()
+            second = forge.control(self.tid, "resume", successor.name)
+        self.assertEqual(second["status"], "refused", second)
+        self.assertEqual(set(original.parent.iterdir()), {original, successor})
+
+    def test_tick_repairs_a_published_swarm_resume_without_another_request(self):
+        source = self.unit()
+        original = forge._read_json(source / "request.json")
+        forge._atomic_json(source / "request.json", {**original, "node_id": "build"})
+        plan = forge_swarm.create(self.directory, [{"id": "build", "brief": "build"}])
+        plan["nodes"][0].update(agent_id=source.name, status="failed")
+        forge_swarm.save(self.directory, plan)
+        info = {"safe": True, "generation": "source", "checkpoint_sha256": "a" * 64}
+        with (mock.patch.object(forge, "_pid_alive", return_value=False),
+              mock.patch("forge_runtime.continuation_info", return_value=info)):
+            with mock.patch.object(forge_swarm, "save", side_effect=OSError("plan write interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    forge.control(self.tid, "resume", source.name)
+            successor, = set(source.parent.iterdir()) - {source}
+            self.assertEqual(forge_swarm.load(self.directory)["nodes"][0]["agent_id"], source.name)
+            result_path = source / "result.json"
+            forge._atomic_json(result_path, {"status": "stopped"})
+            forge._atomic_json(source / "stop.json", {"state": "settled",
+                "result_sha256": forge._result_identity(result_path)})
+            launched = forge.tick_queued(self.tid)
+            self.assertEqual([row["agent_id"] for row in launched], [successor.name])
+            self.assertEqual(forge.tick_queued(self.tid), [])
+            node = forge_swarm.load(self.directory)["nodes"][0]
+            self.assertEqual(node["agent_id"], successor.name)
+            self.assertEqual([row["agent_id"] for row in node["attempts"]], [source.name])
+            self.spawn.assert_called_once()
+
+    def test_cold_queue_discovers_a_published_swarm_successor_already_stopped(self):
+        source = self.unit(result={"status": "error"})
+        original = forge._read_json(source / "request.json")
+        original["node_id"] = "build"
+        forge._atomic_json(source / "request.json", original)
+        plan = forge_swarm.create(self.directory, [{"id": "build", "brief": "build"}])
+        plan["nodes"][0].update(agent_id=source.name, status="failed")
+        forge_swarm.save(self.directory, plan)
+
+        successor = self.unit("agent-cafebabe", status="queued", result={"status": "stopped"})
+        queued = forge._read_json(successor / "request.json")
+        queued.update(node_id="build", previous_unit_id=source.name, resume_of=source.name,
+                      previous_result_sha256=forge._result_identity(source / "result.json"))
+        forge._atomic_json(successor / "request.json", queued)
+        with mock.patch.object(forge, "_QUEUE_OBSERVER", {}):
+            self.assertEqual(forge.tick_queued(), [])
+        node = forge_swarm.load(self.directory)["nodes"][0]
+        self.assertEqual(node["agent_id"], successor.name)
+        self.spawn.assert_not_called()
+
+    def test_resume_after_successor_dies_before_its_first_checkpoint(self):
+        from contextlib import closing
+        import forge_runtime
+
+        source = self.unit(result={"status": "error"})
+        with closing(forge_runtime.Journal(source)) as journal:
+            journal.start(forge._read_json(source / "request.json"), {
+                "next_boundary": "model_ready", "iteration": 3, "tools": [], "messages": [], "trace": [],
+            })
+        with mock.patch.object(forge, "_pid_alive", return_value=False):
+            entry = forge.control(self.tid, "resume", source.name)
+            first = source.parent / entry["agent_id"]
+            req = forge._read_json(first / "request.json")
+            req.update(status="running", supervisor_pid=781, supervisor_started_at="born")
+            forge._atomic_json(first / "request.json", req)
+            # An installed producer could rename the receipt immediately before dying.
+            original_receipt = first / "resume-consumed-fixture.json"
+            (first / "resume.json").replace(original_receipt)
+            proof = original_receipt.read_bytes()
+            second = forge.control(self.tid, "resume", first.name)
+            self.assertEqual(second["status"], "queued", second)
+            next_unit = source.parent / second["agent_id"]
+            next_req = forge._read_json(next_unit / "request.json")
+            self.assertEqual(next_req["previous_unit_id"], first.name)
+            self.assertEqual(Path(next_req["continuation_source"]["unit_dir"]), source)
+            with closing(forge_runtime.Journal(next_unit)) as journal:
+                state = journal.start(next_req, {"next_boundary": "model_ready", "iteration": 0, "tools": []})
+                self.assertEqual(state["iteration"], 3)
+            self.assertEqual(original_receipt.read_bytes(), proof)
+            self.assertFalse((first / "checkpoint.json").exists())
+            self.assertEqual(forge._read_json(first / "result.json")["stop_reason"], "resume_before_checkpoint")
+
+    def test_resume_refuses_successor_whose_missing_checkpoint_follows_tool_admission(self):
+        from contextlib import closing
+        import forge_runtime
+
+        source = self.unit(result={"status": "error"})
+        with closing(forge_runtime.Journal(source)) as journal:
+            journal.start(forge._read_json(source / "request.json"), {
+                "next_boundary": "model_ready", "iteration": 3, "tools": [], "messages": [], "trace": [],
+            })
+        with mock.patch.object(forge, "_pid_alive", return_value=False):
+            entry = forge.control(self.tid, "resume", source.name)
+            first = source.parent / entry["agent_id"]
+            req = forge._read_json(first / "request.json")
+            req.update(status="running", supervisor_pid=781, supervisor_started_at="born")
+            forge._atomic_json(first / "request.json", req)
+            with closing(forge_runtime.Journal(first)) as journal:
+                journal.start(req, {"next_boundary": "model_ready", "tools": []})
+                journal.event("tool_dispatch", call_id="already-admitted")
+            (first / "checkpoint.json").unlink()
+            (first / "progress.json").unlink()
+            second = forge.control(self.tid, "resume", first.name)
+        self.assertEqual(second["status"], "refused", second)
+        self.assertEqual(set(source.parent.iterdir()), {source, first})
+
+    def test_resume_binds_complete_checkpoint_and_retains_torn_event_bytes(self):
+        from contextlib import closing
+        import forge_runtime
+
+        source = self.unit(result={"status": "error"})
+        with closing(forge_runtime.Journal(source)) as journal:
+            journal.start(forge._read_json(source / "request.json"), {
+                "next_boundary": "model_ready", "iteration": 2, "tools": [], "messages": [], "trace": [],
+            })
+            journal.save("model_retry_ready", "waiting", model_recovery={
+                "reason": "torn_response", "attempt": 1, "max_retries": 9, "error": "fixture",
+                "ready_at": 0, "summary": False, "operator_required": True, "hint": None,
+                "output_ref": journal.payload("fixture partial response"),
+            })
+        events = source / "events.jsonl"
+        original = events.read_bytes() + b'{"schema":1,"seq":'
+        events.write_bytes(original)
+        with mock.patch.object(forge, "_pid_alive", return_value=False):
+            created = forge.control(self.tid, "resume", source.name)
+        self.assertEqual(created["status"], "queued", created)
+        dest = source.parent / created["agent_id"]
+        req = forge._read_json(dest / "request.json")
+        initial = {"next_boundary": "model_ready", "iteration": 0, "tools": []}
+        events.write_bytes(original + b"2")
+        with closing(forge_runtime.Journal(dest)) as journal:
+            with self.assertRaisesRegex(forge_runtime.ContinuationRefused, "journal"):
+                journal.start(req, initial)
+        events.write_bytes(original)
+        with closing(forge_runtime.Journal(dest)) as journal:
+            state = journal.start(req, initial)
+            self.assertEqual(state["iteration"], 2)
+            self.assertEqual(state["next_boundary"], "model_retry_ready")
+            self.assertEqual(state["model_recovery"]["attempt"], 0)
+        self.assertEqual(events.read_bytes(), original)
+
+    def test_resumed_worker_owns_prior_children_only_after_its_own_checkpoint(self):
+        from contextlib import closing
+        import forge_runtime
+
+        source = self.unit(result={"status": "error"})
+        child = self.unit(ident="agent-child", parent=source.name, status="queued")
+        finished = self.unit(ident="agent-finished", parent=source.name, result={"status": "done", "result": "child receipt"})
+        sibling = self.unit(ident="agent-sibling", result={"status": "done", "result": "unrelated"})
+        original_requests = {unit: (unit / "request.json").read_bytes() for unit in (source, child, finished)}
+        initial = {"next_boundary": "model_ready", "iteration": 3, "tools": [], "messages": [], "trace": []}
+        with closing(forge_runtime.Journal(source)) as journal:
+            journal.start(forge._read_json(source / "request.json"), initial.copy())
+
+        with mock.patch.object(forge, "_pid_alive", return_value=False):
+            entry = forge.control(self.tid, "resume", source.name)
+            queued = source.parent / entry["agent_id"]
+            self.assertEqual(forge._parent_of(self.tid, child.name), source.name)
+            self.assertEqual(forge.control(self.tid, "resume", queued.name)["status"], "refused")
+            self.assertEqual(forge.control(self.tid, "stop", queued.name)["status"], "settled")
+            self.assertFalse((child / "stop.json").exists())
+            repeated = forge.control(self.tid, "resume", queued.name)
+            self.assertEqual(repeated["status"], "queued", repeated)
+            replacement = source.parent / repeated["agent_id"]
+            self.assertEqual(forge._parent_of(self.tid, child.name), source.name)
+            self.assertFalse(forge._in_subtree(self.tid, replacement.name, finished.name))
+
+            path = replacement / "request.json"
+            req = forge._read_json(path)
+            req.update(status="running", supervisor_pid=782, supervisor_started_at="born")
+            forge._atomic_json(path, req)
+            with closing(forge_runtime.Journal(replacement)) as journal:
+                journal.start(req, initial.copy())
+            forge.activate_child_custody(path)
+            forge.activate_child_custody(path)
+            self.assertEqual(forge._parent_of(self.tid, child.name), replacement.name)
+            with mock.patch.object(forge, "_pid_alive", side_effect=lambda pid, born="": (pid, born) == (782, "born")):
+                self.assertEqual(forge._admission_reason(self.tid, str(child / "request.json")), "")
+            self.assertIn("child receipt", forge.agent(self.tid, "poll", agent_id=finished.name,
+                                                       _parent_request_path=str(path)))
+            self.assertIn("child receipt", forge.agent(self.tid, "wait", agent_id=finished.name,
+                                                       _parent_request_path=str(path)))
+            self.assertIn("sibling", forge.agent(self.tid, "poll", agent_id=sibling.name,
+                                                 _parent_request_path=str(path)))
+            self.assertFalse(forge._in_subtree(self.tid, source.name, child.name))
+            for unit, original in original_requests.items():
+                self.assertEqual((unit / "request.json").read_bytes(), original)
+            forge.agent(self.tid, "stop", agent_id=child.name, _parent_request_path=str(path))
+            self.assertTrue((child / "stop.json").exists())
+            self.assertFalse((sibling / "stop.json").exists())
 
     def test_adapter_results_do_not_emit_ordinary_event_notice_or_wake(self):
         core = types.ModuleType("core")

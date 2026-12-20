@@ -304,6 +304,70 @@ except h.Refused:print('TASK-OK')
         rows=[x for x in self.manager.events(self.current.run_id) if x.get('kind')=='hand_requested']
         self.assertEqual(len(rows),2);self.assertEqual(rows[1]['parent_call_id'],rows[0]['call_id'])
 
+    def _waiting_file(self, *, accept_first=False, with_ceiling=True, action=''):
+        self.catalog['send_file']={'name':'send_file'}
+        self.catalog['python']={'name':'python'}
+        def send_file(path, to):
+            ex=agent._TOOL_EXECUTION.get()
+            self.calls.append((path,to,ex['call_id']))
+            if action=='pause':
+                self.manager.request_pause(self.current.run_id,actor='user',reason='manual')
+            raise agent.DurableSideEffectPending(ex['idempotency_key'],'fixture offline')
+        runtime=agent._AgentHandRuntime({'call_id':'fixture-outer'})
+        code=("import time\ntry:\n h.hand('send_file',path='fixture.png',to='100')\n"
+              "except Exception as exc:\n print('WAITED', type(exc).__name__)\n"
+              "time.sleep(.22)\nprint('SCRIPT_FINISHED')")
+        started=threading.Event()
+        real=agent._AgentHandRuntime._pause_pending_outbox
+        def pause(inner,ctx,call_id,name,pending):
+            real(inner,ctx,call_id,name,pending)
+            if accept_first:
+                inner.manager.store_result(ctx.run_id,'accepted #123',call_id=call_id,
+                                            name=name,idempotent=True)
+            started.set()
+        with patch.object(agent._AgentHandRuntime,'_pause_pending_outbox',pause), \
+                patch.dict(agent.TOOL_IMPL,{'send_file':send_file}), \
+                patch.object(agent,'TOOL_CEILING_SEC',10 if with_ceiling else 0):
+            with self.assertRaises(agent.RunStopped):
+                runtime._execute_tool(call_id='script-call',name='python',
+                    call_input={'code':code,'cwd':str(self.root),'timeout':6})
+        self.assertTrue(started.wait(1))
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.manager.manifest(self.current.run_id)['status'],'paused')
+        return self.calls[0][2]
+
+    def _assert_script_receipt(self):
+        rows=self.manager.events(self.current.run_id,strict=True)
+        self.assertFalse(any(row['kind']=='tool_uncertain_error' and
+                             row['call_id']=='script-call' for row in rows))
+        result,=[r for r in rows if r['kind']=='tool_result' and r.get('call_id')=='script-call']
+        self.assertIn('SCRIPT_FINISHED',result['result']['inline']['head'])
+        self.assertIn('send_file',result['result']['inline']['head'])
+        self.assertIn(self.calls[0][2],result['result']['inline']['head'])
+        self.assertEqual(result['metadata']['outbound'],[])
+
+    def test_waiting_file_receipt_before_script_obeys_pause_and_persists_result(self):
+        self._waiting_file(accept_first=True)
+        self._assert_script_receipt()
+        self.assertEqual(self.manager.outstanding_tools(self.current.run_id),{})
+
+    def test_waiting_file_receipt_after_script_keeps_child_outstanding(self):
+        cid=self._waiting_file()
+        self._assert_script_receipt()
+        self.assertEqual(set(self.manager.outstanding_tools(self.current.run_id)),{cid})
+        self.manager.store_result(self.current.run_id,'accepted #123',call_id=cid,
+                                  name='send_file',idempotent=True)
+        self.assertFalse(self.manager.outstanding_tools(self.current.run_id))
+        self.assertEqual(len(self.calls),1)
+
+    def test_waiting_file_without_ceiling_also_preserves_script_result(self):
+        self._waiting_file(with_ceiling=False)
+        self._assert_script_receipt()
+
+    def test_waiting_file_manual_pause_never_grants_transport_exception(self):
+        self._waiting_file(action='pause',with_ceiling=False)
+        self.assertIn('script-call',self.manager.outstanding_tools(self.current.run_id))
+
     def test_telegram_nested_call_gets_its_own_stable_delivery_key(self):
         self.catalog['reply']={'name':'reply'}
         keys=[]

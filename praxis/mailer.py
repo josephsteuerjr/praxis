@@ -14,6 +14,7 @@ Praxis — почта (SMTP send + IMAP read). Без новых зависим�
 from __future__ import annotations
 
 import email as _email
+import mail_text
 import imaplib
 import logging
 import os
@@ -51,11 +52,21 @@ def configured() -> bool:
     return bool(c["addr"] and c["pw"])
 
 
+def _single_line(value: object) -> str:
+    """Unfold decoded headers and keep user text out of the header wire syntax."""
+    return " ".join(str(value or "").split())
+
+
+def normalise_subject(subject: object) -> str:
+    return _single_line(subject) or "(без темы)"
+
+
 def _decode(s: str | None) -> str:
     try:
-        return str(make_header(decode_header(s or "")))
+        decoded = str(make_header(decode_header(s or "")))
     except Exception:
-        return s or ""
+        decoded = s or ""
+    return _single_line(decoded)
 
 
 # Кап причины в ответе. Обрезка сама по себе законна, молчаливая обрезка — нет: полная
@@ -108,7 +119,7 @@ def send(to: str, subject: str, body: str, attachments: list[str] | None = None)
     msg = EmailMessage()
     msg["From"] = c["addr"]
     msg["To"] = to
-    msg["Subject"] = subject or "(без темы)"
+    msg["Subject"] = normalise_subject(subject)
     msg.set_content(body or "")
     # Вложения проверяются ДО соединения: каждое должно существовать и читаться,
     # суммарно влезать в кап. Любая проблема — честный отказ по всему письму
@@ -167,21 +178,14 @@ def send(to: str, subject: str, body: str, attachments: list[str] | None = None)
 
 
 def _extract_body(m) -> str:
-    if m.is_multipart():
-        for part in m.walk():
-            disp = str(part.get("Content-Disposition") or "")
-            if part.get_content_type() == "text/plain" and "attachment" not in disp:
-                payload = part.get_payload(decode=True) or b""
-                return payload.decode(part.get_content_charset() or "utf-8", "ignore")
-        return ""
-    payload = m.get_payload(decode=True) or b""
-    return payload.decode(m.get_content_charset() or "utf-8", "ignore")
+    return mail_text.parse_message(m)["body"]
 
 
 def fetch(limit: int = 5, unseen_only: bool = False) -> list[dict]:
-    """Последние письма из INBOX. -> [{from, subject, date, body, msg_id}], новые сверху.
+    """Последние письма из INBOX, новые сверху: headers + bounded MIME text + metadata.
 
-    msg_id (Message-ID) нужен mailroom для дедупа входящих между поллами."""
+    msg_id (Message-ID) нужен mailroom для дедупа; body_truncated/body_chars не прячут
+    сокращение до mail_text.BODY_LIMIT, attachments содержит имена, не байты вложений."""
     c = _cfg()
     if not configured():
         return []
@@ -199,11 +203,16 @@ def fetch(limit: int = 5, unseen_only: bool = False) -> list[dict]:
             if typ != "OK" or not msgdata or not msgdata[0]:
                 continue
             m = _email.message_from_bytes(msgdata[0][1])
+            parsed = mail_text.parse_message(m, limit=mail_text.BODY_LIMIT)
             out.append({
                 "from": _decode(m.get("From")),
                 "subject": _decode(m.get("Subject")),
                 "date": m.get("Date", ""),
-                "body": (_extract_body(m) or "").strip()[:1500],
+                "body": parsed["body"],
+                "body_truncated": parsed["body_truncated"],
+                "body_chars": parsed["body_chars"],
+                "content_kind": parsed["content_kind"],
+                "attachments": parsed["attachments"],
                 "msg_id": (m.get("Message-ID") or m.get("Message-Id") or "").strip(),
             })
     except Exception:

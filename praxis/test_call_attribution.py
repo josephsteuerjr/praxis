@@ -1,5 +1,6 @@
 """Hermetic task -> detached request -> worker -> receipt attribution checks."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -54,7 +55,7 @@ class WorkerAttributionTests(unittest.TestCase):
             # Detached spawn after the original context has gone away.
             with mock.patch.object(forge, '_task_root', return_value=(task, root, '')), \
                  mock.patch.object(forge, '_unit_dir', return_value=unit), \
-                 mock.patch.object(forge, '_spawn_runner', return_value=1), \
+                 mock.patch.object(forge, '_spawn_runner', return_value=os.getpid()), \
                  mock.patch.object(forge, '_event'), mock.patch.object(forge, '_id', return_value='agent-aabbccdd'):
                 launched=forge.agent(task_id, 'spawn', brief='offline')
             request = unit / 'request.json'

@@ -255,8 +255,14 @@ def _runner():
     return mtproto_runner
 
 
-class TestOverwrittenAddressIsRecorded(Base):
-    """Тихая перезапись обращения обязана оставлять след — это и есть канарейка."""
+class TestTwoAddressesBeforeThePass(Base):
+    """Два обращения в одно место до прохода: ни одно не теряется (с 30.11.2026).
+
+    До этого второе обращение перезаписывало первое до прохода, и канарейка считала
+    потерю (`meta.dropped`). Теперь раннее едет внутри прохода позднего либо ждёт
+    отдельного прохода за обращением владельца; потерять нечего, и счётчик потерь
+    обязан показывать ноль. Старые записи журнала при этом по-прежнему считаются.
+    """
 
     def setUp(self):
         super().setUp()
@@ -264,8 +270,13 @@ class TestOverwrittenAddressIsRecorded(Base):
         self._skips = perception.SKIPS_PATH
         perception.SKIPS_PATH = self.tmp / "memory" / ".state" / "perception_skips.jsonl"
         perception._LAST_SKIP.clear()
+        self._slot, self._waiting = self.runner._group_wakes, self.runner._group_wakes_waiting
+        self.runner._group_wakes = {}
+        self.runner._group_wakes_waiting = {}
 
     def tearDown(self):
+        self.runner._group_wakes = self._slot
+        self.runner._group_wakes_waiting = self._waiting
         perception.SKIPS_PATH = self._skips
         perception._LAST_SKIP.clear()
         super().tearDown()
@@ -277,43 +288,85 @@ class TestOverwrittenAddressIsRecorded(Base):
             context_snapshot="", reply_targets_snapshot=(), media_snapshot=(),
             addressed=addressed)
 
-    def _notes(self):
-        return canary.dropped_addresses(self.tmp, hours=24, now=_dt.datetime.now().timestamp())
+    def _now(self):
+        return _dt.datetime.now().timestamp()
 
-    def test_address_replacing_an_address_is_noted(self):
-        wakes = {}
-        self.runner._group_wakes = wakes
-        self.assertTrue(self.runner._install_group_wake("room", self._wake(1)))
-        self.assertTrue(self.runner._install_group_wake("room", self._wake(2)))
-        out = self._notes()
-        self.assertEqual(out["drops"], 1)
-        self.assertIn("#1", out["rows"][0]["detail"])
-        self.assertIn("#2", out["rows"][0]["detail"])
+    def _drops(self):
+        return canary.dropped_addresses(self.tmp, hours=24, now=self._now())
 
-    def test_losing_egor_authority_is_visible(self):
-        self.runner._group_wakes = {}
+    def _joined(self):
+        return canary.coalesced_addresses(self.tmp, hours=24, now=self._now())
+
+    def test_an_address_replacing_nothing_is_not_a_loss(self):
+        self.runner._install_group_wake("room", self._wake(1))
+        self.runner._install_group_wake("room", self._wake(2))
+        out = self._drops()
+        self.assertEqual(out["drops"], 0, "первое обращение доехало до модели внутри прохода второго")
+        self.assertEqual(out["owner_lost"], 0)
+        joined = self._joined()
+        self.assertEqual((joined["carried"], joined["waiting"]), (1, 0))
+        self.assertEqual(joined["by_room"], {"room": 1})
+        self.assertIn("#1", joined["rows"][0]["detail"])
+        self.assertIn("#2", joined["rows"][0]["detail"])
+        wake = self.runner._group_wakes["room"]
+        self.assertEqual((wake.message_id, [e.message_id for e in wake.also_addressed]), (2, [1]))
+
+    def test_egors_authority_is_never_lost(self):
         self.runner._install_group_wake("room", self._wake(1, owner=True, speaker="Егор"))
         self.runner._install_group_wake("room", self._wake(2, owner=False, speaker="Коля"))
-        self.assertEqual(self._notes()["owner_lost"], 1,
-                         "обращение Егора ушло в проход без его полномочий — это видно")
+        self.assertEqual(self._drops()["owner_lost"], 0,
+                         "обращение Егора сохранило свой проход и свои полномочия")
+        self.assertEqual(self._drops()["drops"], 0)
+        self.assertEqual(self._joined()["waiting"], 1)
+        self.assertTrue(self.runner._group_wakes["room"].owner)
+        self.assertFalse(self.runner._group_wakes_waiting["room"].owner)
+        self.runner._group_wakes_waiting.clear()
+        self.runner._group_wakes.clear()
+        self.runner._install_group_wake("room", self._wake(3, owner=False, speaker="Коля"))
+        self.runner._install_group_wake("room", self._wake(4, owner=True, speaker="Егор"))
+        self.assertTrue(self.runner._group_wakes["room"].owner,
+                        "чьё бы ни было раньше — обращение владельца держит проход")
+        self.assertFalse(self.runner._group_wakes_waiting["room"].owner)
+        self.assertEqual(self._drops()["owner_lost"], 0)
 
     def test_ambient_traffic_notes_nothing(self):
-        self.runner._group_wakes = {}
         self.runner._install_group_wake("room", self._wake(1, addressed=False))
         self.runner._install_group_wake("room", self._wake(2, addressed=False))
-        self.assertEqual(self._notes()["drops"], 0, "фон — не обращение, терять нечего")
+        self.assertEqual(self._drops()["drops"], 0, "фон — не обращение, терять нечего")
+        self.assertEqual(self._joined()["carried"], 0)
 
     def test_refused_ambient_notes_nothing(self):
-        self.runner._group_wakes = {}
         self.runner._install_group_wake("room", self._wake(1))
         self.assertFalse(self.runner._install_group_wake("room", self._wake(2, addressed=False)))
-        self.assertEqual(self._notes()["drops"], 0, "обращение уцелело — это не потеря")
+        self.assertEqual(self._drops()["drops"], 0, "обращение уцелело — это не потеря")
+        self.assertEqual(self._joined()["carried"], 0)
 
     def test_reinstalling_the_same_message_notes_nothing(self):
-        self.runner._group_wakes = {}
         self.runner._install_group_wake("room", self._wake(7))
         self.runner._install_group_wake("room", self._wake(7))
-        self.assertEqual(self._notes()["drops"], 0, "тот же #id — обновление, не потеря")
+        self.assertEqual(self._drops()["drops"], 0, "тот же #id — обновление, не потеря")
+        self.assertEqual(self._joined()["carried"], 0, "и не склейка")
+
+    def test_a_live_turn_takes_the_address_without_any_note(self):
+        chat = "room"
+        inbox = self.runner._ActiveAddressedInbox(chat, self._wake(1))
+        self.runner._active_addressed_inboxes[chat] = inbox
+        self.addCleanup(self.runner._active_addressed_inboxes.pop, chat, None)
+        self.runner._install_group_wake(chat, self._wake(1))
+        self.assertTrue(self.runner._install_group_wake(chat, self._wake(2)))
+        self.assertIn("2", " ".join(str(w.message_id) for w in inbox._pending))
+        self.assertEqual(self._drops()["drops"], 0, "живой ход подаст его через FIFO")
+        self.assertEqual(self._joined()["carried"] + self._joined()["waiting"], 0)
+
+    def test_the_old_loss_is_still_readable(self):
+        """Журнал до 30.11 остаётся правдой: прежние потери не обнуляются задним числом."""
+        self._skip(ts=self._now() - 600, stage="group_wake", **{"class": "отложила"},
+                   chat=PEER, meta={"dropped": "addressed", "owner_lost": "1"})
+        self.runner._install_group_wake("room", self._wake(1))
+        self.runner._install_group_wake("room", self._wake(2))
+        drops = self._drops()
+        self.assertEqual((drops["drops"], drops["owner_lost"]), (1, 1))
+        self.assertEqual(drops["by_room"], {PEER: 1}, "новая склейка в счёт потерь не входит")
 
 
 if __name__ == "__main__":

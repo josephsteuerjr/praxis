@@ -173,6 +173,7 @@ class TheLoopItselfKeepsGoing(unittest.TestCase):
         trace: list[str] = []
         with mock.patch.object(self.agent, "_model_call", fake_call), \
                 mock.patch.object(self.agent, "_run_status_gate", lambda **kw: None), \
+                mock.patch.object(self.agent, "_persist_tool_loop_checkpoint"), \
                 mock.patch.object(self.agent, "_current_run_kind", lambda: kind):
             out = self.agent._terminal_tool_loop(
                 system="s", messages=messages, tools=[], tool_trace=trace)

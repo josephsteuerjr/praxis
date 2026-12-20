@@ -303,7 +303,10 @@ def call(framework, model, kwargs, config, *, run_id='', base=None, single_attem
             worker.stop_tree()
             raise step_control.StepCancelled('provider attempt cancelled before result admission')
         if 'error' in result:_raise(result['error'])
-        return llm.LLMResponse(**result['response'])
+        response = llm.LLMResponse(**result['response'])
+        if 'stream_ms' in result:
+            response._stream_ms = result['stream_ms']
+        return response
     except BaseException:
         if worker is not None and 'result' not in locals():worker.stop_tree()
         raise
@@ -340,6 +343,8 @@ def worker(generation, run_id):
                     with llm.single_provider_attempt() if request['single_attempt'] else contextlib.nullcontext():
                         response = llm._call(request['framework'], request['model'], _resolved=True, **request['kwargs'])
                 result = {'response': asdict(response)}
+                if hasattr(response, '_stream_ms'):
+                    result['stream_ms'] = response._stream_ms
             except Exception as error:result = {'error': _error(error)}
             identity = {key: request[key] for key in ('version', 'generation', 'run_id', 'lease', 'attempt')}
             _write_all(output, _encode(dict(identity, **result)))

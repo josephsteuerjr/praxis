@@ -203,6 +203,35 @@ class ClockOwnership(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(stopped.is_set())
             self.assertEqual(resumes, [1])
 
+    async def test_receipt_wake_is_single_flight_and_deduplicated(self):
+        queue = asyncio.Queue(maxsize=2)
+        lock = mr._OneMind()
+        seen = []
+        def resume(**kwargs):
+            seen.append((lock.locked(), kwargs))
+            return []
+        entry = dict(state="accepted", kind="file", purpose="tool:send_file",
+                     run_id="run-fixture", call_id="abc", key="telegram-outbox:run-fixture:tool:abc")
+        with mock.patch.object(mr,"_RECEIPT_WAKE",queue), mock.patch.object(mr,"_ONE_MIND",lock), \
+                mock.patch.object(mr,"_DIRECT_OUTBOX_RECONCILED",set()), \
+                mock.patch.object(mr,"_run_is_settled",return_value=False), \
+                mock.patch.object(mr.agent,"run_direct_outbox_accepted",return_value=True), \
+                mock.patch.object(mr.agent,"resume_durable_runs",side_effect=resume), \
+                mock.patch.object(mr,"_SHUTDOWN",asyncio.Event()), \
+                mock.patch.object(mr,"_EXPECT_DISCONNECT",asyncio.Event()):
+            worker = asyncio.create_task(mr._receipt_worker(queue))
+            try:
+                async with lock:
+                    for _ in range(2):
+                        self.assertTrue(await mr._reconcile_direct_outbox_entry(entry))
+                    await asyncio.sleep(.03)
+                    self.assertFalse(seen)
+                await asyncio.wait_for(queue.join(), 2)
+                self.assertEqual(seen,[(True,dict(limit=1,transport_receipt=("run-fixture","abc","send_file")))])
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker,return_exceptions=True)
+
     def test_grace_uses_monotonic_and_caps_last_sleep(self):
         ob = _Outbox([])
         with mock.patch.object(mr, "_direct_outbox", return_value=ob), mock.patch.object(mr.time, "monotonic", side_effect=[10, 10, 10.1]), mock.patch.object(mr.time, "sleep") as sleep:

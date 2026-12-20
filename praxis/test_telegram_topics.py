@@ -26,6 +26,7 @@ os.environ.setdefault("TELEGRAM_SESSION", ":memory:")
 
 import agent
 import media
+import notification_text
 import telegram_topics
 
 
@@ -556,7 +557,7 @@ class TestTopicPassAndHistory(unittest.IsolatedAsyncioTestCase):
         client = _Client()
         plan = {
             "run_id": "run-replay-topic",
-            "status": "in_doubt",
+            "status": "blocked",
             "conversation_id": route.conversation_id,
             "peer_id": route.peer_id,
             "topic_id": route.topic_id,
@@ -584,6 +585,7 @@ class TestTopicPassAndHistory(unittest.IsolatedAsyncioTestCase):
             patch.object(runner, "_buf_push", return_value=None),
             patch.object(runner.unanswered, "resolve", return_value=None),
             patch.object(agent, "run_pending_text_deliveries", return_value=[plan]),
+            patch.object(agent, "run_telegram_delivery_may_send", return_value=True),
             patch.object(agent, "run_delivery_text_chunk_accepted", ack),
             patch.object(agent, "run_delivery_text_reconcile", reconcile),
         ):
@@ -1114,7 +1116,25 @@ class TestExplicitTopicTools(unittest.TestCase):
         self.assertEqual(client.sent[0][2], {"reply_to": 101})
         self.assertIn("-10042#topic:101", receipt)
 
-    def test_current_topic_file_releases_live_turn_until_durable_pause(self):
+    def test_direct_route_does_not_turn_an_unknown_dead_letter_into_a_final_refusal(self):
+        entity = types.SimpleNamespace(id=42, first_name="Micellium", last_name="",
+                                       title="Micellium", username=None, usernames=())
+        with (
+            patch.object(runner, "_resolve_entity", AsyncMock(return_value=entity)),
+            patch.object(runner, "_threadsafe_result", side_effect=_run_here),
+            patch.object(runner, "_marked_peer_id", return_value=-10042),
+            patch.object(runner, "OWNER_ID", 0),
+            patch.object(runner.social_pulse, "allow_outbound", return_value=(True, "ok")),
+            patch.object(runner, "_send_direct_outbox_entry",
+                         side_effect=runner.DirectOutboxUnsendable("closed after timeout")),
+            patch.object(runner, "_record_direct_outbox_failure", return_value=(
+                True, {"state": "dead_letter", "attempts": 1})),
+            patch.object(runner.agent, "direct_outbox_acceptance_unknown", return_value=True),
+        ):
+            with self.assertRaises(agent.DurableSideEffectPending):
+                runner._sync_send_message("-10042#topic:101", "привет теме")
+
+    def test_current_topic_file_sent_immediately_without_timer(self):
         route = telegram_topics.TopicRoute("-10042", 101)
         client = _Client()
         entity = types.SimpleNamespace(id=42, title="Micellium", name="Micellium")
@@ -1130,15 +1150,10 @@ class TestExplicitTopicTools(unittest.TestCase):
                 patch.object(runner, "_threadsafe_result", side_effect=_run_here),
                 patch.object(runner, "_marked_peer_id", return_value=-10042),
             ):
-                with self.assertRaises(agent.DurableSideEffectPending):
-                    runner._sync_send_file(str(source), "готово")
-                entry, = runner._direct_outbox().pending()
-                self.assertEqual(entry["not_before"], 1030.0)
-                self.assertEqual(entry["attempts"], 0)
-                self.assertEqual(client.files, [])
-                clock[0] = 1030.0
-                accepted = asyncio.run(runner._send_direct_outbox_entry(entry, entity=entity))
-                self.assertEqual(accepted["state"], "accepted")
+                receipt = runner._sync_send_file(str(source), "готово")
+                self.assertIn("-10042#topic:101", receipt)
+                self.assertFalse(runner._direct_outbox().pending())
+                self.assertEqual(clock[0], 1000.0)
                 self.assertEqual(len(client.files), 1)
 
     def test_current_topic_file_delivery_keeps_topic(self):
@@ -1150,15 +1165,11 @@ class TestExplicitTopicTools(unittest.TestCase):
             source.write_text("ready", encoding="utf-8")
             clock = [1000.0]
             runner._direct_outbox().clock = lambda: clock[0]
-            def send_after_pause(factory, timeout=None):
-                if runner._direct_outbox().pending():
-                    clock[0] = 1030.0
-                return _run_here(factory, timeout)
             with (
                 patch.object(runner, "client", client),
                 patch.object(runner, "_meta", {route.conversation_id: {"entity": entity}}),
                 patch.object(runner.agent, "_active_chat", return_value=route.conversation_id),
-                patch.object(runner, "_threadsafe_result", side_effect=send_after_pause),
+                patch.object(runner, "_threadsafe_result", side_effect=_run_here),
                 patch.object(runner, "_marked_peer_id", return_value=-10042),
             ):
                 receipt = runner._sync_send_file(str(source), "готово")
@@ -1218,6 +1229,23 @@ class TestTopicMediaRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.files[0][2]["force_document"])
         self.assertFalse(client.files[0][2]["voice_note"])
 
+    async def test_file_send_checks_the_final_door_before_the_wire(self):
+        client = _Client()
+        item = media.OutboundMedia(
+            kind="document", path=Path("build report.txt"),
+            mime="application/octet-stream", size=12,
+            target_chat_id="-10042__topic__101", scope="group",
+            caption="готово", queue_id="final-door-document",
+        )
+
+        async def refuse():
+            raise RuntimeError("cancelled at the final door")
+
+        with patch.object(runner, "client", client):
+            with self.assertRaisesRegex(RuntimeError, "final door"):
+                await runner._send_file_idempotent(-10042, item, before_send=refuse)
+        self.assertEqual(client.files, [])
+
     async def test_raw_text_send_reuses_stable_random_id_and_topic_reply(self):
         class InputReplyToMessage:
             def __init__(self, *, reply_to_msg_id):
@@ -1263,6 +1291,39 @@ class TestTopicMediaRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([request.reply_to.reply_to_msg_id
                           for request in client.requests], [101, 101, 101])
         self.assertEqual(client.requests[0].entities, ["parsed-entity"])
+
+    async def test_raw_text_send_checks_the_final_door_before_the_wire(self):
+        class InputReplyToMessage:
+            def __init__(self, *, reply_to_msg_id):
+                self.reply_to_msg_id = reply_to_msg_id
+
+        class SendMessageRequest:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+        fake_root = types.ModuleType("telethon")
+        fake_root.__path__ = []
+        fake_tl = types.ModuleType("telethon.tl")
+        fake_tl.functions = types.SimpleNamespace(
+            messages=types.SimpleNamespace(SendMessageRequest=SendMessageRequest))
+        fake_tl.types = types.SimpleNamespace(
+            InputReplyToMessage=InputReplyToMessage,
+            UpdateShortSentMessage=type("UpdateShortSentMessage", (), {}),
+        )
+        fake_root.tl = fake_tl
+        client = _RawClient()
+
+        async def refuse():
+            raise RuntimeError("cancelled at the final door")
+
+        with (
+            patch.object(runner, "client", client),
+            patch.dict(sys.modules, {"telethon": fake_root, "telethon.tl": fake_tl}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "final door"):
+                await runner._send_message_idempotent(
+                    -10042, "ответ", delivery_key="run:final-door", before_send=refuse)
+        self.assertEqual(client.requests, [])
 
     async def test_raw_text_send_uses_static_response_parser_without_instance_lookup(self):
         class InputReplyToMessage:
@@ -1554,7 +1615,7 @@ class TestTopicMediaRecovery(unittest.IsolatedAsyncioTestCase):
             reply_to_message_id=101,
             scope="group",
             queue_id="topic-retry",
-            run_id="",
+            run_id="run-authorized-topic-media",
         )
         spool = Mock()
         spool.pending.return_value = [item]
@@ -1571,6 +1632,8 @@ class TestTopicMediaRecovery(unittest.IsolatedAsyncioTestCase):
                 },
             }),
             patch.object(runner, "_recent_msgs", {}),
+            patch.object(agent, "run_delivery_media_retry_policy", return_value="retry"),
+            patch.object(agent, "run_telegram_delivery_may_send", return_value=True),
             patch.object(runner, "_resolve_entity", AsyncMock(return_value=entity)),
             patch.object(runner, "_attempt_queued_media", attempt),
         ):
@@ -1655,6 +1718,8 @@ class TestFollowupDelivery(unittest.IsolatedAsyncioTestCase):
             )
             with (
                 patch.object(runner, "OWNER_ID", 999),
+                # Личка доказана: конфигурация и процесс называют одного владельца.
+                patch.dict(os.environ, {"PRAXIS_OWNER_ID": "999"}),
                 patch.object(runner.owner_delivery, "LEDGER", deliveries),
                 patch.object(runner, "_send_message_idempotent", send),
             ):
@@ -1670,9 +1735,44 @@ class TestFollowupDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Почему:", text)
         self.assertIn("Дальше:", text)
 
+    async def test_answer_edited_during_send_records_only_the_sent_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ledger = runner.telegram_followups.FollowUpLedger(Path(temp)/"followups.json")
+            deliveries = runner.owner_delivery.OwnerDeliveryLedger(Path(temp)/"events.jsonl")
+            thread = ledger.create(target_ref="42", target_label="Guest", target_peer_id=42,
+                target_user_id=42, sent_message_id=50, request_text="notice", notify_owner=True,
+                notice_source="owner", sent_at=1)
+            ledger.observe_incoming(peer_id=42, sender_id=42, sender_name="Guest",
+                message_id=51, reply_to_message_id=50, text="A", received_at=2)
+            seen = []
+
+            async def send(chat, text, *, before_send, **kwargs):
+                await before_send()
+                seen.append(text)
+                if len(seen) == 1:
+                    ledger.revise_response(peer_id=42, message_id=51, text="B",
+                        revision_source_id="51:edit:2026-08-20T08:00:02Z:new", observed_at=3)
+                return types.SimpleNamespace(id=800+len(seen)), len(seen)
+
+            with (patch.object(runner, "OWNER_ID", 999),
+                  patch.dict(os.environ, {"PRAXIS_OWNER_ID": "999"}),
+                  patch.object(runner.telegram_followups, "LEDGER", ledger),
+                  patch.object(runner.owner_delivery, "LEDGER", deliveries),
+                  patch.object(runner, "_send_message_idempotent", send)):
+                await runner._followups_once()
+                row = ledger.get(thread["id"])
+                self.assertEqual(row["status"], "notified")
+                self.assertEqual(row["notified_source"], "51")
+                self.assertEqual(row["response"]["text"], "B")
+                self.assertNotEqual(row["response"]["revision_source_id"], row["notified_source"])
+                await runner._followups_once()
+                await runner._followups_once()
+            self.assertEqual([text.splitlines()[-1] for text in seen], ["A"])
+
     async def test_mark_crash_reuses_delivered_inbox_item_without_resend(self):
         item = {
-            "id": "tgfu_restart_safe", "target_label": "Миша",
+            "id": "tgfu_restart_safe", "target_label": "Миша", "status": "answered",
+            "notify_owner": True, "notice_source": "owner",
             # ⚠ Без target_user_id запись по контракту леджера объявляет себя ГРУППОВОЙ
             # нитью, и заголовок честно говорит «не знаю кто ответил(а) в Миша» — потому
             # что в группе отвечает человек, а не чат, и имени здесь нет. Фикстура про ЛС.
@@ -1682,6 +1782,7 @@ class TestFollowupDelivery(unittest.IsolatedAsyncioTestCase):
         }
         ledger = Mock()
         ledger.pending_notifications.return_value = [item]
+        ledger.get.return_value = item
         ledger.mark_notified.side_effect = [OSError("disk busy"), True]
         send = AsyncMock(return_value=(types.SimpleNamespace(id=901), 123))
         with tempfile.TemporaryDirectory(prefix="owner-delivery-followup-") as temp:
@@ -1690,6 +1791,8 @@ class TestFollowupDelivery(unittest.IsolatedAsyncioTestCase):
             )
             with (
                 patch.object(runner, "OWNER_ID", 999),
+                # Личка доказана: конфигурация и процесс называют одного владельца.
+                patch.dict(os.environ, {"PRAXIS_OWNER_ID": "999"}),
                 patch.object(runner.telegram_followups, "LEDGER", ledger),
                 patch.object(runner.owner_delivery, "LEDGER", deliveries),
                 patch.object(runner, "_send_message_idempotent", send),
@@ -2122,6 +2225,110 @@ class TestCatchupReplayAcrossCatalogueArrival(_CatalogueEnv):
         self.assertIn("первый приём", "\n".join(buf[room_key]))
         self.assertFalse(list(buf[topic_key]),
                          "повтор не смеет продублировать буфер под новым ключом")
+
+
+class OwnerDmProofTests(unittest.IsolatedAsyncioTestCase):
+    """Восстановленное служебное уведомление уходит только в доказанную личку владельца.
+
+    Запись леджера не знает своего адресата — его знает процесс. Поэтому перед
+    сетью сходятся два свидетельства: владелец, которого называет конфигурация
+    сейчас, и владелец, к которому процесс привязан. Id здесь синтетические.
+    """
+
+    SYNTHETIC_OWNER = 424242
+    ANOTHER_USER = 434343
+    SYNTHETIC_GROUP = -1001234567890
+
+    async def _deliver(self, configured, bound):
+        """Один тик доставщика владельца над настоящим леджером. -> (запись, транспорт)."""
+        with tempfile.TemporaryDirectory(prefix="owner-dm-proof-") as raw:
+            deliveries = runner.owner_delivery.OwnerDeliveryLedger(Path(raw) / "events.jsonl")
+            item = deliveries.emit(
+                "system_alert", title="Деплой завершён", outcome="success",
+                dedupe_key="run:deploy:owner-dm-proof")
+            send = AsyncMock(return_value=(types.SimpleNamespace(id=801), 701))
+            environment = dict(os.environ)
+            if configured is None:
+                environment.pop("PRAXIS_OWNER_ID", None)
+            else:
+                environment["PRAXIS_OWNER_ID"] = configured
+            with (patch.dict(os.environ, environment, clear=True),
+                  patch.object(runner, "OWNER_ID", bound),
+                  patch.object(runner.owner_delivery, "LEDGER", deliveries),
+                  patch.object(runner, "_send_message_idempotent", send)):
+                await runner._owner_deliveries_once()
+                await runner._owner_deliveries_once()
+            return deliveries.get(item["id"]), send
+
+    async def test_recovered_item_goes_once_to_the_proven_owner_chat(self):
+        item, send = await self._deliver(str(self.SYNTHETIC_OWNER), self.SYNTHETIC_OWNER)
+        self.assertEqual(item["status"], "delivered")
+        send.assert_awaited_once()
+        self.assertEqual(send.await_args.args[0], self.SYNTHETIC_OWNER)
+        self.assertEqual(send.await_args.kwargs["delivery_key"], f"owner-delivery:{item['id']}")
+
+    async def test_missing_ambiguous_group_or_stale_destination_holds_the_item(self):
+        owner, other, group = self.SYNTHETIC_OWNER, self.ANOTHER_USER, self.SYNTHETIC_GROUP
+        for configured, bound, why in (
+                (None, owner, "missing"),
+                ("", owner, "missing"),
+                ("0", 0, "missing"),
+                (str(owner), 0, "missing"),
+                (f"{owner} {other}", owner, "ambiguous"),
+                (f"{owner},{other}", owner, "ambiguous"),
+                (f"{owner}/{other}", owner, "ambiguous"),
+                ("@someone", owner, "ambiguous"),
+                ("+70001234567", owner, "ambiguous"),
+                (f"{owner}.0", owner, "ambiguous"),
+                ("0x107a", owner, "ambiguous"),
+                ("True", owner, "ambiguous"),
+                (str(group), group, "group"),
+                ("-424242", -424242, "group"),
+                (str(owner), other, "stale"),
+                (str(other), owner, "stale"),
+        ):
+            with self.subTest(configured=configured, bound=bound):
+                item, send = await self._deliver(configured, bound)
+                send.assert_not_awaited()
+                self.assertEqual(item["status"], "queued",
+                                 "удержание: запись ждёт доказанного адресата")
+                self.assertEqual(notification_text.owner_dm(configured, bound), (None, why))
+
+    async def test_hold_is_not_a_loss_the_item_goes_once_the_chat_is_proven(self):
+        owner = self.SYNTHETIC_OWNER
+        item, send = await self._deliver(f"{owner} {self.ANOTHER_USER}", owner)
+        send.assert_not_awaited()
+        self.assertEqual(item["status"], "queued")
+        # Тот же элемент леджера, адресат доказан — уходит один раз.
+        with tempfile.TemporaryDirectory(prefix="owner-dm-proof-") as raw:
+            deliveries = runner.owner_delivery.OwnerDeliveryLedger(Path(raw) / "events.jsonl")
+            first = deliveries.emit(
+                "system_alert", title="Перезапуск запрошен", outcome="info",
+                dedupe_key="deployment:restart_requested:proof")
+            for configured, expected in ((f"{owner} {self.ANOTHER_USER}", "queued"),
+                                         (str(owner), "delivered")):
+                send = AsyncMock(return_value=(types.SimpleNamespace(id=802), 702))
+                environment = dict(os.environ, PRAXIS_OWNER_ID=configured)
+                with (patch.dict(os.environ, environment, clear=True),
+                      patch.object(runner, "OWNER_ID", owner),
+                      patch.object(runner.owner_delivery, "LEDGER", deliveries),
+                      patch.object(runner, "_send_message_idempotent", send)):
+                    await runner._owner_deliveries_once()
+                    await runner._owner_deliveries_once()
+                self.assertEqual(deliveries.get(first["id"])["status"], expected)
+                self.assertEqual(send.await_count, 0 if expected == "queued" else 1)
+
+    def test_owner_dm_proof_names_the_reason_and_never_the_value(self):
+        owner, group = self.SYNTHETIC_OWNER, self.SYNTHETIC_GROUP
+        self.assertEqual(notification_text.owner_dm(str(owner), owner), (owner, ""))
+        self.assertEqual(notification_text.owner_dm(f" {owner} ", owner), (owner, ""))
+        self.assertEqual(notification_text.owner_dm(owner, str(owner)), (owner, ""))
+        for configured, bound, why in ((None, owner, "missing"), ("", owner, "missing"),
+                                       ("1 2", 1, "ambiguous"), ("１２３", 123, "ambiguous"),
+                                       (str(group), group, "group"), ("101", 202, "stale")):
+            with self.subTest(configured=configured, bound=bound):
+                self.assertEqual(notification_text.owner_dm(configured, bound), (None, why))
+        self.assertTrue(notification_text.owner_dm.__doc__)
 
 
 if __name__ == "__main__":

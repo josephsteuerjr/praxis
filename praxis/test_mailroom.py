@@ -1,9 +1,14 @@
 """Mailroom: ingest/дедуп/хэши, state-machine (draft→approve→sent), честный индекс. Герметично."""
+import json
+import multiprocessing
+import os
+import threading
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import mailroom
 
@@ -17,10 +22,19 @@ sys.modules.setdefault("dotenv", _fd)
 
 import agent  # noqa: E402
 import llm  # noqa: E402
+from core import events as core_events  # noqa: E402
 
 
 def _msg(frm, subj, body, mid="", date="Mon, 30 Jun 2026 00:00:00 +0000"):
     return {"from": frm, "subject": subj, "body": body, "msg_id": mid, "date": date}
+
+
+def _write_draft_from_process(mailbox, key, start, ready, done):
+    mailroom.MAILBOX = Path(mailbox)
+    assert start.wait(5)
+    ready.set()
+    assert mailroom.set_draft(key, "concurrent draft")
+    done.set()
 
 
 class Base(unittest.TestCase):
@@ -43,6 +57,9 @@ class Base(unittest.TestCase):
         self.mailbox = self.tmp / "mailbox.json"
         self._orig_mailbox = mailroom.MAILBOX
         mailroom.MAILBOX = self.mailbox
+        self._orig_events = (core_events.JOURNAL, core_events.DELIVERED)
+        core_events.JOURNAL = self.tmp / "core_events.jsonl"
+        core_events.DELIVERED = self.tmp / "core_events_delivered.json"
 
         mem = self.tmp / "memory"
         soul = self.tmp / "soul"
@@ -60,6 +77,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         mailroom.MAILBOX = self._orig_mailbox
+        core_events.JOURNAL, core_events.DELIVERED = self._orig_events
         for k, val in self._orig_agent:
             setattr(agent, k, val)
 
@@ -100,6 +118,94 @@ class TestIngest(Base):
         block = mailroom.index_block(exclude_hashes={first["hash"]})
         self.assertNotIn(first["hash"], block)
         self.assertIn(second["hash"], block)
+
+
+class TestNotificationEmission(Base):
+    def test_new_message_emits_independent_owner_and_agent_events(self):
+        entry = mailroom.ingest([_msg("Hope <h@x.com>", "Привет", "тело", mid="<event@x>")])[0]
+        pending = core_events.undelivered()
+        self.assertEqual({e["kind"] for e in pending}, {"mail_owner", "mail_received"})
+        self.assertEqual(len({e["dedup_key"] for e in pending}), 2)
+        for event in pending:
+            self.assertEqual(event["payload"]["hash"], entry["hash"])
+            self.assertNotIn("body", event["payload"])
+            self.assertLessEqual(len(event["payload"]["preview"]), 200)
+        core_events.mark_delivered([
+            next(e["dedup_key"] for e in pending if e["kind"] == "mail_owner")])
+        self.assertEqual([e["kind"] for e in core_events.undelivered()], ["mail_received"])
+
+    def test_duplicate_ingest_does_not_emit_again(self):
+        msg = _msg("a@x", "s", "b", mid="<dedup-event@x>")
+        mailroom.ingest([msg])
+        before = len(core_events._read_journal())
+        self.assertEqual(mailroom.ingest([msg]), [])
+        mailroom.ensure_notifications()
+        self.assertEqual(len(core_events._read_journal()), before)
+
+    def test_failed_emit_is_repaired_without_duplicating_other_recipient(self):
+        real_emit = core_events.emit
+        calls = {"n": 0}
+        def lose_owner_once(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None
+            return real_emit(*args, **kwargs)
+        with mock.patch.object(core_events, "emit", side_effect=lose_owner_once):
+            mailroom.ingest([_msg("a@x", "s", "b", mid="<repair-event@x>")])
+        self.assertEqual([e["kind"] for e in core_events.undelivered()], ["mail_received"])
+        with mock.patch.object(core_events, "emit", side_effect=real_emit) as recovered:
+            mailroom.ensure_notifications()
+        self.assertEqual(recovered.call_count, 1)
+        self.assertEqual({e["kind"] for e in core_events.undelivered()},
+                         {"mail_owner", "mail_received"})
+
+    @unittest.skipUnless(os.name == "posix" and "fork" in multiprocessing.get_all_start_methods(),
+                         "requires fork and POSIX mailbox locking")
+    def test_agent_can_draft_after_publish_without_losing_either_update(self):
+        with mock.patch.object(core_events, "emit", return_value=None):
+            key = mailroom.ingest([_msg("a@example.invalid", "s", "b", mid="<one@x>")])[0]["hash"]
+        ctx = multiprocessing.get_context("fork")
+        start, ready, done = ctx.Event(), ctx.Event(), ctx.Event()
+        child = ctx.Process(target=_write_draft_from_process,
+                            args=(str(self.mailbox), key, start, ready, done))
+        child.start()
+        emit = core_events.emit
+
+        def publish(*args, **kwargs):
+            result = emit(*args, **kwargs)
+            if args[0] == "mail_received":
+                start.set()
+                self.assertTrue(ready.wait(5))
+                self.assertFalse(done.wait(0.25), "draft writer escaped the mailbox transaction")
+            return result
+
+        try:
+            with mock.patch.object(core_events, "emit", side_effect=publish):
+                self.assertTrue(mailroom.ensure_notifications())
+            child.join(5)
+            self.assertEqual(child.exitcode, 0)
+        finally:
+            if child.is_alive():
+                child.terminate()
+                child.join(5)
+        stored = mailroom.get(key)
+        self.assertEqual((stored["status"], stored["draft"]), ("drafted", "concurrent draft"))
+        self.assertEqual(stored["notification_events"], {"owner": "emitted", "agent": "emitted"})
+
+    def test_corrupt_mailbox_is_not_replaced_by_ingest(self):
+        original = b"{bad mailbox"
+        self.mailbox.write_bytes(original)
+        with self.assertRaises(json.JSONDecodeError):
+            mailroom.ingest([_msg("a@example.invalid", "s", "b", mid="<one@x>")])
+        self.assertEqual(self.mailbox.read_bytes(), original)
+
+    def test_legacy_mailbox_is_not_backfilled_into_an_avalanche(self):
+        self.mailbox.write_text(json.dumps({
+            "old1": {"hash": "old1", "key": "<old@x>", "from": "a@x", "subject": "old",
+                     "body": "old", "status": "new"}},
+        ), encoding="utf-8")
+        mailroom.ensure_notifications()
+        self.assertEqual(core_events.undelivered(), [])
 
 
 class TestStateMachine(Base):
@@ -195,6 +301,20 @@ class TestAgentMailTools(Base):
 
     def test_mail_read_missing(self):
         self.assertIn("Нет письма", agent.tool_mail_read("zzzz"))
+
+    def test_mail_read_names_truncation_and_unsaved_attachments(self):
+        entry = mailroom.ingest([_msg("Hope <h@x.com>", "long", "x" * 100, mid="<long@x>")])[0]
+        entry["body_truncated"] = True
+        entry["body_chars"] = 20000
+        entry["attachments"] = ["report.pdf"]
+        box = mailroom._load()
+        box[entry["hash"]] = entry
+        mailroom._save(box)
+        out = agent.tool_mail_read(entry["hash"])
+        self.assertIn("сокращ", out)
+        self.assertIn("20000", out)
+        self.assertIn("report.pdf", out)
+        self.assertIn("не сохран", out)
 
     def test_mail_draft_sets_drafted(self):
         h = self._one()
@@ -335,9 +455,88 @@ class TestSendApproved(Base):
         self.assertEqual(captured["body"], "мой ответ")
         self.assertEqual(mailroom.get(h)["status"], "sent")
 
+    def test_owner_action_claims_one_exact_draft_and_never_sends_twice_concurrently(self):
+        h = self._drafted()
+        entered, finish = threading.Event(), threading.Event()
+        out = []
+
+        def fake_send(*args):
+            entered.set()
+            self.assertTrue(finish.wait(5))
+            return "Отправлено"
+
+        with mock.patch.object(mailroom.mailer, "send", side_effect=fake_send) as send:
+            sender = threading.Thread(target=lambda: out.append(mailroom.send_approved(h)))
+            sender.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(mailroom.set_draft(h, "new draft"))
+                self.assertIn("не повторяю", mailroom.send_approved(h))
+            finally:
+                finish.set()
+                sender.join(5)
+            send.assert_called_once_with("hope@x.com", "Re: agents", "мой ответ")
+        self.assertEqual(out, ["Отправлено"])
+        self.assertEqual(mailroom.get(h)["status"], "sent")
+
+    def test_uncertain_send_is_not_retried_by_a_second_click(self):
+        h = self._drafted()
+        with mock.patch.object(mailroom.mailer, "send", return_value="НЕ ЗНАЮ") as send:
+            self.assertEqual(mailroom.send_approved(h), "НЕ ЗНАЮ")
+            self.assertIn("не повторяю", mailroom.send_approved(h))
+            send.assert_called_once()
+        self.assertEqual(mailroom.get(h)["status"], "send_unknown")
+
+    def test_a_rejected_draft_and_multiple_senders_cannot_reach_transport(self):
+        with mock.patch.object(mailroom.mailer, "send") as send:
+            h = mailroom.ingest([_msg("a@example.invalid", "Subject", "body", mid="one")])[0]["hash"]
+            mailroom.set_draft(h, "draft")
+            self.assertTrue(mailroom.reject(h))
+            self.assertIn("Нет черновика", mailroom.send_approved(h))
+            h = mailroom.ingest([_msg("a@example.invalid, b@example.invalid", "S", "b", mid="two")])[0]["hash"]
+            mailroom.set_draft(h, "draft")
+            self.assertIn("единственный адрес", mailroom.send_approved(h, expected_draft="draft"))
+            send.assert_not_called()
+
+    def test_approval_cannot_send_a_replaced_draft(self):
+        h = self._drafted()
+        mailroom.set_draft(h, "new draft")
+        with mock.patch.object(mailroom.mailer, "send", return_value="Отправлено") as send:
+            self.assertIn("изменился", mailroom.send_approved(h, expected_draft="мой ответ"))
+            self.assertIn("одобрить", mailroom.send_approved(h))
+            send.assert_not_called()
+            self.assertEqual(mailroom.send_approved(h, expected_draft="new draft"), "Отправлено")
+            send.assert_called_once_with("hope@x.com", "Re: agents", "new draft")
+
     def test_no_draft(self):
         h = mailroom.ingest([_msg("a@x", "s", "b", mid="<s2@x>")])[0]["hash"]
         self.assertIn("Нет черновика", mailroom.send_approved(h))
+
+    def test_folded_subject_is_normalised_before_durable_send_claim(self):
+        h = mailroom.ingest([_msg(
+            "Hope <hope@x.com>", "Re: folded\r\n\tcontinuation", "вопрос", mid="<folded@x>"
+        )])[0]["hash"]
+        mailroom.set_draft(h, "мой ответ")
+        mailroom.approve(h)
+        sent = {}
+
+        class FakeSMTP:
+            def __init__(self, host, port, context=None, timeout=None): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def login(self, addr, pw): pass
+            def send_message(self, msg): sent["msg"] = msg
+
+        environment = {
+            "PRAXIS_EMAIL_ADDR": "sender@example.invalid", "PRAXIS_EMAIL_PASS": "pw",
+            "PRAXIS_SMTP_HOST": "smtp.example.invalid", "PRAXIS_SMTP_PORT": "465",
+        }
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(mailroom.mailer, "SMTP_SSL", FakeSMTP)):
+            out = mailroom.send_approved(h)
+        self.assertIn("Отправлено", out)
+        self.assertEqual(sent["msg"]["Subject"], "Re: folded continuation")
+        self.assertEqual(mailroom.get(h)["status"], "sent")
 
     def test_send_failure_keeps_status(self):
         h = self._drafted()
