@@ -126,6 +126,13 @@ def _allow(base, row, manager, *, require_open=False):
                 or str(ctx.get("origin_chat_id") or "") != row["address"]["chat"]
                 or original.get("status") not in work.run_manager.TERMINAL_STATUSES):
             return False
+        admission = getattr(manager, "admits_linked_source", None)
+        if admission is not None:
+            if not admission(row["source_run"], manager.context(row["source_run"])):
+                return False
+        elif row["address"].get("channel") == "window":
+            # Desktop local bindings cannot be validated by the server runtime.
+            return False
     # The sealed link may disappear or be replaced independently of the projection.
     if work._verified(work.task(base, root))["seal"] != row["start_seal"]:
         return False

@@ -319,7 +319,7 @@ def _pending(state, kinds, exclude_keys, *, rows=None):
         key = _key_of(e)
         if (not key or (archived and _published_review(e) in archived)
                 or (delivery_key(e) in state["delivered"] and not _exact_link(e))
-                or (exclude_keys and key in exclude_keys)):
+                or (exclude_keys and (key in exclude_keys or delivery_key(e) in exclude_keys))):
             continue
         yield key, e
 

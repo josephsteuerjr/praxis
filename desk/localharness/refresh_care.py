@@ -40,7 +40,7 @@ class RefreshCare:
             if place in self._last and now - self._last[place] < self.cooldown:
                 return False
             self._last[place] = now
-            self._pending[place] = contextvars.copy_context()
+            self._pending[place] = contextvars.copy_context(), str(chat_id)
             self._condition.notify()
             return True
 
@@ -56,21 +56,23 @@ class RefreshCare:
             log.warning("compact refresh still in flight at shutdown; canonical debt retained")
         return not alive
 
-    def _pay(self, place):
+    def _pay(self, place, chat=None):
         # Normal desktop archives remain author-owned. Only a saved epoch
         # with the separate repair policy explicitly enabled may use its
         # existing recap worker. One queued room per maintenance pass.
         if getattr(self.life, "__name__", "") == "memory_life":
             import epoch_repair
-            hint = epoch_repair.next_archive_check()
-            if hint is not None:
+            chat = str(place if chat is None else chat)
+            try:
+                epoch_repair.offer_saved_archive_check(chat)
                 with self._condition:
                     if self._stopping:
                         return
-                try:
+                hint = epoch_repair.next_archive_check(chat)
+                if hint is not None:
                     epoch_repair.check_archive(hint)
-                except Exception:
-                    log.exception("deferred epoch check failed")
+            except Exception:
+                log.exception("deferred epoch check failed")
         debt = self.life.refresh_debt(place)
         with self._condition:
             if self._stopping:
@@ -86,8 +88,8 @@ class RefreshCare:
                 if self._stopping:
                     return
                 place = next(iter(self._pending))
-                context = self._pending.pop(place)
+                context, chat = self._pending.pop(place)
             try:
-                context.run(self._pay, place)
+                context.run(self._pay, place, chat)
             except Exception:
                 log.exception("compact refresh failed [%s]; debt remains canonical", place)

@@ -7,7 +7,44 @@ import time
 
 
 class UnknownDelivery(RuntimeError):
-    pass
+    # The embedded kernel and the desktop may import this module under
+    # different package names. Preserve the classification across that seam.
+    delivery_unknown = True
+
+
+def in_turn(tree, intent, operation):
+    """Fence the same content across different tool keys after a lost response.
+
+    The per-key receipt stays authoritative. This second, short-lived marker
+    covers all parts of one message in this run, including a retry after restart.
+    Nothing in it identifies the destination or stores the message.
+    """
+    if not intent:
+        return operation()
+    root = Path(tree)/'memory/.state/telegram-receipts'
+    root.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()
+    marker = root / ("intent-" + name + ".pending")
+    try:
+        with marker.open("xb") as stream:
+            stream.write(b"1")
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError as exc:
+        raise UnknownDelivery("Matching Telegram delivery pending in this turn") from exc
+    try:
+        result = operation()
+    except UnknownDelivery:
+        raise
+    except Exception:
+        # The per-key layer only propagates definite refusals or preflight errors.
+        marker.unlink(missing_ok=True)
+        raise
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError as exc:
+        raise UnknownDelivery("Could not close the Telegram intent") from exc
+    return result
 
 
 class BotApiDeliveryRefused(RuntimeError):
@@ -82,7 +119,10 @@ def once(tree, key, identity, send, *, preflight=None):
         if not isinstance(result, dict) or not result.get('message_id'):
             raise UnknownDelivery('Telegram returned no acceptance ID; receipt '+name)
         receipt = {k:result[k] for k in ('message_id','date') if k in result}
-        write(path,{**record,'state':'accepted','result':receipt})
+        try:
+            write(path,{**record,'state':'accepted','result':receipt})
+        except Exception as exc:
+            raise UnknownDelivery('Telegram returned an ID but its receipt could not be saved') from exc
         return receipt
     finally:
         lease.unlink(missing_ok=True)

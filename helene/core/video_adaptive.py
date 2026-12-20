@@ -79,7 +79,8 @@ class Clip:
     """Use only the open attachment. No filenames or decoders come from a model."""
     def __init__(self, container):
         self.clip = container
-        self.stream = container.streams.video[0]
+        from video_read import _video_stream
+        self.stream = _video_stream(container)
         stream = self.stream
         stream.thread_count = 2
         self.size = stream.width, stream.height

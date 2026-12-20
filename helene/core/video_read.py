@@ -40,12 +40,26 @@ def _open(source, *, video=False):
         "protocol_whitelist": "pipe", "enable_drefs": "0", "use_absolute_path": "0"})
 
 
+def _video_stream(container):
+    # FFmpeg AV_DISPOSITION_ATTACHED_PIC, TIMED_THUMBNAILS and STILL_IMAGE.
+    # A cover in a music container must not turn audio into a video request.
+    for stream in container.streams.video:
+        if not int(stream.disposition) & (0x400 | 0x800 | 0x100000):
+            return stream
+    raise ValueError("no_video_track")
+
+
 def _pcm(container, *, interval=None):
     import av
     stream = container.streams.audio[0]
     stream.thread_count = 1
     converter = av.AudioResampler(format="s16", layout="mono", rate=16000)
-    data = bytearray()
+    length = 2 * (interval[1] - interval[0]) if interval else 0
+    if interval and not 0 < length <= MAX_PCM_BYTES:
+        raise ValueError("invalid_audio_range")
+    # The clip has a shared audio/video origin. Leave missing samples silent,
+    # including leading/trailing gaps and windows entirely before audio starts.
+    data = bytearray(length)
     for packet in container.demux(stream):
         for frame in packet.decode():
             if frame.is_corrupt:
@@ -68,7 +82,12 @@ def _append(out, frame, interval):
         start = max(start, interval[0] - now)
         end = min(end, interval[1] - now)
     if start < end:
-        out.extend(memoryview(frame.planes[0]).cast("B")[start * 2:end * 2])
+        pcm = memoryview(frame.planes[0]).cast("B")[start * 2:end * 2]
+        if interval:
+            offset = (now + start - interval[0]) * 2
+            out[offset:offset + len(pcm)] = pcm
+        else:
+            out.extend(pcm)
     if len(out) > MAX_PCM_BYTES:
         raise ValueError("audio_too_long")
     return bool(interval and end < frame.samples)
@@ -107,7 +126,7 @@ def prepare(path, question, *, start=0, seconds=12, frames=6, mute=False):
         if not 0 < os.fstat(src.fileno()).st_size <= 1024**3:
             raise ValueError("clip_size")
         with _open(src, video=True) as clip:
-            stream = clip.streams.video[0]
+            stream = _video_stream(clip)
             stream.thread_count = 2
             if (not 0 < stream.width <= 8192 or not 0 < stream.height <= 8192
                     or stream.width * stream.height > 34000000):

@@ -1457,7 +1457,7 @@ pub async fn cli() -> Result<()> {
         return Ok(());
     }
     if matches!(action, "help" | "--help" | "-h") {
-        println!("Praxis Relay {}\nHeadless: serve [--headless]\nVideo: video-read [--json] [--audio] [--model MODEL] FILE QUESTION\nUpdates: update-check | update (stop portable instances first)\nControls: status | login [primary|secondary] [--device-auth] | cancel_login | logout primary|secondary|all | switch primary|secondary | limits primary|secondary | models | stop\nSettings: configure <patch.json> (works offline and against a running process)\nConfig: RELAY_AUTH_DIR, RELAY_PORT, RELAY_API_KEY, RELAY_PYTHON, RELAY_CODEX_VERSION\nNative desktop: praxis-relay-desktop",env!("CARGO_PKG_VERSION"));
+        println!("Praxis Relay {}\nHeadless: serve [--headless]\nVideo: video-read [--json] [--audio] [--model MODEL] FILE QUESTION\nUpdates: use Hélène to update this bundled relay.\nControls: status | login [primary|secondary] [--device-auth] | cancel_login | logout primary|secondary|all | switch primary|secondary | limits primary|secondary | models | stop\nSettings: configure <patch.json> (works offline and against a running process)\nConfig: RELAY_AUTH_DIR, RELAY_PORT, RELAY_API_KEY, RELAY_PYTHON, RELAY_CODEX_VERSION",env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if !matches!(

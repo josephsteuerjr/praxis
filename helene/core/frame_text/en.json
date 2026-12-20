@@ -2002,6 +2002,7 @@
   "outbound.result.direct_accepted": "{label}: Telegram ACCEPTED the message, message_id={id}. Internal run accounting failed ({reason}); acceptance is confirmed, do NOT resend.",
   "outbound.result.direct_dead": "{label} was NOT sent: the queue closed the entry as undeliverable{detail}. Internal error: {reason}.",
   "outbound.result.direct_pending": "{label} remains in the durable queue (state {state}, attempts {attempts}); Telegram acceptance is unconfirmed. Internal error: {reason}. The queue may retry when possible; closure as undeliverable is recorded in its receipt. Do not repeat manually: a retry may create a duplicate message.",
+  "outbound.result.telegram_unknown": "{label}. Telegram did not confirm the result. The message may have been sent. Check the chat before retrying.",
   "outbound.result.direct_unknown": "{label}: outcome UNKNOWN. Internal run accounting failed ({reason}), and no queue entry was found for this call. Check the chat before retrying: a retry may create a duplicate message.",
   "outbound.result.direct_failed": "Sending failed: {reason}",
   "outbound.result.label_reply": "Reply",

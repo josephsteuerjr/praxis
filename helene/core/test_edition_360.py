@@ -204,3 +204,35 @@ class DetachedWindow(unittest.TestCase):
                          dict(fps=True), dict(fps=8.1), dict(width=2048), dict(width=None),
                          dict(end_seconds=float("nan")), dict(start_seconds=2., end_seconds=2.)]:
             self.assertFalse(valid_window({**window, **override}, 1., 3.))
+
+
+class VideoTrack(unittest.TestCase):
+    def test_cover_art_is_not_a_video_stream(self):
+        from video_read import _video_stream
+        from video_adaptive import Clip
+        cover = SimpleNamespace(disposition=0x401)
+        movie = SimpleNamespace(disposition=1)
+        streams = SimpleNamespace(video=[])
+        container = SimpleNamespace(streams=streams)
+        for videos in ([], [cover]):
+            streams.video = videos
+            with self.assertRaisesRegex(ValueError, "no_video_track"):
+                Clip(container)
+        streams.video = [cover, movie]
+        self.assertIs(_video_stream(container), movie)
+
+    def test_audio_offsets_survive_gaps_and_partial_overlap(self):
+        from video_read import _append
+        from fractions import Fraction
+
+        def sample(start):
+            return SimpleNamespace(pts=start, samples=3, time_base=Fraction(1, 16000),
+                                   planes=[b"112233"])
+
+        data = bytearray(20)
+        for pts in [99, 105, 109]:
+            _append(data, sample(pts), (100, 110))
+        self.assertEqual(data, b"2233" + bytes(6) + b"112233" + bytes(2) + b"11")
+        silence = bytearray(20)
+        self.assertTrue(_append(silence, sample(150), (100, 110)))
+        self.assertEqual(silence, bytes(20))

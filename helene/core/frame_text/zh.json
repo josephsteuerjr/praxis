@@ -2002,6 +2002,7 @@
   "outbound.result.direct_accepted": "{label}：Telegram 已接受消息，message_id={id}。内部运行记录失败（{reason}）；接受已确认，请勿重发。",
   "outbound.result.direct_dead": "{label} 未发送：队列已将记录关闭为无法送达{detail}。内部错误：{reason}。",
   "outbound.result.direct_pending": "{label} 仍在持久队列中（状态 {state}，尝试 {attempts} 次）；Telegram 尚未确认接受。内部错误：{reason}。队列可能在条件允许时重试；若关闭为无法送达，回执中会记录。请勿手动重复发送，以免产生重复消息。",
+  "outbound.result.telegram_unknown": "{label}。Telegram 未确认结果。消息可能已发出，请先查看聊天记录再决定是否重试。",
   "outbound.result.direct_unknown": "{label}：结果未知。内部运行记录失败（{reason}），且未找到此次调用的队列记录。重试前请检查聊天，以免产生重复消息。",
   "outbound.result.direct_failed": "发送失败：{reason}",
   "outbound.result.label_reply": "回复",

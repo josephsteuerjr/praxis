@@ -4161,6 +4161,9 @@ def _direct_send_outcome(label: str, exc: BaseException) -> str:
     отказ транспорта по-прежнему говорит «не ушло» — потому что это правда.
     """
     execution = current_tool_execution() or {}
+    if getattr(exc, "delivery_unknown", False) is True:
+        tool_report.note(outcome="in_doubt")
+        return frame_language.text('outbound.result.telegram_unknown', label=label)
     entry = _direct_outbox_state(str(execution.get("idempotency_key") or ""))
     state = str((entry or {}).get("state") or "")
     reason = _clip_reason(f"{type(exc).__name__}: {exc}")
@@ -17707,6 +17710,10 @@ def resume_durable_run(run_id: str) -> dict:
     if outcome.lease_acquired:
         manifest = manager.manifest(run_id)
         status = str(manifest.get("status") or "")
+        if outcome.status == "failed" and status == "paused" and outcome.error_type == RunStopped.__name__:
+            # A retryable interruption has already armed its next wake.
+            # Keep the individual executor result and report the actual run state.
+            report["run_status"] = status
         if outcome.status == "failed" and status == "running":
             terminal = outcome.error_type == UndeliverableAuthoredOutput.__name__
             # ⚠ Здесь у неё отбирали КАЖДОЕ возобновлённое окно. `task_window` рождается
@@ -18953,8 +18960,27 @@ def _offer_reply_for_owner_route(tools) -> None:
     ctx = _TURN_CHANNEL.get()
     if ctx is None or ctx.chat_id is not None or not reply_hand_offered(ctx):
         return
-    tools.extend(t for t in offered_tools_for(ctx)
-                 if isinstance(t, dict) and t.get("name") == "reply")
+    # Keep the selection, revision, pointer index and every previous schema
+    # frozen. Only the newly proven owner route can add this pinned descriptor.
+    plan = _TOOL_OFFERING.get()
+    reply = next((t for t in catalog_tools_for(ctx, include_profile=False)
+                  if isinstance(t, dict) and t.get("name") == "reply"), None)
+    if reply is None:
+        return
+    if plan is not None:
+        if tools != plan.tools:
+            raise DurableExecutionError("owner input cannot replace the saved tool profile")
+        saved = plan.profile
+        plan = tool_offerings.OfferingPlan.build(
+            [*plan.catalog, reply], selection=saved, pinned=saved["pinned_names"],
+            render_pointer=lambda *_: saved["pointer_text"])
+        _TOOL_OFFERING.set(plan)
+        tools[:] = plan.tools
+    else:
+        tools.append(reply)
+    catalog = _TOOL_CATALOG.get()
+    if catalog is not None:
+        _TOOL_CATALOG.set({**catalog, "reply": reply})
 
 
 def _drain_owner_input(system, messages, tools, iteration, prior=None, checkpoint_state=None):

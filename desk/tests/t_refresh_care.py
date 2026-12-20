@@ -78,5 +78,41 @@ class CareTests(unittest.TestCase):
         self.assertTrue(disabled.stop())
 
 
+class SavedArchiveTests(unittest.TestCase):
+    def test_only_explicitly_enabled_saved_epoch_runs_in_its_own_context(self):
+        from unittest.mock import patch
+        import os
+        import epoch_repair as repair
+        import frame_epoch
+        import memory_life
+        from localharness import runner
+
+        care = RefreshCare(memory_life, cooldown=1)
+        tape = dict(v=4, n=5, scope=dict(peer_id="origin"))
+        selected = dict(tape, complete=True, capacity=dict(within=True, chars=81, cap=100))
+        with (patch.object(runner, "_life", memory_life),
+              patch.object(runner, "_refresh_care", care),
+              patch.object(memory_life, "compact_if_due", return_value={}),
+              patch.object(memory_life, "place_key", return_value="canonical"),
+              patch.object(memory_life, "refresh_debt", return_value={}),
+              patch.object(repair, "_HINTS", {"other": (3, {})}),
+              patch.object(repair, "_COOLDOWN", {}),
+              patch.object(repair, "_saved_archive", return_value=selected),
+              patch.object(repair, "check_archive") as check,
+              patch.object(frame_epoch, "room_enabled", return_value=True),
+              patch.object(frame_epoch, "load", return_value=dict(tape=tape)) as loaded,
+              patch.dict(os.environ, {repair.LEVER: "0", repair._EARLY: "1"})):
+            runner._compact("origin")
+            context, chat = care._pending["canonical"]
+            context.run(care._pay, "canonical", chat)
+            loaded.assert_not_called()
+            check.assert_not_called()
+            os.environ[repair.LEVER] = "1"
+            context.run(care._pay, "canonical", chat)
+            loaded.assert_called_once_with("origin")
+            check.assert_called_once_with(("origin", 5, tape["scope"]))
+            self.assertEqual(repair.next_archive_check(), ("other", 3, {}))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -68,8 +68,9 @@ class Continuity:
 
         Returns True when the edition decided; False leaves the core's own rules.
         """
-        context = runtime.plan.context
-        channel = runtime.channel
+        return self.verify_telegram_speaker_for(runtime.plan.context, runtime.channel)
+
+    def verify_telegram_speaker_for(self, context, channel):
         room = str(context.delivery_chat_id or '')
         if transport.is_room(room):
             return False
@@ -107,6 +108,21 @@ class Continuity:
                 or binding.get("owner_stamp") != self.owner_stamp()):
             raise self.agent.DurableExecutionError(
                 "local owner binding is absent or changed; explicit adoption is required")
+
+    def admits_linked_source(self, run_id, context):
+        """Revalidate the originating turn, even if the new worker is roomless."""
+        try:
+            channel, _ = self.agent._load_exact_run_channel(self.agent._runs(), context)
+            if channel.owner and channel.is_dm:
+                self.verify_delivery_owner(run_id, context)
+            elif transport.is_room(str(context.delivery_chat_id or "")):
+                return False
+            elif channel.owner or (channel.known and not channel.family):
+                self.verify_telegram_speaker_for(context, channel)
+            return True
+        except Exception:
+            log.warning("Linked work retained: source authority cannot be confirmed")
+            return False
 
     def install(self) -> None:
         agent = self.agent
@@ -169,6 +185,10 @@ class Continuity:
         @functools.wraps(original_authority)
         def authority(runtime):
             context = runtime.plan.context
+            if context.principal_id == getattr(agent, "PRAXIS_SELF_PRINCIPAL", "praxis:self"):
+                # Self-owned work has no Telegram sender. Core also checks
+                # linked-work evidence on this path before acquiring a lease.
+                return original_authority(runtime)
             if (transport.is_room(str(context.delivery_chat_id or ""))
                     and runtime.channel.owner and context.principal_id == "unknown"):
                 self.verify_local_owner(runtime.plan.run_id, context)
@@ -185,6 +205,7 @@ class Continuity:
         agent._AgentResumeRuntime._validate_current_authority = authority
         agent.run_snapshot.write = snapshot
         manager.create = persist
+        manager.admits_linked_source = self.admits_linked_source
         agent._helene_continuity = self
 
     @contextmanager
@@ -377,7 +398,8 @@ class Continuity:
         for report in reports:
             if report.get("status") not in {"noop", "not_resumable"}:
                 log.info("продолжение [%s]: %s / %s / %s", report.get("run_id"),
-                         report.get("plan_kind"), report.get("status"), report.get("reason", ""))
+                         report.get("plan_kind"), report.get("run_status") or report.get("status"),
+                         report.get("reason", ""))
         return reports
 
     def closed_without_effects(self, run_id: str) -> bool:

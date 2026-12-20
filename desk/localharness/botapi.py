@@ -717,6 +717,10 @@ def is_telegram_key(ref: str) -> bool:
     return peer_thread(ref)[0].lstrip("-").isdigit()
 
 
+class _QuoteRejected(ValueError):
+    pass
+
+
 class BotTransport:
     def __init__(self, agent_mod, tree: Path, memory_life, cfg: dict):
         tg = dict(cfg.get("telegram") or {})
@@ -1429,17 +1433,36 @@ class BotTransport:
         result, retries = self._cooldown.call(str(peer), method, confirmed_operation)
         return result, retries
 
-    def _once(self, key, method, identity, operation, *, preflight=None):
+    def _intent_scope(self, explicit=''):
+        if explicit:
+            return str(explicit)
+        runs = getattr(getattr(self, 'agent', None), 'run_context', None)
+        current = runs.current_run() if runs is not None else None
+        if current is not None:
+            return current.run_id
+        channel = getattr(getattr(self, 'agent', None), '_TURN_CHANNEL', None)
+        ctx = channel.get() if channel is not None else None
+        if ctx is None:
+            return ''
+        # Legacy non-durable turns still have a per-turn channel instance.
+        if getattr(self, '_intent_channel', None) is not ctx:
+            self._intent_scope_id = os.urandom(16).hex()
+            self._intent_channel = ctx
+        return self._intent_scope_id
+
+    def _once(self, key, method, identity, operation, *, preflight=None, intent=None):
         if not key:
             if preflight:
                 preflight()
             return operation()
         import hashlib
-        from telegram_receipts import once
+        from telegram_receipts import in_turn, once
         base = getattr(self.client,'_base','')
         identity_source = [type(self.client).__name__,str(base),str((self.me or {}).get('id') or '')]
         who = hashlib.sha256(json.dumps(identity_source).encode()).hexdigest()
-        return once(self.tree, key, {**identity,'method':method,'bot':who}, operation, preflight=preflight)
+        payload = {**identity, 'method':method, 'bot':who}
+        return in_turn(self.tree, [who, method, intent] if intent else None,
+                       lambda: once(self.tree, key, payload, operation, preflight=preflight))
 
     def _preflight(self, room, generation):
         # The durable reservation can block on disk. Recheck Stop and room
@@ -1456,6 +1479,9 @@ class BotTransport:
             return self.agent.DirectSendRefusal("invalid_reply_address")
         if target and hasattr(self.rooms, "quote_allowed") and not self.rooms.quote_allowed(str(chat_id), target):
             return self.agent.DirectSendRefusal("reply_deleted_or_in_another_topic")
+        import hashlib
+        scope = self._intent_scope(run_id) if delivery_key else ''
+        intent = [scope, str(peer), thread, target, hashlib.sha256(text.strip().encode()).hexdigest()] if scope else None
         parts = _chunks(text)
         first_id = None
         cooldown_retries = 0
@@ -1466,15 +1492,30 @@ class BotTransport:
             if i == 0 and target.isdigit():
                 params["reply_parameters"] = {"message_id": int(target),
                                               "allow_sending_without_reply": False}
+            send = None
+
+            def check():
+                nonlocal send
+                self._preflight(chat_id, generation)
+                prepare = getattr(type(self.client), "prepare_message", None)
+                if prepare is not None:
+                    try:
+                        send = prepare(self.client, dict(params))
+                    except ValueError as exc:
+                        raise _QuoteRejected(str(exc)) from exc
+                    self._preflight(chat_id, generation)
+                else:
+                    send = lambda: self.client.call("sendMessage", **params)
+
             try:
-                import hashlib
                 sent, retries = self._retry_send(peer, 'sendMessage', lambda: self._once(
                     f'{delivery_key}:part:{i}' if delivery_key else '', 'sendMessage',
                     {'peer':str(peer),'thread':thread,'reply_to':target if i==0 else '',
                      'sha256':hashlib.sha256(part.encode()).hexdigest()},
-                    lambda:self.client.call('sendMessage',**params),
-                    preflight=lambda: self._preflight(chat_id, generation)), room=chat_id, generation=generation)
+                    lambda:send(), preflight=check, intent=intent), room=chat_id, generation=generation)
                 cooldown_retries += retries
+            except _QuoteRejected:
+                return self.agent.DirectSendRefusal("reply_deleted_or_in_another_topic")
             except BotApiError as exc:
                 if exc.permanent:
                     if i:
@@ -1525,10 +1566,12 @@ class BotTransport:
                     digest = hashlib.file_digest(content,'sha256').hexdigest()
                 identity = {'peer':str(peer),'thread':thread,'caption':hashlib.sha256(caption.encode()).hexdigest(),
                             'sha256':digest}
+            scope = self._intent_scope() if delivery_key else ''
             sent, retries = self._retry_send(peer, method, lambda: self._once(delivery_key, method, identity,
                 lambda: self.client.upload(method, field, Path(path), chat_id=peer, message_thread_id=thread,
                                            caption=(caption or "")[:_CAPTION_LIMIT] or None),
-                preflight=lambda: self._preflight(chat_id, generation)), room=chat_id, generation=generation)
+                preflight=lambda: self._preflight(chat_id, generation),
+                intent=[scope, identity] if scope else None), room=chat_id, generation=generation)
         except BotApiError as exc:
             if exc.permanent:
                 return self.agent.DirectSendRefusal(

@@ -328,22 +328,39 @@ def offer_archive_check(chat, selected):
         _HINTS[str(chat)] = (selected.get("n"), selected.get("scope"))
 
 
-def next_archive_check():
+def next_archive_check(chat=None):
     with _HINT_LOCK:
         if not _HINTS:
             return None
-        chat = next(iter(_HINTS))
-        return chat, *_HINTS.pop(chat)
+        chat = next(iter(_HINTS)) if chat is None else str(chat)
+        hint = _HINTS.pop(chat, None)
+        return (chat, *hint) if hint else None
 
 
-def _saved_archive(hint, *, early=True):
+def offer_saved_archive_check(chat):
+    """Desktop idle worker: consider a saved epoch, never rebuild one on ingress."""
+    if not _early_enabled():
+        return
+    import frame_epoch
+    chat = str(chat)
+    if not frame_epoch.room_enabled(chat):
+        return
+    tape = (frame_epoch.load(chat) or {}).get("tape") or {}
+    if tape.get("v") != 4:
+        return
+    selected = _saved_archive((chat, tape.get("n"), tape.get("scope")), tape=tape)
+    if selected:
+        offer_archive_check(chat, selected)
+
+
+def _saved_archive(hint, *, early=True, tape=None):
     import archive_repair
     import frame_epoch
     import telegram_routes
     chat, n, scope = hint
     if not (_early_enabled() if early else enabled()) or not frame_epoch.room_enabled(chat):
         return None
-    t = (frame_epoch.load(chat) or {}).get("tape") or {}
+    t = tape if tape is not None else (frame_epoch.load(chat) or {}).get("tape") or {}
     if (t.get("v") != 4 or t.get("n") != n or not scope or t.get("scope") != scope
             or t.get("gaps", True) or t.get("incomplete_tail_bytes", True)):
         return None

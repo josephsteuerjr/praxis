@@ -316,6 +316,9 @@ class ForgeEvents:
             try:
                 with self.continuity.activation(before):
                     self.continuity.agent.forge_event_turn(loud)
+            except getattr(agent, "ForgeEventNotDispatched", ()):
+                # No model input was admitted. Keep the entire retry budget.
+                raise
             except Exception:
                 claim = self._current()
                 if preview and claim:

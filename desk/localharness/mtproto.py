@@ -440,10 +440,16 @@ class MtprotoClient:
             return "md"
         return None
 
-    async def _send_message(self, params: dict) -> dict:
+    def prepare_message(self, params):
+        # Address lookup is read-only. A timeout here cannot leave a coroutine
+        # capable of sending later. The caller checks Stop again after the lookup.
+        if params.get("reply_parameters") and int(params["chat_id"]) < 0:
+            self._run(self._check_quote(params), timeout=30)
+        return lambda: self._run(self._send_checked(params), timeout=30)
+
+    async def _check_quote(self, params):
         chat = int(params["chat_id"])
         parent = (params.get("reply_parameters") or {}).get("message_id")
-        reply_to = parent or params.get("reply_to_message_id") or params.get("message_thread_id")
         if parent and chat < 0:
             # Telethon's reply target takes precedence over the thread. Verify
             # historical quotes outside the local archive against the same peer.
@@ -458,6 +464,15 @@ class MtprotoClient:
                     or getattr(message, "chat_id", chat) != chat
                     or topic != params.get("message_thread_id")):
                 raise ValueError("unconfirmed Telegram reply address")
+
+    async def _send_message(self, params: dict) -> dict:
+        await self._check_quote(params)
+        return await self._send_checked(params)
+
+    async def _send_checked(self, params: dict) -> dict:
+        chat = int(params["chat_id"])
+        parent = (params.get("reply_parameters") or {}).get("message_id")
+        reply_to = parent or params.get("reply_to_message_id") or params.get("message_thread_id")
         msg = await self.client.send_message(
             chat, str(params.get("text") or ""),
             reply_to=int(reply_to) if reply_to else None,
