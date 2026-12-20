@@ -743,6 +743,23 @@ class Journal:
                 raise ContinuationRefused("ordinary worker assignment or source context changed")
             if any(state.get(key) != initial.get(key) for key in ("adapter_id", "tools", "call_options",'route_identity')):
                 raise ContinuationRefused("execution adapter/route changed")
+            if initial.get("review_policy") or state.get("review_policy"):
+                # Never pool another critic's pages or transplant a legacy read flag.
+                if (source or "wait_event_sha256" in receipt or not initial.get("review_policy")
+                        or state.get("review_policy") != initial["review_policy"]
+                        or state.get("system") != initial["system"]
+                        or state.get("max_iters") != initial.get("max_iters")
+                        or state.get("next_boundary") not in {"model_ready", "model_received", "finalize"}
+                        or (origin / "result.json").exists()
+                        or any((origin / name).exists() for name in ("stop-request.json", "stop.json"))):
+                    raise ContinuationRefused("review continuation requires an unchanged, unpublished same-unit window")
+                try:
+                    import forge_review_chain
+                    forge_review_chain.check_resume(origin, request, state)
+                except (ValueError, KeyError, TypeError, OSError, AttributeError, IndexError,
+                        RecursionError, OverflowError) as exc:
+                    raise ContinuationRefused(f"review transcript cannot be replayed: {exc}") from exc
+                state["review_parent"] = self.payload(raw.decode("utf-8"))
             if source:
                 # Only content-addressed references actually carried by the transcript
                 # are copied; neither profiles nor the entire previous worktree travel.
@@ -775,7 +792,9 @@ class Journal:
             self.state = initial
         self.state.update(schema=1, generation=uuid.uuid4().hex,
                           request_sha256=request_identity(request), task_id=request["task_id"], unit_id=request["id"])
-        self.event("generation_started", continued_from=self.state.get("continued_from"))
+        parent = self.state.get("review_parent")
+        self.event("generation_started", continued_from=self.state.get("continued_from"),
+                   **({"review_parent": parent} if parent is not None else {}))
         self.save(self.state["next_boundary"], "starting")
         if continuing:
             # First commit the state that can replace the source. Finalize the

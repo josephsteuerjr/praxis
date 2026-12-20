@@ -101,8 +101,10 @@ _SKIP_PARTS = ("__pycache__", "/.git/", ".lock", "/memory/runs/", "/memory/.stat
 
 
 def _uninteresting(path: str) -> bool:
+    # The same journal and lock paths arrive with native separators on Windows.
+    physical = path.replace(os.sep, "/")
     return (path.startswith(_SKIP_PREFIXES) or path.endswith(_SKIP_SUFFIXES)
-            or any(part in path for part in _SKIP_PARTS))
+            or any(part in physical for part in _SKIP_PARTS))
 
 
 def _record(slot: dict, row: list) -> None:

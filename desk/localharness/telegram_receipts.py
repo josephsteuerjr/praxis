@@ -17,7 +17,7 @@ class BotApiDeliveryRefused(RuntimeError):
         super().__init__(f'Telegram permanently refused delivery ({self.code}); original text is retained')
 
 
-def once(tree, key, identity, send):
+def once(tree, key, identity, send, *, preflight=None):
     from localharness.package_notice import write
     root = Path(tree)/'memory/.state/telegram-receipts'
     root.mkdir(parents=True, exist_ok=True)
@@ -59,6 +59,14 @@ def once(tree, key, identity, send):
             raise UnknownDelivery('Telegram acceptance is unknown; inspect '+name)
         record = {'schema':1, 'identity':identity, 'state':'sending', 'at':time.time()}
         write(path,record)  # durable intent BEFORE the HTTP side effect
+        if preflight is not None:
+            try:
+                preflight()
+            except Exception:
+                # The operation has provably not been invoked yet. A later
+                # explicit retry must pass the same checks from scratch.
+                write(path, {**record, "state": "retryable"})
+                raise
         try:
             result = send()
         except Exception as exc:

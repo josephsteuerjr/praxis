@@ -253,10 +253,11 @@ def build(source, work, output, version, target, inputs, fetch):
     donor = fetch(item)
     is_server = target == "server-linux-arm64"
     pin = json.loads((source / "desk/localharness/relay-release.json").read_bytes())
+    donor_pin = inputs.get("relay", pin)
     with zipfile.ZipFile(donor) as z:
         meta = json.loads(z.read("Helene/python-app.json"))
         relay = json.loads(z.read("Helene/relay-product/BUILD-PASSPORT.json"))
-        if meta.get("version") != inputs["version"] or relay["version"] != pin["version"]:
+        if meta.get("version") != inputs["version"] or relay["version"] != donor_pin["version"]:
             raise ValueError("Input version or bundled relay differs from the pinned release")
         expected = {"debian-x86_64":"linux-x86_64", "fedora-x86_64":"linux-x86_64",
                     "server-linux-arm64":"linux-arm64"}.get(target, target)
@@ -270,7 +271,7 @@ def build(source, work, output, version, target, inputs, fetch):
         if is_server and (relay.get("format") != "helene-server-relay.v1" or relay.get("target") != expected
                           or filename != "praxis-relay-headless" or relay.get("sha256") != wanted):
             raise ValueError("Inconsistent server relay passport")
-        if commit != pin["source_commit"] or "/" in path_name(filename):
+        if commit != donor_pin["source_commit"] or "/" in path_name(filename):
             raise ValueError("Qualify an input with the selected relay first")
         with z.open("Helene/relay-product/" + filename) as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != wanted:
@@ -288,6 +289,9 @@ def build(source, work, output, version, target, inputs, fetch):
     tool_input = donor if tool_target == target else fetch(inputs["targets"][tool_target])
     from embedded import compile_relay
     native_relay = compile_relay(source, work, expected, is_server)
+    passport = json.loads((native_relay / "BUILD-PASSPORT.json").read_bytes())
+    if passport["version"] != pin["version"] or passport["base_commit"] != pin["source_commit"]:
+        raise ValueError("Compiled relay does not match the edition pin")
     receipt, output_hashes = fronts(source, tool_input, work)
     if is_server:
         relay = native_relay

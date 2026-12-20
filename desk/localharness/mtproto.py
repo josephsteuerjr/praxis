@@ -442,7 +442,22 @@ class MtprotoClient:
 
     async def _send_message(self, params: dict) -> dict:
         chat = int(params["chat_id"])
-        reply_to = params.get("reply_to_message_id") or params.get("message_thread_id")
+        parent = (params.get("reply_parameters") or {}).get("message_id")
+        reply_to = parent or params.get("reply_to_message_id") or params.get("message_thread_id")
+        if parent and chat < 0:
+            # Telethon's reply target takes precedence over the thread. Verify
+            # historical quotes outside the local archive against the same peer.
+            message = await self.client.get_messages(chat, ids=int(parent))
+            header = getattr(message, "reply_to", None)
+            topic = None
+            if getattr(header, "forum_topic", False):
+                topic = getattr(header, "reply_to_top_id", None) or getattr(header, "reply_to_msg_id", None)
+            if type(getattr(message, "action", None)).__name__ == "MessageActionTopicCreate":
+                topic = int(parent)
+            if (not message or int(message.id) != int(parent)
+                    or getattr(message, "chat_id", chat) != chat
+                    or topic != params.get("message_thread_id")):
+                raise ValueError("unconfirmed Telegram reply address")
         msg = await self.client.send_message(
             chat, str(params.get("text") or ""),
             reply_to=int(reply_to) if reply_to else None,

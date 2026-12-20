@@ -89,6 +89,23 @@ _TRANSITIONS = {
 PromotionHook = Callable[[RunContext, Path, dict], str | dict | None]
 
 
+def result_for_model(ref: dict) -> str:
+    import frame_language
+    inline = dict(ref.get("inline") or {})
+    head = str(inline.get("head") or "")
+    tail = str(inline.get("tail") or "")
+    marker = (
+        f"[ResultRef run={ref.get('run_id')} id={ref.get('result_id')} "
+        f"path={ref.get('path')} sha256={ref.get('sha256')} size={ref.get('size')} "
+        f"lines={ref.get('line_count')}]\n"
+        + frame_language.text("result.cursor_hint")
+    )
+    if not inline.get("truncated"):
+        return head + ("\n" + marker if marker else "")
+    omitted = int(inline.get("omitted_chars") or 0)
+    return head+"\n\n"+frame_language.text("result.externalized",count=omitted)+"\n\n"+tail+"\n\n"+marker
+
+
 # Advisory file locks provide the cross-process exclusion.  They are released
 # by the kernel when a process dies, so recovery never has to unlink a path
 # which another waiter may already have acquired.  A striped local guard is
@@ -2519,6 +2536,34 @@ class RunManager:
             _atomic_json(run_dir / "manifest.json", manifest)
             return manifest
 
+    def commit_linked_end(self, run_id, expected, control, finish):
+        """Linearize only the local note_finished write, never an arbitrary tool.
+
+        The caller holds the card lock. Do not wait for the Forge control
+        lock under the run lock and do not call the run manager from finish.
+        """
+        import step_control
+        import work_return
+        run_dir = self._find(run_id)
+        with self._locked(run_dir):
+            current = self._manifest_locked(run_dir)
+            if (current.get("status") != "running" or current.get("control")
+                    or any(current.get(k) != expected.get(k) for k in ("revision", "event_seq"))):
+                raise RunConflict("linked run changed before closing")
+            fd = os.open(control.with_name("control.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                if not _try_advisory_lock(fd):
+                    raise RunConflict("Forge control is changing")
+                try:
+                    if (not work_return._switches_open(self.base, control)
+                            or step_control.requested(run_id, self.base)):
+                        raise RunConflict("linked closing withheld by external control")
+                    return finish()
+                finally:
+                    _release_advisory_lock(fd)
+            finally:
+                os.close(fd)
+
     def start_tool(self, run_id: str, call_id: str, name: str, args: dict | None = None,
                    *, side_effect: bool | None = None, idempotency_key: str = "") -> dict:
         payload: dict[str, Any] = {
@@ -2543,6 +2588,9 @@ class RunManager:
             for row in self._iter_events_reverse(run_dir):
                 if row.get("kind") != "tool_started" or row.get("call_id") != payload["call_id"]:
                     continue
+                if (name == "end_turn" and (manifest.get("context") or {}).get("kind") == "task_window"
+                        and str((manifest.get("context") or {}).get("goal") or "").startswith("forge-event: code-")):
+                    raise RunConflict(f"{run_id}: linked end_turn {call_id} already started")
                 observed = {key: row.get(key) for key in payload}
                 if observed != payload:
                     raise RunConflict(

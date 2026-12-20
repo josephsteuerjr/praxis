@@ -57,6 +57,20 @@ class RefreshCare:
         return not alive
 
     def _pay(self, place):
+        # Normal desktop archives remain author-owned. Only a saved epoch
+        # with the separate repair policy explicitly enabled may use its
+        # existing recap worker. One queued room per maintenance pass.
+        if getattr(self.life, "__name__", "") == "memory_life":
+            import epoch_repair
+            hint = epoch_repair.next_archive_check()
+            if hint is not None:
+                with self._condition:
+                    if self._stopping:
+                        return
+                try:
+                    epoch_repair.check_archive(hint)
+                except Exception:
+                    log.exception("deferred epoch check failed")
         debt = self.life.refresh_debt(place)
         with self._condition:
             if self._stopping:

@@ -1792,6 +1792,8 @@ def _group_context_frozen(chat_id: str, policy: dict, *, epoch_sink=None) -> tup
             whole_room=scope.whole_room, members=scope.members, thread_word=scope.thread_word,
             summary_max_chars=agent._summary_context_budget(chat_id))
         frame_epoch.require_servable(selection)
+        import epoch_repair
+        epoch_repair.offer_archive_check(chat_id, selection)
         if epoch_sink is not None:
             epoch_sink.update(selection)
         rows = selection["rows"]
@@ -3962,9 +3964,24 @@ def _telegram_text_random_id(delivery_key: str) -> int:
     return value or 1
 
 
+class _BackgroundDeliveryHeld(Exception):
+    """A durable intent changed before the final transport check."""
+
+
+def _bound_private(peer, expected):
+    if expected is None:
+        return
+    from telethon.tl import types as tl
+    actual = (peer if type(peer) is int else peer.user_id
+              if isinstance(peer, (tl.InputPeerUser, tl.InputPeerUserFromMessage)) else None)
+    if actual != expected:
+        raise _BackgroundDeliveryHeld("private recipient differs from bound Telegram user")
+
+
 @frame_language.pinned
 async def _send_message_idempotent(entity, message: str, *, delivery_key: str,
-                                   reply_to=None, random_id: int | None = None):
+                                   reply_to=None, random_id: int | None = None,
+                                   before_send=None, expected_user_id: int | None = None):
     """Telethon ``send_message`` with a caller-owned stable MTProto random id.
 
     Telegram de-duplicates retries carrying the same ``random_id``.  The public
@@ -3980,6 +3997,9 @@ async def _send_message_idempotent(entity, message: str, *, delivery_key: str,
             and response_parser is not None
             and hasattr(client, "get_input_entity") and callable(client)):
         kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+        _bound_private(entity, expected_user_id)
+        if before_send is not None:
+            await before_send()
         sent = await client.send_message(entity, message, **kwargs)
         return sent, random_id
 
@@ -4001,6 +4021,9 @@ async def _send_message_idempotent(entity, message: str, *, delivery_key: str,
         reply_to=input_reply,
         random_id=random_id,
     )
+    _bound_private(request.peer, expected_user_id)
+    if before_send is not None:
+        await before_send()
     response = await client(request)
     # Telegram may use this compact response for ordinary user dialogs.  The
     # runner only needs the accepted message id, not a fully hydrated Message.
@@ -4158,8 +4181,11 @@ def _direct_outbox_result(entry: dict, *, label: str = "") -> str:
             frame_language.text('helper.mtproto_runner._direct_outbox_result.4149', p0=f'{noun}', p1=f'{destination}', p2=f'{selector}', p3=f'{message_id}', p4=f'{filename}')
         )
     text = str((entry.get("payload") or {}).get("text") or "")
+    parent = entry.get("reply_to")
+    target = (f" [requested_reply_to={selector}/{parent}]" if entry.get("purpose") == "tool:reply"
+              and parent is not None and parent != topic_id else "")
     return (
-        frame_language.text('helper.mtproto_runner._direct_outbox_result.4154', p0=f'{destination}', p1=f'{selector}', p2=f'{message_id}', p3=text[:60] + ('…' if len(text) > 60 else ''))
+        frame_language.text('helper.mtproto_runner._direct_outbox_result.4154', p0=f'{destination}', p1=f'{selector}', p2=f'{message_id}', p3=text[:60] + ('…' if len(text) > 60 else '')) + target
     )
 
 
@@ -8135,6 +8161,26 @@ def _sync_send_message(to, text) -> str:
 
 
 @frame_language.pinned
+def _forum_status(peer_id, chat_obj, *, message_id=None) -> bool | None:
+    """Current verdict for a send, or the historical epoch for an incoming message."""
+    if chat_obj is not None and not getattr(chat_obj, "min", False):
+        flag = getattr(chat_obj, "forum", None)
+        if flag is not None:
+            return bool(flag)
+    try:
+        status, _epoch = telegram_routes.status_at(peer_id, message_id)
+    except Exception:
+        log.debug("реестр маршрутов не ответил о природе комнаты [%s]", peer_id,
+                  exc_info=True)
+        return None
+    if status == telegram_routes.FALSE:
+        return False
+    if status == telegram_routes.TRUE:
+        return True
+    return None  # «не знаем» — и для КЛЮЧА ХРАНЕНИЯ это теперь «не форум» (21.08.2026)
+
+
+
 def _sync_reply(chat_id, text, reply_to="") -> str:
     """Её ответ собеседнику живого хода. Та же durable-очередь, что у прямой отправки.
 
@@ -8174,6 +8220,8 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
     if ent is None:
         return agent.DirectSendRefusal(frame_language.text('helper.mtproto_runner._sync_reply.8147', p0=f'{chat_id}'))
     peer_id = _marked_peer_id(ent)
+    if str(peer_id) != str(target_route.peer_id):
+        return agent.DirectSendRefusal("Не отправила. Telegram вернул другой чат для ответа.")
     who = _ent_label(ent)
     target_user_id = (getattr(ent, "id", None)
                       if _entity_kind(ent) == "user" else None)
@@ -8184,6 +8232,26 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
     if explicit.lstrip("#").isdigit():
         reply_target = int(explicit.lstrip("#"))
     outbox = _direct_outbox()
+    if ((target_route.topic_id is not None or (explicit and str(peer_id).startswith("-")))
+            and outbox.get(key, verify_file=False) is None):
+        forum = _forum_status(peer_id, ent)
+        if target_route.topic_id is not None and forum is False:
+            return agent.DirectSendRefusal("Не отправила. Тема ответа не существует в чате без тем.")
+        if explicit and reply_target is not None and forum is not False:
+            # Old replies are valid. Only a concrete contradiction in the local
+            # archive can veto the address, never a missing turn or archive row.
+            try:
+                row = group_context.latest_message(target_route.peer_id, reply_target)
+            except (OSError, ValueError):
+                log.warning("reply archive unavailable for %s/%s", peer_id, reply_target)
+                row = None
+            if row and row.get("kind") == "deletion":
+                return agent.DirectSendRefusal("Не отправила. Сообщение удалено.")
+            if (row and row.get("kind") == "message"
+                    and row.get("topic_id") != target_route.topic_id):
+                archived = telegram_topics.TopicRoute(str(peer_id), row.get("topic_id"))
+                if telegram_routes.place_of(archived.conversation_id) != target_route.conversation_id:
+                    return agent.DirectSendRefusal("Не отправила. По архиву сообщение в другой теме.")
     entry = outbox.prepare_text(
         key,
         peer_id=peer_id,
@@ -9347,6 +9415,75 @@ def _followup_delivery_projection(item: dict) -> dict:
     }
 
 
+_VALID_OWNER_ID = re.compile(r"-?[0-9]{1,16}")
+
+
+def owner_dm(configured: object, bound: object) -> tuple[int | None, str]:
+    """Личный чат владельца для уведомления — или причина, по которой он не доказан.
+
+    -> (id, "") либо (None, причина). Уведомление, восстановленное после рестарта
+    или неудачной доставки, не знает своего адресата само: его знает процесс.
+    Здесь сходятся два независимых свидетельства — владелец, которого называет
+    конфигурация сейчас, и владелец, к которому процесс привязан. Причина — одно
+    слово, без самого значения (id в лог не пишется):
+
+    missing    — ни конфигурация, ни процесс не называют владельца;
+    ambiguous  — не ровно один десятичный id (перечень, имя, телефон, «+», дробь);
+    group      — не личный чат: у групп и каналов другие id;
+    stale      — процесс привязан к другому владельцу, чем называет конфигурация.
+    """
+    def parse(value: object) -> int | None:
+        if value is None:
+            return 0
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 0
+            if _VALID_OWNER_ID.fullmatch(text):
+                return int(text)
+        return None
+
+    owner = parse(configured)
+    if owner is None:
+        return None, "ambiguous"
+    held = parse(bound)
+    if held is None:
+        return None, "ambiguous"
+    if owner == 0 or held == 0:
+        return None, "missing"
+    if held < 0 or owner < 0:
+        return None, "group"
+    if held != owner:
+        return None, "stale"
+    return owner, ""
+
+
+_OWNER_DELIVERY_HELD: set = set()
+
+
+def _owner_dm() -> tuple[int | None, str]:
+    """Личный чат владельца либо (None, причина): конфигурация и процесс должны назвать одного."""
+    try:
+        return owner_dm(os.getenv("PRAXIS_OWNER_ID"), OWNER_ID)
+    except Exception:
+        return None, "unreadable"
+
+
+def _note_held_owner_delivery(delivery_id: str, why: str) -> None:
+    mark = (str(delivery_id), why)
+    if mark in _OWNER_DELIVERY_HELD:
+        return
+    if len(_OWNER_DELIVERY_HELD) > 1000:
+        _OWNER_DELIVERY_HELD.clear()
+    _OWNER_DELIVERY_HELD.add(mark)
+    log.warning("owner-уведомление придержано: личка владельца не доказана (%s) [%s]",
+                why, delivery_id)
+
+
 async def _deliver_owner_item(delivery: dict) -> dict:
     """Deliver one queued inbox item with a stable Telegram transport identity."""
     if (delivery.get("status") != "queued"
@@ -9360,31 +9497,84 @@ async def _deliver_owner_item(delivery: dict) -> dict:
     if current is None:
         return (await asyncio.to_thread(
             owner_delivery.LEDGER.get, str(delivery.get("id") or "")) or delivery)
-    followup_id = str((current.get("correlation") or {}).get("followup_id") or "")
-    if current.get("type") == "followup_answer" and followup_id:
-        thread = await asyncio.to_thread(telegram_followups.LEDGER.get, followup_id)
-        if isinstance(thread, dict):
-            projection = _followup_delivery_projection(thread)
-            if (projection.get("status") != "answered"
-                    or projection.get("revision_source_id")
-                    != str((current.get("provenance") or {}).get("revision_source_id") or "")
-                    or projection.get("excerpt") != str(current.get("body") or "")
-                    or projection.get("title") != str(current.get("title") or "")):
-                await _supersede_pending_followup_deliveries(
-                    followup_id, reason="response_changed_at_transport_boundary")
-                return (await asyncio.to_thread(
-                    owner_delivery.LEDGER.get, str(current.get("id") or "")) or current)
-    sent, random_id = await _send_message_idempotent(
-        OWNER_ID, owner_delivery.format_telegram(current),
-        delivery_key=f"owner-delivery:{current['id']}",
-    )
+    def followup_current():
+        if current.get("type") != "followup_answer":
+            return True
+        link = current.get("correlation") or {}
+        provenance = current.get("provenance") or {}
+        followup_id = str(link.get("followup_id") or "")
+        thread = telegram_followups.LEDGER.get(followup_id) if followup_id else None
+        if not isinstance(thread, dict):
+            return None  # The source may be temporarily unavailable.
+        if thread.get("notice_attempt"):
+            return None  # Already crossed the transport boundary. Reconcile its exact row only.
+        projection = _followup_delivery_projection(thread)
+        response = thread.get("response") or {}
+        return (thread.get("id") == followup_id
+                and thread.get("notice_epoch", 0) == provenance.get("notice_epoch", 0)
+                and telegram_followups._owes_owner_notice(thread)
+                and provenance.get("source_id") == followup_id
+                and provenance.get("source") == "telegram_followups"
+                and all(not link.get(k) or str(link[k]) == str(response.get(k) or "")
+                        for k in ("message_id", "peer_id"))
+                and (not link.get("sent_message_id")
+                     or str(link["sent_message_id"]) == str(thread.get("sent_message_id") or ""))
+                and projection["status"] == "answered" and bool(projection["revision_source_id"])
+                and projection["revision_source_id"] == provenance.get("revision_source_id")
+                and projection["excerpt"] == current.get("body") and projection["title"] == current.get("title"))
+
+    async def obsolete():
+        # Supersede only this exact snapshot. A newer answer can already be queued.
+        try:
+            return await asyncio.to_thread(
+                owner_delivery.LEDGER.transition, current["id"], "superseded",
+                expected_revision=current["revision"], detail={"reason": "response_changed_at_transport_boundary"})
+        except (KeyError, ValueError):
+            return await asyncio.to_thread(owner_delivery.LEDGER.get, current["id"]) or current
+
+    valid = await asyncio.to_thread(followup_current)
+    if valid is not True:
+        return await obsolete() if valid is False else current
+    # Адресат восстановленного уведомления доказывается перед сетью, а не наследуется
+    # от константы импорта: это должна быть именно личка владельца.
+    chat, why = _owner_dm()
+    if chat is None:
+        _note_held_owner_delivery(str(current.get("id") or ""), why)
+        return current  # hold: queued, nothing sent, nothing marked
+
+    async def before_send():
+        # Both journals can change during entity lookup and text parsing.
+        # No suspension between these reads, recipient check and client call.
+        fresh = owner_delivery.LEDGER.current_for_transport(
+            current["id"], transport="telegram", expected_revision=current["revision"])
+        if fresh != current or followup_current() is not True:
+            raise _BackgroundDeliveryHeld("owner notification is no longer current")
+        bound_chat, reason = _owner_dm()
+        if bound_chat != chat:
+            _note_held_owner_delivery(current['id'], reason or 'binding_changed')
+            raise _BackgroundDeliveryHeld('owner chat changed during transport preparation')
+        if current.get("type") == "followup_answer":
+            link = current["correlation"]
+            if not telegram_followups.LEDGER.begin_notice(
+                    link["followup_id"], current["id"], current["provenance"]["revision_source_id"],
+                    epoch=current["provenance"].get("notice_epoch", 0)):
+                raise _BackgroundDeliveryHeld("follow-up already claimed or changed")
+
+    try:
+        sent, random_id = await _send_message_idempotent(
+            chat, owner_delivery.format_telegram(current),
+            delivery_key=f"owner-delivery:{current['id']}", before_send=before_send,
+            expected_user_id=chat,
+        )
+    except _BackgroundDeliveryHeld:
+        if await asyncio.to_thread(followup_current) is False:
+            return await obsolete()
+        return current
     return await asyncio.to_thread(
-        owner_delivery.LEDGER.mark_delivered,
-        current["id"], transport="telegram",
-        receipt={
-            "message_id": getattr(sent, "id", None),
-            "random_id": str(random_id),
-        },
+        owner_delivery.LEDGER.transition, current["id"], "delivered",
+        expected_revision=current["revision"],
+        detail={"transport": "telegram", "receipt": {
+            "message_id": getattr(sent, "id", None), "random_id": str(random_id)}},
     )
 
 
@@ -9392,8 +9582,25 @@ async def _owner_deliveries_once() -> None:
     """Replay the private owner inbox through Telegram without invoking a model."""
     if not OWNER_ID:
         return
-    pending = await asyncio.to_thread(owner_delivery.LEDGER.pending, limit=10)
-    for delivery in pending:
+    def candidates():
+        # Use the ledger's full pending window. Never spend a slot on an
+        # unknown attempt. The final door still rechecks both ledgers.
+        rows = owner_delivery.LEDGER.pending(limit=100_000)
+        if not any(row.get("type") == "followup_answer" for row in rows[:10]):
+            return rows[:10]
+        available = {thread["id"] for thread in telegram_followups.LEDGER.snapshot()
+                     if thread.get("id") and not thread.get("notice_attempt")}
+        eligible = []
+        for row in rows:
+            if (row.get("type") == "followup_answer"
+                    and (row.get("correlation") or {}).get("followup_id") not in available):
+                continue
+            eligible.append(row)
+            if len(eligible) == 10:
+                break
+        return eligible
+
+    for delivery in await asyncio.to_thread(candidates):
         await _deliver_owner_item(delivery)
 
 
@@ -9401,8 +9608,8 @@ async def _supersede_pending_followup_deliveries(followup_id: str, *, reason: st
     """Suppress queued (never sent) owner copies for a revised/deleted response.
 
     Delivered/read items are immutable evidence: Telegram cannot recall them and this
-    helper deliberately makes no such claim.  A later accepted edit gets a fresh delivery
-    identity from its revision source id; deletion leaves no current notification.
+    helper deliberately makes no such claim. An edit may replace an unsent row only
+    before its transport claim. A later edit cannot order another notification.
     """
     if not followup_id:
         return 0
@@ -9413,6 +9620,9 @@ async def _supersede_pending_followup_deliveries(followup_id: str, *, reason: st
         if (row.get("status") != "queued"
                 or str((row.get("correlation") or {}).get("followup_id") or "")
                 != followup_id):
+            continue
+        thread = await asyncio.to_thread(telegram_followups.LEDGER.get, followup_id)
+        if thread and (thread.get("notice_attempt") or {}).get("delivery_id") == row.get("id"):
             continue
         try:
             await asyncio.to_thread(
@@ -9429,11 +9639,35 @@ async def _supersede_pending_followup_deliveries(followup_id: str, *, reason: st
     return changed
 
 
+async def _confirm_followup(followup_id, delivery):
+    if not delivery or not delivery.get("delivered_at"):
+        return
+    link, proof = delivery.get("correlation") or {}, delivery.get("provenance") or {}
+    if (delivery.get("type") == "followup_answer" and link.get("followup_id") == followup_id
+            and proof.get("source") == "telegram_followups" and proof.get("source_id") == followup_id
+            and (delivery.get("delivery") or {}).get("transport") == "telegram"):
+        await asyncio.to_thread(
+            telegram_followups.LEDGER.mark_notified, followup_id,
+            expected_source=str(proof.get("revision_source_id") or ""), delivery_id=delivery["id"])
+
+
 async def _followups_once() -> None:
     """Project concrete replies into the owner inbox, then deliver via Telegram."""
     if not OWNER_ID:
         return
-    pending = await asyncio.to_thread(telegram_followups.LEDGER.pending_notifications)
+    candidates = await asyncio.to_thread(
+        telegram_followups.LEDGER.pending_notifications, include_attempts=True)
+    # Reconcile all admitted attempts first. Only new notices consume the
+    # per-tick budget read by rails._followup_caps and its independent check.
+    pending = []
+    for item in candidates:
+        attempt = item.get("notice_attempt")
+        if attempt:
+            # A crash may separate acceptance from the follow-up ledger write.
+            delivery = await asyncio.to_thread(owner_delivery.LEDGER.get, attempt["delivery_id"])
+            await _confirm_followup(item["id"], delivery)
+        else:
+            pending.append(item)
     for item in pending[:10]:
         response = item.get("response") or {}
         excerpt = str(response.get("text") or "(без текста)")[:1200]
@@ -9441,7 +9675,7 @@ async def _followups_once() -> None:
         target = str(item.get("target_label") or "собеседник")[:240]
         # ⚠ 27.07: заголовок назывался меткой ЧАТА — «AbstractDL Chat ответил(а)». Чат не
         # отвечает, отвечает человек, и имя было под рукой с самого начала: строкой выше
-        # раннер печатает «получен ответ #94244 от the owner». Теперь оно доезжает.
+        # раннер печатает «получен ответ #94244 от Yegor Kosyrev». Теперь оно доезжает.
         # Если имени нет — говорим «id N» или прямо «не знаю кто», но комнату вместо
         # человека не подставляем: выдуманный автор хуже пустого места (закон 3).
         speaker = str(response.get("sender_name") or "").strip()
@@ -9470,6 +9704,7 @@ async def _followups_once() -> None:
             },
             reason="Пришёл ответ в отслеживаемой Telegram-нити.",
             provenance={
+                "notice_epoch": item.get("notice_epoch", 0),
                 "source": "telegram_followups", "source_id": followup_id,
                 "revision_source_id": str(
                     response.get("revision_source_id") or response.get("message_id") or ""),
@@ -9485,31 +9720,20 @@ async def _followups_once() -> None:
                 f"telegram-followup:{followup_id}:answer:"
                 f"{response.get('peer_id')}:{response.get('message_id')}:"
                 f"{response.get('revision_source_id') or response.get('message_id')}"
+                + (f":epoch:{item['notice_epoch']}" if item.get("notice_epoch") else "")
             ),
             coalesce_key=f"telegram-followup:{followup_id}:answer",
         )
-        # The response may be edited/deleted after pending_notifications() but before
-        # transport send.  Re-read its lineage and never send a stale queued payload.
-        current = await asyncio.to_thread(
-            telegram_followups.LEDGER.get, followup_id)
-        if isinstance(current, dict):
-            current_response = current.get("response") or {}
-            if (current.get("status") != "answered"
-                    or str(current_response.get("revision_source_id")
-                           or current_response.get("message_id") or "")
-                    != str(response.get("revision_source_id")
-                           or response.get("message_id") or "")):
-                await _supersede_pending_followup_deliveries(
-                    followup_id, reason="response_changed_before_delivery")
-                continue
+        # The transport checks this exact row and its source before sending.
+        # A previously accepted row is evidence only for its own response.
         delivery = await _deliver_owner_item(delivery)
-        if delivery.get("status") != "delivered":
+        if not delivery.get("delivered_at"):
             log.info(
                 "FOLLOW-UP %s: owner-delivery=%s not delivered (state=%s)",
                 followup_id, delivery.get("id"), delivery.get("status"),
             )
             continue
-        await asyncio.to_thread(telegram_followups.LEDGER.mark_notified, followup_id)
+        await _confirm_followup(followup_id, delivery)
         log.info(
             "FOLLOW-UP %s: owner-delivery=%s state=%s",
             followup_id, delivery.get("id"), delivery.get("status"),
@@ -10017,14 +10241,20 @@ async def _forge_wake_once() -> None:
         log.debug("forge urgent wake add failed", exc_info=True)
 
 
+def _focused_forge_keys() -> set[str]:
+    from core import subagents
+    import tasks
+
+    return {subagents.event_key(*pair) for pair in tasks.selected_forge_pairs()}
+
+
+
 async def _run_forge_event_pass() -> None:
     """Доставка forge-событий ОДНИМ её ходом (коалесцированно), под _ONE_MIND.
 
-    Порядок (урок скептиков Этапа 1 — не повторить гэп старого пути с двух сторон):
-    durable-журнал уже записан продюсером → мозг жив? → bump_attempts (крашеустойчивый
-    счёт) → ход → ТОЛЬКО ПОТОМ mark_delivered. Мёртвый мозг = события ждут, не текут;
-    краш посреди хода = повторная доставка (макс MAX_DELIVERY_ATTEMPTS, ядовитое
-    событие гасится ГРОМКО, не молча). Telethon НЕ закрываем: это не окно."""
+    До входа в модель проверяем бюджет без списания. Владелец публикации
+    сохраняется до обращения к модели. Попытку списываем после неудачи,
+    подтверждённую доставку закрываем. Неопределённый исход остаётся за ходом."""
     global _FORGE_EVENT_LAST
     from core import events as core_events
     if _ONE_MIND.locked():
@@ -10033,22 +10263,51 @@ async def _run_forge_event_pass() -> None:
         try:
             if not await asyncio.to_thread(agent.llm.configured):
                 return  # мозг недоступен: не потреблять, вернёмся когда оживёт
-            events = await asyncio.to_thread(core_events.undelivered, {"subagent_result"})
-            if not events:
+            if not core_events.enabled():
                 return
-            _FORGE_EVENT_LAST["ts"] = time.time()
-
+            selected = await asyncio.to_thread(_focused_forge_keys)
+            import work_return
+            linked_route = (os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2"
+                            or (agent.BASE / "memory/work/linked").is_dir())
+            if linked_route:
+                (owned, entered), interrupted = await _await_despite_cancellation(asyncio.to_thread(
+                    work_return.pump_pass, agent.BASE, agent._runs(),
+                    selected, agent.forge_event_turn, agent.forge_wake_key,
+                    _FORGE_EVENT_LAST.get("prefer_ordinary", False)))
+                _FORGE_EVENT_LAST["prefer_ordinary"] = entered
+                if owned or entered:
+                    _FORGE_EVENT_LAST["ts"] = time.time()
+                if interrupted:
+                    raise asyncio.CancelledError
+                if entered:
+                    # Leave the ordinary queue and its attempt counters untouched.
+                    # Release _ONE_MIND so a queued chat can enter between turns.
+                    return
+                selected = set(selected) | owned
+            if not core_events.enabled():
+                return
             def _key(e: dict) -> str:
-                return str(e.get("dedup_key") or e.get("id") or "")
+                return core_events.delivery_key(e)
 
-            counts = await asyncio.to_thread(core_events.bump_attempts,
-                                             [_key(e) for e in events])
-            poisoned = [e for e in events
-                        if counts.get(_key(e), 1) > core_events.MAX_DELIVERY_ATTEMPTS]
-            if poisoned:
-                log.warning("forge-события гашу после %d неудачных доставок (не молча): %s",
-                            core_events.MAX_DELIVERY_ATTEMPTS,
-                            ", ".join(_key(e) for e in poisoned))
+            # A full page of pending deliveries cannot hide another worker.
+            excluded = set(selected)
+            while True:
+                # Even after rollback a task can be stamped before its TASK.md exists.
+                page = await asyncio.to_thread(work_return.ordinary_page, agent.BASE, excluded)
+                if not page:
+                    return
+                completed, pending = await asyncio.to_thread(
+                    agent.resumed_wakes, [agent.forge_wake_key(e) for e in page])
+                events = [e for e in page if agent.forge_wake_key(e) not in pending]
+                if events:
+                    break
+                additional = {e.get("dedup_key") or e["id"] for e in page} - excluded
+                if not additional:
+                    return
+                excluded = excluded | additional
+            _FORGE_EVENT_LAST["ts"] = time.time()
+            recovered = [e for e in events if agent.forge_wake_key(e) in completed]
+            events = [e for e in events if e not in recovered]
             import forge
             already_shown = await asyncio.to_thread(forge._wake_load_seen)
 
@@ -10068,23 +10327,52 @@ async def _run_forge_event_pass() -> None:
                         or bool(p.get("reported_inline"))
                         or f"{p.get('task_id')}:{p.get('agent_id')}" in already_shown)
 
-            quiet = [e for e in events if e not in poisoned and _quiet(e)]
-            loud = [e for e in events if e not in poisoned and e not in quiet]
-            turn_ok = True
-            if loud:
-                try:
-                    await asyncio.to_thread(agent.forge_event_turn, loud)
-                    log.info("forge-события доставлены ходом: %d (тихо: %d)",
-                             len(loud), len(quiet))
-                except Exception:
-                    # Ход упал (расписка held=error уже в turns) — loud НЕ помечаем:
-                    # придут снова, попытка учтена bump_attempts, кап гасит громко.
-                    turn_ok = False
-                    log.warning("forge_event ход упал — события ждут повторной доставки",
-                                exc_info=True)
-            delivered_now = (loud if turn_ok else []) + quiet + poisoned
-            await asyncio.to_thread(core_events.mark_delivered,
-                                    [_key(e) for e in delivered_now])
+            quiet = [e for e in events if _quiet(e)]
+            fresh = [e for e in events if e not in quiet]
+
+            def _consume():
+                # The sole consumer holds _ONE_MIND. A process exit here must
+                # leave even the final unstarted attempt available on restart.
+                counts = core_events.next_attempts_if([_key(e) for e in fresh], core_events.enabled)
+                exhausted = [e for e in fresh if counts.get(_key(e), 0) > core_events.MAX_DELIVERY_ATTEMPTS]
+                loud = [e for e in fresh if _key(e) in counts and e not in exhausted]
+                proven = list(recovered)
+                if loud:
+                    if not core_events.enabled():
+                        return proven, []
+                    try:
+                        agent.forge_event_turn(loud)
+                    except agent.ForgeEventNotDispatched:
+                        log.warning("forge_event остановлен до обращения к модели", exc_info=True)
+                    except Exception:
+                        # An uncertain dispatch is already indexed and stays
+                        # under its original run even if the counter write fails.
+                        core_events.bump_attempts([_key(e) for e in loud])
+                        log.warning("forge_event ход прерван, публикации сохранены",
+                                    exc_info=True)
+                    else:
+                        proven.extend(loud)
+                        log.info("forge-события доставлены ходом: %d", len(loud))
+
+                # Only genuine completion survives a switch during a turn.
+                # Silent and exhausted rows need a fresh, locked disposition.
+                silent = quiet + exhausted
+                if silent and not core_events.mark_delivered_if([_key(e) for e in silent], core_events.enabled):
+                    return proven, []
+                if exhausted:
+                    log.warning("forge-события гашу после %d неудачных доставок (не молча): %s",
+                                core_events.MAX_DELIVERY_ATTEMPTS, ", ".join(_key(e) for e in exhausted))
+                return proven, silent
+
+            (proven, silent), cancelled = await _await_despite_cancellation(
+                asyncio.to_thread(_consume))
+            if proven:
+                await asyncio.to_thread(core_events.mark_delivered, [_key(e) for e in proven])
+            delivered_now = proven + silent
+            if not delivered_now:
+                if cancelled:
+                    raise asyncio.CancelledError
+                return
             # мост к старому пути: при выключении контура часовой фолбэк не покажет
             # уже прожитое второй раз. ТОЛЬКО терминальные (базовый ключ без суффикса):
             # overdue-СИГНАЛ не хоронит будущее реальное завершение юнита.
@@ -10107,6 +10395,8 @@ async def _run_forge_event_pass() -> None:
             except Exception:
                 pass
             await asyncio.to_thread(core_events.compact)
+            if cancelled:
+                raise asyncio.CancelledError
         except Exception:
             log.exception("forge-event доставка упала")
 
@@ -10122,6 +10412,8 @@ async def _forge_events_once() -> None:
             return
         import forge
         await asyncio.to_thread(forge.reconcile_subagent_events)
+        import forge_review
+        await asyncio.to_thread(forge_review.tick)
         try:
             stat = core_events.JOURNAL.stat()
         except OSError:
@@ -10134,9 +10426,10 @@ async def _forge_events_once() -> None:
         # худшее из шести мест класса «кэш по голому mtime»). Размер ловит любую
         # дозапись в слепом тике, инода — подмену файла компактом.
         stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-        if stamp == _FORGE_EVENT_LAST.get("empty_stamp"):
+        import work_return
+        if not work_return.scan_due(agent.BASE) and stamp == _FORGE_EVENT_LAST.get("empty_stamp"):
             return  # с прошлого «пусто» журнал не менялся — не парсим зря
-        pending = await asyncio.to_thread(core_events.undelivered, {"subagent_result"}, 1)
+        pending = await asyncio.to_thread(core_events.undelivered, {"subagent_result", "forge_review_result"}, 1)
         if not pending:
             _FORGE_EVENT_LAST["empty_stamp"] = stamp
             return

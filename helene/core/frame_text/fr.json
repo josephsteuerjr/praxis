@@ -3659,5 +3659,22 @@
   "media.disabled": "[Reconnaissance désactivée. Enregistrement conservé.]",
   "media.unavailable": "[Enregistrement conservé sans transcription. Vérifiez Whisper et les réglages vocaux.]",
   "schema.tool.reply.route": "Si un message privé arrive par un autre canal, précise la destination à chaque réponse. Utilise turn pour la salle initiale ou le code owner:… exact du message du propriétaire. reply_to désigne seulement un message dans cette salle.",
-  "outbound.result.reply_address": "Aucun envoi. Choisis une valeur de reply_route parmi {choices}. Utilise turn pour la salle initiale. Pour une réponse privée, reprends le code du message du propriétaire et retire tout reply_to incompatible."
+  "outbound.result.reply_address": "Aucun envoi. Choisis une valeur de reply_route parmi {choices}. Utilise turn pour la salle initiale. Pour une réponse privée, reprends le code du message du propriétaire et retire tout reply_to incompatible.",
+  "work.reply_parent": "Vérifie l’adresse dans telegram_reply_refs. Aucune réponse dans un autre salon ou sujet.",
+  "work.unspoken": "Avec reply_status=unspoken, aucune réponse orale ou écrite n’est enregistrée pour ce tour. Vérifie le reçu de reply. Ne transfère jamais automatiquement la note privée et ne répète aucun envoi incertain.",
+  "work.refs": "Pour citer un message de groupe, copie l’adresse complète de telegram_reply_refs dans reply_to. Sinon laisse le champ vide.",
+  "forge.start.linked": "Tâche Forge acceptée « {goal} ».",
+  "work.private": "Tour privé pour un résultat Forge attendu. Les décisions restent sur la fiche. Choisis les destinataires via narrate ou send_message. Le retour n’envoie rien.",
+  "work.return": "Vérifie le résultat et le périmètre. Perdre un agent ne prouve aucun succès. Conviens des changements avec le propriétaire. La fin du tour laisse la tâche ouverte. Lis revision via status et décide via coding_session avec action=work. Après block, defer, drop ou finish, cesse les actions. Si disponible, appelle end_turn directement et seul. Pour wait ou blocked, explique dans note.",
+  "work.extra": "Un autre résultat attendu de cette tâche est inclus une seule fois dans ce tour. Il ne déclenchera pas de nouveau tour.",
+  "work.schema": "Appelle coding_session directement. Depuis la conversation initiale, indique action=start, goal, success_criteria, work.action=accept, bounds et next_move. Pour décider, donne action=work, task_id, revision à jour de status et la raison. Après retryable choisis continue, pour needs_reconciliation commence par reconcile. Pour defer utilise resume_on de remind_self ou reprends via resume.",
+  "work.requirements": "À l’acceptation, une règle par critère dans l’ordre. Pour research, liste les sources locales avec SHA-256 complet et plage [start,end) en caractères ou fichier entier. Les autres types exigent une preuve correspondante.",
+  "work.observe": "Pour observe en privé, indique revision à jour et path de requirements. Numérote criterion à partir de 1 et offset en caractères Unicode à partir de 0. Lis directement toutes les pages exigées.",
+  "work.checks": "Pour finish, liste dans results toutes les issues présentées encore ouvertes, échecs inclus. Dans checks, par critère dans l’ordre, donne la clé exacte de results ou personal:… de observe pour cette révision et ce tour. Autres pages personnelles dans also. Explique la preuve et ses limites dans detail.",
+  "work.wait": "Pour une tâche Forge acceptée indique kind=wake, goal, after_forge_task et after_forge_agent sans when ni work_id. Pour passed_unbound confirme le rapport via bind_verification et coding_verify.poll.",
+  "work.agenda": "Un tour privé peut lister les tâches sans les lancer ni modifier les décisions.",
+  "media.adaptive": "Pour les détails vidéo appelle h.video_read avec adaptive=True sans frames. Cinq requêtes au plus, dans l’intervalle choisi. L’option mute et les réglages audio restent actifs.",
+  "subagents.review": "Relecture indépendante terminée. La validation de l’auteur et l’autorisation de déploiement restent distinctes.",
+  "media.video_limit": "L’analyse vidéo n’a pas abouti après {count} requêtes.",
+  "work.inventory": "Agenda privé · {time} · aucune tâche lancée. Vérifie les états, les décisions et les preuves avant de reprendre."
 }

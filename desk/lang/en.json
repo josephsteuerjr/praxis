@@ -4510,5 +4510,8 @@
   "matrix.unverified": "Emoji and QR code verification are not available yet.",
   "matrix.login": "Connect",
   "matrix.mode": "Read only",
-  "matrix.locked": "Encrypted messages require keys."
+  "matrix.locked": "Encrypted messages require keys.",
+  "turn_activity.worker": "Worker",
+  "turn_activity.critic": "Critic",
+  "turn_activity.incomplete": "Some data is unavailable. This list may be incomplete."
 }

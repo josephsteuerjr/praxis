@@ -325,7 +325,28 @@
 #app.claude-layout #panel :is(.activity-steps-raw summary,.worker-choice):focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
-#app.claude-layout .active-workers { margin-bottom: 16px; }
+#app.claude-layout .active-workers { margin-bottom: 12px; }
+#app.claude-layout #panel .worker-choice {
+  position: relative;
+  padding: 8px 26px 8px 10px;
+  margin-block: 4px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  border-radius: 9px;
+}
+#app.claude-layout #panel .worker-choice:hover,
+#app.claude-layout #panel .worker-choice[aria-pressed=true] { background: var(--accent-soft); }
+#app.claude-layout .worker-choice strong { display: block; font-weight: 550; color: var(--ink); }
+#app.claude-layout .worker-choice span { display: block; color: var(--ink-2); }
+#app.claude-layout .worker-choice::after {
+  content: ""; position: absolute; right: 13px; top: calc(50% - 3px);
+  width: 6px; height: 6px; border: solid currentColor; border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+#app.claude-layout .worker-choice[aria-pressed=true]::after { transform: rotate(135deg); }
+#app.claude-layout #panel .worker-warning {
+  padding-inline-start: 10px; border-inline-start: 2px solid var(--accent);
+  line-height: 1.45; margin: 8px 0 12px; overflow-wrap: anywhere; color: var(--ink-2);
+}
 #app.claude-layout .active-workers h3 { margin: 0 0 6px; font-size: 12px; font-weight: 550; color: var(--ink-2); }
 #app.claude-layout .worker-choice {
   display: block; width: 100%; padding: 6px; text-align: left; color: var(--ink-2);

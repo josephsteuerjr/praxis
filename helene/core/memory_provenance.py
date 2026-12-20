@@ -1355,7 +1355,7 @@ def _publication_drift_once(root: Path, evidence: dict[str, Any], stamp: tuple, 
             read = read_events.get(path.as_posix()) if path in old else None
             for row in _publication_appended_rows(path, read):
                 if is_own(row):
-                    raise ValueError("canonical sources changed before publication")
+                    raise PublicationEvidenceChanged("canonical sources changed before publication")
                 foreign += 1
         elif path.suffix == ".md":
             raw = path.read_bytes()
@@ -1376,8 +1376,10 @@ def _publication_drift_once(root: Path, evidence: dict[str, Any], stamp: tuple, 
                 foreign += 1
                 continue
             for cid in counts:
-                if cid in known_compacts or belongs((candidates.get(cid) or {}).get("chat_id")):
+                if cid in known_compacts:
                     raise ValueError("canonical sources changed before publication")
+                if belongs((candidates.get(cid) or {}).get("chat_id")):
+                    raise PublicationEvidenceChanged("canonical sources changed before publication")
                 foreign += 1
         else:
             text = path.read_text(encoding="utf-8", errors="strict")

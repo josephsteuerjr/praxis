@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import io
 import os
 from pathlib import Path
@@ -152,7 +153,8 @@ def prepare(path, question, *, start=0, seconds=12, frames=6, mute=False):
     return parts
 
 
-def _ask(parts, *, speech=False):
+@contextmanager
+def _local_client():
     import httpx
     import llm
     from openai import OpenAI
@@ -162,13 +164,19 @@ def _ask(parts, *, speech=False):
             or address.username or address.password or address.path not in ("", "/")
             or address.query or address.fragment or not cfg.get("api_key")):
         raise RuntimeError("local_relay_unavailable")
-    import frame_language
-    messages = [{"role": "system", "content": frame_language.text("media.asr" if speech else "media.clip")},
-                {"role": "user", "content": parts}]
     timeout = 180
     with httpx.Client(event_hooks={"request": [_check_size]}, trust_env=False, follow_redirects=False, timeout=timeout) as transport:
         client = OpenAI(base_url=f"http://127.0.0.1:{address.port}/v1", api_key=cfg["api_key"],
                         max_retries=0, timeout=timeout, http_client=transport)
+        yield client
+
+
+def _ask(parts, *, speech=False):
+    import llm
+    import frame_language
+    messages = [{"role": "system", "content": frame_language.text("media.asr" if speech else "media.clip")},
+                {"role": "user", "content": parts}]
+    with _local_client() as client:
         with client.chat.completions.create(model=MODEL, messages=messages, stream=True,
                                             stream_options={"include_usage": True}) as stream:
             response = llm._openai_from_stream(stream, MODEL)
@@ -179,7 +187,7 @@ def _ask(parts, *, speech=False):
     return text
 
 
-def read(path, question, *, start=0, seconds=12, frames=None, mute=False):
+def read(path, question, *, start=0, seconds=12, frames=None, mute=False, adaptive=False):
     import llm
     base = Path(llm.BASE).resolve()
     file = (base / path).resolve(strict=True)
@@ -188,8 +196,21 @@ def read(path, question, *, start=0, seconds=12, frames=None, mute=False):
             or (len(rel) >= 6 and rel[:2] == ("memory", "runs") and rel[4] in ("files", "artifacts"))):
         raise ValueError("attachment_required")
     prefs = llm._config().get("clip_settings", {})
-    if type(mute) is not bool:
+    if type(mute) is not bool or type(adaptive) is not bool:
         raise ValueError("invalid_clip_options")
+    if adaptive:
+        import video_adaptive
+        if (not video_adaptive._number(start) or not 0 <= start <= 86400
+                or not video_adaptive._number(seconds) or not .25 <= seconds <= MAX_SECONDS
+                or frames is not None or not isinstance(question, str) or not 0 < len(question.strip()) <= 4000):
+            raise ValueError("invalid_clip_options")
+        with file.open("rb") as src:
+            if not 0 < os.fstat(src.fileno()).st_size <= 1024**3:
+                raise ValueError("clip_size")
+            with _open(src, video=True) as clip, _local_client() as client:
+                result = video_adaptive.analyze(client, clip, question, model=MODEL,
+                        start=start, seconds=seconds, audio=not mute and prefs.get("audio", True) is True)
+                return result["answer"]
     parts = prepare(file, question, start=start, seconds=seconds,
                     frames=prefs.get("frames", 6) if frames is None else frames,
                     mute=mute or prefs.get("audio", True) is not True)

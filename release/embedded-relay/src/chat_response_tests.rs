@@ -410,7 +410,11 @@ async fn fast_mode_forwards_requested_tier_and_reports_actual_json_and_sse() {
                     ("terminal_null", Some("priority"), None),
                     ("unknown", None, None),
                 ] {
-                    let effort = if tier.as_ref().and_then(Value::as_str) == Some("fast") { "ultra" } else { "high" };
+                    let effort = if tier.as_ref().and_then(Value::as_str) == Some("fast") {
+                        "ultra"
+                    } else {
+                        "high"
+                    };
                     let mut body = json!({"model":"gpt-5.6-sol","stream":streaming,
                         "reasoning_effort":effort,"prompt_cache_key":"tier-fixture",
                         "messages":[{"role":"user","content":scenario}]});
@@ -610,6 +614,335 @@ async fn failed_stream_keeps_actual_tier_without_replaying_receipted_attempt() {
             let output: Value = serde_json::from_str(&wire).unwrap();
             assert_eq!(output["service_tier"], "default");
             assert!(output.get("error").is_some());
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    relay_task.abort();
+    upstream_task.abort();
+    chat_completions::set_test_upstream_url(None);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn astra_media_parallel_calls_and_terminal_contract_through_both_http_modes() {
+    let _guard = chat_completions::test_lever_guard();
+    let wire = Arc::new(std::sync::Mutex::new(String::new()));
+    let current = wire.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let upstream = Router::new().fallback(post(move |Json(p): Json<Value>| {
+        let current = current.clone();
+        let count = count.clone();
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(p["model"], "gpt-6.3-astra");
+            let parts = p["input"].as_array().unwrap().last().unwrap()["content"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                parts
+                    .iter()
+                    .map(|x| x["type"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "input_text",
+                    "input_image",
+                    "input_text",
+                    "input_image",
+                    "input_audio"
+                ]
+            );
+            assert!(parts[4]["audio_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:audio/wav;base64,UklG"));
+            let schema = &p["tools"][0]["parameters"]["properties"]["domains"];
+            assert!(schema.get("uniqueItems").is_none());
+            assert!(schema["description"].as_str().unwrap().contains("unique"));
+            (
+                [("content-type", "text/event-stream")],
+                current.lock().unwrap().clone(),
+            )
+        }
+    }));
+    let (upstream_url, upstream_task) = serve(upstream).await;
+    chat_completions::set_test_upstream_url(Some(format!("{upstream_url}/responses")));
+    let root = tempfile::tempdir().unwrap();
+    account(root.path());
+    let accounts = AccountRouter::load(root.path()).await.unwrap();
+    let mut relay = state(root.path(), accounts);
+    relay.api_key = Some(Arc::from("fixture-key"));
+    let (url, relay_task) = serve(app_router(relay)).await;
+    let client = reqwest::Client::new();
+    let endpoint = format!("{url}/v1/chat/completions");
+    let wav=b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\x00\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    let audio = json!({"type":"input_audio","input_audio":{"data":base64::engine::general_purpose::STANDARD.encode(wav),"format":"wav"}});
+    let mut body = json!({"model":"gpt-6.3-astra","messages":[{"role":"user","content":[
+        {"type":"text","text":"0 s"},{"type":"image_url","image_url":{"url":"https://example.test/a.jpg"}},
+        {"type":"text","text":"1 s"},{"type":"image_url","image_url":{"url":"https://example.test/b.jpg"}},audio]}],
+        "tools":[{"type":"function","function":{"name":"describe","strict":true,
+        "parameters":{"type":"object","properties":{"domains":{"type":"array","uniqueItems":true}}}}}]});
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let mut invalid = body.clone();
+    invalid["messages"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(audio);
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .bearer_auth("fixture-key")
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let calls = [
+        json!({"type":"function_call","call_id":"call-a","name":"echo","arguments":"{\"x\":1}"}),
+        json!({"type":"function_call","call_id":"call-b","name":"echo","arguments":"{\"x\":2}"}),
+    ];
+    let mut count = 0;
+    for stream in [true, false] {
+        body["stream"] = json!(stream);
+        for case in [
+            "plain",
+            "tools",
+            "final-only",
+            "failed",
+            "nested",
+            "eof",
+            "incomplete",
+        ] {
+            let item = |i: usize| json!({"type":"response.output_item.done","item":calls[i]});
+            let mut end = completed(true);
+            end["response"]["model"] = json!("gpt-6.3-astra");
+            let tools = matches!(case, "tools" | "final-only");
+            let success = case == "plain" || tools;
+            let events = match case {
+                "plain" => vec![message("pong"), end],
+                "tools" | "final-only" => {
+                    end["response"]["output"] = json!(calls);
+                    if case == "tools" {
+                        vec![item(0), item(1), end]
+                    } else {
+                        vec![end]
+                    }
+                }
+                "failed" => vec![item(0), json!({"type":"response.failed"})],
+                "nested" => {
+                    end["response"]["error"] = json!({"code":"bad"});
+                    vec![item(0), end]
+                }
+                "incomplete" => vec![message("partial"), json!({"type":"response.incomplete"})],
+                _ => vec![item(0)],
+            };
+            *wire.lock().unwrap() = sse(events);
+            let response = client
+                .post(&endpoint)
+                .bearer_auth("fixture-key")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let raw = response.text().await.unwrap();
+            count += 1;
+            assert_eq!(hits.load(Ordering::SeqCst), count);
+            assert_eq!(
+                raw.matches("data: [DONE]").count(),
+                usize::from(success && stream)
+            );
+            let out: Vec<Value> = if stream {
+                raw.lines()
+                    .filter_map(|s| s.strip_prefix("data: "))
+                    .filter(|s| *s != "[DONE]")
+                    .map(|s| serde_json::from_str(s).unwrap())
+                    .collect()
+            } else {
+                vec![serde_json::from_str(&raw).unwrap()]
+            };
+            assert!(out.iter().all(|e| e["model"] == "gpt-6.3-astra"));
+            assert_eq!(
+                out.iter().filter(|e| e["usage"].is_object()).count(),
+                usize::from(success)
+            );
+            let reasons: Vec<_> = out
+                .iter()
+                .filter_map(|e| e["choices"][0]["finish_reason"].as_str())
+                .collect();
+            if success {
+                assert_eq!(reasons, [if tools { "tool_calls" } else { "stop" }]);
+                if tools {
+                    let actual: Vec<_> = out
+                        .iter()
+                        .filter_map(|e| {
+                            e["choices"][0][if stream { "delta" } else { "message" }]["tool_calls"]
+                                .as_array()
+                        })
+                        .flatten()
+                        .collect();
+                    assert_eq!(actual.len(), 2);
+                    for i in 0..2 {
+                        assert_eq!(actual[i]["id"], calls[i]["call_id"]);
+                        assert_eq!(actual[i]["function"]["arguments"], calls[i]["arguments"]);
+                        if stream {
+                            assert_eq!(actual[i]["index"], i);
+                        }
+                    }
+                }
+            } else {
+                assert!(!reasons.iter().any(|r| matches!(*r, "stop" | "tool_calls")));
+                assert!(raw.contains("upstream_torn"), "{raw}");
+            }
+        }
+    }
+    relay_task.abort();
+    upstream_task.abort();
+    chat_completions::set_test_upstream_url(None);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn ten_minute_audio_and_video_share_the_chat_body_limit() {
+    const SAMPLES: usize = 600 * 16_000;
+    const BODY: usize = 32 * 1024 * 1024;
+    let _guard = chat_completions::test_lever_guard();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let upstream = Router::new()
+        .fallback(post(move |Json(p): Json<Value>| {
+            let count = count.clone();
+            async move {
+                let index = count.fetch_add(1, Ordering::SeqCst);
+                let parts = p["input"].as_array().unwrap().last().unwrap()["content"]
+                    .as_array()
+                    .unwrap();
+                let types: Vec<_> = parts.iter().map(|x| x["type"].as_str().unwrap()).collect();
+                match index {
+                    0 => assert_eq!(types, ["input_text", "input_audio"]),
+                    1 => assert_eq!(
+                        types,
+                        [
+                            "input_text",
+                            "input_image",
+                            "input_text",
+                            "input_image",
+                            "input_audio"
+                        ]
+                    ),
+                    _ => panic!("invalid input reached the provider"),
+                }
+                let data = parts.last().unwrap()["audio_url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("data:audio/wav;base64,")
+                    .unwrap();
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap();
+                assert_eq!(decoded.len(), 44 + 2 * SAMPLES);
+                assert_eq!(&decoded[decoded.len() - 2..], &[0x34, 0x12]);
+                (
+                    [("content-type", "text/event-stream")],
+                    sse(vec![message("ok"), completed(true)]),
+                )
+            }
+        }))
+        .layer(DefaultBodyLimit::max(BODY));
+    let (upstream_url, upstream_task) = serve(upstream).await;
+    chat_completions::set_test_upstream_url(Some(format!("{upstream_url}/responses")));
+    let root = tempfile::tempdir().unwrap();
+    account(root.path());
+    let accounts = AccountRouter::load(root.path()).await.unwrap();
+    let (url, relay_task) = serve(app_router(state(root.path(), accounts))).await;
+    let client = reqwest::Client::new();
+    let health: Value = client
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        health["chat_limits"],
+        json!({"max_request_bytes":BODY,"max_audio_seconds":600,"max_image_parts":20})
+    );
+
+    for (video, extra_sample, extra_byte, status) in [
+        (false, false, false, 200),
+        (true, false, false, 200),
+        (false, true, false, 400),
+        (true, true, false, 400),
+        (true, false, true, 413),
+    ] {
+        let mut content = vec![json!({"type":"text","text":"0 s"})];
+        if video {
+            content.extend([
+                json!({"type":"image_url","image_url":{"url":"https://example.test/first.jpg"}}),
+                json!({"type":"text","text":"599 s"}),
+                json!({"type":"image_url","image_url":{"url":"https://example.test/last.jpg"}}),
+            ]);
+        }
+        let mut wav = core::models::test_wav(2 * (SAMPLES + usize::from(extra_sample)));
+        wav[44 + 2 * SAMPLES - 2..44 + 2 * SAMPLES].copy_from_slice(&[0x34, 0x12]);
+        let mut audio = json!({"type":"input_audio","input_audio":{"format":"wav"}});
+        audio["input_audio"]["data"] =
+            Value::String(base64::engine::general_purpose::STANDARD.encode(wav));
+        content.push(audio);
+        let mut request =
+            json!({"model":"gpt-6.3-astra","stream":video,"messages":[{"role":"user"}]});
+        request["messages"][0]["content"] = Value::Array(content);
+        let mut bytes = serde_json::to_vec(&request).unwrap();
+        drop(request);
+        if video && !extra_sample {
+            // Trailing JSON whitespace counts, too. The decoded WAV stays identical.
+            assert!(bytes.len() < BODY);
+            bytes.resize(BODY + usize::from(extra_byte), b' ');
+        }
+        let path = if video {
+            "/v1/chat/completions"
+        } else {
+            "/chat/completions"
+        };
+        let response = client
+            .post(format!("{url}{path}"))
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        let raw = response.text().await.unwrap();
+        match status {
+            200 if video => {
+                assert_eq!(raw.matches("data: [DONE]").count(), 1);
+                assert_eq!(raw.matches("\"finish_reason\":\"stop\"").count(), 1);
+                assert!(raw.contains("\"total_tokens\":20"));
+            }
+            200 => {
+                let answer: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(answer["choices"][0]["message"]["content"], "ok");
+                assert_eq!(answer["usage"]["total_tokens"], 20);
+            }
+            400 => {
+                assert!(raw.contains("invalid_message_content"));
+                assert!(raw.contains("600 seconds"));
+            }
+            413 => assert!(raw.contains("request_too_large")),
+            _ => unreachable!(),
         }
     }
     assert_eq!(hits.load(Ordering::SeqCst), 2);

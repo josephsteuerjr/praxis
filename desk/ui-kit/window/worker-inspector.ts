@@ -103,13 +103,14 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
   const group = element("section", "active-workers"), title = element("h3");
   const choices = element("div"), detail = element("div"), error = element("p", "activity-json-note");
   title.textContent = t("turn_activity.workers");
-  error.textContent = t("turn_activity.unverified");
+  error.classList.add("worker-warning");
   error.hidden = group.hidden = true;
   error.setAttribute("role", "status");
   group.append(title, choices, detail);
   const history = element("p", "activity-json-note");
   history.hidden = true;
-  host.prepend(error, history, group);
+  history.classList.add("worker-warning");
+  host.prepend(group, error, history);
   let selected = "", reading: ReturnType<typeof calls> | undefined;
   let generation = 0, timer = 0, expiry = 0, watching = "";
   const buttons = new Map<string, HTMLButtonElement>();
@@ -125,6 +126,7 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
   function paint(workers: Worker[], failed: boolean) {
     history.hidden = true;
     error.hidden = !failed;
+    if (failed) error.textContent = workers.length ? t("turn_activity.incomplete") : t("turn_activity.unverified");
     const keys = new Set(workers.map(workerKey));
     for (const [key, button] of buttons) {
       if (!keys.has(key)) { button.remove(); buttons.delete(key); }
@@ -141,8 +143,16 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
         buttons.set(key, button);
         choices.append(button);
       }
-      const label = [worker.id, worker.role, worker.model].filter(Boolean).join(" · ");
-      if (button.textContent !== label) button.textContent = label;
+      const role = worker.role === "worker" ? t("turn_activity.worker")
+        : worker.role === "critic" ? t("turn_activity.critic") : worker.role;
+      const label = [role, worker.model].filter(Boolean).join(" · ");
+      if (button.dataset.label !== label) {
+        button.dataset.label = label;
+        const id = element("strong"), info = element("span");
+        id.textContent = worker.id;
+        info.textContent = label;
+        button.replaceChildren(id, info);
+      }
       button.title = worker.task_id;
     }
     group.hidden = !workers.length;

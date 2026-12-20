@@ -4510,5 +4510,8 @@
   "matrix.unverified": "暂不支持表情符号或二维码验证。",
   "matrix.login": "连接",
   "matrix.mode": "只读",
-  "matrix.locked": "加密消息需要密钥。"
+  "matrix.locked": "加密消息需要密钥。",
+  "turn_activity.worker": "执行者",
+  "turn_activity.critic": "评审员",
+  "turn_activity.incomplete": "部分数据不可用，列表可能不完整。"
 }

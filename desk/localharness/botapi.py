@@ -522,6 +522,33 @@ class Rooms:
             out.append(f"{who}: {text}")
         return out
 
+    def quote_allowed(self, room: str, mid: str) -> bool:
+        """Old messages are addressable. A known deletion or foreign thread wins."""
+        peer, _ = peer_thread(room)
+        if not re.fullmatch(r"-?[1-9][0-9]*", peer):
+            return False
+        with self._record_lock:
+            state = revisions.status(self.tree, self.account, room, mid)
+            if state and state[0] < 0:
+                return False
+            if not peer.startswith("-"):
+                return True
+            # Archives are partitioned by thread. Never treat two groups with
+            # equal message numbers, or two different accounts, as one source.
+            for path in (self.tree / "memory/groups").glob(peer + "*.jsonl"):
+                if path.stem == room or peer_thread(path.stem)[0] != peer:
+                    continue
+                with path.open(encoding="utf-8") as archive:
+                    for line in archive:
+                        if mid not in line:
+                            continue
+                        row = json.loads(line)
+                        if (row.get("source") == "botapi"
+                                and row.get("telegram_account", "") == self.account
+                                and str(row.get("source_message_id")) == mid):
+                            return False
+        return True
+
     def delete(self, peer: str, message_ids: list[int]) -> None:
         ids = {str(mid) for mid in message_ids}
         with self._record_lock:
@@ -1402,20 +1429,33 @@ class BotTransport:
         result, retries = self._cooldown.call(str(peer), method, confirmed_operation)
         return result, retries
 
-    def _once(self, key, method, identity, operation):
+    def _once(self, key, method, identity, operation, *, preflight=None):
         if not key:
+            if preflight:
+                preflight()
             return operation()
         import hashlib
         from telegram_receipts import once
         base = getattr(self.client,'_base','')
         identity_source = [type(self.client).__name__,str(base),str((self.me or {}).get('id') or '')]
         who = hashlib.sha256(json.dumps(identity_source).encode()).hexdigest()
-        return once(self.tree, key, {**identity,'method':method,'bot':who}, operation)
+        return once(self.tree, key, {**identity,'method':method,'bot':who}, operation, preflight=preflight)
+
+    def _preflight(self, room, generation):
+        # The durable reservation can block on disk. Recheck Stop and room
+        # generation after it, immediately before the irreversible operation.
+        self._send_guard()
+        self._guard_room(room, generation)
 
     def deliver_text(self, chat_id: str, text: str, reply_to: str = "", *, reply_evidence=False, run_id='', delivery_key='', receipt_id=False) -> str:
         generation = self._guard_room(chat_id)
         self._before_send(chat_id)
         peer, thread = peer_thread(chat_id)
+        target = str(reply_to or "").strip().removeprefix("#")
+        if reply_to and (not re.fullmatch(r"[1-9][0-9]{0,9}", target) or int(target) > 2147483647):
+            return self.agent.DirectSendRefusal("invalid_reply_address")
+        if target and hasattr(self.rooms, "quote_allowed") and not self.rooms.quote_allowed(str(chat_id), target):
+            return self.agent.DirectSendRefusal("reply_deleted_or_in_another_topic")
         parts = _chunks(text)
         first_id = None
         cooldown_retries = 0
@@ -1423,17 +1463,17 @@ class BotTransport:
             params: dict = {"chat_id": peer, "text": part}
             if thread is not None:
                 params["message_thread_id"] = thread
-            target = str(reply_to or "").strip().lstrip("#")
             if i == 0 and target.isdigit():
                 params["reply_parameters"] = {"message_id": int(target),
-                                              "allow_sending_without_reply": True}
+                                              "allow_sending_without_reply": False}
             try:
                 import hashlib
                 sent, retries = self._retry_send(peer, 'sendMessage', lambda: self._once(
                     f'{delivery_key}:part:{i}' if delivery_key else '', 'sendMessage',
                     {'peer':str(peer),'thread':thread,'reply_to':target if i==0 else '',
                      'sha256':hashlib.sha256(part.encode()).hexdigest()},
-                    lambda:self.client.call('sendMessage',**params)), room=chat_id, generation=generation)
+                    lambda:self.client.call('sendMessage',**params),
+                    preflight=lambda: self._preflight(chat_id, generation)), room=chat_id, generation=generation)
                 cooldown_retries += retries
             except BotApiError as exc:
                 if exc.permanent:
@@ -1487,7 +1527,8 @@ class BotTransport:
                             'sha256':digest}
             sent, retries = self._retry_send(peer, method, lambda: self._once(delivery_key, method, identity,
                 lambda: self.client.upload(method, field, Path(path), chat_id=peer, message_thread_id=thread,
-                                           caption=(caption or "")[:_CAPTION_LIMIT] or None)), room=chat_id, generation=generation)
+                                           caption=(caption or "")[:_CAPTION_LIMIT] or None),
+                preflight=lambda: self._preflight(chat_id, generation)), room=chat_id, generation=generation)
         except BotApiError as exc:
             if exc.permanent:
                 return self.agent.DirectSendRefusal(

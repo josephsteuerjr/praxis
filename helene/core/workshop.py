@@ -143,16 +143,22 @@ def _resolve_write(path: str, proposal_id: str = "") -> tuple[Path | None, str]:
     if raw.startswith('kit://'):
         return None, frame_language.text('workshop.file.1')
     if proposal_id:
-        wt = selfdev.worktree_path(str(proposal_id).strip())
-        if not wt.exists():
-            return None, frame_language.text('workshop.file.2', v1=f'{proposal_id}')
-        p = Path(raw)
-        cand = p if p.is_absolute() else (wt / p)
+        # No main-checkout autocommit for this route. Pin the physical root
+        # on each resolution, including admission and the publish recheck.
+        pid = str(proposal_id).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", pid):
+            return None, "некорректный id предложения"
+        wt = selfdev.worktree_path(pid)
         try:
-            cand = cand.resolve()
-            cand.relative_to(wt.resolve())
-        except (OSError, ValueError):
-            return None, frame_language.text('workshop.file.3', v1=f'{proposal_id}')
+            if not wt.is_dir():
+                return None, frame_language.text('workshop.file.2', v1=f'{proposal_id}')
+            root = selfdev.REPO.resolve() / selfdev.WT_SUBDIR / pid
+            if wt.resolve(strict=True) != root:
+                return None, "путь worktree предложения изменился"
+            cand = (wt / raw).resolve()
+            cand.relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            return None, f"путь вне worktree предложения {proposal_id}"
         return cand, ""
     p = Path(raw)
     cand = p if p.is_absolute() else (BASE / p)
@@ -514,12 +520,14 @@ def _publish(p: Path, data: bytes, before: str | None, path: str, proposal_id: s
 
 @frame_language.pinned
 def _fs_write_unlocked(path: str, content: str, proposal_id: str = "", overwrite: bool = False,
-                       force: bool = False, expected_sha256: str = "") -> dict:
+                       force: bool = False, expected_sha256: str = "", *, admitted: Path) -> dict:
     """Создать файл; overwrite=True — осознанно переписать существующий.
 
     PASS 16.5: перезапись возможна, но под гардом усечения (новый текст меньше 70%
     старого → отказ, force=true снимает)."""
     p, err = _mutation_target(path, proposal_id, "edit")
+    if p is not None and p != admitted:
+        return hands.outcome("refused", "Write target changed during Forge admission.")
     if p is None:
         rails.deny("hands_floor", "fs_write", f"{err}: {str(path)[:100]}")
         return hands.outcome("refused", frame_language.text('workshop.file.41', v1=f'{err}'))
@@ -545,13 +553,57 @@ def _fs_write_unlocked(path: str, content: str, proposal_id: str = "", overwrite
     return _publish(p, data, before, path, proposal_id, frame_language.text('workshop.file.46', v1=f'{path}', v3=f'{len(content)}'))
 
 
+def _replacement_preview(path: str, raw: bytes, edited: bytes, old: str, new: str) -> dict | None:
+    """One local hunk for the confirmed replacement. No new read or full-tree claim."""
+    if raw == edited or max(len(raw), len(edited)) > 2**20 or len(path) > 512:
+        return None
+    if b"\0" in raw or b"\0" in edited or len(old) + len(new) > 4096:
+        return None
+    prior, inserted = old.encode(), new.encode()
+    start = raw.index(prior)
+    left = raw.rfind(b"\n", 0, start) + 1
+    end = start + len(prior)
+    # Include the common tail up to a line boundary. Stop immediately when both
+    # spans already end on a boundary, including a whole-line deletion.
+    def boundary(data, at):
+        return at == 0 or data[at-1] == 10
+    stop = end
+    if not (boundary(raw, end) and boundary(edited, start + len(inserted))):
+        lf = raw.find(b"\n", end)
+        stop = len(raw) if lf < 0 else lf + 1
+    after = stop - len(prior) + len(inserted)
+    if stop - left + after - left > 4096:
+        return None
+    def lines(blob):
+        if not blob:
+            return []
+        rows = blob.split(b"\n")
+        return [v.decode() + "\n" for v in rows[:-1]] + ([rows[-1].decode()] if rows[-1] else [])
+    remove, add = lines(raw[left:stop]), lines(edited[left:after])
+    if len(remove) + len(add) > 96:
+        return None
+    offset = raw.count(b"\n", 0, left)
+    def span(block):
+        return f"{offset + bool(block)},{len(block)}"
+    hunk = [f"@@ -{span(remove)} +{span(add)} @@\n"]
+    for sign, block in (("-", remove), ("+", add)):
+        for row in block:
+            hunk.append(sign + row)
+            if not row.endswith("\n"):
+                hunk.append("\n\\ No newline at end of file\n")
+    return {"scope": "this_replacement_only", "path": path, "hunk": "".join(hunk)}
+
+
 @frame_language.pinned
-def _fs_edit_unlocked(path: str, old: str, new: str, proposal_id: str = "", expected_sha256: str = "", *, all: bool = False) -> dict:
+def _fs_edit_unlocked(path: str, old: str, new: str, proposal_id: str = "", expected_sha256: str = "", *, all: bool = False,
+                      admitted: Path) -> dict:
     """Точная правка: `old` должен встречаться РОВНО один раз. 0 или >1 — отказ с подсказкой.
 
     PASS 16.5: при >1 совпадении называем номера строк первых вхождений — меньше слепых
     итераций."""
     p, err = _mutation_target(path, proposal_id, "edit")
+    if p is not None and p != admitted:
+        return hands.outcome("refused", "Write target changed during Forge admission.")
     if p is None:
         rails.deny("hands_floor", "edit", f"{err}: {str(path)[:100]}")
         return hands.outcome("refused", frame_language.text('workshop.file.47', v1=f'{err}'))
@@ -572,6 +624,14 @@ def _fs_edit_unlocked(path: str, old: str, new: str, proposal_id: str = "", expe
     result = _publish(p, edited, before, path, proposal_id, frame_language.text('workshop.file.52', v1=f'{path}', v3=f'{count_text}'))
     if result["status"] == "confirmed":
         result["replacements"] = count
+        if proposal_id and count == 1:
+            try:
+                preview = _replacement_preview(str(path), raw, edited, old, new)
+                if preview:
+                    result["preview"] = preview
+            except Exception:
+                # A display failure must never turn a completed edit into a retry.
+                log.warning("proposal_preview_unavailable")
     return result
 
 
@@ -1030,11 +1090,19 @@ def _serialized_write(path,proposal_id,operation) -> dict:
     result=None
     try:
         # Same order as Forge: physical root -> short workshop transaction.
+        start = time.monotonic()
         with forge_roots.transaction(_edit_root(target),forge.STATE_DIR,10):
+            acquired = time.monotonic()
             reason=forge_roots.foreign_writer_reason(forge,'',root=_edit_root(target))
             if reason:return hands.outcome('refused',frame_language.text('workshop.file.117')+reason)
+            checked = time.monotonic()
             with mutation_lock() as lock:
-                result=operation()
+                writing = time.monotonic()
+                result = operation(target)
+            end = time.monotonic()
+            log.info("workshop_write_timing root_wait_ms=%.3f forge_ms=%.3f mutation_wait_ms=%.3f "
+                     "write_release_ms=%.3f", (acquired-start)*1000, (checked-acquired)*1000,
+                     (writing-checked)*1000, (end-writing)*1000)
             if lock.lost_to_takeover:return hands.outcome('in_doubt',frame_language.text('workshop.file.118'))
             return result
     except (TimeoutError,OSError) as exc:
@@ -1052,7 +1120,8 @@ def _reported(op: str, path: str, result: dict) -> str:
 
 
 def fs_write_result(path: str,content: str,proposal_id: str='',overwrite: bool=False,force: bool=False,expected_sha256: str='') -> dict:
-    return _serialized_write(path,proposal_id,lambda:_fs_write_unlocked(path,content,proposal_id,overwrite,force,expected_sha256))
+    return _serialized_write(path,proposal_id,lambda target: _fs_write_unlocked(
+        path, content, proposal_id, overwrite, force, expected_sha256, admitted=target))
 
 
 def fs_write(path: str,content: str,proposal_id: str='',overwrite: bool=False,force: bool=False,expected_sha256: str='') -> str:
@@ -1069,7 +1138,9 @@ def fs_edit_result(path: str='', old: str='', new: str='', proposal_id: str='', 
         return _serialized_batch(files, proposal_id, mode)
     if mode != 'snapshot':
         return hands.outcome('refused', frame_language.text('workshop.file.122'))
-    return _serialized_write(path,proposal_id,lambda:_fs_edit_unlocked(path,old,new,proposal_id,expected_sha256,all=all))
+        return hands.outcome('refused', 'mode applies only to files batches.')
+    return _serialized_write(path,proposal_id,lambda target: _fs_edit_unlocked(
+        path, old, new, proposal_id, expected_sha256, all=all, admitted=target))
 
 
 def fs_edit(path: str='', old: str='', new: str='', proposal_id: str='', expected_sha256: str='',
@@ -1099,6 +1170,14 @@ def _serialized_batch(files, proposal_id, mode):
         if target is None:
             return edit_batch.refused(files, str(error))
         targets.append(target)
+    admitted = {item["path"]: target for item, target in zip(files, targets)}
+
+    def checked_path(path):
+        actual, error = _mutation_target(path, proposal_id, "edit")
+        if actual is not None and actual != admitted.get(path):
+            return None, "Batch target changed during Forge admission."
+        return actual, error
+
     value = None
     try:
         # One enclosing physical-root lock avoids self-deadlock on overlapping parents.
@@ -1109,7 +1188,7 @@ def _serialized_batch(files, proposal_id, mode):
                 if reason:
                     return edit_batch.refused(files, frame_language.text('workshop.file.125')+reason)
             with mutation_lock() as lock:
-                value = edit_batch.apply(files, lambda path: _mutation_target(path, proposal_id, "edit"), mode)
+                value = edit_batch.apply(files, checked_path, mode)
             if lock.lost_to_takeover:
                 return edit_batch.uncertain(value, frame_language.text('workshop.file.126'))
             return value

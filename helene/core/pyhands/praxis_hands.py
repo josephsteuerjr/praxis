@@ -321,7 +321,7 @@ def _context(task_id):
 
 
 @_in_core
-def video_read(path, question, *, start=0, seconds=12, frames=None, mute=False):
+def video_read(path, question, *, start=0, seconds=12, frames=None, mute=False, adaptive=False):
     """Send only an explicitly requested attachment interval to the embedded relay."""
     from video_read import read as inspect_clip
-    return inspect_clip(path, question, start=start, seconds=seconds, frames=frames, mute=mute)
+    return inspect_clip(path, question, start=start, seconds=seconds, frames=frames, mute=mute, adaptive=adaptive)

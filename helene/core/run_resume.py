@@ -1244,6 +1244,17 @@ def _road_wait(row: dict | None) -> dict | None:
     return dict(wait) if isinstance(wait, dict) else None
 
 
+def _landed_wait(events: list[dict], checkpoint_seq: int) -> dict | None:
+    """A process recovery pause can follow an already consumed authored wait."""
+    for row in reversed(events):
+        if row["seq"] <= checkpoint_seq:
+            break
+        if (row["kind"] == "status_changed" and row.get("to_status") == "paused"
+                and _her_word_wait(row) is not None):
+            return row
+    return None
+
+
 def text_is_a_note(context: RunContext | None, tools: Any) -> bool:
     """Терминальный текст хода с ЭТИМ набором рук — заметка себе, а не сообщение?
 
@@ -1290,6 +1301,43 @@ def _authored_under_reply_hand(context: RunContext | None, model_input: dict) ->
     """
     tools = model_input.get("tools") if isinstance(model_input, dict) else None
     return text_is_a_note(context, tools)
+
+
+def _continued_note_checkpoint(checkpoint: dict, previous: dict | None,
+                               model_input: dict, model_output: dict) -> bool:
+    """Bind a post-text checkpoint to this exact new continuation, not an old tape."""
+    try:
+        state = checkpoint.get("work_loop") or {}
+        previous_state = (previous or {}).get("work_loop") or {}
+        used = state.get("used")
+        if (type(used) is not int or used != int(previous_state.get("used") or 0) + 1
+                or checkpoint["iteration"] <= int((previous or {}).get("iteration") or 0)):
+            return False
+        # Compare the canonical tape rather than a provider-only KEAT projection.
+        # Identical assistant texts can legitimately occur on consecutive calls.
+        tape = model_input.get("keat_economy_legacy_messages", model_input["messages"])
+        messages = checkpoint.get("messages")
+        if (not isinstance(messages, list) or not isinstance(tape, list)
+                or len(messages) != len(tape) + 2 or messages[:-2] != tape
+                or checkpoint["tools"] != model_input["tools"]
+                or checkpoint["system"] != model_input.get("frame_v6_live_system", model_input["system"])):
+            return False
+        assistant, user = messages[-2], messages[-1]
+        if (not isinstance(assistant, dict) or assistant.get("role") != "assistant"
+                or not isinstance(user, dict) or user.get("role") != "user"):
+            return False
+        note = user.get("content")
+        if (not isinstance(note, list) or not note
+                or any(not isinstance(block, dict) or block.get("type") != "text"
+                       or not isinstance(block.get("text"), str) for block in note)
+                or not note[0]["text"].strip()):
+            return False
+        blocks = [block for block in model_output.get("blocks") or ()
+                  if isinstance(block, dict) and block.get("type") == "text"]
+        expected = blocks or [{"type": "text", "text": str(model_output.get("text") or "")}]
+        return assistant.get("content") == expected
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def _is_recovery_pause(events: list[dict], status: str, control: dict) -> bool:
@@ -2081,20 +2129,16 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 manifest=manifest, context=context, auto_resume=True,
                 checkpoint=checkpoint, outbound=outbound)
 
+        import work_closing
         consumed_wait_row = None
-        if hourly_closing and latest_checkpoint is not None:
-            # A second crash during a wake may expose the same checkpoint again.
-            # A later authored pause proves its word has already been landed.
-            for row in reversed(events):
-                if row["seq"] <= latest_checkpoint["seq"]:
-                    break
-                if row.get("kind") == "status_changed" and row.get("to_status") == "paused":
-                    wake = _her_word_wait(row)
-                    if wake is not None:
-                        consumed_wait_row = row
-                        checkpoint = _checkpoint_after_her_word(
-                            checkpoint, wake, row["at"], hourly=True)
-                        break
+        if latest_checkpoint is not None and (hourly_closing or work_closing.linked(context)):
+            consumed_wait_row = _landed_wait(events, latest_checkpoint["seq"])
+            if consumed_wait_row is not None:
+                if not hourly_closing and _checkpoint_control(checkpoint) != consumed_wait_row["details"].get("task_control"):
+                    raise ResumeEvidenceError("linked wait differs from its checkpoint")
+                checkpoint = _checkpoint_after_her_word(
+                    checkpoint, _her_word_wait(consumed_wait_row), consumed_wait_row["at"],
+                    hourly=hourly_closing)
 
         # A model_input/model_started/model_input_fallback newer than the latest
         # durable output is a crashed model request, not permission to fall back
@@ -2193,7 +2237,32 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
 
         if stop_reason != "tool_use":
             if checkpoint_seq > output_seq:
-                raise ResumeEvidenceError("checkpoint appears after a terminal model output")
+                previous_checkpoint = None
+                if len(checkpoints) > 1:
+                    prev = checkpoints[-2]
+                    if prev["seq"] >= output_seq:
+                        raise ResumeEvidenceError("multiple checkpoints follow one text output")
+                    previous_checkpoint = _checkpoint_value(
+                        manager, run_id, prev, max_result_bytes=max_result_bytes, budget=budget)
+                    # Resuming an authored wait starts a fresh continuation budget.
+                    wait = _landed_wait(events[:output_seq - 1], prev["seq"])
+                    if wait is not None:
+                        previous_checkpoint = _checkpoint_after_her_word(
+                            previous_checkpoint, _her_word_wait(wait), wait["at"], hourly=hourly_closing)
+                continued = _continued_note_checkpoint(checkpoint, previous_checkpoint, model_input, model_output)
+                if not continued:
+                    raise ResumeEvidenceError("checkpoint appears after a terminal model output")
+                if outstanding:
+                    raise ResumeEvidenceError("continued model output coexists with outstanding tools")
+                outbound = restore_outbound_descriptors(
+                    checkpoint, run_id=run_id, allowed_roots=outbound_roots, budget=budget,
+                )
+                return _base_plan(
+                    run_id, "continue_checkpoint", status,
+                    "continue from the checkpoint of the authored work-loop note",
+                    manifest=manifest, context=context, auto_resume=True,
+                    checkpoint=checkpoint, outbound=outbound,
+                )
             if outstanding:
                 raise ResumeEvidenceError("terminal model output coexists with outstanding tools")
             if _authored_under_reply_hand(context, model_input):
@@ -2385,7 +2454,8 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
             checkpoint_includes_results=False,
         )
         unsafe = [item.call_id for item in tool_calls
-                  if item.state == "outstanding" and not item.replayable]
+                  if item.state == "outstanding" and (
+                      not item.replayable or (item.name == "end_turn" and work_closing.linked(context)))]
         if unsafe:
             return _base_plan(
                 run_id, "in_doubt", status,

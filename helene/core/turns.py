@@ -944,9 +944,14 @@ def recent_work_note(chat_id, scope: str, budget: int = 6000) -> dict | None:
     if not row or not str(row.get('note') or '').strip():
         return None
     note = str(row['note'])
-    return dict(authored_note=note[:budget], truncated=len(note) > budget,
-                ts=row.get('ts'), run_id=row.get('run_id'), delivery=row.get('delivery'),
-                source='memory/.state/turns.jsonl',
+    clipped = len(note) > budget
+    marker = {}
+    if (scope == "owner" and row.get("held") == "unspoken" and not row.get("out")
+            and row.get("delivery") == "authored"):
+        marker["reply_status"] = "unspoken"
+    return dict(**marker, authored_note=note[:budget], truncated=clipped,
+                ts=row.get('ts'), run_id=row.get('run_id'),
+                delivery=row.get('delivery'), source='memory/.state/turns.jsonl',
                 read_more='recent_turns; full results via read_run_result(run_id, result_id)')
 
 

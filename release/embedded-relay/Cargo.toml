@@ -1,8 +1,8 @@
 [package]
 name = "praxis-relay"
-version = "1.2.0"
+version = "1.4.2"
 edition = "2021"
-authors = ["Yegor Kosyrev <y.kosyrev@mailfence.com>"]
+authors = ["Praxis Relay maintainers <noreply@github.com>"]
 license = "MIT"
 repository = "https://github.com/josephsteuerjr/praxis-relay"
 description = "Turn a ChatGPT subscription into a local OpenAI-compatible API"
@@ -53,6 +53,12 @@ async-stream = "0.3"
 url = "2.5"
 futures-util = "0.3"
 once_cell = "1.21.3"
+
+# Signed release verification and bounded portable archive extraction
+ring = "0.17"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 
 [dev-dependencies]
 pretty_assertions = "1"

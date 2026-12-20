@@ -3659,5 +3659,22 @@
   "media.disabled": "[Recognition is off. Recording saved.]",
   "media.unavailable": "[Recording saved without a transcript. Check Whisper and speech settings.]",
   "schema.tool.reply.route": "When a private message arrives from another channel, set this for every reply. Use turn for the original room or the exact owner:… code from the owner’s message. reply_to only selects a message within that room.",
-  "outbound.result.reply_address": "Nothing sent. Set reply_route to one of {choices}. Use turn for the original room. For a private reply, use the code on the owner’s message and remove any conflicting reply_to."
+  "outbound.result.reply_address": "Nothing sent. Set reply_route to one of {choices}. Use turn for the original room. For a private reply, use the code on the owner’s message and remove any conflicting reply_to.",
+  "work.reply_parent": "Check the address in telegram_reply_refs. No reply was sent to another room or topic.",
+  "work.unspoken": "reply_status=unspoken means no spoken reply was recorded for this turn. Check the reply receipt. Never forward the private note automatically or retry an uncertain send.",
+  "work.refs": "For a group quote, copy the full address from telegram_reply_refs into reply_to. Leave it empty for a plain reply.",
+  "forge.start.linked": "Accepted Forge task “{goal}”.",
+  "work.private": "This is a private turn for an expected Forge result. Decisions stay on the card. Choose who to inform via narrate or send_message. Returning sends nothing.",
+  "work.return": "Check the outcome and scope. A lost worker does not imply success. Agree changes with the owner. Ending the turn leaves the task open. Get revision via status, then decide via coding_session with action=work. Stop acting after block, defer, drop or finish. If available call end_turn alone and directly, giving a reason in note for wait or blocked.",
+  "work.extra": "Another expected result of this task is included once in this turn. It will not start another turn.",
+  "work.schema": "Call coding_session directly. From the original conversation pass action=start, goal, success_criteria, work.action=accept, bounds and next_move. To decide pass action=work, task_id, current revision from status and a reason. After retryable choose continue, for needs_reconciliation first reconcile. For defer use resume_on from remind_self or resume explicitly.",
+  "work.requirements": "At accept specify one rule per criterion in order. For research list local sources with full SHA-256 and character range [start,end) or whole file. Other kinds require matching evidence.",
+  "work.observe": "For observe in a private turn use current revision and a path from requirements. Count criterion from 1 and Unicode character offset from 0. Read all required pages directly.",
+  "work.checks": "For finish list all shown unresolved outcomes in results, including failures. In checks give each criterion in order an exact key from results or personal:… from observe for this revision and turn. Add other personal pages in also. Explain evidence and limits in detail.",
+  "work.wait": "For accepted Forge work give kind=wake, goal, after_forge_task and after_forge_agent without when or work_id. For passed_unbound confirm the report with bind_verification and coding_verify.poll.",
+  "work.agenda": "A private turn can list tasks without starting them or changing decisions.",
+  "media.adaptive": "For closer inspection call h.video_read with adaptive=True and omit frames. Up to five model requests within the selected interval. The mute option and audio settings still apply.",
+  "subagents.review": "Independent review is complete. Author acceptance and deployment approval are separate decisions.",
+  "media.video_limit": "The video review did not finish within {count} requests.",
+  "work.inventory": "Private agenda · {time} · no work started. Check state, decisions and missing evidence before resuming."
 }

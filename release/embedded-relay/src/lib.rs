@@ -19,8 +19,10 @@ mod chat_response_tests;
 mod core;
 pub use core::config::auth_root;
 mod local_key;
+mod video;
 mod login;
 pub mod service;
+pub mod update;
 pub mod settings;
 
 use core::account_router::{AccountLease, AccountRouter};
@@ -165,6 +167,11 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
         "account_router": {
             "active_slot": state.accounts.active_slot().await,
             "configured_slots": state.accounts.account_count(),
+        },
+        "chat_limits": {
+            "max_request_bytes": MAX_CHAT_REQUEST_BYTES,
+            "max_audio_seconds": core::models::MAX_AUDIO_SECONDS,
+            "max_image_parts": core::models::MAX_IMAGE_PARTS_PER_REQUEST,
         },
         "model_catalog": state.catalog.status().await,
         "codex_client_version": chat_completions::codex_cli_version(),
@@ -543,8 +550,13 @@ async fn chat_completions_handler(
             }
             info!("✅ Chat completion stream started successfully");
             // Convert the response stream to SSE
-            let sse_stream = response_stream.map(|result| {
-                    match result {
+            let sse_stream = async_stream::stream! {
+                let mut events = response_stream;
+                while let Some(result) = events.next().await {
+                    let complete = result.as_ref().is_ok_and(|event|
+                        event.relay_terminal.is_none() && event.choices.iter().any(|choice|
+                            matches!(choice.finish_reason.as_deref(), Some("stop" | "tool_calls"))));
+                    yield match result {
                         Ok(event) => {
                             let json = serde_json::to_string(&event).unwrap_or_else(|e| {
                                 error!("Failed to serialize event: {}", e);
@@ -563,8 +575,13 @@ async fn chat_completions_handler(
                             })).unwrap_or_else(|_| r#"{"error":{"message":"Failed to format error","type":"format_error","code":"format_error"}}"#.to_string());
                             Ok::<Event, Box<dyn std::error::Error + Send + Sync>>(Event::default().data(error_json))
                         }
+                    };
+                    if complete {
+                        yield Ok(Event::default().data("[DONE]"));
+                        break;
                     }
-                });
+                }
+            };
 
             Ok(axum::response::Sse::new(sse_stream).into_response())
         }

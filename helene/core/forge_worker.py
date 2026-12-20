@@ -118,10 +118,25 @@ def _chat_with_transport_retry(request: dict, *, request_path: Path, system: str
         hint = recovery.get("hint")
         wire_messages = [*messages, {"role": "user", "content": hint}] if hint else messages
         in_flight = "summary_in_flight" if summarizing else "model_in_flight"
+        # The edition's distribution and plan reviewers use a different
+        # snapshot contract. Only typed Forge windows own a review ledger.
+        critic = bool(request.get('self_review') and role == 'reviewer' and state.get("review_policy"))
+        review_fields = {}
+        if critic:
+            import forge_wire
+            p = forge_wire.policy(llm, request)
+            if (not journal or p != state.get('review_policy')
+                    or not forge_wire.fits(llm, p, system, wire_messages, tools)):
+                raise forge_wire.BudgetError('missing, changed or oversized review window')
+            original = dict(system=system, messages=wire_messages, tools=tools, policy=p,
+                            task=request['task_id'], unit=request['id'], generation=state['generation'],
+                            iteration=state['iteration'], attempt=attempt, route=state['route_identity'])
+            review_fields['review_input_ref'] = journal.payload(json.dumps(original, ensure_ascii=False))
+            state.pop('review_wire', None)
         if journal is not None:
-            journal.save(in_flight, "model", system=system, model_attempt=attempt)
+            journal.save(in_flight, "model", system=system, model_attempt=attempt, **review_fields)
             journal.event("model_start", summary=summarizing, attempt=attempt,
-                          model_requested=request.get("model", ""))
+                          model_requested=request.get("model", ""), **review_fields)
             usage = {"directory": request_path.parent.parent.parent, "unit_id": request["id"],
                      "generation": state["generation"], "call_id": usage_call, "attempt": attempt}
             forge_usage.record(**usage, kind="model_start")
@@ -144,6 +159,9 @@ def _chat_with_transport_retry(request: dict, *, request_path: Path, system: str
                 raise WorkerRouteChanged("unknown provider protocol")
             binding = {"schema": 2, "slot": framework, "protocol": protocol, "model": model,
                        "route_identity": state.get("route_identity")}
+            if critic and (model != p["model"] or (
+                    p["method"] != forge_wire.EDITION_METHOD and protocol != "openai")):
+                raise WorkerRouteChanged('uncertified text review route')
             requested = str(request.get("model") or "").strip()
             if requested and model != requested:
                 raise WorkerRouteChanged("provider did not resolve the explicitly requested model")
@@ -154,6 +172,10 @@ def _chat_with_transport_retry(request: dict, *, request_path: Path, system: str
                 journal.save(in_flight, "model", provider_binding=binding)
             recheck()
 
+        if critic:
+            if not callable(getattr(llm, 'bind_provider_admission', None)):
+                raise WorkerRouteChanged('review requires provider admission')
+            admit.review_wire = forge_wire.Probe(llm, request, journal, original, recheck)
         error = None
         try:
             bind = getattr(llm, "bind_provider_admission", contextlib.nullcontext)
@@ -164,6 +186,8 @@ def _chat_with_transport_retry(request: dict, *, request_path: Path, system: str
                 response = llm.chat("voice", system=system, messages=wire_messages, tools=tools,
                                     model=str(request.get("model") or "").strip() or None,
                                     **(call_options or {}))
+                if critic:
+                    admit.review_wire.attach(response)
         except Exception as exc:
             missing_model = isinstance(exc, getattr(llm, "RequestedModelUnavailable", ()))
             if isinstance(exc, (WorkerControlStopped, WorkerRouteChanged)) or missing_model:
@@ -196,7 +220,7 @@ def _chat_with_transport_retry(request: dict, *, request_path: Path, system: str
             detail = "model output stopped at max_tokens; no tool from this output was dispatched"
 
         reference = _model_response_payload(journal, partial) if journal is not None and partial is not None else None
-        retry = automatic and attempt < retries
+        retry = not critic and automatic and attempt < retries
         if reason:
             visible_reference = recovery.get("visible_output_ref")
             if partial is not None:
@@ -246,12 +270,19 @@ def _write(path: Path, data: dict) -> None:
     forge_runtime.atomic_json(path, data)
 
 
-def _publish_result(request_path: Path, task_id: str, data: dict) -> bool:
+def _linked_worker(request_path: Path) -> bool:
+    # The task owns the opt-in. The worker request is immutable across resume.
+    task = forge._read_json(request_path.parents[2] / "task.json", {})
+    return isinstance(task, dict) and bool(task.get("linked_work"))
+
+
+def _publish_result(request_path: Path, task_id: str, data: dict, *, journal=None, failure=False) -> bool:
     """Stop and worker finalization share one CAS boundary; never replace a settled result."""
     with forge._mutation_lock(task_id):
         if hasattr(forge, "_published_worker_owner") and not forge._published_worker_owner(forge._read_json(request_path) or {}):
             return False
         result = request_path.parent / "result.json"
+        publication = data
         if result.exists():
             prior = forge._read_json(result)
             if not isinstance(prior, dict) or str(prior.get("status") or "") not in forge._LIVE_UNIT_STATES:
@@ -261,7 +292,28 @@ def _publish_result(request_path: Path, task_id: str, data: dict) -> bool:
             reason = forge._admission_reason(task_id, str(request_path))
             if reason:
                 raise WorkerControlStopped(reason)
+        if journal is not None and (_linked_worker(request_path)
+                                    or (not failure and journal.state.get("review_policy"))):
+            # Publish the exact digest *before* replacing result.json. A reader
+            # can verify the pair even if the writer never reaches settled.
+            # Until replacement, finalize stays resumable and proves no result.
+            identity = forge_runtime.request_identity(forge._read_json(request_path))
+            if (journal.state["request_sha256"] != identity
+                    or journal.state["generation"] != data["generation"]):
+                raise forge_runtime.ContinuationRefused("worker identity changed before publication")
+            prepared = hashlib.sha256(forge_runtime._json_bytes(data)).hexdigest()
+            if failure:
+                # Keep the prior continuation boundary. Stamp the exact merged
+                # failure before publishing so a crash cannot certify other bytes.
+                phase = "stopped" if data["status"] == "stopped" else "error"
+                journal.progress(phase, result_sha256=prepared)
+            else:
+                journal.save("finalize", "publishing", prepared_result_sha256=prepared)
         _write(result, data)
+        # The emitter must compare the complete committed result, even if
+        # this transition retained fields from a partial observation.
+        if publication is not data and _linked_worker(request_path):
+            publication.update(data)
         return True
 
 
@@ -621,6 +673,9 @@ def _validate_tool_batch(calls: list, tools: list) -> None:
 
 def _loop(journal, request_path, request, adapter):
     """Persist each intent before effects; move the cursor only after durable result."""
+    staged = getattr(adapter, "run_windows", None)
+    if callable(staged):
+        return staged(journal, request_path, request)
     state = journal.state
     if state["next_boundary"] == "tools_ready":
         _validate_tool_batch(state["pending"]["calls"], state["tools"])
@@ -829,6 +884,7 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
             "call_options": call_options, "adapter_id": adapter_id,
             **({"ordinary_context_sha256": _context_binding(request)} if packet is not None else {}),
             "trace": [], "pending": {}, "reply": "", "model": "", "stopped_himself": False,
+            **(adapter.review_initial(request) if callable(getattr(adapter, "review_initial", None)) else {}),
         })
         # Old journals predate language selection and used English worker prose.
         # They retain their recorded raw schemas/system and are never migrated.
@@ -855,12 +911,16 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
         }
         if adapter is not None:
             data.update(adapter.result_stamp())
-        if not _publish_result(request_path, request["task_id"], data):
+            if request.get("self_review"):
+                data.update(task_id=request["task_id"], agent_id=request["id"])
+        if not _publish_result(request_path, request["task_id"], data, journal=journal):
             journal.progress("settled_elsewhere")
             return 0
         journal.event("result_published", status=data["status"], diff_ref=diff_ref)
-        journal.save("settled", "finished", result_sha256=hashlib.sha256(
-            (request_path.parent / "result.json").read_bytes()).hexdigest())
+        digest = hashlib.sha256((request_path.parent / "result.json").read_bytes()).hexdigest()
+        if state.get("prepared_result_sha256", digest) != digest:
+            raise forge_runtime.ContinuationRefused("published worker result changed")
+        journal.save("settled", "finished", result_sha256=digest)
         forge._event(request["task_id"], "agent_finished", agent_id=request["id"], role=role,
                      summary=f"{request['id']} {data['status']}; tools={len(trace)}")
         forge.emit_unit_event(request["task_id"], request["id"], data, request=request)
@@ -889,7 +949,8 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
             data.update(status="stalled" if recovery["reason"] == "max_tokens" else "error",
                         error=recovery["error"], stop_reason=recovery["reason"], complete=False,
                         model_attempts=recovery["attempt"], partial_ref=recovery.get("output_ref"),
-                        generation=journal.state["generation"], continuation_available=True)
+                        generation=journal.state["generation"],
+                        continuation_available=not bool(journal.state.get('review_policy')))
             data.pop("traceback")
             if data["status"] == "stalled":
                 data.update(stop="ответ не завершён: stop_reason=max_tokens",
@@ -900,13 +961,16 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
                         generation=journal.state["generation"])
         try:
             if journal and journal.state:
+                if _linked_worker(request_path):
+                    data["generation"] = journal.state["generation"]
                 if paused_model:
                     journal.event("model_recovery_stopped", error=data["error"], reason=recovery["reason"],
                                   output_ref=recovery.get("output_ref"))
                 else:
                     journal.event("control_stopped" if controlled else "worker_error", error=data["error"])
                 journal.progress("stopped" if controlled else "error")
-            if not _publish_result(request_path, request["task_id"], data):
+            if not _publish_result(request_path, request["task_id"], data,
+                                   journal=journal if journal and journal.state else None, failure=True):
                 return 2
         except Exception:
             print(traceback.format_exc(), flush=True)

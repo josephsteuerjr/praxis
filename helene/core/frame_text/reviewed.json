@@ -3659,5 +3659,22 @@
   "media.disabled": "ba40b610547b6947",
   "media.unavailable": "451d9e44739cf256",
   "schema.tool.reply.route": "236cb480d1df7ce2",
-  "outbound.result.reply_address": "746e523a74a41993"
+  "outbound.result.reply_address": "746e523a74a41993",
+  "work.reply_parent": "6f1e07d69bf118a4",
+  "work.unspoken": "3e8962641cb7f2df",
+  "work.refs": "5ecd19e2c4bb5183",
+  "forge.start.linked": "38c05f3ae33db870",
+  "work.private": "df7217a16f7bd1ba",
+  "work.return": "01e2e899141559c4",
+  "work.extra": "66277c49de4107be",
+  "work.schema": "1c4ec3a575be26ae",
+  "work.requirements": "cd178d33ef7ef085",
+  "work.observe": "4bc1b6a64203f96c",
+  "work.checks": "044346d2c593ef3d",
+  "work.wait": "998e2324f86ce3df",
+  "work.agenda": "c0cba6ae370d6790",
+  "media.adaptive": "a358f6da77bfb1f8",
+  "subagents.review": "71382e340b14fded",
+  "media.video_limit": "2eb0a0860defd36f",
+  "work.inventory": "973588b74e63125c"
 }

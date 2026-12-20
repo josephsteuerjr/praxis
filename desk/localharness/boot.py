@@ -58,6 +58,9 @@ log = logging.getLogger("frame.boot")
 #     умолчания дерева 50 — продуктовое решение владельца, не наследство.
 PORT_DEFAULTS: dict[str, str] = {
     "PRAXIS_WORK_LOOP": "on",
+    # Only an explicit, direct acceptance in the source conversation links
+    # a new Forge task. Ordinary starts and next-hour selections stay ordinary.
+    "PRAXIS_LINKED_WORK": "pilot-v2",
     "PRAXIS_WORK_CONTINUATIONS": "8",
     "PRAXIS_CHAT_REPLY_HAND": "on",
     # ⚠ 17.09, ПО ЗАМЕРУ. Её прошлые реплики в ленте кадра лежали обычной прозой — это

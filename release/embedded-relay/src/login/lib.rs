@@ -385,8 +385,7 @@ pub struct PythonCommand {
 
 pub fn python_interpreter() -> io::Result<PythonCommand> {
     let configured = env::var_os("RELAY_PYTHON").filter(|p| !p.is_empty());
-    #[allow(unused_mut)] // Extended below on Unix; Windows already has its full list.
-    let mut candidates = if let Some(path) = configured.clone() {
+    let candidates = if let Some(path) = configured.clone() {
         vec![PythonCommand {
             program: path,
             args: vec![],
@@ -418,6 +417,8 @@ pub fn python_interpreter() -> io::Result<PythonCommand> {
             },
         ]
     };
+    #[cfg(unix)]
+    let mut candidates = candidates;
     // Finder/.desktop launches do not inherit interactive shell PATH. Probe
     // known installations directly, without running a shell or sourcing rc files.
     #[cfg(unix)]

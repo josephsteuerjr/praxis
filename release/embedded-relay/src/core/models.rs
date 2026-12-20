@@ -19,6 +19,7 @@ use url::Url;
 // 0.153.0 and is the identifier OpenAI published.
 pub const FALLBACK_MODELS: &[&str] = &[
     "gpt-6-astra",
+    "gpt-6.3-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -37,6 +38,11 @@ pub const FALLBACK_MODELS: &[&str] = &[
 /// A 20 MiB image expands to roughly 26.7 MiB when base64 encoded, so 32 MiB
 /// leaves room for the surrounding JSON while still bounding relay memory use.
 pub const MAX_CHAT_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
+/// One canonical WAV, with or without video frames. All parts, including the
+/// Base64 expansion of the WAV, still share the same JSON body limit.
+pub const MAX_AUDIO_SECONDS: usize = 600;
+const MAX_WAV_BYTES: usize = 44 + MAX_AUDIO_SECONDS * 16_000 * 2;
 
 /// Relay-level limits are intentionally tighter than the upstream API limits.
 /// Telegram albums contain at most ten items, so twenty images still leaves
@@ -164,7 +170,8 @@ impl ChatRequest {
 
             for (part_index, part) in parts.iter().enumerate() {
                 if let MessageContentPart::InputAudio { input_audio } = part {
-                    let param = format!("messages[{message_index}].content[{part_index}].input_audio");
+                    let param =
+                        format!("messages[{message_index}].content[{part_index}].input_audio");
                     if message.role != "user" || audio_seen {
                         return Err(RequestValidationError::new(
                             param,
@@ -172,7 +179,9 @@ impl ChatRequest {
                         ));
                     }
                     audio_seen = true;
-                    input_audio.validate().map_err(|why| RequestValidationError::new(param, why))?;
+                    input_audio
+                        .validate()
+                        .map_err(|why| RequestValidationError::new(param, why))?;
                     continue;
                 }
                 let MessageContentPart::ImageUrl { image_url } = part else {
@@ -253,7 +262,9 @@ impl Message {
                 .iter()
                 .filter_map(|part| match part {
                     MessageContentPart::Text { text } => Some(text.as_str()),
-                    MessageContentPart::ImageUrl { .. } | MessageContentPart::InputAudio { .. } => None,
+                    MessageContentPart::ImageUrl { .. } | MessageContentPart::InputAudio { .. } => {
+                        None
+                    }
                 })
                 .collect(),
         }
@@ -290,16 +301,25 @@ pub struct InputAudioContent {
 
 impl InputAudioContent {
     /// Canonical PCM only. No external URL, playlist, metadata or extra chunks.
-    fn validate(&self) -> Result<(), &'static str> {
-        const LIMIT: usize = 44 + 600 * 16000 * 2;
-        if self.format != "wav" || self.data.len() > LIMIT.div_ceil(3) * 4 {
-            return Err("expected at most 600 seconds of mono PCM16 16 kHz wav");
+    fn validate(&self) -> Result<(), String> {
+        if self.format != "wav" {
+            return Err("input_audio format must be wav".into());
+        }
+        let too_long =
+            || format!("expected at most {MAX_AUDIO_SECONDS} seconds of mono PCM16 16 kHz wav");
+        if self.data.len() > MAX_WAV_BYTES.div_ceil(3) * 4 {
+            return Err(too_long());
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&self.data)
             .map_err(|_| "invalid input_audio base64")?;
         let n = bytes.len();
-        if !(46..=LIMIT).contains(&n) || !n.is_multiple_of(2)
+        // The last Base64 quartet can represent different decoded lengths.
+        if n > MAX_WAV_BYTES {
+            return Err(too_long());
+        }
+        if n < 46
+            || !n.is_multiple_of(2)
             || &bytes[..4] != b"RIFF"
             || bytes[4..8] != ((n - 8) as u32).to_le_bytes()
             || &bytes[8..16] != b"WAVEfmt "
@@ -311,11 +331,10 @@ impl InputAudioContent {
             || &bytes[36..40] != b"data"
             || bytes[40..44] != ((n - 44) as u32).to_le_bytes()
         {
-            return Err("expected canonical mono PCM16 16 kHz wav");
+            return Err("expected canonical mono PCM16 16 kHz wav".into());
         }
         Ok(())
     }
-
 }
 
 // Compatible clients may attach Anthropic-style cache metadata to content
@@ -733,7 +752,6 @@ pub struct ResponseEvent {
     // совпадают с сегодняшними ровно, и выключенный рычаг ничего не меняет на проводе.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub relay_terminal: Option<RelayTerminal>,
-    /// Content-free optional progress; old clients ignore empty choices.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub relay_generation: Option<serde_json::Value>,
 }
@@ -754,7 +772,20 @@ pub struct ResponseDelta {
 }
 
 #[cfg(test)]
+pub(crate) fn test_wav(n: usize) -> Vec<u8> {
+    let mut b =
+        b"RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\x00\x7d\0\0\x02\0\x10\0data...."
+            .to_vec();
+    assert_eq!(b.len(), 44);
+    b[4..8].copy_from_slice(&((n + 36) as u32).to_le_bytes());
+    b[40..44].copy_from_slice(&(n as u32).to_le_bytes());
+    b.resize(n + 44, 0);
+    b
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_wav as wav;
     use super::*;
     use serde_json::json;
 
@@ -769,15 +800,6 @@ mod tests {
         .expect("request fixture should deserialize")
     }
 
-    fn wav(n: usize) -> Vec<u8> {
-        let mut b = b"RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\x00\x7d\0\0\x02\0\x10\0data....".to_vec();
-        assert_eq!(b.len(), 44);
-        b[4..8].copy_from_slice(&((n + 36) as u32).to_le_bytes());
-        b[40..44].copy_from_slice(&(n as u32).to_le_bytes());
-        b.resize(n + 44, 0);
-        b
-    }
-
     fn audio_part(bytes: &[u8]) -> serde_json::Value {
         json!({"type":"input_audio","input_audio":{
             "format":"wav","data":base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -787,11 +809,17 @@ mod tests {
     #[test]
     fn one_user_wav_and_no_payload_in_text() {
         let a = audio_part(&wav(3200));
-        let req = request_with("gpt-6.3-astra", "user", json!([a, {"type":"text","text":"listen"}]));
+        let req = request_with(
+            "gpt-6.3-astra",
+            "user",
+            json!([a, {"type":"text","text":"listen"}]),
+        );
         req.validate_content().unwrap();
         assert_eq!(req.messages[0].text_content(), "listen");
         for role in ["tool", "assistant", "system", "developer"] {
-            assert!(request_with("x", role, json!([a])).validate_content().is_err());
+            assert!(request_with("x", role, json!([a]))
+                .validate_content()
+                .is_err());
         }
         let mut dup = req.clone();
         dup.messages.push(req.messages[0].clone());
@@ -799,10 +827,31 @@ mod tests {
     }
 
     #[test]
+    fn ten_minutes_of_audio_is_inclusive_to_the_sample() {
+        let validate = |size| {
+            InputAudioContent {
+                format: "wav".into(),
+                data: base64::engine::general_purpose::STANDARD.encode(wav(size)),
+            }
+            .validate()
+        };
+        assert_eq!(MAX_WAV_BYTES, 19_200_044);
+        assert!(validate(19_200_000).is_ok());
+        // One stray byte still fits the encoded length bound, but not the WAV.
+        assert!(validate(19_200_001).is_err());
+        assert!(validate(19_200_002).unwrap_err().contains("600 seconds"));
+    }
+
+    #[test]
     fn wav_bounds_and_consistency() {
-        let valid = |b: &[u8]| request_with("x", "user", json!([audio_part(b)])).validate_content().is_ok();
-        assert!(valid(&wav(19200000)));
-        for size in [0, 1, 3, 19200002] {
+        let valid = |b: &[u8]| {
+            request_with("x", "user", json!([audio_part(b)]))
+                .validate_content()
+                .is_ok()
+        };
+        assert!(valid(&wav(960_000)));
+        assert!(valid(&wav(960_002)));
+        for size in [0, 1, 3] {
             assert!(!valid(&wav(size)));
         }
         for i in 0..44 {
@@ -813,11 +862,15 @@ mod tests {
         for data in ["", "***", "https://example.com", "AA=="] {
             let mut a = audio_part(&wav(8));
             a["input_audio"]["data"] = json!(data);
-            assert!(request_with("x","user",json!([a])).validate_content().is_err());
+            assert!(request_with("x", "user", json!([a]))
+                .validate_content()
+                .is_err());
         }
         let mut a = audio_part(&wav(8));
         a["input_audio"]["format"] = json!("mp3");
-        assert!(request_with("x","user",json!([a])).validate_content().is_err());
+        assert!(request_with("x", "user", json!([a]))
+            .validate_content()
+            .is_err());
         a["input_audio"]["url"] = json!("file:///local");
         assert!(serde_json::from_value::<MessageContentPart>(a).is_err());
     }

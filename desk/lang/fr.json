@@ -4510,5 +4510,8 @@
   "matrix.unverified": "La vérification par émojis ou code QR est indisponible.",
   "matrix.login": "Connecter",
   "matrix.mode": "Lecture seule",
-  "matrix.locked": "Les messages chiffrés nécessitent des clés."
+  "matrix.locked": "Les messages chiffrés nécessitent des clés.",
+  "turn_activity.worker": "Agent",
+  "turn_activity.critic": "Critique",
+  "turn_activity.incomplete": "Certaines données sont indisponibles. La liste peut être incomplète."
 }

@@ -593,6 +593,7 @@ export function start(opts: WindowOptions): void {
   // Панели сворачиваются как в IDE и помнят состояние.
   const railBtn = q<HTMLButtonElement>("#toggle-rail");
   const panelBtn = q<HTMLButtonElement>("#toggle-panel");
+  const panelOverlay = matchMedia("(max-width:1180px)");
   const mobileWindow = () => opts.claudeLayout === true && matchMedia("(max-width:760px)").matches;
   const railLabel = railBtn.getAttribute("aria-label") || "";
   const railTitle = kbdLabel(railBtn.title, clientMac);
@@ -703,7 +704,9 @@ export function start(opts: WindowOptions): void {
     }
     app.classList.toggle(which + "-collapsed", on);
     try {
-      localStorage.setItem("frame." + which, on ? "1" : "0");
+      // A transient sheet on a small screen should not replace the dock preference.
+      if (!(which === "panel" && opts.claudeLayout && panelOverlay.matches))
+        localStorage.setItem("frame." + which, on ? "1" : "0");
     } catch {
       // без хранилища панели просто не запомнятся
     }
@@ -752,12 +755,20 @@ export function start(opts: WindowOptions): void {
   }
   setCollapsed("rail", readFlag("frame.rail"));
   setCollapsed("panel", readFlag("frame.panel") || (opts.claudeLayout === true && matchMedia("(max-width:1180px)").matches));
+  const syncPanelMode = () => {
+    if (!opts.claudeLayout) return;
+    const hadFocus = panelBox.contains(document.activeElement);
+    setCollapsed("panel", panelOverlay.matches || readFlag("frame.panel"));
+    if (hadFocus && app.classList.contains("panel-collapsed")) inspectorOwner.focus({preventScroll:true});
+  };
+  panelOverlay.addEventListener("change", syncPanelMode);
   const disposeWidths = mountPanelWidths(app);
   const appearanceChanged = () => scroll.preserve(() => {
     look.apply(look.load());
     scroll.restoreZoom();
     for (const side of ["rail","panel"] as const) {
-      const collapsed=readFlag("frame."+side);
+      const collapsed = side === "panel" && opts.claudeLayout && panelOverlay.matches
+        ? app.classList.contains("panel-collapsed") : readFlag("frame."+side);
       app.classList.toggle(side+"-collapsed",collapsed);
       (side === "rail" ? railBtn : panelBtn).setAttribute("aria-pressed",String(!collapsed));
     }
@@ -770,7 +781,7 @@ export function start(opts: WindowOptions): void {
   window.addEventListener("resize",syncInert);
   colorScheme.addEventListener("change",appearanceChanged);
   window.addEventListener("pagehide", (event: PageTransitionEvent) => {
-    if (!event.persisted) { disposeWidths(); disposeMedia(); disposeTextMenu(); disposeSelects(); window.removeEventListener("helene:appearance",appearanceChanged); window.removeEventListener("resize",syncInert); colorScheme.removeEventListener("change",appearanceChanged); }
+    if (!event.persisted) { disposeWidths(); panelOverlay.removeEventListener("change",syncPanelMode); disposeMedia(); disposeTextMenu(); disposeSelects(); window.removeEventListener("helene:appearance",appearanceChanged); window.removeEventListener("resize",syncInert); colorScheme.removeEventListener("change",appearanceChanged); }
   });
   function togglePanel(which: "rail" | "panel") {
     if (which === "rail" && mobileWindow()) {

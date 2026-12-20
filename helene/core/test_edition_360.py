@@ -1,0 +1,163 @@
+"""End-to-end boundaries specific to the published edition. No live account."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import agent
+import forge_wire as wire
+import llm
+import memory_life as life
+import run_context
+import run_manager
+import work_lifecycle as work
+
+
+class Edition(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.manager = run_manager.RunManager(self.root)
+        self.enterContext(patch.object(agent, "_runs", return_value=self.manager))
+        self.enterContext(patch.object(agent.llm, "configured", return_value=True))
+        self.enterContext(patch.object(agent.turns, "record"))
+        self.enterContext(patch.dict(os.environ, PRAXIS_LINKED_WORK="pilot-v2"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job custody")
+    def test_dead_pid_alone_cannot_attest_an_empty_job(self):
+        import forge
+        (self.root / "request.json").write_text(json.dumps(dict(
+            supervisor_pid=99999999, supervisor_started_at="T0")))
+        with patch.object(forge, "_pid_alive", return_value=False):
+            self.assertFalse(forge._writer_ended(self.root))
+            (self.root / "stop.json").write_text(json.dumps({"state": "settled"}))
+            self.assertTrue(forge._writer_ended(self.root))
+
+    def test_task_window_road_wait_stays_paused(self):
+        ids = []
+
+        def interrupt(*args, **kwargs):
+            rid = run_context.current_run().run_id
+            ids.append(rid)
+            self.manager.transition(rid, "paused", expected="running", reason="road_wait",
+                                    details={"pause_kind": "road_wait"})
+            raise agent.RunStopped(rid, "paused", "road_wait")
+
+        with patch.object(agent, "_voice", interrupt):
+            agent.task_window("read local fixture", mailbox_index="")
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(self.manager.manifest(ids[0])["status"], "paused")
+
+    def test_task_window_real_failure_is_terminal(self):
+        ids = []
+        with patch.object(agent, "_voice", side_effect=RuntimeError("invalid fixture")):
+            agent.task_window("read local fixture", mailbox_index="", on_run=ids.append)
+        self.assertEqual(self.manager.manifest(ids[0])["status"], "failed")
+
+    def test_window_is_an_explicit_source_without_telegram_number(self):
+        channel = agent.ChannelContext(owner=True, known=True, is_dm=True, chat_id="window",
+                                       principal_id="101", addressed=True)
+        ctx = agent._create_durable_run(ctx=channel, kind="chat_turn", goal="check", conversation="test")
+        choice = dict(action="accept", bounds="local", next_move="read")
+        fields = dict(goal="check", success_criteria=["file"], action="start", work=choice)
+        call = dict(tool="coding_session", args=fields, run_id=ctx.run_id, call_id="one",
+                    model_request=dict(tool="coding_session", args=fields))
+        def start(chan):
+            return work.accept(call, ctx, chan, goal="check", criteria=["file"], choice=choice)
+        self.assertEqual(start(channel)["address"]["channel"], "window")
+        self.assertEqual(agent._telegram_reply_refs(channel), [])
+        with self.assertRaises(work.Conflict):
+            start(agent.ChannelContext(owner=False, is_dm=True, chat_id="window"))
+        with self.assertRaises(work.Conflict):
+            start(agent.ChannelContext(owner=True, is_dm=True, chat_id="window-1234abcd"))
+
+    def test_pilot_schema_frozen_copies(self):
+        chan = agent.ChannelContext(owner=True, known=True, is_dm=True, chat_id="window",
+                                    principal_id="101", addressed=True)
+        def props():
+            tools = agent.catalog_tools_for(chan, include_profile=False)
+            return next(t for t in tools if t["name"] == "coding_session")["input_schema"]["properties"]
+        a = props()
+        self.assertEqual(a["action"]["enum"].count("work"), 1)
+        self.assertIn("observation", props()["work"]["properties"])
+        with patch.dict(os.environ, PRAXIS_LINKED_WORK="off"):
+            self.assertNotIn("work", props())
+        self.assertIn("work", a)
+
+    def test_early_offer_is_soft_and_never_covers_sources(self):
+        with patch.object(life, "hot_bounds", return_value=(3, 20, 50, 9999)), \
+                patch.dict(os.environ, PRAXIS_FOLD_OFFER="on", PRAXIS_EPOCH_ARCHIVE_EARLY="1"):
+            for n in (79, 80, 81):
+                rows = [dict(line="a"*30, tokens=10, ts=1), dict(line="b"*(n-30), tokens=10, ts=2)]
+                pressure = life._fold_pressure(rows, place="window", tape_chars=100)
+                plan = life._plan_authored_hot(rows, pressure, "window")
+                self.assertEqual(bool(plan.get("due")), n >= 80)
+                self.assertFalse(plan.get("hard"))
+                self.assertEqual(len(rows), 2)
+                with patch.dict(os.environ, PRAXIS_EPOCH_ARCHIVE_EARLY="0"):
+                    self.assertFalse(life._plan_authored_hot(rows, pressure, "window")["due"])
+
+    def test_configured_critic_adapter_observes_and_replays_exact_input(self):
+        cfg = dict(roles={"voice": dict(model="offline", framework="openai", max_tokens=2048)},
+                   frameworks={"openai": {"provider": "openai"}})
+        self.enterContext(patch.dict(os.environ, PRAXIS_REVIEW_BOUND_V1=""))
+        self.enterContext(patch.object(llm, "_config", return_value=cfg))
+        policy = wire.policy(llm, {})
+        self.assertEqual(policy["reserve"], 2048)
+        data = []
+        def payload(text):
+            raw = text.encode()
+            data.append(raw)
+            return dict(sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
+        journal = SimpleNamespace(payload=payload, state=dict(next_boundary="model_ready"),
+                                  save=lambda *a, **kw: None)
+        original = dict(policy=policy, system="test", messages=[{"role":"user","content":"sample"}], tools=[])
+        probe = wire.Probe(llm, {}, journal, original, lambda: None)
+        def admit(*args):
+            pass
+        admit.review_wire = probe
+        class ReachedAdapter(BaseException):
+            pass
+        with llm.bind_provider_admission(admit), \
+                patch.object(llm, "_call_retrying_net", side_effect=ReachedAdapter), \
+                patch.object(llm, "_resolve_model", return_value="offline"), \
+                self.assertRaises(ReachedAdapter):
+            llm.chat("voice", system="test", messages=original["messages"], tools=[], allow_fallback=False)
+        response = SimpleNamespace(provider_observation={}, model="offline")
+        probe.attach(response)
+        self.assertEqual(len(data), 1)
+        wire.check_receipt(self.root, policy, response.provider_observation, original, raw=lambda _: data[0])
+        with self.assertRaises(wire.BudgetError):
+            wire.check_receipt(self.root, policy, response.provider_observation, original, raw=lambda _: b"{}")
+        with self.assertRaises(wire.BudgetError):
+            probe.attach(SimpleNamespace(provider_observation={"served_model":"other"}, model="offline"))
+
+class DetachedWindow(unittest.TestCase):
+    def test_snapshot_cannot_edit_the_next_read(self):
+        from test_coverage_vs_current import Base, ROOM
+        sample = Base()
+        sample.setUp()
+        self.addCleanup(sample.tearDown)
+        life.append_event("conversation_message", chat_id=ROOM, source_id="7",
+                          direction="in", text="fixture", source="telegram",
+                          meta={"nested": [{"text": "first"}]})
+        snapshot = life.epoch_snapshot(ROOM, tape_peer=ROOM)
+        snapshot["hot"][0]["meta"]["nested"][0]["text"] = "changed"
+        snapshot["hot"][0]["line"] = "changed"
+        snapshot["current_event_ids"].clear()
+        reread = life.epoch_snapshot(ROOM, tape_peer=ROOM)
+        self.assertTrue(reread["current_event_ids"])
+        self.assertEqual(reread["hot"][0]["line"], "fixture")
+        self.assertEqual(reread["hot"][0]["meta"]["nested"][0]["text"], "first")
+
+    def test_model_cannot_extend_a_clip_or_select_another_source(self):
+        from video_adaptive import valid_window
+        window = dict(video_id="clip", start_seconds=1., end_seconds=3., fps=8., width=960)
+        self.assertTrue(valid_window(window, 1., 3.))
+        for override in [dict(video_id="another"), dict(start_seconds=.99999), dict(end_seconds=4.),
+                         dict(fps=True), dict(fps=8.1), dict(width=2048), dict(width=None),
+                         dict(end_seconds=float("nan")), dict(start_seconds=2., end_seconds=2.)]:
+            self.assertFalse(valid_window({**window, **override}, 1., 3.))

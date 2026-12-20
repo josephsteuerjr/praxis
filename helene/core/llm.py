@@ -1158,6 +1158,13 @@ def is_malformed_json_input(call_input: object) -> bool:
     return isinstance(call_input, dict) and MALFORMED_JSON_KEY in call_input
 
 
+def _parse_critic_or_regular_args(raw):
+    if getattr(_PROVIDER_ADMISSION.get(), 'review_wire', None) is not None:
+        from forge_outcome import critic_object
+        return critic_object(raw)
+    return json.loads(raw)
+
+
 def blocks_from_openai(msg) -> list:
     """openai message -> блоки anthropic-формы (text + tool_use, JSON-аргументы распарсены).
 
@@ -1173,7 +1180,7 @@ def blocks_from_openai(msg) -> list:
         raw = getattr(fn, "arguments", "") or ""
         malformed = {MALFORMED_JSON_KEY: str(raw)[:MALFORMED_JSON_KEEP]}
         try:
-            args = json.loads(raw) if str(raw).strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
+            args = _parse_critic_or_regular_args(raw) if str(raw).strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
         except Exception:
             args = malformed
         if not isinstance(args, dict):
@@ -2484,7 +2491,11 @@ class SpeedRouteUnavailable(SpeedRequestRejected):
 def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinking,
                  reasoning_effort: str | None = None, service_tier: str | None = None) -> LLMResponse:
     scope = _continuation_scope(cli, "chat_completions", model)
-    msgs = messages_to_openai(messages, scope=scope)
+    review_guard = getattr(_PROVIDER_ADMISSION.get(), 'review_wire', None)
+    # A certified text critic has one canonical lowering. Replaying native
+    # assistant envelopes (e.g. provider-added tool indexes) changes its wire.
+    canonical = review_guard is not None and review_guard.canonical
+    msgs = messages_to_openai(messages) if canonical else messages_to_openai(messages, scope=scope)
     sys_text = system_text(system)
     if sys_text:
         msgs = [{"role": "system", "content": sys_text}] + msgs
@@ -2527,6 +2538,8 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
     ot = tools_to_openai(tools)
     if ot:
         kw["tools"] = ot
+    if review_guard is not None:
+        review_guard(cli, kw)
     wire_start = _time.monotonic()
     resp = cli.chat.completions.create(**kw)
     # единый объект с .choices[0].message — не-стрим (фейк-клиент/обычный сервер): прежний разбор
@@ -2609,6 +2622,7 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
     blocks = blocks_from_openai(msg) if msg is not None else []
     usage = getattr(resp, "usage", None)
     cached = _openai_cached_tokens(usage)
+    served = getattr(resp, "model", None)
     return LLMResponse(
         text="\n".join(b["text"] for b in blocks if b["type"] == "text").strip(),
         blocks=blocks, stop_reason=_OPENAI_STOP.get(finish, finish),
@@ -2617,6 +2631,7 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
                "out": int(getattr(usage, "completion_tokens", 0) or 0),
                **({"cache_read": cached} if cached else {})},
         framework="openai", model=model, service_tier=_observed_service_tier(resp),
+        provider_observation={"served_model": served} if isinstance(served, str) and served else {},
         final_seen=bool(getattr(choice, "finish_reason", None)), usage_seen=usage is not None)
 
 
@@ -2706,6 +2721,7 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
     reasoning_details = []
     u_in = u_out = u_cached = 0
     observations = provider_observation.Collector()
+    served_models = set()
     actual_tier = None
     transport_error = None
     import model_preview
@@ -2729,6 +2745,9 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
             progress = model_progress.packet_of(chunk)
             if progress:model_progress.emit(progress)
             observations.merge(provider_observation.packet_of(chunk))
+            served = getattr(chunk, "model", None)
+            if isinstance(served, str) and served and len(served_models) < 2:
+                served_models.add(served)
             tier = getattr(chunk, "service_tier", None)
             if tier in ("default", "fast", "priority", "ultrafast"):
                 speed["service_tier"] = tier
@@ -2806,7 +2825,9 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
     if invalid:
         finish = "error"
     result = _openai_stream_result(parts, tools_acc, finish, u_in, u_out, u_cached, model,
-                                   observation=observations.receipt())
+                                   observation={**observations.receipt(),
+                                                **({"served_model": next(iter(served_models)) if len(served_models) == 1 else ""}
+                                                   if served_models else {})})
     result.service_tier = actual_tier
     result.final_seen, result.usage_seen = final_seen, usage_seen
     payload = messages_to_openai([{"role": "assistant", "content": result.blocks}])[0]
@@ -2847,7 +2868,7 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
             continue
         malformed = {MALFORMED_JSON_KEY: str(s["args"])[:MALFORMED_JSON_KEEP]}
         try:
-            args = json.loads(s["args"]) if (s["args"] or "").strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
+            args = _parse_critic_or_regular_args(s["args"]) if (s["args"] or "").strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
         except Exception:
             args = malformed
         blocks.append({"type": "tool_use", "id": s["id"] or ("" if _PROVIDER_ADMISSION.get() else f"call_{idx}"),
@@ -3403,6 +3424,9 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
             _hold["probed_at"] = _time.time()
         if admit := _PROVIDER_ADMISSION.get():
             admit(fw, model)
+            observe = getattr(getattr(admit, "review_wire", None), "adapter", None)
+            if observe is not None:
+                observe(model, system, messages, tools, mt)
         resp, net_retries, empty_retries = _call_retrying_net(
             fw, model, retries=(1 if end_after_spoken else None),
             system=system, messages=messages, tools=tools,

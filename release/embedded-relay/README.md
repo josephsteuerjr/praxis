@@ -1,12 +1,15 @@
 # Hélène headless relay
 
-This is the bundled Hélène variant of Praxis Relay 1.2.0 from 0b6addc959490e5c68c4d07fe0be1691faaf90b1.
-It accepts one PCM16 mono WAV at 16 kHz, up to 30 seconds, within a user message.
-It rejects incomplete or failed completion envelopes. Authentication, model discovery
-and upstream version negotiation use the original relay. The standalone release is separate.
+This edition builds [Praxis Relay 1.4.2](https://github.com/josephsteuerjr/praxis-relay/releases/tag/v1.4.2) from commit
+`863b7bfd1ee8f408ff2d88d02c3b7f636af33c40` with the edition's SOCKS support, network diagnostics,
+generation telemetry and local media checks. Hélène owns installation and updates.
+
+A user message may carry one mono PCM16 WAV at 16 kHz, up to 600 seconds, alongside
+images. The built-in video-read client can request frame windows from local media.
+It uses FFmpeg and FFprobe. The operator selects a model and the relay connection.
 
 Run `cargo test --lib --locked` and `cargo build --release --locked` in this directory.
-The command `praxis-relay-headless check-media` accepts a single Chat Completions
-request on stdin and prints the translated media types without sending the request.
-The packaged BUILD-PASSPORT.json binds this source archive to the executable.
+The command `praxis-relay-headless check-media` checks one Chat Completions JSON
+request from stdin without sending its content anywhere. The packaged
+BUILD-PASSPORT.json binds the source archive to the executable.
 See LICENSE, LICENSE-APACHE and NOTICE for distribution terms.

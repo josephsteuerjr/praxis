@@ -1,6 +1,7 @@
 """Praxis consumers for the port's new server boundaries, not UI-shaped mocks."""
 from __future__ import annotations
 import copy
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -146,24 +147,60 @@ class ServerWave2(unittest.TestCase):
         (directory/'swarm.json').write_text('{broken')
         with self.assertRaises(ValueError):forge_swarm.load(directory)
 
+    def _bound_critic(self, directory, record, unit):
+        tid = unit.parent.parent.name
+        task = forge.self_review_task(tid, str(directory), record["subject_sha256"],
+                                      str(Path(forge_review_worker.__file__).resolve()))
+        task.update(coordinator_task_id=self.tid, coordinator_review_id=record["id"])
+        forge._save_task(task)
+        request = dict(id=unit.name, task_id=tid, root=str(directory), role="reviewer",
+                       brief="review", status="starting", self_review=task["self_review"], max_iters=3)
+        forge._atomic_json(unit/"request.json", request)
+        return dict(task_id=tid, agent_id=unit.name, self_review=True, subject_sha256=record["subject_sha256"])
+
+    def test_default_critic_has_a_finite_iteration_budget(self):
+        record = forge_review.prepare(self.tid, criteria="check", paths=["code.py"])
+        with mock.patch.object(forge, "agent", return_value="queued") as spawn:
+            forge_review.start(self.tid, record["id"])
+        self.assertEqual(spawn.call_args.kwargs["max_iters"], 32)
+
     def test_frozen_review_actual_adapter_full_reads_and_stale_fixes(self):
+        self._frozen_review(False)
+
+    def test_edition_review_logical_adapter(self):
+        self._frozen_review(True)
+
+    def _frozen_review(self, edition):
         initial=forge_review.prepare(self.tid,criteria='check answer',paths=['code.py'])
         review_id=initial['id'];directory,record=forge_review._record(self.tid,review_id)
         tid='code-77889900'
-        script=str(Path(forge_review_worker.__file__).resolve())
-        forge.self_review_task(tid,str(directory),record['subject_sha256'],script)
         unit=forge._unit_dir(tid,'agents','agent-11223344')
-        request={'id':unit.name,'task_id':tid,'root':str(directory),'role':'reviewer','brief':'review',
-                 'status':'starting','self_review':forge.get(tid)['self_review'],'max_iters':2}
-        forge._atomic_json(unit/'request.json',request)
+        self._bound_critic(directory, record, unit)
         record.update(review_task_id=tid,units=[{'id':unit.name}]);forge_runtime.atomic_json(directory/'record.json',record)
-        def chat(_role,**kwargs):
-            if len(kwargs['messages'])==1:
-                return types.SimpleNamespace(model='fixture',stop_reason='tool_use',text='',usage={},blocks=[
-                    {'type':'tool_use','id':'read-source','name':'review_source','input':{'action':'read','side':'candidate','path':'code.py'}}])
-            return types.SimpleNamespace(model='fixture',stop_reason='end_turn',usage={},blocks=[],text=json.dumps({
-                'subject_sha256':record['subject_sha256'],'verdict':'clear','summary':'exact read','findings':[],'coverage':['candidate/code.py']}))
-        with mock.patch.object(forge_worker.llm,'chat',side_effect=chat):self.assertEqual(forge_review_worker.run(unit/'request.json'),0)
+        # Exercise the adapter including budget, real lowering and model receipts.
+        from test_forge_critic_crash import setup, URL
+        ns = types.SimpleNamespace
+        def create(**kwargs):
+            n = forge_runtime._read(unit / 'checkpoint.json')['iteration']
+            calls, text = [], None
+            if n < 3:
+                name, args = (('review_source', dict(action='read', side='candidate', path='code.py'))
+                              if n == 1 else ('review_note', dict(memo='checked', findings=[], questions=[], answers=[])))
+                calls.append(ns(id=f'c{n}', index=0, type='function',
+                                function=ns(name=name, arguments=json.dumps(args))))
+            else:
+                self.assertNotIn('tools', kwargs)
+                text = json.dumps(dict(subject_sha256=record['subject_sha256'], verdict='clear',
+                                       summary='exact read', findings=[], coverage=['candidate/code.py']))
+            return ns(choices=[ns(message=ns(content=text, tool_calls=calls),
+                                  finish_reason='tool_calls' if calls else 'stop')], model='fixture')
+        sdk = ns(base_url=URL, chat=ns(completions=ns(create=create)), with_options=lambda **k: sdk)
+        with contextlib.ExitStack() as stack:
+            setup(self.base, stack)
+            if edition:
+                stack.enter_context(mock.patch.dict(os.environ, PRAXIS_REVIEW_BOUND_V1=""))
+            stack.enter_context(mock.patch.object(forge_worker.llm, '_client_for', return_value=sdk))
+            self.assertEqual(forge_review_worker.run(unit/'request.json'), 0)
         self.assertEqual(forge_review.status(self.tid,review_id)['verdict'],'clear')
         original=(directory/'candidate/code.py').read_bytes()
         (self.root/'code.py').write_text('answer = 2\n')
@@ -179,11 +216,12 @@ class ServerWave2(unittest.TestCase):
     def test_clear_without_actual_read_is_insufficient_and_no_role_escalation(self):
         initial=forge_review.prepare(self.tid,paths=['code.py']);directory,record=forge_review._record(self.tid,initial['id'])
         tid='code-77889900';unit=forge._unit_dir(tid,'agents','agent-11223344')
-        forge._atomic_json(unit/'result.json',{'status':'done','result':json.dumps({'subject_sha256':record['subject_sha256'],'verdict':'clear','coverage':['candidate/code.py']})})
+        forge._atomic_json(unit/'result.json',{**self._bound_critic(directory, record, unit), 'status':'done','result':json.dumps({'subject_sha256':record['subject_sha256'],'verdict':'clear','coverage':['candidate/code.py']})})
         record.update(review_task_id=tid,units=[{'id':unit.name}]);forge_runtime.atomic_json(directory/'record.json',record)
         value=forge_review.status(self.tid,record['id'])
         self.assertEqual(value['verdict'],'insufficient')
-        self.assertIn('coverage',value['critics'][0]['error'])
+        self.assertIn('exact complete staged review report',value['critics'][0]['error'])
+        self.assertTrue(value['critics'][0]['legacy_unconfirmed'])
 
     def test_isolated_ALBM_actual_merger_adapter_CAS_absence_binary_and_rework(self):
         roots={side:self.base/side for side in ('A','L','B')}
@@ -312,7 +350,7 @@ class ServerWave2(unittest.TestCase):
         value=forge_review.prepare(self.tid,paths=['code.py'])
         directory,record=forge_review._record(self.tid,value['id'])
         critic=forge._unit_dir('code-55667788','agents','agent-11223344')
-        forge._atomic_json(critic/'result.json',{'status':'done','result':json.dumps({
+        forge._atomic_json(critic/'result.json',{**self._bound_critic(directory, record, critic), 'status':'done','result':json.dumps({
             'subject_sha256':record['subject_sha256'],'verdict':'findings','summary':'one defect',
             'findings':[{'path':'candidate/code.py','reason':'fixture finding'}],'coverage':[]})})
         record.update(review_task_id='code-55667788',units=[{'id':critic.name}])

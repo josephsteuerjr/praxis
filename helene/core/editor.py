@@ -33,10 +33,12 @@ def schema(worker=False):
     }
     if not worker:
         props.update({
-            'task_id': {'type':'string','description':'Optional Forge task; omitted edits your home.'},
-            'proposal_id': {'type':'string','description':'Home edits: proposal worktree for core files; incompatible with task_id.'},
-            'overwrite': {'type':'boolean','description':'Home write: explicitly overwrite an existing file.'},
-            'force': {'type':'boolean','description':'Home write: explicitly allow a large shrink.'},
+            'task_id': {'type':'string','description':'Forge task. Omit for home.'},
+            'proposal_id': {'type':'string','description':(
+                'Core worktree. Excludes task_id. Check preview for this replacement if present. '
+                'Review full diff before submit.')},
+            'overwrite': {'type':'boolean','description':'Home write: allow overwrite.'},
+            'force': {'type':'boolean','description':'Home write: allow large shrink.'},
         })
     return {'type':'object','properties':props,'required':['action']}
 

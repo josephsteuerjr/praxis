@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -500,6 +501,23 @@ def _bindings_write_lock():
     lock_path = LIFE_DIR / ".journal-locks" / "places.lock"
     with FileLock(lock_path, timeout=30.0, stale_after=300.0, heartbeat=5.0):
         yield
+
+
+def _bind_place_locked(place: str, keys) -> int:
+    place = str(place)
+    data = bindings()
+    added = 0
+    for key in keys:
+        key = str(key)
+        if key and key != place and key not in data:
+            data[key] = place
+            added += 1
+    if added:
+        path = bindings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_json(path, data)
+    return added
+
 
 
 def bind_place(place: str, keys) -> int:
@@ -1546,8 +1564,34 @@ def epoch_telegram_rows(messages, peer_id):
     return rows
 
 
+def _shared_epoch_root(chat_id, place, tape_peer, whole_topic):
+    """Read a shared room only for an independent topic reading that whole room.
+
+    A route of unknown age can read the room without being an alias of the
+    root. A sibling's existing binding proves a shared memory exists. No new
+    aliases, writer state or per-topic authorities are introduced here.
+    """
+    if whole_topic is None or tape_peer is None or place != str(chat_id):
+        return None
+    import telegram_routes as routes
+    peer = str(tape_peer)
+    topic = routes.topic_of(place)
+    if (topic is None or topic <= 0 or str(topic) != str(whole_topic)
+            or not re.fullmatch(r"-[1-9][0-9]*", peer)
+            or routes.room_of(place) != peer
+            or not routes.read_scope(peer, topic).whole_room):
+        return None
+    bound = bindings()
+    if (place in bound or peer in bound or not any(
+            root == peer and routes.room_of(key) == peer and routes.topic_of(key) is not None
+            for key, root in bound.items())):
+        return None
+    return peer
+
+
 def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
-                   tape_peer: str | int | None = None, _joins=None) -> dict:
+                   tape_peer: str | int | None = None, _joins=None,
+                   whole_topic=None) -> dict:
     """One coherent read of uncovered bytes and independently proved coverage.
 
     Absence in hot is not evidence of a fold. State-only/changed residuals and
@@ -1559,10 +1603,25 @@ def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
     place = str(place_key(chat_id))
     with _state_write_guard(place):
         locked = time.perf_counter()
-        members = _member_keys(place)
+        local_members = members = _member_keys(place)
+        shared = _shared_epoch_root(chat_id, place, tape_peer, whole_topic)
+        if shared:
+            # Both sources share this guard's immutable Telegram room domain.
+            # Reject a foreign member rather than importing its summaries.
+            room_members = _member_keys(shared)
+            if any(str(key).partition("__topic__")[0] != shared for key in room_members):
+                raise ValueError("foreign member in shared room")
+            members = sorted(set(members).union(room_members))
         members_at = time.perf_counter()
         view = None
-        if tape_peer is None:
+        if shared:
+            # One revision election across BOTH journals, including losing
+            # edits/deletes for the exact archive join. The per-place caches
+            # must never learn that a sibling's rows belong to this topic.
+            messages = iter_events(chat_id=place, kinds={"conversation_message"})
+            messages.extend(iter_events(chat_id=shared, kinds={"conversation_message"}))
+            messages.sort(key=lambda row: (_epoch(row.get("ts")), str(row.get("id", ""))))
+        elif tape_peer is None:
             messages = iter_events(chat_id=place, kinds={"conversation_message"})
         else:
             import room_revisions
@@ -1573,6 +1632,8 @@ def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
         # Last read of shared state. Events, parsed graphs and hot rows are
         # detached from the stores; projecting this cut need not block writers.
         state_hot = _load_state(place, rebuild=False).get("hot") or ()
+        if shared:
+            state_hot = [*state_hot, *(_load_state(shared, rebuild=False).get("hot") or ())]
     released = time.perf_counter()
     covered = {str(eid) for meta, _text in coverage.values()
                for eid in meta.get("source_event_ids") or ()}
@@ -1595,13 +1656,18 @@ def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
         actor = str(item.get("actor") or "")
         if direction not in ("in", "out"):
             direction = "out" if actor.casefold() == "praxis" else "in"
+        # This projection is already a new row. Detach the nested fields
+        # once, including legacy source locators with non-scalar values.
         row = dict(id=item.get("id"), source_id=item.get("source_id"),
                    source=item.get("source"), chat=item.get("chat"),
                    line=str(item.get("line", "")), actor=actor,
                    direction=direction, ts=item.get("ts"),
-                   meta=copy.deepcopy(item.get("meta") or {}),
+                   meta=copy.deepcopy(item["meta"]) if item.get("meta") else {},
                    unprovable=bool(item.get("unprovable") or residual),
                    state_residual=residual)
+        for name in ("id", "source_id", "source", "chat", "ts"):
+            if type(row[name]) not in (str, int, float, bool, type(None)):
+                row[name] = copy.deepcopy(row[name])
         identity = (str(row["id"]), str(row["source_id"]), direction, row["line"])
         if identity not in identities:
             identities.add(identity)
@@ -1626,16 +1692,35 @@ def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
     material = {"place": place, "members": sorted(map(str, members)),
                 "coverage": [[cid, meta, hashlib.sha256(text.encode()).hexdigest()]
                              for cid, (meta, text) in sorted(coverage.items())]}
+    if shared:
+        material["shared_room"] = shared
     boundary = hashlib.sha256(json.dumps(
         material, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     # Reuse ROOM recap policy against THIS graph, not a second disk read.
     # All uncovered source bytes above remain intact; only the historical
     # recap projection uses the existing widest+recent disclosure policy.
-    summary = render_context_summary(presentable, max_chars=summary_max_chars)
-    snapshot = copy.deepcopy(dict(place=place, boundary=boundary, hot=hot,
-                                  covered_event_ids=sorted(covered),
-                                  current_event_ids=sorted(current_ids),
-                                  summary=summary))
+    if shared:
+        # Keep the topic's original recap projection. A large shared frontier
+        # would otherwise squeeze out every block of the local history.
+        local, common = {}, {}
+        for cid, item in presentable.items():
+            target = local if item[0]["chat_id"] in local_members else common
+            target[cid] = item
+        summary = render_context_summary(local, max_chars=summary_max_chars)
+        separator = "\n\n[Общая память группы]\n" if summary else ""
+        remaining = int(summary_max_chars) - len(summary) - len(separator)
+        if common and remaining > len(_CONTINUITY_WARNING) + 128:
+            extra = render_context_summary(common, max_chars=remaining)
+            if extra:
+                summary += separator + extra
+    else:
+        summary = render_context_summary(presentable, max_chars=summary_max_chars)
+    snapshot = dict(place=place, boundary=boundary, hot=hot,
+                    covered_event_ids=sorted(covered),
+                    current_event_ids=sorted(current_ids),
+                    summary=summary)
+    if shared:
+        snapshot["shared_room"] = shared
     if tape_peer is None:
         snapshot["events"] = copy.deepcopy(messages)
     else:
@@ -2086,7 +2171,8 @@ def _write_compact(chat_id, result: dict, *, tier: int, depth: int,
                    source_events: list[str], source_compacts: list[str], event_count: int,
                    continued: bool, legacy: bool = False, source_note: str = "",
                    first_ts: str = "", last_ts: str = "",
-                   manifest: dict | None = None) -> dict:
+                   manifest: dict | None = None, staged_at: Path | None = None,
+                   inherited_open_threads: str = "") -> dict:
     # ⚠ Манифест (seen/clipped) сознательно НЕ кладём в шапку компакта:
     # `_canonical_compact_graph` сверяет разобранную шапку с индексом провенанса на
     # СТРОГОЕ равенство словарей, и любой новый ключ выкидывает компакт из канона
@@ -2100,7 +2186,8 @@ def _write_compact(chat_id, result: dict, *, tier: int, depth: int,
     meta = {
         "schema": "praxis.life.compact.v1", "id": cid, "chat_id": str(chat_id),
         "created_at": _utc_iso(created), "tier": int(tier), "depth": int(depth),
-        "preservation_priority": round(1.0 + max(0, depth - 1) * 0.35, 3),
+        "preservation_priority": min(memory_provenance.MAX_COMPACT_PRESERVATION_PRIORITY,
+                                     round(1.0 + max(0, depth - 1) * 0.35, 3)),
         "source_event_ids": source_events, "source_compact_ids": source_compacts,
         "event_count": int(event_count), "continued": bool(continued),
         "legacy": bool(legacy), "degraded": bool(result.get("degraded")),
@@ -2116,7 +2203,11 @@ def _write_compact(chat_id, result: dict, *, tier: int, depth: int,
     if source_note:
         parts += ["", "## Ограничение происхождения", source_note.strip()]
     threads = [str(x).strip() for x in (result.get("open_threads") or []) if str(x).strip()]
-    if threads:
+    if inherited_open_threads:
+        # This is the verified predecessor's section body, not a list of new
+        # threads. Copy it without re-bulleting or normalizing its whitespace.
+        parts += ["", "## Открытые нити", inherited_open_threads]
+    elif threads:
         parts += ["", "## Открытые нити"] + [f"- {x}" for x in threads]
     claims = [x for x in (result.get("claims") or []) if isinstance(x, dict)]
     if claims:
@@ -2132,10 +2223,14 @@ def _write_compact(chat_id, result: dict, *, tier: int, depth: int,
         parts.append("- Events: " + ", ".join(source_events))
     if source_compacts:
         parts.append("- Compacts: " + ", ".join(source_compacts))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".md.tmp")
-    tmp.write_text("\n".join(parts).rstrip() + "\n", encoding="utf-8")
-    tmp.replace(path)
+    rendered = "\n".join(parts).rstrip() + "\n"
+    if staged_at is not None:
+        staged_at.write_bytes(rendered.encode("utf-8"))
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".md.tmp")
+        tmp.write_text(rendered, encoding="utf-8")
+        tmp.replace(path)
     return meta
 
 
@@ -2153,13 +2248,19 @@ def read_artifact_meta(path: Path) -> dict:
         return {}
 
 
+def _compact_section(text: str, title: str) -> str:
+    match = re.search(rf"^## {re.escape(title)}[ \t]*\r?$\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return (match.group(1) if match else "").strip("\r\n")
+
+
+
 def _compact_recap(text: str) -> str:
     """Extract only the writer-owned recap section, never a whole malformed file."""
-    match = re.search(r"^## Суть\s*$\n(.*?)(?=^## |\Z)", text, re.M | re.S)
-    return (match.group(1) if match else "").strip()
+    return _compact_section(text, "Суть").strip()
 
 
-def _read_compact_candidate(path: Path, chat_id: str | int) -> tuple[dict, str]:
+def _read_compact_candidate(path: Path, chat_id: str | int, *, full_text: bool = False,
+                            staged_at: Path | None = None) -> tuple[dict, str]:
     """Bind a compact to its canonical chat path and exact v1 writer schema."""
     expected_chat = str(chat_id)
     try:
@@ -2167,7 +2268,8 @@ def _read_compact_candidate(path: Path, chat_id: str | int) -> tuple[dict, str]:
         expected_dir = _compact_dir(expected_chat).resolve()
         if target.parent != expected_dir:
             return {}, ""
-        text = target.read_text(encoding="utf-8", errors="strict")
+        with (staged_at or target).open(encoding="utf-8", newline="" if full_text else None) as handle:
+            text = handle.read()
         relative = target.relative_to(BASE.resolve()).as_posix()
     except (OSError, UnicodeError, ValueError):
         return {}, ""
@@ -2205,8 +2307,7 @@ def _read_compact_candidate(path: Path, chat_id: str | int) -> tuple[dict, str]:
             or any(type(value) is not str or not _EVENT_ID_RE.fullmatch(value) for value in event_ids)
             or any(type(value) is not str or not _COMPACT_ID_RE.fullmatch(value) for value in compact_ids)
             or len(event_ids) != len(set(event_ids))
-            or len(compact_ids) != len(set(compact_ids))
-            or (event_ids and len(compact_ids) > 1)):
+            or len(compact_ids) != len(set(compact_ids))):
         return {}, ""
     legacy = meta["legacy"]
     if legacy:
@@ -2229,7 +2330,7 @@ def _read_compact_candidate(path: Path, chat_id: str | int) -> tuple[dict, str]:
     recap = _compact_recap(text)
     if not recap or f"# Compact {compact_id}" not in text:
         return {}, ""
-    return meta, recap
+    return meta, text if full_text else recap
 
 
 def _compact_candidates(compact_id: str, chat_id: str | int | None = None) -> list[tuple[dict, str]]:
@@ -2476,6 +2577,32 @@ def _drop_unprovable_inputs(inputs: list[dict], chat_id) -> list[dict]:
                   "принимает), остаются горячими: %s",
                   chat_id, len(names), ", ".join(names[:3]))
     return kept
+
+
+def _current_fold_inputs(rows: list[dict], chat, *, evidence=None) -> list[dict]:
+    """Plan a hot fold against the same peer-wide revisions as publication.
+
+    A Telegram delete can be observed first at the root and again in a separate
+    topic. Both are current in their own place, only one is current for the peer.
+    Leave raw, hot and coverage ledgers intact. Never import another place's row
+    or silently discard unknown evidence. Strict readback still proves every ID.
+    """
+    eligible = _drop_unprovable_inputs(rows, chat)
+    if not eligible:
+        return eligible
+    if evidence is None:
+        evidence = memory_provenance.claim_evidence_index(MEM_DIR)
+    current = evidence["current_event_ids"]
+    events = evidence["events"]
+    result = []
+    for item in eligible:
+        eid = str(item.get("id"))
+        if eid not in current:
+            event = events.get(eid)
+            if event is not None and memory_provenance.telegram_message_key(event) is not None:
+                continue
+        result.append(item)
+    return result
 
 
 def _compact_provable(compact_id: str) -> bool:
@@ -2729,6 +2856,19 @@ def _plan_authored_hot(rows: list[dict], pressure: dict, place: str, *, force: b
     options = ({"physical_pressure": pressure}
                if pressure["count"] != len(rows) or pressure.get("unrelievable") else {})
     plan = plan_hot_fold(rows, force=force, tape_chars=pressure["tape_chars"], place=place, **options)
+    # Edition tapes can be backed by either desktop rows or Telegram life
+    # events. Offer the author an early batch without granting a model call or
+    # marking any source covered. The exact inputs are re-read at prepare/apply.
+    if (not force and not pressure["hard"] and not plan.get("due")
+            and len(rows) >= 2 and fold_offer_enabled()
+            and os.getenv("PRAXIS_EPOCH_ARCHIVE_EARLY", "1") == "1"):
+        near = [metric for metric, key in (("chars", "tape_chars"), ("tokens", "token_cap"))
+                if pressure.get(key, 0) > 0 and key not in pressure.get("unrelievable", ())
+                and 4 * pressure[key] <= 5 * pressure[metric] <= 5 * pressure[key]]
+        if near:
+            early = plan_hot_fold(rows, force=True, tape_chars=pressure["tape_chars"], place=place, **options)
+            if early.get("fold"):
+                return {**early, "hard": False, "reason": "early_capacity", "metrics": near}
     if pressure["hard"] and not plan.get("fold"):
         return {**plan, "reason": "hard_hot_no_selectable_prefix", "hard": True}
     return plan
@@ -4345,6 +4485,13 @@ def _prefix_conflict(inputs: list[dict], provable: list[dict]) -> dict | None:
         return {"kind": "reordered", "id": order[0] if order else ""}
     return None
 
+def _latest_frontier_compact(candidates: Iterable[dict]) -> dict | None:
+    return max(candidates, default=None,
+               key=lambda item: (_epoch(item.get("last_ts") or item.get("created_at")),
+                                 str(item.get("id") or "")))
+
+
+
 def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: str = "",
                           source_kind: str = "auto", budget_chars: int = 48000) -> dict:
     """Expose complete sources, never generate a recap.
@@ -4364,7 +4511,7 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
     with _state_write_guard(chat), _WRITE_LOCK:
         state = _rebuild_state_locked(chat)
         physical = list(state.get("hot") or [])
-        hot = _drop_unprovable_inputs(physical, chat)
+        hot = _current_fold_inputs(physical, chat)
         pressure = _fold_pressure(physical, place=chat, tape_chars=tape_chars_for(chat))
         plan = ({"fold": max(0, len(hot) - 1), "continued": True}
                 if source_kind == "hot" else
@@ -4466,7 +4613,7 @@ def prepare_repair_fold(chat_id: str | int, *, budget_chars: int | None = None) 
     budget = PROMPT_BUDGET_CHARS if budget_chars is None else max(1, int(budget_chars))
     with _state_write_guard(chat), _WRITE_LOCK:
         state = _rebuild_state_locked(chat)
-        hot = _drop_unprovable_inputs(list(state.get("hot") or []), chat)
+        hot = _current_fold_inputs(list(state.get("hot") or []), chat)
         selected, used = [], 0
         for row in hot[:-1]:
             size = len(json.dumps(row, ensure_ascii=False))
@@ -4522,10 +4669,25 @@ def apply_repair_fold(chat_id: str | int, selection: str, text: str, *,
     return _apply_selected_fold(chat_id, selection, annotated, provenance=provenance)
 
 
+def _publication_belongs(place: str):
+    """Какому месту принадлежит ключ разговора — тем же правилом, каким собираются его события.
+
+    06.12. Сверка перед публикацией (`memory_provenance.publication_drift`) обязана решить,
+    своё изменение или чужое. Правило одно с `iter_events`: журнал свёрток (`places.json`)
+    и, для ключей, о которых журнал ещё не знает, реестр маршрутов. -> `belongs(key) -> bool`.
+    """
+    bound, resolve = _place_read_resolver()
+    key = str(place)
+    return lambda conversation: (bool(memory_provenance.same_conversation(conversation, key, bound))
+                                 or resolve(conversation) == resolve(key))
+
+
 def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                          provenance: dict | None = None) -> dict:
     """Validate and commit one exact source selection; never silently replan."""
-    chat = str(adopt_place(chat_id))
+    # Preparation already adopts the place. A failed apply may retain append-only aliases,
+    # but never rewrites existing bindings.
+    chat = str(place_key(chat_id))
     summary = str(text or "").strip()
     if re.search(r"^## ", summary, re.M):
         return {"ok": False, "reason": "recap_h2_reserved_use_h3", "folded": 0,
@@ -4542,11 +4704,21 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
         return {"ok": False, "reason": "selection_mismatch", "folded": 0}
     inputs = payload["inputs"]
     ids = [str(row["id"]) for row in inputs]
-    with _state_write_guard(chat), _WRITE_LOCK:
-        state = _rebuild_state_locked(chat)
+    with _state_write_guard(chat):
+        try:
+            evidence, snapshot_stamp = memory_provenance.publication_evidence_index(MEM_DIR)
+            state = _rebuild_state_locked(chat, persist=False, evidence=evidence)
+        except memory_provenance.PublicationEvidenceChanged:
+            # Never publish this read. Only a fresh proof can permit a later attempt.
+            return {"ok": False, "reason": "compact_evidence_unavailable", "folded": 0,
+                    "proof_changed": True, "retained_text": summary}
+        except Exception:
+            log.warning("нет полного доказательства для новой свёртки %s", chat, exc_info=True)
+            return {"ok": False, "reason": "compact_evidence_unavailable", "folded": 0,
+                    "retained_text": summary}
         refresh = group = None
         if payload["kind"] == "refresh":
-            refresh = _refresh_snapshot(chat)
+            refresh = _refresh_snapshot(chat, evidence=evidence)
             group = _refresh_group(refresh, payload["group_id"])
             conflict = {"kind": "changed_refresh"}
             if group and group["target_ids"] == payload["target_ids"] and group["root_ids"] == payload["root_ids"]:
@@ -4557,7 +4729,7 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                 if live == inputs and not any(positions[rid] in already for rid in ids):
                     conflict = None
         elif payload["kind"] == "hot":
-            live = _drop_unprovable_inputs(list(state.get("hot") or []), chat)
+            live = _current_fold_inputs(list(state.get("hot") or []), chat, evidence=evidence)
             conflict = _prefix_conflict(inputs, live)
         else:
             frontier = {str(row["id"]): row for row in state.get("frontier", [])}
@@ -4566,31 +4738,122 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
         if conflict:
             return {"ok": False, "reason": "state_changed", "conflict": conflict,
                     "folded": 0, "retained_text": summary}
+        previous = payload.get("previous_compact")
+        previous_resolution = None
+        inherited_open_threads = ""
+        if payload["kind"] == "hot" and previous:
+            if not isinstance(previous, dict):
+                return {"ok": False, "reason": "previous_compact_invalid", "folded": 0,
+                        "retained_text": summary}
+            previous_id = str(previous.get("id") or "")
+            current = read_compact(previous_id, chat)
+            if (not current.get("ok")
+                    or current["recap"] != previous.get("recap")
+                    or current["open_threads"] != previous.get("open_threads")
+                    or hashlib.sha256(current["text"].encode("utf-8")).hexdigest()
+                    != previous.get("sha256")):
+                return {"ok": False, "reason": "previous_compact_changed", "folded": 0,
+                        "retained_text": summary, "previous_compact_id": previous_id}
+            previous_resolution = memory_provenance.compact_evidence(previous_id, evidence)
+            previous_leaves = previous_resolution.get("leaves") or []
+            if (not previous_resolution.get("valid")
+                    or len(previous_leaves) != int(previous.get("event_count") or 0)
+                    or previous.get("first_ts") != previous_resolution.get("first_ts")
+                    or previous.get("last_ts") != previous_resolution.get("last_ts")):
+                return {"ok": False, "reason": "previous_compact_needs_refresh", "folded": 0,
+                        "retained_text": summary, "previous_compact_id": previous_id}
+            frontier_tip = _latest_frontier_compact(state.get("frontier") or ())
+            if not frontier_tip or frontier_tip["id"] != previous_id:
+                return {"ok": False, "reason": "previous_compact_changed", "folded": 0,
+                        "retained_text": summary, "previous_compact_id": previous_id}
+            if set(ids) & set(previous_leaves):
+                return {"ok": False, "reason": "previous_compact_overlap", "folded": 0,
+                        "retained_text": summary, "previous_compact_id": previous_id}
+            inherited_open_threads = current["open_threads"]
         origins = {str(row.get("chat_id") or row.get("chat")) for row in inputs
                    if row.get("chat_id") or row.get("chat")}
-        bind_place(chat, origins)
+        additions = {origin: chat for origin in origins
+                     if origin != chat and origin not in evidence["places"]}
         result = {"summary": summary, "open_threads": [], "claims": [], "episodes": [], "degraded": False}
         sources = payload.get("sources") or inputs
         if payload["kind"] == "tier":
             first_ts, last_ts = _tier_fold_bounds(sources)
         else:
             times = sorted(str(row.get("ts") or "") for row in sources)
+            if previous:
+                times += [str(previous_resolution.get("first_ts") or ""),
+                          str(previous_resolution.get("last_ts") or "")]
+            times = sorted(value for value in times if value)
             first_ts, last_ts = times[0], times[-1]
-        meta = _write_compact(chat, result, tier=payload["tier"], depth=payload["depth"],
-                              source_events=ids if payload["kind"] in {"hot", "refresh"} else [],
-                              source_compacts=ids if payload["kind"] == "tier" else [],
-                              event_count=(len(inputs) if payload["kind"] in {"hot", "refresh"} else
-                                           sum(int(row.get("event_count") or 0) for row in sources)),
-                              continued=payload["continued"],
-                              first_ts=first_ts, last_ts=last_ts,
-                              source_note=("Mechanical availability repair; not Praxis-authored. "
-                                           + json.dumps(provenance, ensure_ascii=False, sort_keys=True)
-                                           if provenance else ""))
-        if _discard_unprovable_compact(meta, "authored fold") or compact_text(meta["id"], chat) != summary:
-            candidate = BASE / meta["path"]
-            if candidate.exists():
-                candidate.rename(candidate.with_suffix(".failed-readback"))
-            return {"ok": False, "reason": "compact_readback_failed", "folded": 0}
+        tier = int(previous.get("tier") or payload["tier"]) if previous else payload["tier"]
+        depth = (int(previous.get("depth") or 1) + 1) if previous else payload["depth"]
+        event_count = (len(inputs) + len(previous_resolution.get("leaves") or [])
+                       if previous else len(inputs) if payload["kind"] in {"hot", "refresh"} else
+                       sum(int(row.get("event_count") or 0) for row in sources))
+        try:
+            # Same filesystem, outside both canonical glob and direct ID lookup.
+            with tempfile.TemporaryDirectory(prefix=".compact-proof-", dir=LIFE_DIR) as private:
+                staged = Path(private) / "candidate"
+                meta = _write_compact(chat, result, tier=tier, depth=depth,
+                                      source_events=ids if payload["kind"] in {"hot", "refresh"} else [],
+                                      source_compacts=([str(previous["id"])] if previous else
+                                                       ids if payload["kind"] == "tier" else []),
+                                      event_count=event_count,
+                                      continued=bool(payload["continued"] or
+                                                     previous and previous.get("continued")),
+                                      first_ts=first_ts, last_ts=last_ts,
+                                      source_note=("Mechanical availability repair; not Praxis-authored. "
+                                                   + json.dumps(provenance, ensure_ascii=False, sort_keys=True)
+                                                   if provenance else ""), staged_at=staged,
+                                      inherited_open_threads=inherited_open_threads)
+                target = BASE / meta["path"]
+                cid = meta["id"]
+                parsed, recap = _read_compact_candidate(target, chat, staged_at=staged)
+                staged_text = staged.read_bytes().decode("utf-8")
+                _, indexed = memory_provenance._compact_file_index(target, MEM_DIR, text=staged_text)
+                if (parsed != meta or indexed.get(cid) != meta or recap != summary
+                        or _compact_section(staged_text, "Открытые нити") != inherited_open_threads
+                        or cid in evidence["compacts"] or cid in evidence["duplicate_compacts"]):
+                    raise ValueError("candidate failed canonical readback or collided")
+                # Do not share the public resolver memo with a hypothetical candidate.
+                overlay = {key: evidence[key] for key in ("events", "current_event_ids")}
+                overlay["places"] = {**evidence["places"], **additions}
+                overlay["compacts"] = {**evidence["compacts"], cid: meta}
+                if (memory_provenance.compact_coverage(cid, overlay).get("valid") is not True
+                        or memory_provenance.compact_evidence(cid, overlay).get("valid") is not True):
+                    raise ValueError("candidate lacks positive current coverage")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # 06.12: перед публикацией сверяются ИСТОЧНИКИ МЕСТА — его события, свёртки и
+                # связи. Прежняя сверка отпечатка всей жизни срывала уже доказанную свёртку
+                # любого сообщения другой комнаты. Своё изменение по-прежнему останавливает.
+                memory_provenance.publication_drift(
+                    MEM_DIR, evidence, snapshot_stamp, place=chat,
+                    belongs=_publication_belongs(chat))
+                # Commit only bindings that the private proof actually used. They
+                # must be visible before a reader can see the compact, and no writer
+                # may change the scope between this comparison and os.link.
+                with _BINDINGS_LOCK:
+                    with _bindings_write_lock():
+                        _bind_place_locked(chat, additions)
+                        expected_places = overlay["places"]
+                        actual_places = bindings()
+                        expected_scope = memory_provenance.publication_place_scope(expected_places, chat)
+                        actual_scope = memory_provenance.publication_place_scope(actual_places, chat)
+                        if (expected_scope != actual_scope or any(
+                                actual_places.get(key) != expected_places.get(key)
+                                for key in expected_scope)):
+                            raise ValueError("canonical bindings changed before publication")
+                        # Bindings are append-only aliases; a link failure never rewrites their history.
+                        os.link(staged, target)
+        except memory_provenance.PublicationEvidenceChanged:
+            # A late append requires a fresh proof, never publication on a stale
+            # snapshot. Preserve the authored error contract and the model text.
+            return {"ok": False, "reason": "compact_readback_failed", "folded": 0,
+                    "proof_changed": True, "retained_text": summary}
+        except Exception:
+            log.warning("новая свёртка %s не опубликована", chat, exc_info=True)
+            return {"ok": False, "reason": "compact_readback_failed", "folded": 0,
+                    "retained_text": summary}
         if payload["kind"] == "hot":
             # Keep the pre-authored-fold episode artifacts: deterministic gap
             # grouping and verbatim source anchors, never another model's prose.
@@ -4607,9 +4870,6 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
             replacements = current["replacement_compact_ids"]
             _append_refresh_receipt(chat, current, replacements)
             state = _rebuild_state_locked(chat)
-            # The receipt of a fold request the window no longer issues (its button
-            # refuses since the author writes the recap); it only closes one that
-            # an older installation left waiting for this very room.
             _complete_authored_fold_request(chat, meta["id"], len(ids), len(state["hot"]))
             clear_fold_offer(chat)
             return {"ok": True, "folded": len(ids), "compact_id": meta["id"],
@@ -4620,15 +4880,20 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
             row for row in state["hot" if payload["kind"] == "hot" else "frontier"]
             if str(row.get("id")) not in set(ids)
             or (payload["kind"] == "hot" and row.get("state_residual"))]
+        if previous:
+            state["frontier"] = [row for row in state["frontier"]
+                                 if str(row.get("id") or "") != str(previous["id"])]
         state["frontier"].append(meta)
         append_event("memory_compact", chat_id=chat,
                      text=f"{'Maintenance model' if provenance else 'Author'} → {meta['id']}",
                      source="maintenance_model" if provenance else "acting_agent", refs=ids,
-                     meta={"compact_id": meta["id"], "tier": payload["tier"], "selection": selection,
+                     meta={"compact_id": meta["id"], "tier": tier, "selection": selection,
                            **({"repair_provenance": provenance} if provenance else {})})
         _save_state(state)
         clear_fold_offer(chat)
-        _complete_authored_fold_request(chat, meta["id"], len(ids), len(state["hot"]))
-        return {"ok": True, "folded": len(ids), "compact_id": meta["id"], "path": meta["path"],
-                "source_ids": ids, "hot": len(state["hot"]), "recap": summary,
-                "surface": "episodic_memory_not_current_tool_history"}
+        applied = {"ok": True, "folded": len(ids), "compact_id": meta["id"], "path": meta["path"],
+                   "source_ids": ids, "hot": len(state["hot"]), "recap": summary,
+                   "surface": "episodic_memory_not_current_tool_history"}
+        if previous:
+            applied.update(merged_compact_id=str(previous["id"]), history_preserved=True)
+        return applied

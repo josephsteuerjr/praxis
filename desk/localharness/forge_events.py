@@ -12,6 +12,9 @@ log = logging.getLogger("helene.forge-events")
 
 
 def key(event):
+    if event.get("kind") == "forge_review_result":
+        from core.events import delivery_key
+        return delivery_key(event)
     return str(event.get("dedup_key") or event.get("id") or "")
 
 
@@ -21,6 +24,8 @@ class ForgeEvents:
         self.forge, self.perception = forge, perception
         self.path = continuity.desks.tree / "memory" / ".state" / "helene-forge-handoff.json"
         self.last = 0.0
+        self._prefer_ordinary = False
+        self._next_reconcile = 0.0
         # Install before structural recovery and the first generic resume scan.
         continuity.forge_exclusions = self.excluded_runs
 
@@ -36,7 +41,7 @@ class ForgeEvents:
             raise ValueError("Invalid Forge handoff identity")
         keys = set()
         for row in rows:
-            if (not isinstance(row, dict) or row.get("kind") != "subagent_result"
+            if (not isinstance(row, dict) or row.get("kind") not in {"subagent_result", "forge_review_result"}
                     or not isinstance(row.get("dedup_key") or row.get("id"), str)
                     or not key(row).strip()):
                 raise ValueError("Invalid held Forge event")
@@ -235,7 +240,17 @@ class ForgeEvents:
     def tick(self):
         if not self.events.enabled() or not self.continuity.agent.llm.configured():
             return
-        self.forge.reconcile_subagent_events()
+        # The consumer runs on every UI-loop tick. A recovery scan is a
+        # backstop, never required for newly journalled publications.
+        now = time.monotonic()
+        if now >= self._next_reconcile:
+            self.forge.reconcile_subagent_events()
+            self._next_reconcile = now + 15.0
+            if hasattr(self.continuity.agent, "forge_wake_key"):
+                # Typed review subjects live under their parent Forge task.
+                # The installation updater uses a separate coordinator.
+                import forge_review
+                forge_review.tick()
         if self._reconcile():
             return
         gap = float(self.perception.value("forge_event_gap_sec"))
@@ -243,14 +258,40 @@ class ForgeEvents:
             return
         # Exclude BEFORE the journal's page limit and before any ACK or bump.
         _, blocked = self._held()
-        pending = self.events.undelivered({"subagent_result"}, exclude_keys=blocked)
+        agent = self.continuity.agent
+        # Use the edition activation hook, including owner binding, busy state
+        # and Stop. The linked claim owns its run instead of the ordinary slot.
+        if hasattr(agent, "forge_wake_key"):
+            import work_return
+            import tasks
+            from core import subagents
+            blocked.update(subagents.event_key(*pair) for pair in tasks.selected_forge_pairs())
+            base = agent.BASE
+            if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2" or (base / "memory/work/linked").is_dir():
+                owned, entered = work_return.pump_pass(
+                    base, agent._runs(), blocked, agent.forge_event_turn,
+                    agent.forge_wake_key, prefer_ordinary=self._prefer_ordinary)
+                self._prefer_ordinary = entered
+                if entered:
+                    self.last = time.time()
+                    return
+                blocked.update(owned)
+            if not self.events.enabled():
+                return
+            pending = work_return.ordinary_page(base, blocked)
+        else:
+            pending = self.events.undelivered({"subagent_result"}, exclude_keys=blocked)
         dedicated = [event for event in pending if self._dedicated(event)]
         self._accepted(dedicated)
         pending = [event for event in pending if event not in dedicated]
         if not pending:
             return
         self.last = time.time()
-        counts = self.events.bump_attempts([key(event) for event in pending])
+        keys = [key(event) for event in pending]
+        preview = getattr(self.events, "next_attempts_if", None)
+        counts = preview(keys, self.events.enabled) if preview else self.events.bump_attempts(keys)
+        if not counts:
+            return
         shown = self.forge._wake_load_seen()
         quiet, loud, exhausted = [], [], []
         for event in pending:
@@ -274,6 +315,13 @@ class ForgeEvents:
             try:
                 with self.continuity.activation(before):
                     self.continuity.agent.forge_event_turn(loud)
+            except Exception:
+                claim = self._current()
+                if preview and claim:
+                    manager = agent._runs()
+                    if manager.manifest(claim["run_id"])["status"] == "failed":
+                        self.events.bump_attempts_if([key(item) for item in loud], self.events.enabled)
+                raise
             finally:
                 self._reconcile()
         self.events.compact()

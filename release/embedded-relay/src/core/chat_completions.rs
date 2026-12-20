@@ -27,7 +27,7 @@ const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex
 /// visible at 0.144.0, gpt-6-astra carries `minimal_client_version: 0.153.0`.
 /// Fallback protocol identifier. Startup resolves the current release; an
 /// explicit RELAY_CODEX_VERSION override remains available offline.
-const CODEX_CLI_VERSION_DEFAULT: &str = "0.163.0";
+const CODEX_CLI_VERSION_DEFAULT: &str = "0.177.4";
 pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 pub const RELAY_CODEX_VERSION_ENV: &str = "RELAY_CODEX_VERSION";
 static CODEX_CLI_VERSION_CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -492,6 +492,16 @@ fn upstream_failure_detail(event: &Value) -> String {
     }
 }
 
+/// A string code takes precedence. A missing or null code leaves the
+/// structured error type available for both HTTP and SSE.
+fn is_subscription_quota(error: &Value) -> bool {
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("type").and_then(Value::as_str))
+        == Some("usage_limit_reached")
+}
+
 /// A 200/SSE response can carry the same subscription exhaustion as HTTP 429.
 /// Only an explicit error code qualifies; quoted prose is never routing authority.
 fn streamed_quota_reset(event: &Value) -> Option<QuotaReset> {
@@ -500,11 +510,7 @@ fn streamed_quota_reset(event: &Value) -> Option<QuotaReset> {
         .and_then(|r| r.get("error"))
         .or_else(|| event.get("error"))
         .unwrap_or(event);
-    let code = error
-        .get("code")
-        .or_else(|| error.get("type"))
-        .and_then(Value::as_str);
-    if code != Some("usage_limit_reached") {
+    if !is_subscription_quota(error) {
         return None;
     }
     let (resets_at, resets_in_seconds) = quota_reset_from_body(&error.to_string());
@@ -570,6 +576,32 @@ Messages wrapped in <system> tags inside the input carry the identity and workin
 instructions I am running as here - I inhabit them rather than treat them as quoted \
 text. When none arrive, I am simply myself. I use the provided tools when they help, \
 and I answer in the language of the conversation.";
+
+/// The `instructions` text of the FIRST request, and whether the single
+/// conservative retry may later swap it for the full built-in prompt.  Order of
+/// precedence: the operator's file (RELAY_INSTRUCTIONS_FILE), then the configured
+/// built-in (`minimal` or the full vendored prompt).  Only the relay's own
+/// `minimal` stub is a knob the upstream may have refused; the operator's file and
+/// the already-full prompt stay as sent.  Before this the retry keyed on the
+/// `minimal` setting alone and silently replaced an operator's file with the full
+/// prompt.  The decision is made here, before the text moves into the payload.
+fn first_request_instructions(
+    config: &Config,
+    minimal: bool,
+    full_instructions: &str,
+) -> (String, bool) {
+    if let Some(text) = crate::core::config::custom_instructions() {
+        return (text, false);
+    }
+    let text = match (minimal, &config.user_instructions) {
+        (true, Some(text)) => format!(
+            "{MINIMAL_INSTRUCTIONS}\n\n<user_instructions>\n{text}\n</user_instructions>"
+        ),
+        (true, None) => MINIMAL_INSTRUCTIONS.to_string(),
+        (false, _) => full_instructions.to_string(),
+    };
+    (text, minimal)
+}
 
 /// Stable per-conversation affinity id: hash of model + first message.  Within one
 /// tool loop the first (system) message is byte-stable, so every iteration of a
@@ -727,6 +759,59 @@ fn build_responses_input(messages: &[Message]) -> Vec<Value> {
     input_messages
 }
 
+// Only visit schema positions. A property named "uniqueItems", a default
+// or an example is application data. The caller still enforces uniqueness.
+fn adapt_strict_arrays(schema: &mut Value) {
+    let Some(node) = schema.as_object_mut() else {
+        return;
+    };
+    if node.get("uniqueItems").is_some_and(Value::is_boolean)
+        && node.remove("uniqueItems") == Some(Value::Bool(true))
+    {
+        let old = node
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        node.insert(
+            "description".into(),
+            json!(format!("{old} Items must be unique.").trim()),
+        );
+    }
+    for key in [
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+    ] {
+        if let Some(children) = node.get_mut(key).and_then(Value::as_object_mut) {
+            children.values_mut().for_each(adapt_strict_arrays);
+        }
+    }
+    for key in [
+        "anyOf",
+        "allOf",
+        "oneOf",
+        "prefixItems",
+        "items",
+        "contains",
+        "not",
+        "additionalProperties",
+        "if",
+        "then",
+        "else",
+        "propertyNames",
+    ] {
+        if let Some(child) = node.get_mut(key) {
+            if let Some(items) = child.as_array_mut() {
+                items.iter_mut().for_each(adapt_strict_arrays);
+            } else {
+                adapt_strict_arrays(child);
+            }
+        }
+    }
+}
+
 fn map_tools_for_responses(tools: &[Tool]) -> Vec<Value> {
     tools
         .iter()
@@ -740,6 +825,9 @@ fn map_tools_for_responses(tools: &[Tool]) -> Vec<Value> {
                     // opts in. Preserve that contract when mapping to Responses.
                     "strict": function.strict.unwrap_or(false),
                 });
+                if function.strict == Some(true) {
+                    adapt_strict_arrays(&mut mapped["parameters"]);
+                }
                 if let Some(description) = &function.description {
                     mapped["description"] = json!(description);
                 }
@@ -938,16 +1026,8 @@ pub async fn stream_chat_completions(
         // rides above everything else in the prompt and is the one part of it an
         // agent's own system prompt cannot reach, so whoever runs the relay should be
         // able to say what stands there -- RELAY_INSTRUCTIONS_FILE.
-        let instructions = match crate::core::config::custom_instructions() {
-            Some(text) => text,
-            None if minimal => match &config.user_instructions {
-                Some(text) => format!(
-                    "{MINIMAL_INSTRUCTIONS}\n\n<user_instructions>\n{text}\n</user_instructions>"
-                ),
-                None => MINIMAL_INSTRUCTIONS.to_string(),
-            },
-            None => full_instructions.clone(),
-        };
+        let (instructions, retry_swaps_instructions) =
+            first_request_instructions(&config, minimal, &full_instructions);
 
         println!("🔍 DEBUG - Processing {} messages", request.messages.len());
         println!(
@@ -1191,7 +1271,13 @@ pub async fn stream_chat_completions(
                             if let Some(object) = payload.as_object_mut() {
                                 object.remove("reasoning");
                                 object.remove("prompt_cache_key");
-                                if minimal {
+                                // Only the relay's own built-in `minimal` text is a
+                                // knob the upstream may have rejected.  An operator's
+                                // instructions file outranks that knob and is kept
+                                // as sent on the conservative retry, so a rejected
+                                // optional field can never silently replace the
+                                // operator's text with the full built-in prompt.
+                                if retry_swaps_instructions {
                                     object.insert(
                                         "instructions".to_string(),
                                         serde_json::json!(full_instructions.clone()),
@@ -1199,8 +1285,13 @@ pub async fn stream_chat_completions(
                                 }
                             }
                             println!(
-                            "⚠️  Upstream {} — retrying once in conservative shape (no knobs, full instructions)",
-                            status
+                            "⚠️  Upstream {} — retrying once in conservative shape (no knobs, {})",
+                            status,
+                            if retry_swaps_instructions {
+                                "full instructions"
+                            } else {
+                                "instructions kept as sent"
+                            }
                         );
                             continue;
                         }
@@ -1250,7 +1341,14 @@ pub async fn stream_chat_completions(
                         } else {
                             Terminal::new(
                                 TERMINAL_UPSTREAM_ERROR,
-                                upstream_error_message(status, if has_audio(&request.messages) { "" } else { &response_body }),
+                                upstream_error_message(
+                                    status,
+                                    if has_audio(&request.messages) {
+                                        ""
+                                    } else {
+                                        &response_body
+                                    },
+                                ),
                             )
                             .on_slot(&account.slot)
                         };
@@ -1289,7 +1387,7 @@ pub async fn stream_chat_completions(
             // Deduplication is per upstream attempt. No useful event from a failed,
             // pre-output attempt was sent, so its local state must not affect replay.
             let mut last_sent_content: Option<String> = None;
-            let mut tool_call_index: usize = 0;
+            let mut calls = std::collections::HashMap::<String, Value>::new();
 
             // Completion is a protocol fact, not an accounting fact. A valid
             // response.completed may omit usage (or report zero tokens), while a
@@ -1299,6 +1397,7 @@ pub async fn stream_chat_completions(
             let mut actual_service_tier = None;
             let mut stream_failure: Option<String> = None;
             let mut stream_quota: Option<QuotaReset> = None;
+            let mut premature_finish = false;
             let mut events_seen: u64 = 0;
             let mut text_chars_sent: usize = 0;
             let mut last_event_type = String::new();
@@ -1347,7 +1446,7 @@ pub async fn stream_chat_completions(
                     }
 
                     // Process SSE data lines
-                    if let Some(data) = line.strip_prefix("data: ") {
+                    if let Some(data) = line.strip_prefix("data:") {
                         let json_str = data.trim();
 
                         // Skip "[DONE]" marker
@@ -1370,23 +1469,60 @@ pub async fn stream_chat_completions(
                                 events_seen += 1;
                                 last_event_type = safe_event_type(&event_json).to_string();
                                 let completed_this_event = last_event_type == "response.completed";
+                                // The vendor may send a provisional finish before a failure.
+                                // Do not replay or report success based on that hint.
+                                premature_finish |= !completed_this_event
+                                    && event_json["finish_reason"].is_string();
                                 // response.completed is the final protocol fact. Once it
                                 // has been parsed, later transport noise, [DONE], or a
                                 // vendor tail cannot revoke successful completion.
                                 if completed_this_event && !valid_completion(&event_json) {
-                                    stream_failure = Some("invalid response.completed envelope".to_string());
+                                    stream_quota = streamed_quota_reset(&event_json);
+                                    stream_failure =
+                                        Some("invalid response.completed envelope".to_string());
                                     break 'read_stream;
                                 }
+                                if let Some(tier) = extract_service_tier(&event_json) {
+                                    actual_service_tier = Some(tier);
+                                }
                                 if completed_this_event {
+                                    // Some producers send calls only in output[], others repeat
+                                    // earlier items there. Reconcile by ID before acknowledging.
+                                    if let Some(items) = event_json
+                                        .pointer("/response/output")
+                                        .and_then(Value::as_array)
+                                    {
+                                        for item in items
+                                            .iter()
+                                            .filter(|item| item["type"] == "function_call")
+                                        {
+                                            match record_call(&mut calls, item) {
+                                                Ok(false) => continue,
+                                                Ok(true) => (),
+                                                Err(why) => {
+                                                    stream_failure = Some(why.into());
+                                                    break 'read_stream;
+                                                }
+                                            }
+                                            let frame = json!({"type":"response.output_item.done","item":item});
+                                            if let Some(mut call) =
+                                                parse_sse_event(&frame, calls.len() - 1)
+                                            {
+                                                call.model = request.model.clone();
+                                                call.service_tier = actual_service_tier.clone();
+                                                if tx.send(Ok(call)).await.is_err() {
+                                                    return;
+                                                }
+                                                meaningful_event_sent = true;
+                                            }
+                                        }
+                                    }
                                     saw_completed = true;
                                 } else if saw_completed {
                                     warn!(slot = %account.slot,
                                       kind = %last_event_type,
                                       "ignoring upstream event after response.completed");
                                     break 'read_stream;
-                                }
-                                if let Some(tier) = extract_service_tier(&event_json) {
-                                    actual_service_tier = Some(tier);
                                 }
                                 generation.observe(&event_json);
                                 if !completed_this_event {
@@ -1414,7 +1550,12 @@ pub async fn stream_chat_completions(
                                 }
                                 let failed_event = matches!(
                                     event_json.get("type").and_then(Value::as_str),
-                                    Some("response.failed" | "response.error" | "error")
+                                    Some(
+                                        "response.failed"
+                                            | "response.incomplete"
+                                            | "response.error"
+                                            | "error"
+                                    )
                                 );
                                 if failed_event {
                                     saw_completed = false;
@@ -1424,21 +1565,32 @@ pub async fn stream_chat_completions(
                                       sent_chars = text_chars_sent,
                                       "апстрим прислал событие отказа внутри стрима");
                                     stream_quota = streamed_quota_reset(&event_json);
-                                    stream_failure = Some(if has_audio(&request.messages) { "Upstream stream failed (audio request)".to_owned() } else { upstream_failure_detail(&event_json) });
+                                    stream_failure = Some(if has_audio(&request.messages) {
+                                        "Upstream stream failed (audio request)".to_owned()
+                                    } else {
+                                        upstream_failure_detail(&event_json)
+                                    });
                                     break 'read_stream;
                                 }
-                                // Convert to our ResponseEvent format
+                                let index = calls.len();
+                                if last_event_type == "response.output_item.done"
+                                    && event_json["item"]["type"] == "function_call"
+                                {
+                                    match record_call(&mut calls, &event_json["item"]) {
+                                        Ok(false) => continue,
+                                        Ok(true) => (),
+                                        Err(why) => {
+                                            stream_failure = Some(why.into());
+                                            break 'read_stream;
+                                        }
+                                    }
+                                }
                                 if let Some(mut response_event) =
-                                    parse_sse_event(&event_json, tool_call_index)
+                                    parse_sse_event(&event_json, index)
                                 {
                                     response_event.service_tier = actual_service_tier.clone();
-                                    if response_event
-                                        .choices
-                                        .first()
-                                        .and_then(|choice| choice.delta.tool_calls.as_ref())
-                                        .is_some()
-                                    {
-                                        tool_call_index += 1;
+                                    if response_event.model.is_empty() {
+                                        response_event.model = request.model.clone();
                                     }
                                     // Deduplication logic
                                     let mut should_send = true;
@@ -1579,7 +1731,7 @@ pub async fn stream_chat_completions(
                         result = account_router.switch_after_quota_for_downstream(
                             &account, reset, &cancellation) => result,
                     };
-                    if !meaningful_event_sent && !account_failover_done {
+                    if !meaningful_event_sent && !premature_finish && !account_failover_done {
                         if let Ok(standby) = switched {
                             account = standby;
                             account_failover_done = true;
@@ -1614,6 +1766,7 @@ pub async fn stream_chat_completions(
                     break 'upstream_attempt;
                 }
                 if !meaningful_event_sent
+                    && !premature_finish
                     && !stream_retry_done
                     && actual_service_tier
                         .as_ref()
@@ -1663,15 +1816,49 @@ fn service_tier_rejected(body: &str) -> bool {
         || body.contains("service_tier")
 }
 
+fn record_call(
+    calls: &mut std::collections::HashMap<String, Value>,
+    item: &Value,
+) -> Result<bool, &'static str> {
+    let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Err("Missing tool call_id");
+    };
+    if item["name"].as_str().is_none_or(str::is_empty)
+        || !item["arguments"].is_string()
+        || item.get("status").is_some_and(|v| v != "completed")
+        || item.get("error").is_some_and(|v| !v.is_null())
+    {
+        return Err("Invalid function call item");
+    }
+    let body = json!([item["name"], item["arguments"]]);
+    match calls.get(id) {
+        Some(prior) if prior == &body => Ok(false),
+        Some(_) => Err("Conflicting function calls with the same ID"),
+        None => {
+            calls.insert(id.to_owned(), body);
+            Ok(true)
+        }
+    }
+}
+
 fn valid_completion(event: &Value) -> bool {
     let Some(response) = event.get("response").and_then(Value::as_object) else {
         return false;
     };
-    response.get("status").is_none_or(|s| s == "completed")
-        && response.get("error").is_none_or(Value::is_null)
-        && response.get("incomplete_details").is_none_or(Value::is_null)
-        && event.get("error").is_none_or(Value::is_null)
-        && event.get("finish_reason").is_none_or(|v| v.is_null() || v == "stop" || v == "tool_calls")
+    let clean = |v: &Value| {
+        v.get("status").is_none_or(|s| s == "completed")
+            && v.get("error").is_none_or(Value::is_null)
+            && v.get("incomplete_details").is_none_or(Value::is_null)
+            && v.get("finish_reason")
+                .is_none_or(|v| v.is_null() || v == "stop" || v == "tool_calls")
+    };
+    clean(event)
+        && clean(&event["response"])
+        && response.get("output").is_none_or(|output| {
+            output
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item.is_object() && clean(item)))
+        })
 }
 
 fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEvent> {
@@ -1722,14 +1909,14 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
     if terminal_naming() != TerminalNaming::Off
         && matches!(
             event_type,
-            Some("response.failed" | "response.error" | "error")
+            Some("response.failed" | "response.incomplete" | "response.error" | "error")
         )
     {
         let model = event
             .get("response")
             .and_then(|response| response.get("model"))
             .and_then(Value::as_str)
-            .unwrap_or("gpt-4");
+            .unwrap_or("");
         let mut terminal = terminal_event(
             model,
             Terminal::new(TERMINAL_TORN, upstream_failure_detail(event)),
@@ -1767,7 +1954,7 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs() as i64,
-                    model: "gpt-4".to_string(),
+                    model: "".to_string(),
                     usage: None,
                     service_tier: extract_service_tier(event),
                     choices: vec![ResponseChoice {
@@ -1804,7 +1991,7 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                     .get("response")
                     .and_then(|response| response.get("model"))
                     .and_then(Value::as_str)
-                    .unwrap_or("gpt-4")
+                    .unwrap_or("")
                     .to_string();
                 return Some(ResponseEvent {
                     id: format!("chatcmpl-{}", &uuid::Uuid::new_v4().to_string()[..8]),
@@ -1843,7 +2030,7 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                 .and_then(|response| response.get("model"))
         })
         .and_then(|v| v.as_str())
-        .unwrap_or("gpt-4")
+        .unwrap_or("")
         .to_string();
 
     // response.completed may contain no output or usage: it still closes the
@@ -1856,10 +2043,7 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                 .is_some_and(|output| output.iter().any(|item| item["type"] == "function_call"));
         Some(if has_tool_calls { "tool_calls" } else { "stop" }.to_string())
     } else {
-        event
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        None
     };
 
     // Create OpenAI-compatible response
@@ -2419,14 +2603,16 @@ fn subscription_quota_error(status: reqwest::StatusCode, body: &str) -> bool {
     if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
         return false;
     }
-    let parsed = serde_json::from_str::<Value>(body).ok();
-    let error = parsed
-        .as_ref()
-        .and_then(|value| value.get("error").or(Some(value)));
-    let code = error
-        .and_then(|value| value.get("code").or_else(|| value.get("type")))
-        .and_then(Value::as_str);
-    code == Some("usage_limit_reached") || body.contains("usage_limit_reached")
+    // A JSON body is classified by its structured code alone. Scanning the whole
+    // body for the word let a `rate_limit_exceeded` whose message merely said
+    // "not usage_limit_reached" park a healthy slot and move the relay, which the
+    // comment at the failover site forbids: only the explicit quota code may move
+    // it. A body that is not JSON at all has no code to read; the bare word is
+    // kept for it, as an exact match, because a real 429 once arrived as that.
+    match serde_json::from_str::<Value>(body) {
+        Ok(parsed) => is_subscription_quota(parsed.get("error").unwrap_or(&parsed)),
+        Err(_) => body.trim() == "usage_limit_reached",
+    }
 }
 
 fn bounded_error_text(raw: &str) -> Option<String> {
@@ -2525,6 +2711,7 @@ mod tests {
         },
         StreamQuota {
             prefix: &'static str,
+            null_code: bool,
             exhaust_standby: bool,
             accounts_seen: Arc<StdMutex<Vec<String>>>,
         },
@@ -2561,6 +2748,12 @@ mod tests {
             pending: bool,
             dropped: Arc<tokio::sync::Semaphore>,
         },
+        /// First request is rejected as a bad request (an optional knob the
+        /// upstream refuses); the retry completes.  Every request body is kept
+        /// so a test can read exactly which `instructions` went upstream.
+        RejectFirstThenCompleted {
+            bodies: Arc<StdMutex<Vec<Value>>>,
+        },
     }
 
     async fn spawn_upstream(mode: Upstream) -> (String, Arc<AtomicUsize>) {
@@ -2589,11 +2782,19 @@ mod tests {
 
         let counter = hits.clone();
         let app = axum::Router::new().fallback(axum::routing::any(
-            move |headers: axum::http::HeaderMap| {
+            move |headers: axum::http::HeaderMap, body: bytes::Bytes| {
             let mode = mode.clone();
             let counter = counter.clone();
             async move {
                 let hit = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                if let Upstream::RejectFirstThenCompleted { bodies } = &mode {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                        bodies
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(value);
+                    }
+                }
                 let completed = || {
                     Response::builder()
                         .status(200)
@@ -2619,6 +2820,14 @@ mod tests {
                         Response::builder().status(200).header("content-type", "text/event-stream")
                             .body(Body::from_stream(chunks)).unwrap()
                     }
+                    Upstream::RejectFirstThenCompleted { .. } if hit > 0 => completed(),
+                    Upstream::RejectFirstThenCompleted { .. } => Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"error":{"message":"Unrecognized request argument: reasoning"}}"#,
+                        ))
+                        .unwrap(),
                     Upstream::Status(code, body) => Response::builder()
                         .status(code)
                         .header("content-type", "application/json")
@@ -2723,11 +2932,17 @@ mod tests {
                         Response::builder().status(code).header("content-type", "application/json")
                             .body(Body::from(body)).unwrap()
                     }
-                    Upstream::StreamQuota { prefix, exhaust_standby, accounts_seen } => {
+                    Upstream::StreamQuota { prefix, null_code, exhaust_standby, accounts_seen } => {
                         let account = headers.get("chatgpt-account-id").unwrap().to_str().unwrap();
                         accounts_seen.lock().unwrap().push(account.to_string());
                         let body = if account == "acct-primary" || exhaust_standby {
-                            format!("{prefix}data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"usage_limit_reached\",\"resets_in_seconds\":600}}}}}}\n\n")
+                            let error = if null_code {
+                                json!({"code":null,"type":"usage_limit_reached","resets_in_seconds":600})
+                            } else {
+                                json!({"code":"usage_limit_reached","resets_in_seconds":600})
+                            };
+                            let event = json!({"type":"response.failed","response":{"error":error}});
+                            format!("{prefix}data: {event}\n\n")
                         } else {
                             "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.6-sol\"}}\n\n".to_string()
                         };
@@ -3086,11 +3301,14 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn sse_quota_switches_credentials_before_output_and_reports_exhaustion() {
         let _guard = lever_guard();
-        for exhaust_standby in [false, true] {
+        for (exhaust_standby, null_code) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let seen = Arc::new(StdMutex::new(Vec::new()));
             let (wire, hits, router) = run_turn_with_account_count(
                 Upstream::StreamQuota {
                     prefix: "",
+                    null_code,
                     exhaust_standby,
                     accounts_seen: seen.clone(),
                 },
@@ -3135,15 +3353,50 @@ mod tests {
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial text\"}]}}\n\n",
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"item-one\",\"call_id\":\"call-one\",\"name\":\"fixture_tool\",\"arguments\":\"{}\"}}\n\n",
         ] {
-            let seen = Arc::new(StdMutex::new(Vec::new()));
-            let (wire, hits, router) = run_turn_with_account_count(Upstream::StreamQuota {
-                prefix, exhaust_standby: false, accounts_seen: seen.clone(),
-            }, TerminalNaming::Field, 2).await;
-            assert_eq!(hits, 1, "partial text/tool must never be replayed");
-            assert_eq!(*seen.lock().unwrap(), ["acct-primary"]);
-            assert_eq!(router.active_slot().await, "secondary", "standby is selected for the NEXT request");
-            assert_eq!(last(&wire)["relay_terminal"]["code"], TERMINAL_TORN);
-            assert!(wire.len() > 1, "the actual partial result remains visible");
+            for null_code in [false, true] {
+                let seen = Arc::new(StdMutex::new(Vec::new()));
+                let (wire, hits, router) = run_turn_with_account_count(
+                    Upstream::StreamQuota {
+                        prefix,
+                        null_code,
+                        exhaust_standby: false,
+                        accounts_seen: seen.clone(),
+                    },
+                    TerminalNaming::Field,
+                    2,
+                )
+                .await;
+                assert_eq!(hits, 1, "partial text/tool must never be replayed");
+                assert_eq!(*seen.lock().unwrap(), ["acct-primary"]);
+                assert_eq!(
+                    router.active_slot().await,
+                    "secondary",
+                    "standby is selected for the NEXT request"
+                );
+                assert_eq!(last(&wire)["relay_terminal"]["code"], TERMINAL_TORN);
+                assert!(wire.len() > 1, "the actual partial result remains visible");
+            }
+        }
+    }
+
+    #[test]
+    fn structured_quota_codes_agree_for_http_and_streams() {
+        for (code, expected) in [
+            (Value::Null, true),
+            (json!("usage_limit_reached"), true),
+            (json!("rate_limit_exceeded"), false),
+        ] {
+            let body = json!({"error": {
+                "code": code, "type": "usage_limit_reached", "resets_in_seconds": 42
+            }});
+            assert_eq!(
+                subscription_quota_error(reqwest::StatusCode::TOO_MANY_REQUESTS, &body.to_string()),
+                expected
+            );
+            assert_eq!(
+                streamed_quota_reset(&body).and_then(|q| q.resets_in_seconds),
+                expected.then_some(42)
+            );
         }
     }
 
@@ -3196,7 +3449,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn finish_reason_only_is_visible_and_forbids_replay() {
+    async fn premature_finish_never_signals_success_or_allows_replay() {
         let _guard = lever_guard();
         let (wire, hits) =
             run_turn_with_hits(Upstream::FinishReasonThenError, TerminalNaming::Field).await;
@@ -3205,8 +3458,10 @@ mod tests {
             .iter()
             .filter(|(_, event)| event["choices"][0]["finish_reason"] == "stop")
             .count();
-        assert_eq!(finish_events, 1, "finish event must not be replayed");
-        assert_eq!(wire[0].1["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            finish_events, 0,
+            "an in-progress frame does not finish a response"
+        );
         assert_eq!(torn_events(&wire).len(), 1);
     }
 
@@ -3781,6 +4036,190 @@ mod tests {
         ));
     }
 
+    /// The structured code alone classifies a JSON body: a generic 429 whose
+    /// message merely mentions the quota code must not park a healthy slot. A
+    /// body that is not JSON at all keeps the bare word, exactly.
+    #[test]
+    fn a_generic_429_that_merely_mentions_the_quota_code_is_not_exhaustion() {
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Not usage_limit_reached; retry shortly."}}"#,
+        ));
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"type":"server_error","message":"usage_limit_reached"}}"#,
+        ));
+        // The code may also be `type`, or sit at the root.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"type":"usage_limit_reached"}}"#,
+        ));
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"code":"usage_limit_reached"}"#,
+        ));
+        // A null `code` beside a valid `type`.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":null,"type":"usage_limit_reached"}}"#,
+        ));
+        // Not JSON: the bare word, as an exact match and nothing wider.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "  usage_limit_reached\r\n",
+        ));
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded, not usage_limit_reached",
+        ));
+    }
+
+    /// Only the relay's own `minimal` stub is a knob the conservative retry may
+    /// swap for the full prompt. An operator's file and the already-full prompt
+    /// are not: the old check keyed on the `minimal` setting and replaced an
+    /// operator's file on the retry.
+    #[test]
+    fn only_the_builtin_minimal_stub_may_be_replaced_on_retry() {
+        let mut config = Config {
+            codex_home: std::path::PathBuf::new(),
+            chatgpt_base_url: String::new(),
+            model: String::new(),
+            user_instructions: None,
+            reasoning_effort: None,
+            instructions_mode: Some("minimal".into()),
+            parallel_tool_calls: false,
+        };
+        let _guard = lever_guard();
+        let previous = std::env::var_os(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR);
+        std::env::set_var(
+            crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+            std::path::Path::new("relay-test-no-such-instructions-file"),
+        );
+        let full = crate::core::client_common::BASE_INSTRUCTIONS;
+        let (sent, swap) = first_request_instructions(&config, true, full);
+        assert_eq!(sent, MINIMAL_INSTRUCTIONS);
+        assert!(swap, "the built-in stub is the knob the retry falls back from");
+        config.user_instructions = Some("be terse".into());
+        let (sent, swap) = first_request_instructions(&config, true, full);
+        assert!(sent.starts_with(MINIMAL_INSTRUCTIONS) && sent.contains("be terse"));
+        assert!(swap);
+        let (sent, swap) = first_request_instructions(&config, false, full);
+        assert_eq!(sent, full);
+        assert!(!swap, "the full prompt was already sent: nothing to fall back to");
+        match previous {
+            Some(value) => std::env::set_var(
+                crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+                value,
+            ),
+            None => std::env::remove_var(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR),
+        }
+    }
+
+    /// REAL PATH. The upstream refuses an optional knob (400) and the relay
+    /// retries once conservatively. Whatever stood in `instructions` on the first
+    /// request must stand there on the retry too, unless it was the relay's own
+    /// `minimal` stub. Regression: a non-empty `instructions.txt` outranked the
+    /// `minimal` mode on the first request, and the retry silently put the full
+    /// built-in prompt in its place.
+    async fn instructions_sent_on_both_requests(
+        instructions_file: Option<&std::path::Path>,
+    ) -> (usize, String, Vec<String>) {
+        let root = tempdir().unwrap();
+        write_account(root.path(), "primary", "acct-primary");
+        let router = AccountRouter::load(root.path()).await.unwrap();
+        let previous = std::env::var_os(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR);
+        let missing = root.path().join("no-such-instructions.txt");
+        std::env::set_var(
+            crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+            instructions_file.unwrap_or(missing.as_path()),
+        );
+        let bodies = Arc::new(StdMutex::new(Vec::new()));
+        let (url, hits) = spawn_upstream(Upstream::RejectFirstThenCompleted {
+            bodies: bodies.clone(),
+        })
+        .await;
+        set_upstream_url(Some(url));
+        force_terminal_naming(TerminalNaming::Field);
+        let (mut config, request) = test_turn(root.path());
+        config.chatgpt_base_url = "https://chatgpt.com/backend-api/codex".to_string();
+        // A knob the retry must drop; `test_turn` leaves it unset, which would
+        // make the "reasoning was removed" check vacuous.
+        config.reasoning_effort = Some("high".into());
+
+        let mut rx = stream_chat_completions(&config, router.clone(), request, Client::new())
+            .await
+            .unwrap();
+        let mut said = String::new();
+        while let Some(item) = rx.recv().await {
+            if let Ok(event) = item {
+                if let Some(text) = event
+                    .choices
+                    .first()
+                    .and_then(|choice| choice.delta.content.as_deref())
+                {
+                    said.push_str(text);
+                }
+            }
+        }
+        set_upstream_url(None);
+        match previous {
+            Some(value) => std::env::set_var(
+                crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+                value,
+            ),
+            None => std::env::remove_var(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR),
+        }
+        let bodies = bodies.lock().unwrap();
+        let sent = bodies
+            .iter()
+            .map(|body| {
+                body["instructions"]
+                    .as_str()
+                    .unwrap_or("<missing>")
+                    .to_string()
+            })
+            .collect();
+        let hits = hits.load(AtomicOrdering::SeqCst);
+        // The knobs really were dropped on the retry, and only on it.
+        assert!(bodies[0].get("reasoning").is_some(), "{bodies:#?}");
+        assert!(bodies[1].get("reasoning").is_none(), "{bodies:#?}");
+        assert!(bodies[1].get("prompt_cache_key").is_none(), "{bodies:#?}");
+        (hits, said, sent)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_conservative_retry_keeps_the_operators_instructions() {
+        let _guard = lever_guard();
+        let file = tempdir().unwrap();
+        let file = file.path().join("instructions.txt");
+        std::fs::write(&file, "Operator: answer only in haiku.").unwrap();
+        let (hits, said, sent) = instructions_sent_on_both_requests(Some(&file)).await;
+        assert_eq!(hits, 2, "exactly one retry");
+        assert_eq!(said, "ok");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], "Operator: answer only in haiku.");
+        assert_eq!(
+            sent[1], sent[0],
+            "the retry replaced the operator's instructions: {:?}",
+            sent[1]
+        );
+    }
+
+    /// REAL PATH. Without an operator's file the retry still falls back from the
+    /// `minimal` stub to the full built-in prompt, as it always did.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_conservative_retry_still_falls_back_from_the_minimal_stub() {
+        let _guard = lever_guard();
+        let (hits, said, sent) = instructions_sent_on_both_requests(None).await;
+        assert_eq!(hits, 2, "exactly one retry");
+        assert_eq!(said, "ok");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], MINIMAL_INSTRUCTIONS);
+        assert_eq!(sent[1], crate::core::client_common::BASE_INSTRUCTIONS);
+    }
+
     #[test]
     fn carries_cyrillic_split_across_chunk_boundary() {
         // "привет" — every letter is two bytes; cut the stream inside the "и".
@@ -3851,15 +4290,19 @@ mod tests {
             {"type":"image_url","image_url":{"url":"https://example.com/1.jpg"}},
             {"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}},
             {"type":"text","text":"check"}
-        ]})).unwrap();
+        ]}))
+        .unwrap();
         assert!(has_audio(std::slice::from_ref(&msg)));
         assert!(!has_audio(&[]));
         let input = build_responses_input(&[msg]);
-        assert_eq!(input[0]["content"], json!([
-            {"type":"input_image","image_url":"https://example.com/1.jpg"},
-            {"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="},
-            {"type":"input_text","text":"check"}
-        ]));
+        assert_eq!(
+            input[0]["content"],
+            json!([
+                {"type":"input_image","image_url":"https://example.com/1.jpg"},
+                {"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="},
+                {"type":"input_text","text":"check"}
+            ])
+        );
     }
 
     #[test]
@@ -4130,6 +4573,30 @@ mod tests {
     }
 
     #[test]
+    fn strict_schema_adapts_array_keywords_only() {
+        let params = json!({"type":"object","properties":{
+            "uniqueItems":{"type":"boolean"},
+            "domains":{"anyOf":[{"type":"array","description":"Names","uniqueItems":true},{"type":"null"}]}
+        },"default":{"uniqueItems":true}});
+        for strict in [false, true] {
+            let tools: Vec<Tool> = serde_json::from_value(json!([{"type":"function",
+                "function":{"name":"write_skill","strict":strict,"parameters":params}}]))
+            .unwrap();
+            let mapped = map_tools_for_responses(&tools);
+            let mut expected = params.clone();
+            if strict {
+                expected["properties"]["domains"]["anyOf"][0] =
+                    json!({"type":"array","description":"Names Items must be unique."});
+            }
+            assert_eq!(mapped[0]["parameters"], expected);
+            let Tool::Function { function } = &tools[0] else {
+                panic!()
+            };
+            assert_eq!(function.parameters, params);
+        }
+    }
+
+    #[test]
     fn completed_frames_close_choices_with_or_without_usage() {
         for count in [0, 2] {
             for response in [
@@ -4175,19 +4642,26 @@ mod tests {
     async fn embedded_failure_cannot_finalize_an_exposed_tool() {
         let _guard = lever_guard();
         for tail in [
-            r#"{"type":"response.completed","response":{"status":"failed"}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","error":{"code":"fixture"}}}"#,
-            r#"{"type":"response.completed","response":{"incomplete_details":{"reason":"fixture"}}}"#,
-            r#"{"type":"response.completed","error":"fixture","response":{}}"#,
-            r#"{"type":"response.completed","finish_reason":"error","response":{}}"#,
-            r#"{"type":"response.completed"}"#,
+            json!({"response":{"status":"failed"}}),
+            json!({"response":{"status":"completed","error":{"code":"fixture"}}}),
+            json!({"response":{"incomplete_details":{"reason":"fixture"}}}),
+            json!({"response":{"output":[{"type":"message","status":"incomplete"}]}}),
+            json!({"error":"fixture","response":{}}),
+            json!({"finish_reason":"error","response":{}}),
+            json!({}),
         ] {
-            let item = r#"{"type":"response.output_item.done","item":{"type":"function_call","name":"echo","arguments":"{}","call_id":"c"}}"#;
-            let frames = Box::leak(format!("data: {item}\n\ndata: {tail}\n\n").into_boxed_str());
-            let (wire, hits) = run_turn_with_hits(Upstream::Sse(frames), TerminalNaming::Field).await;
+            let mut end = tail;
+            end["type"] = json!("response.completed");
+            let item = json!({"type":"response.output_item.done","item":{"type":"function_call","name":"echo","arguments":"{}","call_id":"c"}});
+            let frames = Box::leak(format!("data: {item}\n\ndata: {end}\n\n").into_boxed_str());
+            let (wire, hits) =
+                run_turn_with_hits(Upstream::Sse(frames), TerminalNaming::Field).await;
             assert_eq!(hits, 1);
-            assert_eq!(torn_events(&wire).len(), 1, "{tail}");
-            assert!(wire.iter().all(|(_,e)| !matches!(e["choices"][0]["finish_reason"].as_str(), Some("stop" | "tool_calls"))));
+            assert_eq!(torn_events(&wire).len(), 1, "{end}");
+            assert!(wire.iter().all(|(_, e)| !matches!(
+                e["choices"][0]["finish_reason"].as_str(),
+                Some("stop" | "tool_calls")
+            )));
         }
     }
 

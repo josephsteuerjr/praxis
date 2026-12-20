@@ -3659,5 +3659,22 @@
   "media.disabled": "[识别已关闭。录音已保存。]",
   "media.unavailable": "[录音已保存，未能转录。请检查 Whisper 和语音设置。]",
   "schema.tool.reply.route": "若有来自其他渠道的私信，请为每次回复指定目标。原会话用 turn，回复所有者请用其消息中的完整 owner:… 代码。reply_to 仅选择该会话内的消息。",
-  "outbound.result.reply_address": "未发送。请从 {choices} 中明确选择 reply_route。原会话用 turn，私信回复用所有者消息中的代码，并移除冲突的 reply_to。"
+  "outbound.result.reply_address": "未发送。请从 {choices} 中明确选择 reply_route。原会话用 turn，私信回复用所有者消息中的代码，并移除冲突的 reply_to。",
+  "work.reply_parent": "请核对 telegram_reply_refs 中的地址。未向其他会话或话题发送回复。",
+  "work.unspoken": "reply_status=unspoken 表示此轮没有记录到对外回复。检查 reply 回执。请勿自动转发私人笔记或重试结果不确定的发送。",
+  "work.refs": "群聊引用请将 telegram_reply_refs 中的完整地址复制到 reply_to。普通回复留空。",
+  "forge.start.linked": "已接受 Forge 任务“{goal}”。",
+  "work.private": "此轮是为等待的 Forge 结果开启的私人回合。决定保存在任务卡中。可自行选择用 narrate 或 send_message 通知谁，返回本身不会发送消息。",
+  "work.return": "检查结果和范围。执行者失联不代表成功。变更须与所有者商定。结束本轮不会关闭任务。通过 status 获取 revision，再用 coding_session 的 action=work 决定。block、defer、drop 或 finish 后停止操作。若有 end_turn，单独直接调用，wait 或 blocked 时在 note 说明原因。",
+  "work.extra": "同一任务的另一个预期结果仅在本轮加入一次，不会另开回合。",
+  "work.schema": "请直接调用 coding_session。在原会话传入 action=start、goal、success_criteria、work.action=accept、bounds 和 next_move。决策时传入 action=work、task_id、status 中的当前 revision 和原因。retryable 后选 continue，needs_reconciliation 时先用 reconcile。defer 可指定 remind_self 的 resume_on，否则显式 resume。",
+  "work.requirements": "accept 时按标准顺序逐项指定规则。research 需列出本地 sources、完整 SHA-256 及字符范围 [start,end) 或整个文件。其他类型须有对应证据。",
+  "work.observe": "私人回合中 observe 需使用当前 revision 及 requirements 中的 path。criterion 从 1 起，Unicode 字符 offset 从 0 起。请直接阅读所有必读页。",
+  "work.checks": "finish 时在 results 中列出所有已展示未处理的结果，包括失败。checks 按标准顺序填写 results 中的准确 key 或本轮本版本 observe 返回的 personal:…，其余个人阅读页放入 also。在 detail 中解释证据和限制。",
+  "work.wait": "已接受的 Forge 任务请指定 kind=wake、goal、after_forge_task、after_forge_agent，不传 when 和 work_id。passed_unbound 时用 bind_verification 和 coding_verify.poll 确认报告。",
+  "work.agenda": "私人回合可查看任务概览，不会启动任务或更改决定。",
+  "media.adaptive": "要细看视频，可调用 h.video_read 并指定 adaptive=True，省略 frames。最多五次模型请求，范围仅限所选片段，仍遵循 mute 和音频设置。",
+  "subagents.review": "独立评审已完成。作者验收与部署授权仍需分别确认。",
+  "media.video_limit": "视频分析未能在 {count} 次请求内完成。",
+  "work.inventory": "私人日程 · {time} · 未启动任务。继续之前请核对状态、决定和缺失的证据。"
 }
