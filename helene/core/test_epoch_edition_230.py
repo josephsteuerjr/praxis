@@ -140,6 +140,23 @@ class EditionEpoch(unittest.TestCase):
         self.assertNotIn('PRIVATE', str(blocks))
         self.assertNotIn('/private/locator', str(blocks))
 
+    def test_detached_envelope_fast_path_respects_audience_and_private_scope(self):
+        self.fixture.new(1, 'public room text')
+        selected = self.fixture.prepare()
+        owner = {'audience': 'owner', 'private_in_rooms': True}
+        restricted = {'audience': 'owner', 'private_in_rooms': False}
+        blocks = [('room', 'json', 'owner-only')]
+        with fe.bind(ROOM, selected['anchor'], tape=selected):
+            fe.serve(ROOM, selected['anchor'], blocks, admission_key=owner)
+            with mock.patch.object(fe, '_read_for_prepare', side_effect=AssertionError('cold read')):
+                frozen, _ = fe.serve(ROOM, selected['anchor'], [], admission_key=dict(owner))
+            self.assertEqual(frozen, blocks)
+            public = [('room', 'json', 'room text')]
+            frozen, _ = fe.serve(ROOM, selected['anchor'], public, admission_key=restricted)
+            self.assertEqual(frozen, public)
+            frozen, _ = fe.serve(ROOM, selected['anchor'], [], admission_key=restricted)
+            self.assertEqual(frozen, public)
+
     def test_atomic_refresh_keeps_old_wake_if_replaced_during_freeze(self):
         self.fixture.new(1, 'original')
         old = self.wake(1, 'original')

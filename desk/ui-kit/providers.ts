@@ -174,3 +174,8 @@ export function clampEffort(provider: ProviderKind, model: string, effort: strin
   const value = (effort || "").trim().toLowerCase();
   return effortPlan(provider, model, baseUrl, reasoningEfforts).chips.some((c) => c.value === value) ? value : "";
 }
+export function endpointCredentialKey(framework: string, address: string, kind: "" | "fallback" | "relay" = ""): string {
+  const protocol = framework.trim().toLowerCase() === "anthropic" ? "anthropic" : "openai";
+  const base = address.trim().replace(/\/+$/, "");
+  return `${kind ? kind + "_" : ""}endpoint:${protocol}|${base}`;
+}

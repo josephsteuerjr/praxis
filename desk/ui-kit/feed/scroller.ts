@@ -128,6 +128,11 @@ export class Scroller {
     id: number; y0: number; start: number; moved: boolean;
     samples: Array<{ t: number; y: number }>;
   } = null;
+  // Якорь тихого перемера (ui-fix 03.12): элемент, стоявший у верха окна, и его
+  // положение в документе при последней известной геометрии. Положение в документе от
+  // прокрутки не зависит и устаревает только при смене геометрии. Слово владельца 03.12:
+  // «в правой панели, да и в любом меню всё уезжает вниз; при печатании дрожит и уезжает наверх».
+  private anchorMemo: { el: Element; top: number } | null = null;
   private ro: ResizeObserver;
 
   constructor(el: HTMLElement, inner: HTMLElement, opts: ScrollerOptions = {}) {
@@ -238,7 +243,7 @@ export class Scroller {
     if (!smooth) {
       cancelAnimationFrame(this.raf); this.raf = 0;
       this.pos = this.target; this.vel = 0; this.mode = "idle";
-      this.write();
+      this.write(); this.rememberAnchor();
     } else {
       this.mode = "spring"; this.tau = this.feel.followTau*1.2; this.kick();
     }
@@ -260,9 +265,26 @@ export class Scroller {
     this.target = clamp(this.target+dy,0,this.max);
     this.write();
   }
+  /** Стоял у самого верха: новое сверху показывается, а не утащит прокрутку за собой. */
+  private atTop(): boolean {
+    return !this.drag && !this.wheelActive && clamp(this.pos,0,this.max) <= this.pinSlack;
+  }
+  /** Запомнить видимый верх (позицию в документе) для следующего тихого перемера. */
+  private rememberAnchor() {
+    // Без настоящей геометрии (стенды без layout) якоря нет — тихий перемер тогда только подрезает.
+    if (typeof this.el.getBoundingClientRect !== "function" || !this.inner.children) { this.anchorMemo = null; return; }
+    const a = this.anchor();
+    this.anchorMemo = a ? { el: a.el, top: a.top-this.el.getBoundingClientRect().top+this.el.scrollTop } : null;
+  }
   preserve(mutate: () => void) {
     if (this.stick && this.pinnedState) {
-      mutate(); this.contentChanged(); return;
+      mutate(); this.contentChanged(); this.rememberAnchor(); return;
+    }
+    if (this.atTop()) {
+      const previousMax = this.layoutMax;
+      mutate();
+      this.measureContent();
+      this.contentChanged(previousMax); this.rememberAnchor(); return;
     }
     const anchor = this.anchor();
     const previousMax = this.layoutMax;
@@ -270,14 +292,15 @@ export class Scroller {
     this.measureContent();
     if (anchor && anchor.el.isConnected) this.shiftBy(anchor.el.getBoundingClientRect().top-anchor.top);
     this.contentChanged(previousMax);
+    this.rememberAnchor();
   }
   private anchor(): { el: Element; top: number } | null {
     const box = this.el.getBoundingClientRect();
     const walk = (parent: Element): { el: Element; top: number } | null => {
-      for (const child of Array.from(parent.children)) {
+      for (const child of Array.from(parent.children ?? [])) {
         const r = child.getBoundingClientRect();
         if (r.bottom > box.top+1) {
-          if (r.top < box.top && child.children.length) {
+          if (r.top < box.top && child.children?.length) {
             const deeper = walk(child); if (deeper) return deeper;
           }
           return {el:child,top:r.top};
@@ -309,10 +332,26 @@ export class Scroller {
   // и ни одна пружина не запускается. Шум без дельты — только подрезка, идущая
   // пружина (если летит) не трогается.
   private viewportOnly() {
-    const oldMax = this.layoutMax;
+    // До 03.12 сдвигали на ВСЮ дельту диапазона: любой рост содержимого (пусть и ниже
+    // видимого — живой ход сверху, анимация появления, картинка в конце раздела) уезжал
+    // прокруткой ВНИЗ, а рост диапазона от поля ввода (вьюпорт стал ниже) той же дельтой
+    // уезжал ВВЕРХ: «дрожит и уезжает наверх при печатании». Теперь сдвиг — ровно на
+    // смещение в документе элемента, стоявшего у верха окна; прилипанный к низу — вниз,
+    // стоявший у верха — наверху.
+    if (this.stick && this.pinnedState && this.follow && !this.drag && !this.wheelActive) {
+      this.measureContent();
+      if (this.raf) { this.target = this.max; return; } // follow-пружина уже летит к низу: не сбивать
+      cancelAnimationFrame(this.raf); this.raf = 0;
+      this.pos = this.target = this.max; this.vel = 0; this.mode = "idle";
+      this.write(); this.rememberAnchor(); return;
+    }
     this.measureContent();
     const max = this.max;
-    const d = this.layoutMax - oldMax;
+    const memo = this.anchorMemo;
+    let d = 0;
+    if (memo && memo.el.isConnected && max > 0 && typeof memo.el.getBoundingClientRect === "function")
+      d = memo.el.getBoundingClientRect().top-this.el.getBoundingClientRect().top+this.el.scrollTop-memo.top;
+    if (this.atTop()) d = 0;
     if (d !== 0 && !this.drag && !this.wheelActive) {
       this.pos = clamp(this.pos + d,0,max);
       this.target = clamp(this.target + d,0,max);
@@ -325,6 +364,7 @@ export class Scroller {
       this.pos = clamp(this.pos,0,max);
     }
     this.write();
+    this.rememberAnchor();
   }
 
   private edgeLength(): number {
@@ -487,6 +527,7 @@ export class Scroller {
     this.pos = this.target = top; this.vel = 0; this.mode = "idle";
     this.written = top; this.paintOver();
     this.setPinned(this.max-top <= this.pinSlack); this.follow = this.pinnedState;
+    this.rememberAnchor();
   };
   private onKey = (e: KeyboardEvent) => {
     if (e.target !== this.el) return;
@@ -567,6 +608,8 @@ export class Scroller {
       if (!this.drag) this.mode = "idle";
     }
     this.write();
+    // Движение кончилось — видимый верх теперь другой, запоминаем его для тихого перемера.
+    if (this.mode === "idle") this.rememberAnchor();
     // Keep the previous rAF timestamp while moving. kick() starts a new idle
     // interval; calling it here would discard work spent processing this frame.
     if (!this.raf && (this.mode === "fling" || (this.mode !== "idle" && (this.pos !== this.target || this.vel)))) {

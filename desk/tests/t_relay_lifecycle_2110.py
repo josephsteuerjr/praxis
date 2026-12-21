@@ -50,7 +50,10 @@ class LifecycleTests(unittest.TestCase):
                     if self.waits==1:commands.put('refresh')
                     elif self.waits==2:
                         outer.assertEqual(len(spawned),10)
-                        outer.assertEqual(len(holds),2)
+                        # The roster has a separate lifetime from either profile.
+                        from localharness.program_state import directory
+                        outer.assertEqual(holds[0],directory(root,'desktop-supervisor',create=False))
+                        outer.assertCountEqual(holds[1:],trees.values())
                         outer.assertEqual(cleaned,[])
                         for child in spawned[:8]:
                             outer.assertEqual(child.stops,1 if child.role.endswith(':relay') else 0)
@@ -65,7 +68,7 @@ class LifecycleTests(unittest.TestCase):
                     patch.object(supervisor.JobChild,'spawn',side_effect=spawn):
                 self.assertEqual(supervisor.run(config,stop=stop,desktop_roster=True,
                     status_nonce='a'*32,commands=commands),0)
-            self.assertEqual(len(cleaned),2)
+            self.assertCountEqual(cleaned,holds)
             self.assertTrue(all(child.stops==1 for child in spawned))
 
     def test_login_uses_existing_relay_owner_without_spawning_a_writer(self):

@@ -18,6 +18,9 @@ const preview = { thinking: "сначала проверю <b>файл</b>", rep
                   thinking_chars: 1200, reply_chars: 14, text_chars: 7 };
 const live = show({ call_id: "m", status: "running", tools: [], preview });
 assert.match(live, /data-detail="thinking:m"/, "thinking is a fold that keeps its open state by key");
+const panelSource = readFileSync(new URL("window/panel.ts", kit), "utf8");
+assert.equal((panelSource.match(/restorePreviews\(node,\s*previews\)/g) || []).length, 2,
+  "desktop and PWA both restore the expanded preview before live updates");
 assert.match(live, /1200 знаков/);
 assert.ok(live.includes("сначала проверю &lt;b&gt;файл&lt;/b&gt;"), "preview text is escaped");
 assert.match(live, /data-model-preview="reply"/);

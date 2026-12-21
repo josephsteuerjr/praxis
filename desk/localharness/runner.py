@@ -516,7 +516,18 @@ def _transcribe_path(src: Path) -> str:
         raise voice_admission.VoicePending(_voice_state['why']) from exc
     # Admission still binds the actual recording and caches its transcript. An
     # unchanged warm configuration performs no model/library readiness scan.
-    return voice_admission.resolve(src, _recognition.transcribe, signature=signature)
+    from localharness import speech_input
+    cfg = json.loads(boot.read_config_text(_voice_config_path))
+    settings = cfg.get("voice") or {}
+    own_window = (src.name.startswith("voice-") and
+                  (Path(_tree) / "memory/.control/desk_inbox/attachments").resolve() in src.resolve().parents)
+    def notice(enabled):
+        if not enabled:
+            return _frame_word("media.disabled", "[Распознавание выключено. Запись сохранена.]")
+        return _frame_word("media.unavailable", "[Запись сохранена без расшифровки. Проверьте Whisper и настройки речи.]")
+    return speech_input.recognize(src, _recognition.transcribe, signature=signature,
+                                  settings=settings, owner_dm=own_window or speech_input.TELEGRAM_DM.get(),
+                                  unavailable=notice)
 
 
 @_frame_pinned
@@ -607,17 +618,30 @@ def _batch_files(paths: list[str], *, run_id: str) -> list[str]:
 
 
 def _drain_owner_inputs(current, messages):
-    """Initial files and later inbox batches enter the same durable run."""
+    """Room inputs plus the owner's direct window/DM inputs enter at a safe boundary."""
     import turn_inbox
+    drain_start = time.monotonic()
+    acknowledgements = []
     additions, ack = turn_inbox.collect(sys.modules[__name__], current, messages)
+    acknowledgements.append(ack)
+    if current is not None and str(current.delivery_chat_id or "") != STREAM:
+        direct, direct_ack = turn_inbox.collect(
+            sys.modules[__name__], current, messages,
+            source_room=STREAM, owner_direct=True)
+        additions.extend(direct)
+        acknowledgements.append(direct_ack)
     if (current is not None and _bot is not None
             and botapi.is_telegram_key(str(current.delivery_chat_id or ''))):
         telegram, telegram_ack = telegram_inputs.collect(sys.modules[__name__], current, messages)
         additions.extend(telegram)
-        local_ack = ack
-        def ack():
-            local_ack()
-            telegram_ack()
+        acknowledgements.append(telegram_ack)
+    owner_room = str(getattr(_bot, "owner_id", "") or "")
+    if current is not None and owner_room and str(current.delivery_chat_id or "") != owner_room:
+        direct, direct_ack = telegram_inputs.collect(
+            sys.modules[__name__], current, messages,
+            source_room=owner_room, owner_direct=True)
+        additions.extend(direct)
+        acknowledgements.append(direct_ack)
     initial = _INITIAL_FILES.get()
     if current is not None and initial and str(current.delivery_chat_id) == initial["room"]:
         prefix = "[Файлы сообщения владельца; " + initial["source_id"] + "]\n"
@@ -626,7 +650,15 @@ def _drain_owner_inputs(current, messages):
             lines = _batch_files(initial["paths"], run_id=current.run_id)
             if lines:
                 additions.insert(0, {"role": "user", "content": prefix + "\n".join(lines)})
-    return additions, ack
+
+    if additions:
+        log.info("turn late_inputs=%d collect_ms=%.2f", len(additions), (time.monotonic()-drain_start)*1000)
+
+    def acknowledge():
+        for call in acknowledgements:
+            call()
+
+    return additions, acknowledge
 
 
 @_frame_pinned
@@ -741,6 +773,7 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
     """
     # КЕАТ (1.0.0): расписки захвата ленты — только личному потоку владельца и только
     # когда захват поднят; остальным ходам сайдкар не нужен, дерево его не ждёт.
+    turn_start = time.monotonic()
     keat_stream = (os.environ.get("PRAXIS_KEAT_CAPTURE") == "on"
                    and bool(getattr(ctx, "is_dm", False)) and bool(getattr(ctx, "owner", False)))
     sidecar: dict | None = {} if keat_stream else None
@@ -753,6 +786,18 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
         history, current = (_dialogue(chat_id, sidecar) if sidecar is not None
                             else _dialogue(chat_id))
     orient = _orient(chat_id)
+    # 03.12.2026 (слово владельца): где этот ход стоит в комнате. Ход в теме форума открывается
+    # ориентиром — комната, её темы и последние реплики соседних тем, — как у живого Праксис.
+    # Личка, окно и группа без тем ориентира не имеют: рядом нет других мест. Рычаг владельца:
+    # PRAXIS_ROOM_ORIENTATION=off в helene.json (`env`) снимает его.
+    if not getattr(ctx, 'is_dm', True) and _tree is not None:
+        try:
+            import room_orientation
+            place = room_orientation.bundle(_tree, chat_id)
+            if place:
+                orient = place + ("\n\n" + orient if orient else "")
+        except Exception:
+            log.debug("ориентир по комнате не собрался [%s]", chat_id, exc_info=True)
     if getattr(ctx, 'owner', False) and getattr(ctx, 'is_dm', False):
         import owner_context
         companion = owner_context.companion(_life, chat_id)
@@ -760,7 +805,9 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
             orient += '\n\n' + companion
     if getattr(ctx, "owner", False) and getattr(ctx, "is_dm", False) and _tree is not None:
         # Distribution text is a candidate, never persona. Only the owner's
-        # addressed turn shows the pointer; public rooms see no skill names.
+        # addressed turn shows this pointer to the starter kit. The skill catalog
+        # itself is another matter: since 03.12.2026 (the owner's word) it stands in
+        # the persona of every turn, any audience — see `self_map`.
         import kit_proposals
         proposal_note = kit_proposals.pending_line(
             _tree, _install_root / "kit-birth.json" if _install_root is not None else None)
@@ -804,6 +851,7 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
             observations = getattr(_agent, 'addressed_replies', None)
             if observations is not None and _tree is not None:
                 admission.enter_context(observations.bind(_tree, chat_id))
+            log.info("turn prepare_ms=%.2f", (time.monotonic()-turn_start)*1000)
             envelope = _agent.voice_turn_envelope(
                 chat_id, convo, speaker, ctx=ctx, history=history, current_text=current,
                 orient=turn_orient, **extra)
@@ -813,6 +861,7 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
         return None
     finally:
         _owner_words[0] = False
+        log.info("turn envelope_ms=%.2f", (time.monotonic()-turn_start)*1000)
         _ext_hook("after_turn", chat_id, envelope)
 
 
@@ -1068,7 +1117,9 @@ def _deliver_outbound(envelope, chat_id: str, *, intent_prepared=False) -> int:
             try:
                 policy = _agent.run_delivery_media_retry_policy(run_id, queue_id)
             except Exception:
-                policy = ""
+                policy = "hold"
+            if policy == "hold":
+                continue
             if policy in {"ack", "drop"}:
                 if spool is not None:
                     try:
@@ -1087,7 +1138,9 @@ def _deliver_outbound(envelope, chat_id: str, *, intent_prepared=False) -> int:
         try:
             if run_id and queue_id:
                 _agent.run_delivery_media_started(run_id,queue_id)
+            upload_start = time.monotonic()
             receipt = deliver_one_media(item, chat_id)
+            log.info("turn media_return_ms=%.2f", (time.monotonic()-upload_start)*1000)
         except Exception as exc:
             # Канал не принял файл: долг живёт. Прогон не терминализуется —
             # `resume_due` вернётся к предмету, владелец видит честный статус
@@ -1183,6 +1236,7 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     source_id = str(ingress_id or "").strip() or f"{room}-{int(now.timestamp() * 1000)}"
     desk = _room(room)
     display_text = message
+    write_start = time.monotonic()
     _archive_inputs(attachments,room,source_id,now)
     heard, remaining = _hear_attachments(list(attachments or ()))
     pictures = [path for path in remaining if Path(path).suffix.lower() in _IMAGE_EXT]
@@ -1196,12 +1250,48 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     if display_text.strip() or not attachments:
         desk.archive(display_text, outgoing=False, now=now, source_id=source_id)
     desk.life(message, direction="in", actor=_speaker, source_id=source_id, now=now)
+    log.info("turn window_ingest_ms=%.2f", (time.monotonic()-write_start)*1000)
     token = _INITIAL_FILES.set({"room": room, "source_id": source_id, "paths": files} if files else None)
     try:
         _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
                         media_refs=tuple(refs))
     finally:
         _INITIAL_FILES.reset(token)
+
+
+def _model_truncated_notice(current, value) -> None:
+    run_id = str(current.run_id)
+    attempt = str(value.get("attempt") or 0)
+    limit = str(value.get("limit") or 0)
+    text = str(value.get("text") or "")
+    values = {
+        "run": run_id, "attempt": attempt, "limit": limit,
+        "chars": str(value.get("text_chars") or 0), "preview": text[:1000] or "—",
+    }
+    product_notices.deliver(
+        _room(STREAM), "turn_cut_continue", **values,
+        source_id=f"model-truncated:{run_id}:{attempt}")
+    if _bot is not None and str(getattr(_bot, "owner_id", "") or ""):
+        _bot.deliver_text(
+            str(_bot.owner_id), product_notices.legacy(product_notices.recipe(
+                "turn_cut_continue", **values)),
+            run_id=run_id, delivery_key=f"model-truncated:{run_id}:{attempt}")
+
+
+def _stopped_pause_kind(envelope) -> str:
+    if str(getattr(envelope, "stop_status", "") or "") != "paused" or _agent is None:
+        return ""
+    run_id = str(getattr(envelope, "run_id", "") or "")
+    if not run_id:
+        return ""
+    try:
+        row = next((row for row in _agent._runs().iter_events(run_id, reverse=True)
+                    if row.get("kind") == "status_changed"
+                    and row.get("to_status") == "paused"), None)
+        details = (row or {}).get("details") or {}
+        return str(details.get("pause_kind") or "")
+    except Exception:
+        return ""
 
 
 def stopped_notice(envelope) -> str:
@@ -1215,6 +1305,8 @@ def stopped_notice(envelope) -> str:
     reason = str(getattr(envelope, "stop_reason", "") or "")
     if "max_tokens" in reason:
         return "turn_cut"
+    if _stopped_pause_kind(envelope) == "road_wait":
+        return "road_wait"
     if status in ("", "paused", "blocked"):
         return "paused"
     if status == "in_doubt":
@@ -1256,7 +1348,7 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
         _agent.BOUNDARY_DELIVERS_UNSPOKEN = bool(_deliver_unspoken or birth)
     desk.sent.clear()
     started = time.time()
-    _set_busy(True, chat_id=room)
+    _set_busy(True, chat_id=room, source_id=source_id)
     envelope = None
     try:
         envelope = _run_turn(room, convo, speaker, ctx, media_refs=media_refs)
@@ -1313,7 +1405,11 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
             # Ход остановлен durable-статусом. Молчать об этом нельзя: окно выглядело бы
             # зависшим. Но «ждёт подтверждения» — только чекпойнт (paused/blocked); обрыв
             # max_tokens, неизвестный исход и отмена подтверждения не ждут (Тим, 2.7.2).
-            product_notices.deliver(desk, stopped_notice(envelope), run=run_id ,source_id=source_id)
+            notice = stopped_notice(envelope)
+            product_notices.deliver(
+                desk, notice, run=run_id,
+                **({"reason": str(getattr(envelope, "stop_reason", "") or "")}
+                   if notice == "road_wait" else {}), source_id=source_id)
         elif getattr(envelope, "failed", False):
             product_notices.deliver(desk, 'turn_failed', run=run_id ,source_id=source_id)
         elif not spoken and text:
@@ -1575,6 +1671,9 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
         if not pending_batch:
             return
         origin = pending_batch[0]["record"]
+        queued_at = origin.get("created_at")
+        if isinstance(queued_at, (int,float)):
+            log.info("turn input_age_ms=%.2f", max(0, time.time()-queued_at)*1000)
         meta = {"is_dm": origin["is_dm"], "title": origin["title"]}
         sender_name = str(origin["row"].get("sender_name") or "?")
         sender_id = origin["sender_id"]
@@ -1584,6 +1683,15 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
         sender_name, sender_id = sender_override
     is_dm = bool(meta.get("is_dm", True))
     owner = bool(_bot.owner_id) and str(sender_id) == str(_bot.owner_id)
+    if owner and is_dm and (pending_batch or (origin_text and not wake_source)):
+        command_text = (pending_batch[0]["record"]["input_text"]
+                        if pending_batch else origin_text)
+        if _continue_failed_command(chat_id, command_text):
+            if pending_batch:
+                record = pending_batch[0]["record"]
+                _bot.inputs.ack(
+                    telegram_inputs.identity(record), record["nonce"], "")
+            return
     # 07.10 (агент): фокус-окно. Приоритетная реплика (префикс) открывает
     # кадр секцией «ПРИОРИТЕТ — требуется действие»: в любом состоянии следующим
     # ходом агент видит, что сработал приоритет и что его просят сделать.
@@ -1696,8 +1804,11 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
             log.warning("ход %s [бот %s]: %s", run_id or "—", chat_id, state)
             if is_dm and owner:
                 try:
+                    notice = stopped_notice(envelope)
                     _bot.deliver_text(chat_id, product_notices.legacy(product_notices.recipe(
-                        stopped_notice(envelope), run=run_id)) if deferred
+                        notice, run=run_id,
+                        **({"reason": str(getattr(envelope, "stop_reason", "") or "")}
+                           if notice == "road_wait" else {}))) if deferred
                         else f"⚠ ход {state} (запуск {run_id}).")
                 except Exception:
                     log.exception("не доложила владельцу о сбое хода")
@@ -2137,7 +2248,8 @@ def _write_reader(inbox: Path) -> None:
         "autonomy": {"protocol": 1, "paused": owner_stop.paused(), "stopped": owner_stop.stopped()},
         "fold": _FOLD_ACTIVE[0],
         "busy": bool(_busy["busy"]), "run": str(_busy["run"] or ""),
-        "since": float(_busy["since"] or 0.0), "chat_id": _busy["chat_id"]})
+        "since": float(_busy["since"] or 0.0), "chat_id": _busy["chat_id"],
+        "source_id": _busy.get("source_id", "")})
 
 
 def _heartbeat_forever(inbox: Path) -> None:
@@ -2250,7 +2362,9 @@ def _recall_care_once() -> str:
         mem = Path(memory_index.MEM_DIR)
         database = mem / ".state" / "recall.sqlite3"
         if database.exists() and not memory_fts.refresh_requested(memory_dir=mem):
-            return "idle"
+            if memory_fts._meta(database).get("edition_projection") == "group.v2-flat.v1":
+                return "idle"
+            memory_fts.request_refresh(memory_dir=mem, reason="edition-projection-upgrade")
         started = time.monotonic()
         built = memory_index.build()
         fts = built.get("fts") or {}
@@ -2339,9 +2453,12 @@ def _sleep_seed_once() -> None:
         log.warning("сон: отсчёт не засеялся — первый сон решит её умолчание", exc_info=True)
 
 
-def _set_busy(on: bool, run: str = "", *, chat_id: str = "") -> None:
+def _set_busy(on: bool, run: str = "", *, chat_id: str = "", source_id: str = "") -> None:
+    # Preserve the ingress identity if the initial busy claim gains its run id.
+    if on and run and _busy.get("busy") and not _busy.get("run") and _busy.get("chat_id") == str(chat_id):
+        source_id = source_id or _busy.get("source_id", "")
     state = bool(on), str(run or ""), str(chat_id) if on else ""
-    if state == (_busy.get("busy"), _busy.get("run"), _busy.get("chat_id")):
+    if state == (_busy.get("busy"), _busy.get("run"), _busy.get("chat_id")) and not source_id:
         # Heartbeat owns freshness. Publishing an unchanged idle status here
         # used to wake our own inbox watch and spin the entire consumer loop.
         return
@@ -2350,6 +2467,7 @@ def _set_busy(on: bool, run: str = "", *, chat_id: str = "") -> None:
     if (on and str(run or "") != "sleep") or (
             not on and _busy["busy"] and _busy["run"] != "sleep"):
         _LAST_ACTIVITY[0] = time.time()
+    _busy["source_id"] = str(source_id) if on else ""
     _busy["busy"], _busy["run"] = bool(on), str(run or "")
     _busy["since"] = time.time() if on else 0.0
     _busy["chat_id"] = str(chat_id) if on else ""
@@ -2741,6 +2859,10 @@ def _reflection_tick() -> None:
     def invoke(pulse_id, goal, *, mailbox_index):
         if owner_stop.paused() or owner_stop.stopped() or _busy.get('busy'):
             return 'deferred'
+        import run_context
+        import social_pulse
+        hourly = social_pulse.HourlyWindow(pulse_id, run_context.new_run_id())
+        social_pulse.bind_window(hourly)
         # Exact Praxis self-run: no fabricated user message, no report in the
         # main chat. Its durable run retains reasoning, work and explicit sends.
         run_ids = []
@@ -2748,13 +2870,26 @@ def _reflection_tick() -> None:
             run_ids.append(run_id)
             _set_busy(True, run_id)
         try:
-            _agent.task_window(goal, mailbox_index=mailbox_index,
+            _agent.task_window(goal, hourly=hourly, mailbox_index=mailbox_index,
                                transport='connected' if _bot is not None and _bot.connected() else 'disconnected',
                                on_run=opened)
-            if not run_ids:
+            if run_ids != [hourly.run_id]:
                 return 'failed'
-            status = _agent._runs().manifest(run_ids[0]).get('status')
-            return 'silent' if status == 'done' else 'failed'
+            manager = _agent._runs()
+            status = manager.manifest(hourly.run_id).get('status')
+            if status == 'done':
+                return 'silent'
+            # A deliberate wait/block closes the pulse, not the underlying work.
+            # Technical pauses must not consume the mailbox.
+            if status in ('paused', 'blocked'):
+                import hourly_continuity
+                for event in manager.iter_events(hourly.run_id, reverse=True, strict=True):
+                    if event.get('kind') == 'status_changed':
+                        if (event.get('run_id') == hourly.run_id and event.get('from_status') == 'running'
+                                and event.get('to_status') == status and hourly_continuity._closure(event)):
+                            return 'silent'
+                        break
+            return 'failed'
         finally:
             _set_busy(False, run_ids[0] if run_ids else '')
     _reflection.tick(invoke)
@@ -3246,6 +3381,36 @@ def _reject_note(path: Path, why: str) -> None:
         log.debug("строка об отвергнутой записке в окно не легла", exc_info=True)
 
 
+def _continue_failed_command(room: str, message: str) -> bool:
+    match = re.fullmatch(
+        r"(?:продолжай|continue|/continue)(?:\s+(run-[A-Za-z0-9_.-]+))?",
+        str(message or "").strip(), flags=re.IGNORECASE)
+    if match is None:
+        return False
+    old_id = match.group(1) or _agent.latest_continuable_failed_run(chat_id=room)
+    if not old_id:
+        product_notices.deliver(
+            _room(STREAM), "resume_refused", reason="no continuable failed run")
+        return True
+    try:
+        report = _agent.continue_failed_run(old_id, actor=f"owner:{room}")
+    except Exception as exc:
+        product_notices.deliver(
+            _room(STREAM), "resume_refused", reason=f"{type(exc).__name__}: {exc}")
+        return True
+    new_id = str(report.get("run_id") or "")
+    values = {"run": new_id, "previous": old_id}
+    product_notices.deliver(
+        _room(STREAM), "run_continued", **values,
+        source_id=f"continue:{old_id}:{new_id}")
+    if (_bot is not None and str(getattr(_bot, "owner_id", "") or "") == str(room)
+            and botapi.is_telegram_key(str(room))):
+        _bot.deliver_text(
+            str(room), product_notices.legacy(product_notices.recipe("run_continued", **values)),
+            run_id=new_id, delivery_key=f"continue:{old_id}:{new_id}")
+    return True
+
+
 def _handle_note(path: Path, message: str, processed: Path) -> None:
     """Ход по записке окна и метка `.done` ПОСЛЕ него (ревью 25.09, A6 F1).
 
@@ -3282,6 +3447,13 @@ def _handle_note(path: Path, message: str, processed: Path) -> None:
             _mark_done(processed, path.name, "resume refused: seed stop wants native Resume")
             return
         _mark_done(processed, path.name, "autonomy resume requested explicitly")
+        return
+    from deskd import freeze
+    if freeze.blocked(_tree,_inbox_target(path.stem),when=path.stat().st_mtime if path.exists() else 0):
+        _mark_done(processed,path.name,"room frozen")
+        return
+    if _continue_failed_command(_inbox_target(path.stem), message):
+        _mark_done(processed, path.name, "failed run continued as a new run")
         return
     target = _inbox_target(path.stem)
     message, attached = _split_attachments(message)
@@ -3437,6 +3609,10 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         # Попытка засчитывается, когда ход действительно начинается (ревью 26.09, W3 S3).
         _note_tries_bump(processed, path.name, tries + 1, at=moment)
         target = _inbox_target(path.stem)
+        from deskd import freeze
+        if freeze.blocked(_tree,target,when=path.stat().st_mtime):
+            _mark_done(processed,path.name,"room frozen")
+            continue
         message, attached = _split_attachments(message)
         log.warning("replay записки без хода: %s [%s]", path.name, target)
         try:
@@ -3592,6 +3768,8 @@ def main() -> None:
 
     # Birth and proposal writes belong to the ONE runner holding this tree.
     from localharness import runner_startup
+    from deskd import autonomy as previous_autonomy
+    previous_autonomy.preserve_previous_pause(tree)
     runner_startup.phase(tree, 'layout')
     # Formerly layout ran above claim_tree: the losing runner could still seed
     # soul or publish a proposal/decision pointer before it learned it lost.
@@ -3729,6 +3907,7 @@ def main() -> None:
     _continuity.install()
     import turn_inbox
     agent.OWNER_INPUT_DRAIN = _drain_owner_inputs
+    agent.MODEL_TRUNCATED_NOTICE = _model_truncated_notice
     import tasks
     import forge
     try:
@@ -3906,7 +4085,8 @@ def main() -> None:
         # Здесь только структурное восстановление WAL. Модель и доставка
         # продолжаются ниже, отдельным шагом того же последовательного цикла.
         runner_startup.phase(tree, 'recovery')
-        recovered = agent.recover_durable_state(run_ids=startup_run_ids)
+        held = _forge_events.excluded_runs()
+        recovered = agent.recover_durable_state(run_ids=tuple(rid for rid in startup_run_ids if rid not in held))
         if recovered:
             log.warning("восстановлено прерванных ходов: %d", len(recovered))
     except Exception:
@@ -3948,6 +4128,13 @@ def main() -> None:
         memory_life, cooldown=float(os.getenv("PRAXIS_REFRESH_COOLDOWN_SEC", "600") or 600)).start()
     atexit.register(_refresh_care.stop)
     runner_startup.phase(tree, 'ready')
+    def warm_local_history():
+        try:
+            import memory_life
+            memory_life.warm_ingress()
+        except Exception:
+            log.warning("History prefetch unavailable. Falling back to regular reads.", exc_info=True)
+    threading.Thread(target=warm_local_history, name="history-prefetch", daemon=True).start()
     _start_supervisor(tree)
     if not updates.on_server():
         try:
@@ -3970,6 +4157,9 @@ def main() -> None:
     from localharness.inbox_wake import InboxWake
     inbox_wake = InboxWake(inbox, notes_only=True)
     atexit.register(inbox_wake.close)
+    if _bot is not None:
+        inbox_wake.enable_push()
+        _bot._wake_consumer = inbox_wake.notify
     while True:
         if owner_stop.stopped():
             process_scope.cancel_all()

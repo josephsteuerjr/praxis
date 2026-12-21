@@ -1117,7 +1117,7 @@ class TestExplicitTopicTools(unittest.TestCase):
         self.assertEqual(client.sent[0][2], {"reply_to": 101})
         self.assertIn("-10042#topic:101", receipt)
 
-    def test_current_topic_file_releases_live_turn_until_durable_pause(self):
+    def test_edition_current_topic_file_has_no_artificial_delay(self):
         route = telegram_topics.TopicRoute("-10042", 101)
         client = _Client()
         entity = types.SimpleNamespace(id=42, title="Micellium", name="Micellium")
@@ -1133,15 +1133,11 @@ class TestExplicitTopicTools(unittest.TestCase):
                 patch.object(runner, "_threadsafe_result", side_effect=_run_here),
                 patch.object(runner, "_marked_peer_id", return_value=-10042),
             ):
-                with self.assertRaises(agent.DurableSideEffectPending):
-                    runner._sync_send_file(str(source), "готово")
-                entry, = runner._direct_outbox().pending()
-                self.assertEqual(entry["not_before"], 1030.0)
-                self.assertEqual(entry["attempts"], 0)
-                self.assertEqual(client.files, [])
-                clock[0] = 1030.0
-                accepted = asyncio.run(runner._send_direct_outbox_entry(entry, entity=entity))
-                self.assertEqual(accepted["state"], "accepted")
+                # The edition has no personal 30-second attachment hold.
+                value = runner._sync_send_file(str(source), "готово")
+                self.assertEqual(clock[0], 1000.0)
+                self.assertIn("-10042#topic:101", value)
+                self.assertFalse(runner._direct_outbox().pending())
                 self.assertEqual(len(client.files), 1)
 
     def test_current_topic_file_delivery_keeps_topic(self):
@@ -1612,6 +1608,21 @@ class TestTopicMediaRecovery(unittest.IsolatedAsyncioTestCase):
 
 
 class TestFollowupDelivery(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, PRAXIS_OWNER_ID="999"))
+
+    async def test_changed_owner_does_not_release_notification(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger = runner.owner_delivery.OwnerDeliveryLedger(Path(root) / "events.jsonl")
+            alert = ledger.emit("run_result", title="fixture", outcome="partial", result="fixture",
+                                reason="demo", expectation="wait", dedupe_key="fixture")
+            with (patch.object(runner, "OWNER_ID", 1000),
+                  patch.object(runner.owner_delivery, "LEDGER", ledger),
+                  patch.object(runner, "_send_message_idempotent", AsyncMock()) as send):
+                await runner._owner_deliveries_once()
+                send.assert_not_awaited()
+                self.assertEqual(ledger.get(alert["id"])["status"], "queued")
+
     async def test_failed_media_projects_one_system_alert_into_shared_inbox(self):
         record = {
             "state": "failed", "queue_id": "q-file-failed",
@@ -1673,9 +1684,44 @@ class TestFollowupDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Почему:", text)
         self.assertIn("Дальше:", text)
 
+    async def test_answer_edited_during_send_records_only_the_sent_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ledger = runner.telegram_followups.FollowUpLedger(Path(temp)/"followups.json")
+            deliveries = runner.owner_delivery.OwnerDeliveryLedger(Path(temp)/"events.jsonl")
+            thread = ledger.create(target_ref="42", target_label="Guest", target_peer_id=42,
+                target_user_id=42, sent_message_id=50, request_text="notice", notify_owner=True,
+                notice_source="owner", sent_at=1)
+            ledger.observe_incoming(peer_id=42, sender_id=42, sender_name="Guest",
+                message_id=51, reply_to_message_id=50, text="A", received_at=2)
+            seen = []
+
+            async def send(chat, text, *, before_send, **kwargs):
+                await before_send()
+                seen.append(text)
+                if len(seen) == 1:
+                    ledger.revise_response(peer_id=42, message_id=51, text="B",
+                        revision_source_id="51:edit:2026-08-20T08:00:02Z:new", observed_at=3)
+                return types.SimpleNamespace(id=800+len(seen)), len(seen)
+
+            with (patch.object(runner, "OWNER_ID", 999),
+                  patch.dict(os.environ, {"PRAXIS_OWNER_ID": "999"}),
+                  patch.object(runner.telegram_followups, "LEDGER", ledger),
+                  patch.object(runner.owner_delivery, "LEDGER", deliveries),
+                  patch.object(runner, "_send_message_idempotent", send)):
+                await runner._followups_once()
+                row = ledger.get(thread["id"])
+                self.assertEqual(row["status"], "notified")
+                self.assertEqual(row["notified_source"], "51")
+                self.assertEqual(row["response"]["text"], "B")
+                self.assertNotEqual(row["response"]["revision_source_id"], row["notified_source"])
+                await runner._followups_once()
+                await runner._followups_once()
+            self.assertEqual([text.splitlines()[-1] for text in seen], ["A"])
+
     async def test_mark_crash_reuses_delivered_inbox_item_without_resend(self):
         item = {
-            "id": "tgfu_restart_safe", "target_label": "Миша",
+            "id": "tgfu_restart_safe", "target_label": "Миша", "status": "answered",
+            "notify_owner": True, "notice_source": "owner",
             # ⚠ Без target_user_id запись по контракту леджера объявляет себя ГРУППОВОЙ
             # нитью, и заголовок честно говорит «не знаю кто ответил(а) в Миша» — потому
             # что в группе отвечает человек, а не чат, и имени здесь нет. Фикстура про ЛС.
@@ -1685,6 +1731,7 @@ class TestFollowupDelivery(unittest.IsolatedAsyncioTestCase):
         }
         ledger = Mock()
         ledger.pending_notifications.return_value = [item]
+        ledger.get.return_value = item
         ledger.mark_notified.side_effect = [OSError("disk busy"), True]
         send = AsyncMock(return_value=(types.SimpleNamespace(id=901), 123))
         with tempfile.TemporaryDirectory(prefix="owner-delivery-followup-") as temp:

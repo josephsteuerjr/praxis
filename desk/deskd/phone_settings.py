@@ -128,6 +128,7 @@ def snapshot():
     if path is None:raise SettingsError('Настройки агента недоступны',503)
     config,seen=read_snapshot(path);rows=[]
     from localharness.self_review import settings as review_settings
+    from localharness.endpoint_credentials import key_for_runtime
     effective=copy.deepcopy(config);effective['self_review']=review_settings({'self_review':config.get('self_review') or {}})
     from localharness import modes
     effective['agent_mode']=modes.resolve(config,installed=False)['name']
@@ -135,6 +136,8 @@ def snapshot():
         row=dict(spec)
         value=provider(config) if row['path']=='provider' else get(effective,row['path'],row.get('default',False if row['type']=='boolean' else ''))
         if row['type']=='list':value=', '.join(value) if isinstance(value,list) else ''
+        if row['path'] in ('model.key', 'model.fallback_key'):
+            value = key_for_runtime(config.get('model') or {}, 'fallback_' if row['path'] == 'model.fallback_key' else '')
         if row['type']=='password':row.update(value='',stored=bool(value))
         else:row['value']=value
         rows.append(row)
@@ -185,11 +188,6 @@ def prepare(config,changes):
     model=result.setdefault('model',{});relay=result.setdefault('relay',{})
     if selected!=before:
         if selected!='chatgpt':model.pop('service_tier',None)
-        keys=dict((config.get('model') or {}).get('keys') or {})
-        old=(config.get('model') or {}).get('key')
-        if old:keys[before if before!='openai' else 'api']=old
-        if 'model.key' not in changes:model['key']=keys.get('api' if selected=='openai' else selected,'')
-        model['keys']=keys
         for path in ('api_mode','provider','provider_id'):model.pop(path,None)
     model['provider']='api' if selected=='openai' else selected
     if selected=='chatgpt':
@@ -203,6 +201,11 @@ def prepare(config,changes):
         relay['enabled']=False;model['framework']='anthropic' if selected=='anthropic' else 'openai'
         if selected!=before and 'model.base_url' not in changes:
             model['base_url']={'openai':'https://api.openai.com/v1','anthropic':'https://api.anthropic.com','local':'http://127.0.0.1:11434/v1'}[selected]
+    from localharness import endpoint_credentials
+    edited = {path.split('.')[1] for path in changes if path in ('model.key', 'model.fallback_key')}
+    if selected == 'chatgpt':
+        edited.add('key')
+    model = result['model'] = endpoint_credentials.bind(config.get('model'), model, edited=edited)
     if get(result,'images.enabled',False) and not relay.get('key'):
         relay.update(key=(model.get('keys') or {}).get('chatgpt') or 'sk-frame-'+secrets.token_hex(24),port=relay.get('port') or readers.RELAY_PORT_DEFAULT)
     proxy=get(result,'relay.proxy',{})
@@ -266,14 +269,14 @@ def subscription(body=None):
             descriptor,identity=_owner(path,tree)
             session_host._rpc(descriptor,'refresh',{'agent':identity})
             installed=True
-        elif not ((config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled')):
+        elif not ((config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled') or standalone_relay.audio_enabled(config)):
             raise SettingsError('Сначала сохрани выбор подписки ChatGPT')
         else:
             try:return relay_login.action(agent,body)
             except ValueError as exc:raise SettingsError(str(exc),409) from None
     component=standalone_relay.status(root)
     if not installed:return {'available':False,'component_ready':component['ready'],'installed':False,'note':'Для подписки нужен компонент praxis-relay.'}
-    if not ((config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled')):
+    if not ((config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled') or standalone_relay.audio_enabled(config)):
         return {'available':False,'installed':True,'note':'Сохрани выбор подписки ChatGPT, затем войди в аккаунт.'}
     try:state=python_relay.control(agent,'status')
     except (OSError,ValueError):return {'available':False,'installed':True,'note':'Реле ещё не подтвердило запуск. Обнови состояние через несколько секунд.'}

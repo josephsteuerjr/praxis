@@ -120,7 +120,7 @@ def prepare(output, cache, *, resume=False, target=None):
     freeze=subprocess.check_output([str(python),'-m','pip','freeze'],text=True)
     (runtime/'requirements-resolved.txt').write_text(freeze,encoding='utf-8')
     gui='from PySide6 import QtCore,QtGui,QtWidgets,QtWebEngineWidgets' if target.startswith('linux-') else 'import Cocoa,WebKit'
-    subprocess.run([str(python),'-c','import psutil,socks,yaml,webview,aiohttp,telethon,paramiko,anthropic,openai; '+gui],check=True)
+    subprocess.run([str(python),'-c','import psutil,socks,yaml,webview,aiohttp,telethon,paramiko,anthropic,openai,playwright; '+gui],check=True)
     (output/'runtime-input.json').write_text(json.dumps({'python':version,'target':target,'publisher_archive':archive.name,
         'publisher_sha256':actual,'requested_dependencies':deps,
         'qualification':'imports only; native desktop and final package consumers remain separate'},indent=2),encoding='utf-8')

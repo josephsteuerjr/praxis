@@ -5,6 +5,7 @@ Run with helene/core first on sys.path. No models or external remote calls.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -144,21 +145,23 @@ class WorkerResultContract(unittest.TestCase):
                     0: {'name': 'inspect', 'id': 'partial-call', 'args': '{"action":"status"}'}
                 }, 'length', 1, 1, 0, 'offline-model'))
                 answer.text = text  # raw provider payload can contain trailing whitespace
-                with mock.patch.object(forge_worker, '_system', return_value='offline'), \
+                with mock.patch.dict(os.environ, PRAXIS_FORGE_TRANSPORT_RETRIES='2',
+                                     PRAXIS_FORGE_TRANSPORT_RETRY_PAUSE_SEC='0'), \
+                     mock.patch.object(forge_worker, '_system', return_value='offline'), \
                      mock.patch.object(llm, 'chat', return_value=answer) as chat, \
                      mock.patch.object(forge_worker, '_dispatch') as dispatch, \
                      mock.patch.object(forge, 'inspect', return_value=''), \
                      mock.patch.object(forge, '_event'), mock.patch.object(forge, 'emit_unit_event'):
                     self.assertEqual(forge_worker.run(path), 0)
                     self.assertEqual(forge_worker.run(path), 0)  # terminal redelivery
-                chat.assert_called_once()
+                self.assertEqual(chat.call_count, 3)  # two continuations, zero on terminal redelivery
                 dispatch.assert_not_called()
                 result = json.loads((path.parent / 'result.json').read_text(encoding='utf-8'))
                 self.assertEqual((result['status'], result['complete'], result['stop_reason']),
                                  ('stalled', False, 'max_tokens'))
                 self.assertIn('max_tokens', result['stop'])
                 event = next(e for e in forge_runtime.read_events(path.parent)['events']
-                             if e['kind'] == 'model_result')
+                             if e['kind'] == 'model_response_truncated')
                 raw = json.loads(forge_runtime.read_payload_full(path.parent, event['output_ref']))
                 self.assertEqual(raw['text'], text)
                 self.assertEqual(raw['blocks'], answer.blocks)

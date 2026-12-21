@@ -1,4 +1,19 @@
 {
+  "browser": {
+    "sha256": "79fe8674bfe1d12f06982e56c21b2c0a0105d4c2a80a1f79bccd9729d2631ece",
+    "descriptions": [
+      {"path": ["description"], "key": "schema.browser.description", "present": true, "source": "Headless-браузер текущего хода: open (URL или существующий HTML-файл), read (URL, title и текст body), click, input, screenshot, status, close. Сессия принадлежит run и переживает отдельные вызовы; на Windows использует системный Edge/Chrome, без скачивания браузера. selector — CSS для click/input; path — куда сохранить PNG; max_chars ограничивает read. Ошибка возвращается с ok=false и классом ошибки; не выдавай действие за выполненное без ok=true."},
+      {"path": ["input_schema", "properties", "action", "description"], "key": "schema.browser.action", "present": true, "source": "Действие с текущей страницей."},
+      {"path": ["input_schema", "properties", "url", "description"], "key": "schema.browser.url", "present": true, "source": "open: http(s) URL или путь к существующему HTML-файлу."},
+      {"path": ["input_schema", "properties", "selector", "description"], "key": "schema.browser.selector", "present": true, "source": "click/input: CSS-селектор элемента."},
+      {"path": ["input_schema", "properties", "text", "description"], "key": "schema.browser.text", "present": true, "source": "input: новый текст поля."},
+      {"path": ["input_schema", "properties", "path", "description"], "key": "schema.browser.path", "present": true, "source": "screenshot: путь PNG; пусто — файл в workspace текущего run."},
+      {"path": ["input_schema", "properties", "timeout_ms", "description"], "key": "schema.browser.timeout_ms", "present": true, "source": "Ожидание навигации/действия, по умолчанию 30000."},
+      {"path": ["input_schema", "properties", "max_chars", "description"], "key": "schema.browser.max_chars", "present": true, "source": "read: максимум знаков текста, по умолчанию 20000."},
+      {"path": ["input_schema", "properties", "full_page", "description"], "key": "schema.browser.full_page", "present": true, "source": "screenshot: вся страница, не только viewport."}
+    ],
+    "purpose": "schema.browser.purpose"
+  },
   "windows_mcp_ControlStatus": {
     "sha256": "3f7a8b5e8bf191416a58ba9c5d8e08924973d10c454274ee1ffd118b4e8788f2",
     "descriptions": [
@@ -1499,7 +1514,7 @@
     "purpose": "schema.tool.purpose.manage_perception"
   },
   "reply": {
-    "sha256": "c453fe9604484fea098884de4281989590e26316323e815b50a382378991bc9a",
+    "sha256": "135571c3d09ea12a13c4f22feba791ee30f1c64a370b5cd928b72991afe1dacf",
     "descriptions": [
       {
         "path": [
@@ -1519,6 +1534,17 @@
         "key": "schema.tool.f61468eebae4eda0",
         "present": true,
         "source": "что сказать собеседнику"
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "reply_route",
+          "description"
+        ],
+        "key": "schema.tool.reply.route",
+        "present": true,
+        "source": "Если в ход вошло личное сообщение из другого канала, укажи для каждой реплики turn для исходной комнаты или точный код owner:… из сообщения владельца. reply_to выбирает только сообщение внутри комнаты."
       },
       {
         "path": [
@@ -2740,48 +2766,55 @@
     "purpose": "schema.tool.purpose.memory_graph"
   },
   "write_skill": {
-    "sha256": "28de5522874297b9939e987e8db44a06e417ac151e89396e8d16eaa707494225",
+    "sha256": "2dd2ef38b8fa545c14f3274645fa36283842cf330e1fc93603e9c96d19709ee4",
     "descriptions": [
       {
-        "path": [
-          "description"
-        ],
+        "path": ["description"],
         "key": "schema.tool.211ee0e8c5281bc3",
         "present": true,
-        "source": "Записать себе новый навык в soul/skills/<name>.md (твоя процедурная память). content — markdown тела навыка. Обновит индекс навыков и переиндексирует. from_note — id заметки, из которой вырос навык (если кристаллизуешь урок): текст навыка он не меняет, но по нему потом открывается цепочка manage_notes(chain)."
+        "source": "Создать или полностью переписать навык и его место в твоей работе. Перед перезаписью прочитай прежний текст целиком. purpose — зачем навык; trigger — конкретная ситуация, при которой открыть его ДО первого действия, и цена пропуска; domains — где держать короткую resident-опору: chat/group/work/wake или always; resident — сама короткая опора, '' чтобы снять резидентность. Для resident нужен хотя бы один домен, для '' — domains=[]. from_note — id заметки-источника или ''."
       },
       {
-        "path": [
-          "input_schema",
-          "properties",
-          "name",
-          "description"
-        ],
+        "path": ["input_schema", "properties", "name", "description"],
         "key": "schema.tool.8dcd767f1fe9205d",
-        "present": false,
-        "source": null
+        "present": true,
+        "source": "название и адрес навыка"
       },
       {
-        "path": [
-          "input_schema",
-          "properties",
-          "content",
-          "description"
-        ],
+        "path": ["input_schema", "properties", "content", "description"],
         "key": "schema.tool.f480148134a46aeb",
         "present": true,
-        "source": "markdown тела навыка"
+        "source": "полный Markdown навыка"
       },
       {
-        "path": [
-          "input_schema",
-          "properties",
-          "from_note",
-          "description"
-        ],
+        "path": ["input_schema", "properties", "purpose", "description"],
+        "key": "schema.tool.skill_purpose",
+        "present": true,
+        "source": "одна строка: какой результат даёт навык"
+      },
+      {
+        "path": ["input_schema", "properties", "trigger", "description"],
+        "key": "schema.tool.skill_trigger",
+        "present": true,
+        "source": "одна строка без |: когда открыть до действия и что теряется без чтения"
+      },
+      {
+        "path": ["input_schema", "properties", "domains", "description"],
+        "key": "schema.tool.skill_domains",
+        "present": true,
+        "source": "ситуации резидентности; [] когда resident=''"
+      },
+      {
+        "path": ["input_schema", "properties", "resident", "description"],
+        "key": "schema.tool.skill_resident",
+        "present": true,
+        "source": "короткий постоянный текст; '' снимает резидентность"
+      },
+      {
+        "path": ["input_schema", "properties", "from_note", "description"],
         "key": "schema.tool.4b9fa42f00729afe",
         "present": true,
-        "source": "id заметки-источника урока, необязательно"
+        "source": "id заметки-источника урока; '' если её нет"
       }
     ],
     "purpose": "schema.tool.purpose.write_skill"
@@ -3374,15 +3407,15 @@
     "purpose": "schema.tool.purpose.fs_read"
   },
   "edit": {
-    "sha256": "5f6be2fe345b6c20757e3fcbfbb11cfd7c9e6330e1b68d8c87e75a586a99b39f",
+    "sha256": "d23a5dc99161a769a3bf6bd9bc1f640d0688b729957155e9c8da3e776065a192",
     "descriptions": [
       {
         "path": [
           "description"
         ],
-        "key": "schema.tool.63a2ceb431eaf646",
+        "key": "schema.tool.6d06e5095c520d22",
         "present": true,
-        "source": "YOUR EDITING HAND. Without task_id, paths are in your home: workspace/soul/memory; core edits need proposal_id. With task_id, paths and execution belong to that Forge task. replace: old occurs exactly once, or all=true replaces all non-overlapping matches; write: full content (home overwrite/force are explicit); patch: unified diff in a Forge task, git apply --check then apply, no per-file SHA guarantee; batch: versioned replacements. Pass expected_sha256 from fs_read; a confirmed edit after_sha256 is valid for the next edit. Reply is edit: JSON, status/message/before_sha256/after_sha256 and files for a batch. confirmed means written and read back; refused means untouched; in_doubt means outcome unknown: reread, NEVER retry blind. Patch success is ok, not readback-confirmed. Remote success is ok (backend-reported, no local readback promise); ambiguous errors/lost replies are in_doubt. Shell does not hold the shared mutation lock. Batch uses files, each with its read SHA. All-file preflight before writing. snapshot matches old in the original (once, or every occurrence with all=true), refusing overlaps; sequential chains edits. One publication/readback per file. Reply lists every file and before/after SHA: confirmed/refused/in_doubt; partial means mixed confirmed/refused, in_doubt takes precedence. Stops on failure. No auto rollback: reread and edit with fresh versions. Remote host/Windows batch refuses without sending edits."
+        "source": "YOUR EDITING HAND. Without task_id, paths are in your home: workspace/soul/memory; CODEMAP.md is directly editable at home; core edits need proposal_id. With task_id, paths and execution belong to that Forge task. replace: old occurs exactly once, or all=true replaces all non-overlapping matches; write: full content (home overwrite/force are explicit); patch: unified diff in a Forge task, git apply --check then apply, no per-file SHA guarantee; batch: versioned replacements. Pass expected_sha256 from fs_read; a confirmed edit after_sha256 is valid for the next edit. Reply is edit: JSON, status/message/before_sha256/after_sha256 and files for a batch. confirmed means written and read back; refused means untouched; in_doubt means outcome unknown: reread, NEVER retry blind. Patch success is ok, not readback-confirmed. Remote success is ok (backend-reported, no local readback promise); ambiguous errors/lost replies are in_doubt. Shell does not hold the shared mutation lock. Batch uses files, each with its read SHA. All-file preflight before writing. snapshot matches old in the original (once, or every occurrence with all=true), refusing overlaps; sequential chains edits. One publication/readback per file. Reply lists every file and before/after SHA: confirmed/refused/in_doubt; partial means mixed confirmed/refused, in_doubt takes precedence. Stops on failure. No auto rollback: reread and edit with fresh versions. Remote host/Windows batch refuses without sending edits."
       },
       {
         "path": [
@@ -4342,7 +4375,7 @@
     "purpose": "schema.tool.purpose.manage_notes"
   },
   "memory_compact": {
-    "sha256": "91b6bffdb39cb887136ffbfaaadc6f61a50d9604ebb16feaafb6f1816ce739ac",
+    "sha256": "3e414b230bf3b3b95012d9d92e124a0cec235800ae564fa001f9b905702d52da",
     "descriptions": [
       {
         "path": [
@@ -4436,9 +4469,9 @@
           "limit",
           "description"
         ],
-        "key": "schema.tool.fccb613d39ba3c15",
+        "key": "schema.tool.16fa55bc46777505",
         "present": true,
-        "source": "сколько показать (list) или перевыпустить (refold)"
+        "source": "сколько источников выбрать (prepare: auto — до 100, hot — до 500; по умолчанию 50), показать (list) или перевыпустить (refold)"
       },
       {
         "path": [
@@ -4461,6 +4494,28 @@
         "key": "schema.tool.4fcfc90f391c1583",
         "present": true,
         "source": "read only: sha256 from first page; required for continuation."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "source_kind",
+          "description"
+        ],
+        "key": "schema.tool.f47a49dd4edfe8d7",
+        "present": true,
+        "source": "prepare only: under hard pressure auto takes the hot prefix before old refresh work; soft pressure keeps refresh first. An explicit compact_id keeps its exact target. hot takes the provable old hot prefix, keeps the latest message and skips refresh and tiers."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "budget_chars",
+          "description"
+        ],
+        "key": "schema.tool.9b65d86fe0f51a26",
+        "present": true,
+        "source": "prepare only: budget for complete JSON sources, default 48000; up to 96000 explicitly. One source (two for tiers) may exceed it and is never clipped."
       }
     ],
     "purpose": "schema.tool.purpose.memory_compact"
@@ -4706,7 +4761,7 @@
     "purpose": "schema.tool.purpose.manage_appetite"
   },
   "remind_self": {
-    "sha256": "9d633fc87c93d6be635104d6e5043cc1a5d48339e0dea32b9e2e15695e391192",
+    "sha256": "f732ae3a4e7af3038237c2c69978f4dc53fda4dd53377175bad0b462a9fa5841",
     "descriptions": [
       {
         "path": [
@@ -4770,6 +4825,50 @@
         "key": "schema.tool.01fccc9069c7b83e",
         "present": false,
         "source": null
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "work_id",
+          "description"
+        ],
+        "key": "schema.tool.56c8cde8f17f0e5d",
+        "present": true,
+        "source": "Exact open work card ID for a one-shot return. wake keeps Telegram connected; window is a private retreat."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "focus_note_id",
+          "description"
+        ],
+        "key": "schema.tool.3cfb28c5dd621407",
+        "present": true,
+        "source": "Optional open global authored note to link to this work; empty detaches it. Omission leaves the prior link alone."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "after_forge_task",
+          "description"
+        ],
+        "key": "schema.tool.180e29f2c24cb7b3",
+        "present": true,
+        "source": "Wait for a saved terminal result from one direct Forge child of the named work; supply both IDs. Not with after_run."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "after_forge_agent",
+          "description"
+        ],
+        "key": "schema.tool.ebc15b7a72e4d7fa",
+        "present": true,
+        "source": "Exact Forge child ID in after_forge_task. This is a new activation of the same work, not replay of a prior run."
       }
     ],
     "purpose": "schema.tool.purpose.remind_self"
@@ -5459,7 +5558,7 @@
     "purpose": "schema.tool.purpose.coding_session"
   },
   "coding_inspect": {
-    "sha256": "5efdeb1c3a837a5ff67235c0e57475eabd4528b9831e27f816eaac3750c70f50",
+    "sha256": "249e9bddcb5ee8dd879f435076fae941b7658d9417b3f9d947f6e862674d7d69",
     "descriptions": [
       {
         "path": [
@@ -6132,7 +6231,7 @@
     "purpose": "schema.tool.purpose.coding_control"
   },
   "coding_agent": {
-    "sha256": "5a668134d3ad954440ea1b2dd557b9554ab6d1e9489bbf9b0a8bb9b1fe5d058e",
+    "sha256": "b9c83cd87522ce88325d42c51b5bed924ab24828c384d480b40b4942704a9f05",
     "descriptions": [
       {
         "path": [
@@ -6328,6 +6427,17 @@
         "key": "schema.tool.811292d287728b2f",
         "present": true,
         "source": "Last consumed event sequence, for ordered journal paging."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "sources",
+          "description"
+        ],
+        "key": "schema.tool.73410b7d45337b08",
+        "present": true,
+        "source": "Grant exact non-private UTF-8 task workspace files; obtain the full hash with coding_inspect(action=source_revision,path=...). Never attach secrets or private records."
       }
     ],
     "purpose": "schema.tool.purpose.coding_agent"

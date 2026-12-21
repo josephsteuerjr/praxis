@@ -126,3 +126,21 @@ https://github.com/cloudflare/cloudflared/blob/master/LICENSE.
 
 Дерево агента (`tree/`) — Apache-2.0. Полный текст лицензии — `tree/LICENSE`,
 уведомление об авторстве — `tree/NOTICE` (и `NOTICE` в корне поставки).
+
+## Headless-браузер
+
+- `playwright` 1.65.2 — Apache-2.0, https://github.com/microsoft/playwright-python.
+- `greenlet` 3.5.6 — MIT, https://github.com/python-greenlet/greenlet.
+  Их уведомления и тексты лицензий остаются в метаданных соответствующих пакетов в runtime.
+
+## Media decoding and local relay
+
+The desktop runtime includes PyAV 18.0.0 (BSD-3-Clause). Its license and author list are in
+the av-18.0.0.dist-info/licenses directory. See [PyAV source](https://github.com/PyAV-Org/PyAV/tree/v18.0.0)
+and [wheel build recipes](https://github.com/PyAV-Org/pyav-ffmpeg).
+The shared [FFmpeg libraries](https://ffmpeg.org/download.html) are replaceable.
+Inspect av._core.library_meta for the build configuration and exact versions.
+The GNU license texts accompany this distribution in licenses/media.
+
+The Hélène headless relay is built from the included relay-product/source.zip.
+See relay-product/LICENSE, LICENSE-APACHE and NOTICE. Cargo.lock pins its dependencies.

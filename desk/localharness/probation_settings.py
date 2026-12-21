@@ -25,7 +25,9 @@ MUTABLE={
     'sandbox':('enabled','network','mounts','mounts_denied'),
     'service':('session0','firewall'),'computer':('enabled','scopes','port'),
     'voice':('enabled','model','language','threads','keep_loaded','compute_type','beam_size',
-             'tts_enabled','tts_provider','tts_model','tts_voice','tts_speed','tts_reference','tts_language'),
+             'tts_enabled','tts_provider','tts_model','tts_voice','tts_speed','tts_reference','tts_language',
+             'tts_device','tts_speaker','speak','voice','fish_voice','fish_model','fish_delivery',
+             'recognition','video_audio','video_frames','long_audio'),
     'owner_context':('messages','characters','tokens'),
     'self_review':('after_update','after_self_edit','depth','models','max_parallel','max_iters'),
 }

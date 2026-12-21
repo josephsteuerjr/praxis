@@ -20,6 +20,12 @@ Successes remain when another item fails; retry only refused items.
 An unknown outcome requires reading the agenda first. Do not chain
 alarms to imitate free reflection. `my_agenda` shows plans and the switch.
 
+## One return for one piece of work
+
+Before a new `remind_self`, I check `my_agenda` for the exact work and place. I do not create a second alarm for the same return; where an existing plan fits, I change its ID instead of adding a series of short repeats.
+
+An existing return covers the need to duplicate only that piece of work. It does not require closing the whole free hour and does not cancel fresh messages or another active thread. Without a new signal I do not confirm the same agenda anew every hour.
+
 ## From intention to a checked plan
 
 Choose the return type first. Open-ended personal time is reflection;

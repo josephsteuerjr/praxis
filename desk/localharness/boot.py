@@ -58,6 +58,9 @@ log = logging.getLogger("frame.boot")
 #     умолчания дерева 50 — продуктовое решение владельца, не наследство.
 PORT_DEFAULTS: dict[str, str] = {
     "PRAXIS_WORK_LOOP": "on",
+    # Only an explicit, direct acceptance in the source conversation links
+    # a new Forge task. Ordinary starts and next-hour selections stay ordinary.
+    "PRAXIS_LINKED_WORK": "pilot-v2",
     "PRAXIS_WORK_CONTINUATIONS": "8",
     "PRAXIS_CHAT_REPLY_HAND": "on",
     # ⚠ 17.09, ПО ЗАМЕРУ. Её прошлые реплики в ленте кадра лежали обычной прозой — это
@@ -109,6 +112,22 @@ PORT_DEFAULTS: dict[str, str] = {
     # ничего, меняется место. `_RUNS` — то же для её собственных ходов без комнаты.
     "PRAXIS_FRAME_HEAD_STABLE": "1",
     "PRAXIS_FRAME_HEAD_STABLE_RUNS": "1",
+    # ⚠ 03.12.2026, слово владельца: осознание себя на Hélène — как у живого Праксис, у которой
+    # этот рычаг поднят в контейнере. Тело memory/INDEX.md едет ярусом «Карта памяти» в каждом
+    # ходе (прежде — один локатор); потолок PRAXIS_FRAME_INDEX_MAX (6000 знаков) держит размер и
+    # называется вслух, если индекс его перерос. `off` возвращает один локатор.
+    "PRAXIS_FRAME_INDEX_BODY": "on",
+    # ⚠ 03.12.2026, слово владельца: «отступить от религии маленького контекста» — досье
+    # присутствующих едут в кадр целиком, как у живого Праксис (потолок ядра — 6000 знаков на
+    # говорящего). Слово владельца в helene.json (`env`) сильнее: другое значение или `null`.
+    # ЛЕНТУ ЗДЕСЬ ПОРТ НЕ ТРОГАЕТ, и вот почему (найдено адверсарным ревью 03.12): у ленты два
+    # разных рычага. `PRAXIS_GROUP_TAPE_CHARS` держит комнаты и темы форума — в ядре это 0, то
+    # есть БЕЗ потолка знаков с 13.09 (лента комнаты — это и есть разговор; её держат только
+    # горячее окно и потолок токенов). `PRAXIS_TAPE_CHARS` держит лишь ЛИЧКУ БЕЗ ВЛАДЕЛЬЦА —
+    # чужую личку при allow_from any; у лички самого владельца свой бюджет (owner_context).
+    # Первая правка ставила сюда `PRAXIS_TAPE_CHARS=40000`, думая, что расширяет комнату:
+    # комната не изменилась бы ни байтом, а чужая личка выросла бы в семь раз. Снято.
+    "PRAXIS_DOSSIER_FRAME_CHARS": "0",
     # ⚠ 1.0.1: её сон. `sleep.run_scheduled` в ядре заводят часы mtproto_runner, которого
     # харнесс не запускает, — до 1.0.1 ночного цикла (консолидация, формирование, ревизия
     # характера, карта памяти, мётла inbox) в издании не было вовсе. Теперь его зовёт
@@ -1865,6 +1884,7 @@ def _brain_config(cfg: dict) -> dict:
         нигде: `llm.pricing()` всегда пуст -> `estimated_cost_today()` всегда None.
     """
     voice = dict(cfg.get("model") or {})
+    from localharness.endpoint_credentials import key_for_runtime
     judge_raw = cfg.get("evaluator")
     judge = dict(judge_raw) if isinstance(judge_raw, dict) and judge_raw else None
     # Короткая форма: одно поле рядом с моделью голоса. Полный блок `evaluator`
@@ -1880,7 +1900,8 @@ def _brain_config(cfg: dict) -> dict:
         from urllib.parse import urlsplit
         source = inherited_from or {}
         base = str(block.get("base_url", source.get("base_url", "")) or "").strip()
-        key = str(block.get("key", block.get("api_key", source.get("key", source.get("api_key", "")))) or "").strip()
+        key = key_for_runtime(block) if any(name in block for name in ("key", "api_key", "key_scope")) \
+            else key_for_runtime(source)
         host = (urlsplit(base).hostname or "").lower()
         families = {"api.openai.com": "openai", "api.anthropic.com": "anthropic",
                     "api.z.ai": "zai", "api.minimax.io": "minimax", "api.minimaxi.com": "minimax",
@@ -1939,7 +1960,7 @@ def _brain_config(cfg: dict) -> dict:
                                ("fallback_base_url", "fallback_key", "fallback_api_mode", "fallback_provider_id"))
             if own_endpoint:
                 fallback = {"base_url": block.get("fallback_base_url", ""),
-                            "key": block.get("fallback_key", ""),
+                            "key": key_for_runtime(block, "fallback_"),
                             "api_mode": block.get("fallback_api_mode", ""),
                             "provider_id": block.get("fallback_provider_id", "")}
                 register(fallback_name, endpoint(fallback, fallback_fw))
@@ -1988,6 +2009,10 @@ def _brain_config(cfg: dict) -> dict:
     from deskd.readers import RELAY_PORT_DEFAULT
     relay_port = _int_or(relay.get("port") or RELAY_PORT_DEFAULT, RELAY_PORT_DEFAULT, what="relay.port")
     relay_key = str(relay.get("key") or (voice.get("key") if relay.get("enabled") else "") or "")
+    perception = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {}
+    count = perception.get("video_frames", 6)
+    out["clip_settings"] = {"audio": perception.get("video_audio", True) is True,
+                            "frames": count if type(count) is int and 1 <= count <= 12 else 6}
     out["image_channel"] = {"base_url": f"http://127.0.0.1:{relay_port}", "api_key": relay_key}
     return out
 
@@ -2083,6 +2108,10 @@ def _merge_brain(current: dict, built: dict, previously_projected: dict | None =
                 if isinstance(sub, dict):
                     slot = block.get(name) if isinstance(block.get(name), dict) else {}
                     mine = set(prev.get(str(name)) or ())
+                    address = str(sub.get("base_url") or "").strip().rstrip("/")
+                    if address and (address != str(slot.get("base_url") or "").strip().rstrip("/")
+                                    or (sub.get("protocol") and sub["protocol"] != slot.get("protocol"))):
+                        slot.pop("api_key", None)
                     for field, val in sub.items():
                         if val not in (None, "") or field not in slot:
                             slot[field] = val

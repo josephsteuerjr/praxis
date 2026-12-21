@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -115,6 +116,136 @@ def verification(source, donor, work, version):
     return out, digest(path)
 
 
+def _requirements_by_name(raw):
+    result = {}
+    for row in raw.decode("utf8").splitlines():
+        line = row.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"([A-Za-z0-9._-]+)(?:\[[^]]+\])?\s*==\s*([^\s#]+)", line)
+        name = match.group(1) if match else re.split(r"[\s<>=!~\[;]", line, maxsplit=1)[0]
+        if not name:
+            raise ValueError("Unrecognized runtime dependency: " + line)
+        result[re.sub(r"[._-]+", "-", name).lower()] = line
+    return result
+
+
+def _unsatisfied_requirements(python, requirements):
+    code = """
+import importlib.metadata as md
+import json
+import sys
+from pip._vendor.packaging.requirements import Requirement
+missing = []
+for line in json.load(sys.stdin):
+    line = line.split('#', 1)[0].strip()
+    if not line:
+        continue
+    requirement = Requirement(line)
+    try:
+        installed = md.version(requirement.name)
+    except md.PackageNotFoundError:
+        missing.append(line)
+    else:
+        if not requirement.specifier.contains(installed, prereleases=True):
+            missing.append(line)
+print(json.dumps(missing))
+"""
+    done = subprocess.run([str(python), "-I", "-c", code], input=json.dumps(requirements),
+                          text=True, capture_output=True, check=True,
+                          env={**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    return json.loads(done.stdout)
+
+
+def dependency_overlay(donor, source, work, platform):
+    import deskpkg
+    import portable_refresh
+
+    flavor = "linux" if platform in ("debian", "fedora") else platform
+    current = ("\n".join(deskpkg.requirements(flavor)) + "\n").encode()
+    current_core = (source / "helene/core/requirements.txt").read_bytes()
+    with zipfile.ZipFile(donor) as archive:
+        previous = archive.read("Helene/app/requirements-desk.txt")
+        combined = archive.read("Helene/requirements.txt")
+        old_core = combined.split(b"\n# H\xc3\xa9l\xc3\xa8ne channel/runtime\n", 1)[0]
+        if previous == current and old_core.rstrip() == current_core.rstrip():
+            return None, ""
+        old = {**_requirements_by_name(old_core), **_requirements_by_name(previous)}
+        new = {**_requirements_by_name(current_core), **_requirements_by_name(current)}
+        if old == new:
+            return None, ""
+        donor_runtime = work / "runtime-input"
+        for info in archive.infolist():
+            name = info.filename.removeprefix("Helene/")
+            if not name.startswith("runtime/") or info.is_dir():
+                continue
+            target = donor_runtime / path_name(name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(info) as src, target.open("wb") as out:
+                shutil.copyfileobj(src, out)
+            target.chmod((info.external_attr >> 16) & 0o777 or 0o644)
+    python = donor_runtime / ("runtime/python.exe" if platform == "windows" else "runtime/bin/python3")
+    if not python.is_file():
+        raise ValueError("The donor has no packaged Python for dependency installation")
+    site = donor_runtime / "runtime/Lib/site-packages"
+    if platform != "windows":
+        found = list((donor_runtime / "runtime/lib").glob("python*/site-packages"))
+        if len(found) != 1:
+            raise ValueError("Cannot identify the donor runtime site-packages")
+        site = found[0]
+    if not site.is_dir():
+        raise ValueError("The donor runtime site-packages is missing")
+    changed = {name for name in old.keys() & new.keys() if old[name] != new[name]}
+    additions = set(new) - set(old)
+    # 3.3 declared av for the optional Whisper component only. The desktop
+    # interpreter has no PyAV payload. Never overlay an existing copy or
+    # replace a donor version, including partially installed shared libraries.
+    if ("av" in changed and old["av"] == "av<15" and new["av"] == "av==18.0.0"
+            and not any(re.match(r"^av(?:$|[.-])", p.name, re.I) for p in site.iterdir())):
+        changed.remove("av")
+        additions.add("av")
+    affected = sorted(changed | additions)
+    unsatisfied = _unsatisfied_requirements(python, [new[name] for name in affected])
+    unsatisfied_names = set(_requirements_by_name("\n".join(unsatisfied).encode()))
+    bad_changed = sorted(changed & unsatisfied_names)
+    if bad_changed:
+        raise ValueError("Changed runtime dependency versions need a new native donor: " + ", ".join(bad_changed))
+    stale = sorted(unsatisfied_names - additions)
+    if stale:
+        raise ValueError("The donor runtime does not satisfy its declared dependencies: " + ", ".join(stale))
+    unpinned = sorted(name for name in additions & unsatisfied_names if "==" not in new[name])
+    if unpinned:
+        raise ValueError("New runtime dependencies must have exact == pins: " + ", ".join(unpinned))
+    missing = unsatisfied
+    if not missing:
+        return None, ""
+    overlay = work / "runtime-overlay"
+    target = overlay / site.relative_to(donor_runtime)
+    target.mkdir(parents=True)
+    subprocess.run([str(python), "-m", "pip", "install", "--only-binary=:all:",
+                    "--no-compile", "--no-warn-script-location", "--target", str(target), *missing], check=True,
+                   env={**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    files = {}
+    for file in sorted(target.rglob("*")):
+        if file.is_symlink():
+            raise ValueError("Runtime overlay accepts regular files only")
+        if not file.is_file():
+            continue
+        name = (Path("runtime") / file.relative_to(overlay / "runtime")).as_posix()
+        if (donor_runtime / name).exists():
+            raise ValueError("New runtime dependency collides with donor payload: " + name)
+        files[name] = {"sha256": digest(file), "size": file.stat().st_size,
+                       "mode": "100755" if file.stat().st_mode & 0o100 else "100644"}
+    if not files:
+        raise ValueError("Dependency installation produced an empty runtime overlay")
+    manifest = overlay / "manifest.json"
+    manifest.write_text(json.dumps({"format": "helene-portable-runtime-overlay.v1", "platform": platform,
+        "inputs": {"requested": missing, "donor_sha256": digest(donor),
+                   "requirements_sha256": hashlib.sha256(current).hexdigest()}, "files": files},
+        indent=2, sort_keys=True), encoding="utf8")
+    return overlay, portable_refresh.digest(manifest)
+
+
 def build(source, work, output, version, target, inputs, fetch):
     import portable_refresh
     from build_server_bundle import build as server_build
@@ -122,10 +253,11 @@ def build(source, work, output, version, target, inputs, fetch):
     donor = fetch(item)
     is_server = target == "server-linux-arm64"
     pin = json.loads((source / "desk/localharness/relay-release.json").read_bytes())
+    donor_pin = inputs.get("relay", pin)
     with zipfile.ZipFile(donor) as z:
         meta = json.loads(z.read("Helene/python-app.json"))
         relay = json.loads(z.read("Helene/relay-product/BUILD-PASSPORT.json"))
-        if meta.get("version") != inputs["version"] or relay["version"] != pin["version"]:
+        if meta.get("version") != inputs["version"] or relay["version"] != donor_pin["version"]:
             raise ValueError("Input version or bundled relay differs from the pinned release")
         expected = {"debian-x86_64":"linux-x86_64", "fedora-x86_64":"linux-x86_64",
                     "server-linux-arm64":"linux-arm64"}.get(target, target)
@@ -133,13 +265,13 @@ def build(source, work, output, version, target, inputs, fetch):
             raise ValueError("Wrong input platform for " + target)
         if (meta.get("distribution") == "fedora") != target.startswith("fedora-"):
             raise ValueError("Wrong desktop distribution for " + target)
-        if is_server:
-            commit, filename, wanted = relay["source_commit"], "praxis-relay-headless", relay["sha256"]
-        else:
-            if relay["native_platform"] != expected:
-                raise ValueError("Relay architecture differs from target")
-            commit, filename, wanted = relay["base_commit"], relay["binary"]["name"], relay["binary"]["sha256"]
-        if commit != pin["source_commit"] or "/" in path_name(filename):
+        if relay["native_platform"] != expected or relay["source_commit"] != inputs["source_commit"]:
+            raise ValueError("Relay architecture or input release differs from target")
+        commit, filename, wanted = relay["base_commit"], relay["binary"]["name"], relay["binary"]["sha256"]
+        if is_server and (relay.get("format") != "helene-server-relay.v1" or relay.get("target") != expected
+                          or filename != "praxis-relay-headless" or relay.get("sha256") != wanted):
+            raise ValueError("Inconsistent server relay passport")
+        if commit != donor_pin["source_commit"] or "/" in path_name(filename):
             raise ValueError("Qualify an input with the selected relay first")
         with z.open("Helene/relay-product/" + filename) as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != wanted:
@@ -155,17 +287,14 @@ def build(source, work, output, version, target, inputs, fetch):
     if tool_target not in inputs["targets"]:
         raise ValueError("Cross-assemble the ARM server on a supported desktop builder")
     tool_input = donor if tool_target == target else fetch(inputs["targets"][tool_target])
+    from embedded import compile_relay
+    native_relay = compile_relay(source, work, expected, is_server)
+    passport = json.loads((native_relay / "BUILD-PASSPORT.json").read_bytes())
+    if passport["version"] != pin["version"] or passport["base_commit"] != pin["source_commit"]:
+        raise ValueError("Compiled relay does not match the edition pin")
     receipt, output_hashes = fronts(source, tool_input, work)
     if is_server:
-        relay = work / "relay"
-        relay.mkdir()
-        with zipfile.ZipFile(donor) as z:
-            for info in z.infolist():
-                if info.filename.startswith("Helene/relay-product/") and not info.is_dir():
-                    name = path_name(info.filename.removeprefix("Helene/relay-product/"))
-                    if "/" in name:
-                        raise ValueError("Unexpected server relay path")
-                    (relay / name).write_bytes(z.read(info))
+        relay = native_relay
         built = server_build(source, work / "server", version=version, arch="arm64", relay=relay)
     else:
         bundle, bundle_hash = verification(source, donor, work, version)
@@ -181,13 +310,22 @@ def build(source, work, output, version, target, inputs, fetch):
                 native = work/"windows-bootstrap"
                 native.mkdir()
                 bootstrap = launcher(native)
+        overlay, overlay_sha256 = dependency_overlay(donor, source, work, kind)
         plan, changes, removed = portable_refresh.plan(
             donor, source, version, kind, expected_sha256=item["sha256"], frontend_receipt=receipt,
-            verification_bundle=bundle, verification_sha256=bundle_hash, windows_bootstrap=bootstrap)
+            verification_bundle=bundle, verification_sha256=bundle_hash, windows_bootstrap=bootstrap,
+            runtime_overlay=overlay, runtime_overlay_sha256=overlay_sha256, relay_dir=native_relay)
         built = work / item["asset"].replace(inputs["version"], version, 1)
         portable_refresh.build(donor, built, plan, changes, removed, expected_plan=plan["sha256"])
     with zipfile.ZipFile(built) as z:
         origin = json.loads(z.read("Helene/RELEASE-ORIGIN.json"))
+        for file in native_relay.iterdir():
+            if z.read("Helene/relay-product/" + file.name) != file.read_bytes():
+                raise ValueError("Embedded relay drift in package: " + file.name)
+        if not is_server:
+            metadata = json.loads(z.read("Helene/python-app.json"))
+            if metadata.get("bundled_relay_source_commit") != passport["upstream_commit"]:
+                raise ValueError("Final desktop archive points to different relay sources")
         guide = z.read("Helene/START-HERE.md").decode()
         if (origin["version"] != version or origin["source_commit"] != json.loads((source/"RELEASE-ORIGIN.json").read_bytes())["commit"]
                 or origin["source_archive"] not in guide or origin["map"] not in guide

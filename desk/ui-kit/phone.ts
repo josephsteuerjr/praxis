@@ -20,7 +20,7 @@ import { RecentMap } from "./recent-map";
 import { mountUsage, usageShell } from "./usage";
 import { artifactCaption, mediaDescriptor, paperMediaHTML, mountPaperMedia } from "./paper-media";
 import { artifactBytes, browserSave } from "./paper-transfer";
-import { mountAutonomy, type AutonomyState } from "./autonomy";
+import { mountRoomControl } from "./room-control";
 import { phoneSettings } from './phone-settings';
 import { phoneActions } from './phone-actions';
 import { mountPaperSelects } from './paper-select';
@@ -66,7 +66,7 @@ export interface Msg {
 export interface Room {
   key: string;
   name: string;
-  kind: "window" | "telegram";
+  kind: "window" | "telegram" | "matrix";
   live: boolean;
   count: number;
   /** Свежесть последнего хода, мс; 0 — ходов не было. */
@@ -242,6 +242,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
   /** Открытый чат на вкладке «Чаты»; "" — список. */
   let room = "";
   let roomName = "";
+  let lockedRoom = "";
   let rooms: Room[] = [];
   let runs: Run[] = [];
   let state: AgentState | null = null;
@@ -477,7 +478,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     tab = next;
     if (next !== "chats") room = "";
     for (const b of tabsNav.querySelectorAll<HTMLElement>(".tab")) b.setAttribute("aria-current", String(b.dataset.tab === next));
-    composer.hidden = !(tab === "chats" && room);
+    composer.hidden = room.startsWith("mx-") || !(tab === "chats" && room);
     screen.scrollTop = 0;
     render();
   }
@@ -609,7 +610,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
 
   // ---------------------------------------------------------------- «Чаты»
   async function loadRooms(): Promise<void> {
-    let chats: Array<{ peer_id: string; title?: string; kind?: string; messages?: number; mtime_ns?: number | string }>;
+    let chats: Array<{ peer_id: string; title?: string; kind?: string; needs_keys?:boolean; membership?:string; messages?: number; mtime_ns?: number | string }>;
     try {
       chats = await api("/api/chats");
     } catch {
@@ -619,8 +620,8 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     for (const c of chats) {
       const k = String(c.peer_id);
       if (k === WINDOW_ROOM || k === LEGACY_WINDOW_KEY) continue;
-      const kind: Room["kind"] = c.kind === "window" || (c.kind !== "telegram" && isWindowRoom(k)) ? "window" : "telegram";
-      next.push({ key: k, name: c.title || (kind === "window" ? uiText("ui.ui.kit.phone.c44ad59fc3") : uiText("ui.ui.kit.phone.f5db3a12b7")), kind, live: false, count: c.messages || 0, at: Number(c.mtime_ns) / 1e6 || 0 });
+      const kind: Room["kind"] = c.kind === "matrix" ? "matrix" : c.kind === "window" || (c.kind !== "telegram" && isWindowRoom(k)) ? "window" : "telegram";
+      next.push({ key: k, name: (c.needs_keys ? uiText("matrix.keys")+" · " : c.membership==="invite" ? uiText("matrix.invite")+" · " : "") + (c.title || (kind === "window" ? uiText("ui.ui.kit.phone.c44ad59fc3") : uiText("ui.ui.kit.phone.f5db3a12b7"))), kind, live: false, count: c.messages || 0, at: Number(c.mtime_ns) / 1e6 || 0 });
     }
     for (const r of runs) {
       if (r.kind !== "chat_turn" || r.chat_id == null) continue;
@@ -628,14 +629,14 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       let found = next.find((x) => x.key === k);
       if (!found && isWindowRoom(k)) continue;
       if (!found) {
-        found = { key: k, name: r.chat_title || (isWindowRoom(k) ? uiText("ui.ui.kit.phone.c44ad59fc3") : uiText("ui.ui.kit.phone.f5db3a12b7")), kind: isWindowRoom(k) ? "window" : "telegram", live: false, count: 0, at: 0 };
+        found = { key: k, name: r.chat_title || (isWindowRoom(k) ? uiText("ui.ui.kit.phone.c44ad59fc3") : uiText("ui.ui.kit.phone.f5db3a12b7")), kind: k.startsWith("mx-") ? "matrix" : isWindowRoom(k) ? "window" : "telegram", live: false, count: 0, at: 0 };
         next.push(found);
       }
       const at = new Date(r.created_at ?? "").getTime();
       if (!isNaN(at) && at > found.at) found.at = at;
       if (runLive(r)) found.live = true;
     }
-    rooms = next.sort((a, b) => (a.kind === b.kind ? b.at - a.at : a.kind === "window" ? -1 : 1));
+    rooms = next.sort((a, b) => (a.kind === b.kind ? b.at - a.at : ["window","telegram","matrix"].indexOf(a.kind)-["window","telegram","matrix"].indexOf(b.kind)));
     const cur = rooms.find((r) => r.key === room);
     if (cur) roomName = cur.name;
     if (tab === "chats" && !room) void renderChats();
@@ -647,9 +648,9 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     const nodes: HTMLElement[] = [];
     let group = "";
     for (const r of rooms) {
-      if (r.kind === "telegram" && group !== "telegram") {
-        group = "telegram";
-        nodes.push(el("div", "rooms-group", "Telegram"));
+      if (r.kind !== "window" && group !== r.kind) {
+        group = r.kind;
+        nodes.push(el("div", "rooms-group", r.kind==="matrix" ? "Matrix" : "Telegram"));
       }
       const b = el("button", "room");
       b.type = "button";
@@ -671,7 +672,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     for (const b of tabsNav.querySelectorAll<HTMLElement>(".tab")) b.setAttribute("aria-current", String(b.dataset.tab === "chats"));
     closeSheet();
     syncComposer();
-    composer.hidden = false;
+    composer.hidden = room.startsWith("mx-");
     render();
     bumpFeed();
     // Открытый чат — «внутренний» экран: платформе (Telegram) нужна кнопка «назад».
@@ -707,6 +708,13 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
   async function renderRoom(guard: () => boolean = () => tab === "chats" && !!room) {
     if (!screen.querySelector("#feed")) {
       screen.innerHTML = uiText("ui.ui.kit.phone.9429695b38", {p0: String(ICON.back), p1: String(esc(roomName))});
+      if(room.startsWith("mx-")) screen.querySelector("#feed")?.before(el("p","muted",uiText("matrix.read")));
+      mountRoomControl(screen.querySelector(".back-row")!,{
+        identity:()=>JSON.stringify([location.origin,location.pathname,agent]),agent:()=>agent,
+        room:()=>room,name:()=>roomName,read:path=>api(path),write:(path,value)=>post(path,value),
+        panic:()=>post("/api/panic",{}),toast,
+        onFreeze:(key,held)=>{ if (key===room) {lockedRoom=held?key:"";syncComposer();} },
+      });
       q("#back-rooms", screen).addEventListener("click", () => {
         room = "";
         composer.hidden = true;
@@ -788,7 +796,15 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
 
   // ---------------------------------------------------------------- композер (только в открытом чате)
   function syncComposer() {
-    target.textContent = isWindowRoom(room) ? "" : uiText("ui.ui.kit.phone.5a6cd515aa", {p0: String(roomName)});
+    if (room.startsWith("mx-")) {
+      say.readOnly = true;
+      target.textContent = "Matrix";
+      say.placeholder = uiText("matrix.read");
+      say.setAttribute("aria-label",say.placeholder);
+      return;
+    }
+    say.readOnly=!!room && lockedRoom===room;
+    target.textContent = say.readOnly ? uiText("room.frozen")+" · ❄" : isWindowRoom(room) ? "" : uiText("ui.ui.kit.phone.5a6cd515aa", {p0: String(roomName)});
     say.placeholder = isWindowRoom(room) ? uiText("ui.ui.kit.phone.c32d557b4c", {p0: String(agent)}) : uiText("ui.ui.kit.phone.6862dbe92b");
     say.setAttribute("aria-label", isWindowRoom(room) ? uiText("ui.ui.kit.phone.0335ba9443", {p0: String(agent)}) : uiText("ui.ui.kit.phone.dffef81287", {p0: String(roomName)}));
   }
@@ -857,6 +873,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
   send.addEventListener("click", () => void doSend());
 
   async function doSend() {
+    if (room.startsWith("mx-") || lockedRoom===room) return;
     const text = say.value.trim();
     const files = shots.slice();
     if ((!text && !files.length) || !room) return;
@@ -915,16 +932,12 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     if (!guard()) return;
     // 12.09: прерывание живого хода — просьба в memory/.control, движок снимает ход на тике.
     const interruptHTML = uiText("ui.ui.kit.phone.be5278eedd", {p0: String(panicState?.stopped ? " disabled" : ""), p1: String(panicState?.stopped ? uiText("ui.ui.kit.phone.d217567ac9") : uiText("ui.ui.kit.phone.0d4f3f205a"))});
-    const mountPause = () => {
-      const slot=screen.querySelector<HTMLElement>("[data-autonomy-box]");
-      if (slot) mountAutonomy(slot,{read:()=>api<AutonomyState>("/api/autonomy"),write:action=>post("/api/autonomy",{action}),identity:()=>location.origin+location.pathname,buttonClass:"chip"});
-    };
     if (!boxes || !boxes.available) {
       screen.innerHTML = interruptHTML + `<p class="muted" id="sys-note" style="padding:0 14px"></p>` +
         (closed.has("containers")
           ? notGiven(uiText("ui.ui.kit.phone.6da215b1bd"))
           : `<div class="empty">${esc(boxes?.why || uiText("ui.ui.kit.phone.07edf33241"))}</div>`);
-      mountPause(); return;
+      return;
     }
     const rows = boxes.containers
       .map(
@@ -969,7 +982,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       `<p class="muted" id="sys-note" style="padding:0 14px"></p>` +
       `<pre class="mono" id="sys-log" style="padding:0 14px;white-space:pre-wrap;overflow:auto;max-height:50vh" hidden></pre>`;
     bindBrainModelControls(screen, models?.by_framework || {});
-    mountPause();
+
   }
 
   async function renderTasks(guard: () => boolean = () => tab === "tasks") {

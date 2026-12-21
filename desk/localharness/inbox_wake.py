@@ -31,6 +31,13 @@ def _windows_api():
     api.WaitForSingleObject.restype = wintypes.DWORD
     api.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
     api.FindCloseChangeNotification.restype = wintypes.BOOL
+    api.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    api.CreateEventW.restype = wintypes.HANDLE
+    api.SetEvent.argtypes = api.CloseHandle.argtypes = [wintypes.HANDLE]
+    api.SetEvent.restype = api.CloseHandle.restype = wintypes.BOOL
+    api.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+                                          wintypes.BOOL, wintypes.DWORD]
+    api.WaitForMultipleObjects.restype = wintypes.DWORD
     return api
 
 
@@ -45,6 +52,9 @@ class InboxWake:
     def __init__(self, directory, *, notes_only=False):
         self._lock = threading.Lock()
         self._closed = threading.Event()
+        self._push_lock = threading.Lock()
+        self._push = None
+        self._fallback = threading.Event()
         self._api = None
         self._handle = None
         self._directory = Path(directory)
@@ -61,6 +71,22 @@ class InboxWake:
             # Missing/inaccessible inbox or an unsupported filesystem must not
             # break the existing queue consumer or turn its idle loop busy.
             pass
+
+    def enable_push(self):
+        """Arm before installing the queue callback. One consumer, multiple producers."""
+        with self._push_lock:
+            if self.native and self._push is None:
+                self._push = self._api.CreateEventW(None, False, False, None) or None
+
+    def notify(self):
+        # Auto-reset events coalesce notifications. The durable queue owns order.
+        with self._push_lock:
+            if self._closed.is_set():
+                return
+            if self._push and self._handle:
+                self._api.SetEvent(self._push)
+            else:
+                self._fallback.set()
 
     @property
     def native(self):
@@ -104,7 +130,16 @@ class InboxWake:
                     # Avoid INFINITE (0xffffffff), even for a very large input.
                     milliseconds = min(0xFFFFFFFE, math.ceil(seconds * 1000))
                     while True:
-                        result = self._api.WaitForSingleObject(self._handle, milliseconds)
+                        if self._push:
+                            from ctypes import wintypes
+                            handles = (wintypes.HANDLE * 2)(self._push, self._handle)
+                            result = self._api.WaitForMultipleObjects(2, handles, False, milliseconds)
+                            if result == _SIGNALED:
+                                return not self._closed.is_set()
+                            if result == _SIGNALED + 1:
+                                result = _SIGNALED
+                        else:
+                            result = self._api.WaitForSingleObject(self._handle, milliseconds)
                         if result != _SIGNALED:
                             break
                         try:
@@ -133,15 +168,25 @@ class InboxWake:
                     self._retire()
         # On a failed native wait, preserve the remaining idle interval. The
         # close event gives the timed fallback a prompt, safe shutdown path.
-        self._closed.wait(max(0, deadline - time.monotonic()))
+        if self._fallback.wait(max(0, deadline - time.monotonic())):
+            self._fallback.clear()
+            return not self._closed.is_set()
         return False
 
     def close(self):
-        self._closed.set()
+        with self._push_lock:
+            self._closed.set()
+            self._fallback.set()
+            if self._push:
+                self._api.SetEvent(self._push)
         # WaitForSingleObject has undefined behavior if its handle is closed
         # concurrently. Serialize close with the bounded idle wait above.
         with self._lock:
             self._retire()
+            with self._push_lock:
+                if self._push:
+                    self._api.CloseHandle(self._push)
+                    self._push = None
 
     def __enter__(self):
         return self

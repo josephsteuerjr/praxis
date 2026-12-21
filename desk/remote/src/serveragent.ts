@@ -19,7 +19,7 @@ import { t as uiText } from "../../lang/lang";
 // Одна кнопка на два разных файла молча путала бы, что куда уехало.
 import { api, post } from "../../ui-kit/window/api";
 import { el, humanError } from "../../ui-kit/window/lib";
-import { button, card, chips, field, receipt, toggle } from "../../ui-kit/dom";
+import { button, card, chips, field, receipt, setField, toggle } from "../../ui-kit/dom";
 
 interface AgentConfigState {
   ok: boolean;
@@ -75,16 +75,28 @@ export function serverAgentCard(): { el: HTMLElement } {
     const tg = cfg.telegram || {};
     const agent = cfg.agent || {};
     const owner = cfg.owner || {};
+    const normalizeAddress = (value: string) => value.trim().replace(/\/+$/, "");
+    let activeAddress = normalizeAddress(String(model.base_url || ""));
+    const keyField = field(uiText("ui.remote.src.serveragent.94cd64daed"), String(model.key || ""),
+      (v) => put("model", "key", v.trim()),
+      { type: "password", mono: true, hint: uiText("ui.remote.src.serveragent.1ff0a03981") });
     status.textContent =
       uiText("ui.remote.src.serveragent.8f0c052232", {p0: String(state.path)}) +
       uiText("ui.remote.src.serveragent.24a788252e");
     fields.append(
-      field(uiText("ui.remote.src.serveragent.e57be2905b"), String(model.base_url || ""), (v) => put("model", "base_url", v.trim()),
+      field(uiText("ui.remote.src.serveragent.e57be2905b"), String(model.base_url || ""), (v) => {
+        put("model", "base_url", v.trim());
+        const address = normalizeAddress(v);
+        if (address !== activeAddress) {
+          activeAddress = address;
+          delete draft.model.key;
+          setField(keyField, "");
+        }
+      },
             { mono: true, placeholder: "https://api.openai.com/v1" }),
       field(uiText("ui.remote.src.serveragent.f3bdf7cce3"), String(model.model || ""), (v) => put("model", "model", v.trim()),
             { mono: true }),
-      field(uiText("ui.remote.src.serveragent.94cd64daed"), String(model.key || ""), (v) => put("model", "key", v.trim()),
-            { mono: true, hint: uiText("ui.remote.src.serveragent.1ff0a03981") }),
+      keyField,
       field(uiText("ui.remote.src.serveragent.2946c631e3"), String(tg.bot_token || ""), (v) => put("telegram", "bot_token", v.trim()),
             { mono: true }),
       field(uiText("ui.remote.src.serveragent.4779b7e41b"), String(tg.owner_id || ""), (v) => put("telegram", "owner_id", Number(v.trim()) || 0),

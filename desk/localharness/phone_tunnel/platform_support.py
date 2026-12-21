@@ -28,6 +28,10 @@ class PlatformSupportError(RuntimeError):
     """A platform primitive could not preserve the required safety invariant."""
 
 
+class FileLockBusy(PlatformSupportError):
+    """An existing holder outlived the caller's wait interval."""
+
+
 def machine_architecture() -> str:
     """Use the interpreter build when a scrubbed Windows env hides machine()."""
     machine = platform.machine().lower()
@@ -93,7 +97,7 @@ def acquire_file_lock(path: Path, *, timeout_sec: float) -> int:
                 return fd
             except (BlockingIOError, OSError):
                 if time.monotonic() >= deadline:
-                    raise PlatformSupportError("Another process still holds the private lock.")
+                    raise FileLockBusy("Another process still holds the private lock.")
                 time.sleep(0.1)
     except BaseException:
         with contextlib.suppress(OSError):

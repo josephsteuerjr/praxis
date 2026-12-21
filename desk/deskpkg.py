@@ -128,7 +128,7 @@ PARTS: tuple[Part, ...] = (
 # (``installer/build_dist.TREE_DEPS``) — здесь только то, без чего не живут
 # канал и раннер.
 DEPS_CHANNEL = ["aiohttp"]                 # deskapp.py: web, AbstractAccessLogger
-DEPS_RUNNER = ["telethon==1.44.0", "paramiko==5.0.0"] # Telegram account and GUI-owned SSH transfer
+DEPS_RUNNER = ["telethon==1.44.0", "paramiko==5.0.0", "playwright==1.65.2"] # Telegram, SSH and the run-owned headless browser
 
 
 def parts(flavor: str) -> tuple[Part, ...]:

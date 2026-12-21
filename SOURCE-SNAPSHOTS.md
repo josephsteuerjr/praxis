@@ -1,12 +1,30 @@
 # Source and package bindings
 
-## Hélène 3.0.0 source base
+## Hélène 3.6.0
+
+The [v3.6.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.6.0)
+points to `dab276e23d496f2a134d8396c73014574affbfd0`. Its
+[source archive](https://github.com/josephsteuerjr/praxis/releases/download/v3.6.0/Helene-3.6.0-source.zip)
+has SHA-256 `cf30d0bdfd58e8f0f6a4e5e392c395f90993800fdad337f524824a5d8865a982`.
+The [release](https://github.com/josephsteuerjr/praxis/releases/tag/v3.6.0)
+provides the platform packages and checksums.
+
+At this sync, the 2925 files in `helene/`, `release/`, `.github/` and
+`desk/` outside `desk/praxis-window/` match the tag in content and Git mode.
+The embedded Relay sources and build configuration are under
+[`release/embedded-relay/`](release/embedded-relay/).
+The standalone cloud snapshot has its own [record](RELAY-SOURCE.json).
+
+Use the tag to reproduce a package. The build takes its shared base from
+`praxis/` before applying `helene/core/`. On `main`, this base follows the
+[cloud mirror](CORE-SOURCE.json) described below. The cloud snapshot,
+the Praxis window and the server application retain their separate histories.
+
+## Historical Hélène 3.0.0 source base
 
 The immutable `v3.0.0` tag at
 `043372658d5663a373e5730b6db3f77e3835188b` identifies the 3.0.0 all-platform
 release. Shipped per-platform inventories bind its qualified composition.
-This main sync incorporates that already-public history and then the newer
-cloud source below. It does not redefine the shipped desktop composition.
 
 ## Hélène 2.8.14 source base
 
@@ -58,7 +76,7 @@ The sync includes the Forge review checkpoint repair. It verified the running
 mount against Git and read the live service without modifying it.
 Private state, runtime gitlinks and the separate desk and relay projects are outside this capture.
 
-Hélène 3.5.1 remains bound to tag `v3.5.1` at
+The previous Hélène release remains bound to tag `v3.5.1` at
 `bad985814924361633c6aa629e5c2cb4dd922474` and its package inventories.
 
 ## Historical desk and desktop bindings from 30 November 2026
@@ -72,7 +90,7 @@ a key-pinned SSH road with an independently pinned fallback. The owner's server
 address, proxy credentials and `electron/server.json` are not part of the source.
 
 The immutable `v3.0.0` tag at `043372658d5663a373e5730b6db3f77e3835188b` binds the shipped Hélène composition.
-Outside `desk/praxis-window/`, the release paths remain exactly equal to that tag.
+At that sync, the edition paths outside `desk/praxis-window/` matched that tag.
 Private runtime state, authored soul files, caches, incidental work logs and Git
 history are excluded. See [RELAY-SOURCE.json](RELAY-SOURCE.json) for relay provenance.
 

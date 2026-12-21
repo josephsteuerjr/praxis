@@ -56,7 +56,7 @@ try {
       samples.push(result);console.log(JSON.stringify(result));
       await writeFile(resolve(output,phase+'.json'),JSON.stringify(samples,null,2));
     };
-    await page.goto(url);await page.locator('.now').waitFor();
+    await page.goto(url);await page.locator('#room-add.new-chat').waitFor();
     await page.evaluate(()=>dispatchEvent(new CustomEvent('frame-go',{detail:'talk'})));
     for(let iteration=1;iteration<=60;iteration++){
       n=iteration;

@@ -27,17 +27,17 @@
       "zh": "3f249bd807a3cee55f05070bdf9ef9a070954ea336b298ac489ff06c61d749ab"
     },
     "soul/skills/INDEX.md": {
-      "ru": "b2570601bb4539e93060ec44b4e9303959c880703939dcc88782ebf001705fea",
-      "en": "a9b66f0c4d387c0fc5110dabb65d6ce2fb08cbb323d98c2c850ad9aca62a2333",
-      "fr": "cb91ae3f79366777db60af05572a3d1670e0e7438684dae981a196b4052698eb",
-      "zh": "1bd2b325b6e77feb42fa19a8c7d2587785dfcbb797edf0bc2c69371a37f1c6bb",
+      "ru": "df9b059ba8e9e7bd00dfc7e1e7f4ca183f8a9594ce64282a8e2eb7baf4955fa3",
+      "en": "606f2836571a589c34ff9f42575fe81f91b971c58994ac1249a4692fb7b5bd0b",
+      "fr": "8f193402e306f25786b90f06ebedb07c1f62d1cae87a1183ac9c62db7c2f165b",
+      "zh": "07d0ca684ddba2d9a5a45808d17bf06f461d66074c39d334abd90ee534d9badb",
       "identifiers": true
     },
     "soul/skills/anti-repeat-autonomous-checks.md": {
-      "ru": "7e60a1cbb8356f4fafe4d60eb809779b6ad2809dd46e1ddece14a0d9a47cce38",
-      "en": "4d0155f400061186adb278b5c2fca5a9a0706b08bd91b39e09135054062c628b",
-      "fr": "9d19334ef8f57750e55c8c66ef73fb624023b8ee69adc8fe45220e2959dfe08b",
-      "zh": "edd9db3cf7a48b982686b84cea170176f99c63a5fb32dd40fde03e3a298edf44",
+      "ru": "a2f667b7285df5da58212ccb2902f33c7aa3efeb71ae8abfb38b21e35fff609d",
+      "en": "bdc60debcdcfa2d1977bbc72d50320964ae4738e95feaafc03c0f15dad285793",
+      "fr": "21ec978469aded89369c99b2d1c1b919563cfa5edeb5a9814f34f0db38453c9d",
+      "zh": "e78bcbeb57a612a37491dc0079c537629eef30c7a4845960554bd72ffe388d87",
       "identifiers": true
     },
     "soul/skills/anti-repeat-before-speaking.md": {
@@ -652,10 +652,10 @@
       "identifiers": true
     },
     "soul/skills/tasking.md": {
-      "ru": "a528da266a78fdbb539e9854826c202ecc0a731b012faad0ccef8589750ced7a",
-      "en": "bc2ce6cb6b567eb49334c4afd4b79d6dadd433f88ab0b21d34f5454a2eeda6fc",
-      "fr": "477492964497b089bae19862e81e8fbc6163de35c8580e378e43398402254127",
-      "zh": "cc26598133d0697a37310a93667b056661cff333a63fb3b4d8c2377be8eeddbe",
+      "ru": "4ca0f194e3231a1878e6158c20eae9cb9519e833451e29058bc62abfb0b6247f",
+      "en": "ed207d906dd718ec592684328921fb9a53ace3c2d25e1cd2a568f72c07ebfc0f",
+      "fr": "375739fd85ca04cafe2630ae12ee09a1925dfe59aa0e063c92833d346c9002e3",
+      "zh": "332a5792dcff96ebbd0189fcb9385a389c0e2df1cc7c640e726f8120ca2d4049",
       "identifiers": true
     },
     "soul/skills/telegram-channel-comments-addressing.md": {
@@ -806,10 +806,10 @@
       "identifiers": true
     },
     "soul/skills/write-your-skills.md": {
-      "ru": "ecf4f799130fe96443214b91b809916ec3e7ef804b5e531f66dbe6dcd736c894",
-      "en": "c664e5476cc78c7884b0aa9d2268ead2b63a378d2a1596845b8c9465a63bfe7e",
-      "fr": "0f0dbc42f3c781c907e5ea83684453143976ea6dd1555f4e7fbc9d94fa237c1f",
-      "zh": "96cbc399cb281d25358eb21ee3fd028306767f5617a62ef4c7f5ab9a4e93695b",
+      "ru": "bb1c68e2d916f6dfd72f427c23f8b7c8f2bb08af41e34084a63748d7563668bc",
+      "en": "6a2d3ba188e0ac2eef7f58fe6fe9f8a8ee639d4ca2a6cac3b209eb781c5cf6fd",
+      "fr": "f34405916f66053bd8cd3fab60415caa9e740f7d416ad163c7647af6b578e6d5",
+      "zh": "a1fa1c5605a71f6f3420d84598610e11a8467afe3f53263ace44b80d314b7db0",
       "identifiers": true
     }
   }

@@ -20,6 +20,12 @@ les refusés. Lire l’agenda avant de répéter une issue inconnue. Ne pas
 enchaîner les alarmes pour simuler la réflexion libre. `my_agenda` montre
 plans et interrupteur.
 
+## Un retour pour un seul travail
+
+Avant un nouveau `remind_self`, je vérifie `my_agenda` pour le travail et le lieu exacts. Je ne crée pas une seconde alarme pour le même retour ; quand un plan existant convient, je modifie son ID au lieu d'ajouter une série de courts rappels.
+
+Un retour existant couvre le besoin de dupliquer uniquement ce travail. Il n'exige pas de fermer toute l'heure libre et n'annule ni les messages frais ni un autre fil actif. Sans nouveau signal, je ne confirme pas de nouveau la même agenda chaque heure.
+
 ## De l’intention au plan vérifié
 
 Choisir d’abord le retour : temps libre personnel ou alarme de délai,

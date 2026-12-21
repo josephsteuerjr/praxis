@@ -7,6 +7,12 @@ from .python_platform import runtime_target
 PIN=json.loads(Path(__file__).with_name('relay-release.json').read_text(encoding='utf-8'))
 PROJECT=PIN['project']
 
+def audio_enabled(config):
+    voice = config.get("voice")
+    return (isinstance(voice, dict) and voice.get("enabled") is True
+            and voice.get("recognition") in ("auto", "astra"))
+
+
 def executable(program,config=None):
     relay=(config or {}).get('relay') or {}
     if relay.get('executable'):
@@ -29,7 +35,7 @@ def ensure_configured(program,config,progress=None):
     """Prepare the same optional component before opening a subscription agent."""
     if config.get('mode','local')!='local':return
     relay=config.get('relay') or {};images=config.get('images') or {}
-    if relay.get('enabled') is not True and images.get('enabled') is not True:return
+    if relay.get('enabled') is not True and images.get('enabled') is not True and not audio_enabled(config):return
     selected=executable(program,config)
     if selected.is_file():return
     if relay.get('executable'):
@@ -108,7 +114,7 @@ def prepare_migration(previous,current,configurations,progress=None,cancelled=No
         relay=value.get('relay') or {};images=value.get('images') or {}
         if not isinstance(relay,dict) or not isinstance(images,dict):
             raise ValueError('relay/images configuration is not an object')
-        enabled=relay.get('enabled') is True or images.get('enabled') is True
+        enabled=relay.get('enabled') is True or images.get('enabled') is True or audio_enabled(value)
         if relay.get('executable'):
             selected=executable(previous,value)
             relay=dict(relay)

@@ -27,9 +27,10 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 
 ## Reading the source
 
-This branch includes the Hélène 3.0.0 source and the live cloud Praxis snapshot
-from 30 November 2026. The two products share a base but have separate runtime
-and interface layers:
+This branch combines Hélène 3.6.0 with the Praxis cloud snapshot from
+20 December 2026 UTC. For the exact sources of the published packages, use
+[the v3.6.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.6.0) or
+[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.6.0/Helene-3.6.0-source.zip).
 
 | Path | Source |
 | --- | --- |
@@ -38,13 +39,23 @@ and interface layers:
 | [`helene/core/`](helene/core/) | Hélène engine adaptations over the shared base |
 | [`praxis/`](praxis/) | Live cloud Praxis engine, tools and schemas |
 | [`remote/praxis-desk/`](remote/praxis-desk/) | Praxis server backend, Telegram MiniApp and PWA |
-| [`RELAY-SOURCE.json`](RELAY-SOURCE.json) | Published relay source and exact runtime binary binding |
+| [`release/`](release/) | Hélène release kit and the [bundled Relay 1.4.2 sources](release/embedded-relay/) |
+| [`RELAY-SOURCE.json`](RELAY-SOURCE.json) | Separate cloud relay snapshot |
 
-Use the immutable [`v3.0.0` tag](https://github.com/josephsteuerjr/praxis/tree/v3.0.0)
-to inspect the shipped Hélène composition. Main also carries newer cloud engine
-changes; they require separate porting and qualification before a new desktop
-release. [Source bindings](SOURCE-SNAPSHOTS.md) record the snapshot dates and
-verification scope.
+The desktop build starts with `praxis/` and applies `helene/core/` on top.
+The shared files in `main` include later cloud changes. See the
+[source bindings](SOURCE-SNAPSHOTS.md) for the exact versions.
+
+## Included in 3.6.0
+
+Hélène can resume background tasks after a connection failure and bring
+late Forge results into the current run. Telegram receipts show partial
+delivery of long replies. The desktop keeps the message box visible in
+narrow windows. The bundled Relay supports video reading, including optional
+follow-up requests for details within a clip.
+[Release notes and downloads](https://github.com/josephsteuerjr/praxis/releases/tag/v3.6.0).
+
+## Earlier cloud and window updates
 
 The cloud snapshot keeps the separate Telegram client for the owner's account.
 Since the previous binding the engine gained a speed line for relay models with
@@ -55,8 +66,7 @@ list faster and serves the read-only journal reader of the desktop window.
 
 The 30 November refresh carries the honest hourly tick and bounded memory-maintenance
 wording, the edited-message moderation advisory and the window shell 1.2.3 with
-two independently checked proxy roads. The Hélène release source, server MiniApp/PWA
-and deployment recipe remain unchanged.
+two independently checked proxy roads.
 
 ## Included in 3.0.0
 

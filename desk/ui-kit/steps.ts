@@ -23,6 +23,7 @@ export interface RunDetail {
   origin?: { text: string; source: string; display_title?: unknown };
   outcome?: { text: string; note: string };
   manifest?: {
+    event_seq?: number;
     status?: string;
     created_at?: string;
     goal?: string;

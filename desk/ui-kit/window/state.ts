@@ -4,14 +4,15 @@ import contract from "../contract.json";
 import { RecentMap } from "../recent-map";
 
 export interface AgentState {
+  autonomy?: {previous?:boolean; paused?:boolean; available?:boolean; stopped?:boolean};
   agent: string;
   owner: string;
   level: "ok" | "live" | "warn" | "error" | "off";
   phrase: string;
   display_phrase?: unknown;
   action: { label: string; target: string; display_label?: unknown } | null;
-  runner: { alive: boolean; age_s: number | null; busy: boolean; run: string; since: number; ever?: boolean; pid?: number };
-  activity?: { run_id: string; phase: "model" | "tool" | "working"; tool: string; chat_id: string; kind: string; event_seq: number } | null;
+  runner: { alive: boolean; age_s: number | null; busy: boolean; run: string; since: number; source_id?: string; ever?: boolean; pid?: number };
+  activity?: { run_id: string; phase: "model" | "tool" | "working"; tool: string; chat_id: string; kind: string; event_seq: number; origin_ids?: string[] } | null;
   brain: {
     configured: boolean;
     model: string;
@@ -69,6 +70,7 @@ export interface Run {
   kind: string;
   status: string;
   terminal_status?: string;
+  road_wait?: { family: string; attempt: number; limit: number; not_before: string };
   chat_id?: string | number | null;
   chat_title?: string;
   goal_head?: string;
@@ -81,7 +83,7 @@ export interface Run {
 export interface Room {
   key: string;
   name: string;
-  kind: "window" | "telegram";
+  kind: "window" | "telegram" | "matrix";
   live: boolean;
   count: number;
   /** Свежесть архива (нс), для сортировки; 0 — неизвестно. */
@@ -94,7 +96,7 @@ export interface Room {
 export type View = "now" | "talk" | "plans" | "wakes" | "frame" | "files" | "journal" | "anatomy"
   // Подвал полки: раздел «Что поручить» и «Настройки». В `SECTIONS` их нет —
   // по тому массиву строятся кнопки полки и раскладка Ctrl+1…8.
-  | "learn" | "settings";
+  | "learn" | "settings" | "skills";
 
 /** Реплика владельца, которую он уже отправил, а лента ещё не подтвердила. */
 export interface Pending {

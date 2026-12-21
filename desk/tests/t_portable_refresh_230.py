@@ -32,7 +32,7 @@ def put(root, name, data):
 
 
 class Fixture:
-    def __init__(self, root, *, legacy=False, hands=False):
+    def __init__(self, root, *, legacy=False, hands=False, relay=False):
         self.root, self.source = root, root / 'source'
         for n in ('agent.py', 'llm.py', 'turns.py', 'forge.py', 'forge_worker.py'):
             put(self.source, 'praxis/' + n, 'VALUE = "base"\n')
@@ -129,6 +129,9 @@ class Fixture:
             'tree/agent.py': Entry(b'LEGACY\n'),
             'helene.json': Entry(b'{"setup_complete":false}'),
         }
+        if relay:
+            entries['python-app.json'] = Entry(encoded({'format':'helene-python-app.v1','version':'2.2.17',
+                'target':'windows-x86_64','bundled_relay_source_commit':'a' * 40}))
         if hands:
             entries['runtime/python314._pth'] = Entry(b'python314.zip\n.\n..\\tree\nimport site\n')
         if legacy:
@@ -150,6 +153,26 @@ class PortableRefreshTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='helene-zip-test-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+
+    def test_refresh_binds_the_active_relay_upstream_in_both_passports(self):
+        f = Fixture(self.root, relay=True)
+        relay = self.root / 'relay'
+        for name in ('praxis-relay-headless.exe', 'source.zip', 'LICENSE', 'LICENSE-APACHE', 'NOTICE', 'README.md'):
+            put(relay, name, name)
+        passport = dict(binary={'name':'praxis-relay-headless.exe', 'sha256':digest(relay/'praxis-relay-headless.exe')},
+                        source_archive_sha256=digest(relay/'source.zip'), native_platform='windows-x86_64',
+                        upstream_commit='b' * 40, source_commit='c' * 40)
+        put(relay, 'BUILD-PASSPORT.json', encoded(passport))
+        plan, replacements, removed = f.plan(relay_dir=relay)
+        target = self.root / 'relay.zip'
+        refresh.build(f.donor, target, plan, replacements, removed, expected_plan=plan['sha256'])
+        with zipfile.ZipFile(target) as z:
+            self.assertEqual(json.loads(z.read(PREFIX+'relay-product/BUILD-PASSPORT.json')), passport)
+            self.assertEqual(json.loads(z.read(PREFIX+'python-app.json'))['bundled_relay_source_commit'], 'b' * 40)
+        del passport['upstream_commit']
+        put(relay, 'BUILD-PASSPORT.json', encoded(passport))
+        with self.assertRaisesRegex(ValueError, 'upstream'):
+            f.plan(relay_dir=relay)
 
     def test_windows_refresh_publishes_hands_in_embedded_python_path_and_passport(self):
         f = Fixture(self.root, hands=True)
@@ -362,7 +385,9 @@ class PortableRefreshTests(unittest.TestCase):
         put(overlay,'manifest.json',encoded({'format':'helene-portable-runtime-overlay.v1','platform':'windows',
             'inputs':{'wheel':{'sha256':'known-wheel-identity'}},'files':{
                 'runtime/Lib/site-packages/psutil/__init__.py':Entry(payload).identity()}}))
-        plan,replacements,removed=f.plan(runtime_overlay=overlay,runtime_overlay_sha256=digest(overlay/'manifest.json'))
+        with patch.object(refresh,'sealed',wraps=refresh.sealed) as sealed:
+            plan,replacements,removed=f.plan(runtime_overlay=overlay,runtime_overlay_sha256=digest(overlay/'manifest.json'))
+        self.assertEqual(sealed.call_args.kwargs['max_file_bytes'],160*1024*1024)
         self.assertTrue(plan['runtime_changed'])
         target=self.root/'overlay.zip'
         refresh.build(f.donor,target,plan,replacements,removed,expected_plan=plan['sha256'])

@@ -570,17 +570,19 @@ class PipelineTests(unittest.TestCase):
                      'contextlib': contextlib, '_cv': contextvars}
         helpers = [node for node in parsed.body
                    if (isinstance(node, ast.FunctionDef)
-                       and node.name in {'assistant_message', '_wire_value', 'single_provider_attempt'})
+                       and node.name in {'assistant_message', '_wire_value', 'single_provider_attempt', 'forge_address'})
                    or (isinstance(node, ast.Assign)
-                       and any(isinstance(target, ast.Name) and target.id == '_SINGLE_PROVIDER_ATTEMPT'
+                       and any(isinstance(target, ast.Name) and target.id in {'_SINGLE_PROVIDER_ATTEMPT', '_FORGE_ADDRESS'}
                                for target in node.targets))]
         exec(compile(ast.Module(body=helpers, type_ignores=[]), 'llm.py', 'exec'), namespace)
         llm.assistant_message = namespace['assistant_message']
         llm.single_provider_attempt = namespace['single_provider_attempt']
+        llm.forge_address = namespace['forge_address']
         calls = []
         def chat(role, **kwargs):
             calls.append(kwargs)
             self.assertTrue(namespace['_SINGLE_PROVIDER_ATTEMPT'].get())
+            self.assertEqual(namespace['_FORGE_ADDRESS'].get()[1], worker.unit_cache_scope(request))
             self.assertEqual([t['name'] for t in kwargs['tools']], ['merge_source'])
             self.assertFalse(kwargs['allow_fallback'])
             sha = self.operation()['input_sha256']

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import hashlib
 import json
 import os
 import signal
@@ -19,6 +20,7 @@ import time
 from pathlib import Path
 
 import process_liveness
+from command_process import CommandProcess
 from forge_process import _terminate_tree
 
 
@@ -48,6 +50,11 @@ _STOP = threading.Event()
 
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _encoded(data: dict) -> bytes:
+    from forge_runtime import _json_bytes
+    return _json_bytes(data)
 
 
 def _write(path: Path, data: dict) -> None:
@@ -180,14 +187,18 @@ def _run_one(index: int, check: dict, root: Path, directory: Path, default_timeo
                 else:
                     # Each check owns a group: never kill sibling checks with the supervisor.
                     kwargs["start_new_session"] = True
-                proc = subprocess.Popen(command, **kwargs)
+                custody_root=directory/'check-custody';custody_root.mkdir(exist_ok=True)
+                proc = CommandProcess(command,defer_start=True,
+                    custody_directory=custody_root/f'{index+1:02d}-{cid}',**kwargs)
                 custody = {"spawned": True, "child_pid": proc.pid,
                            "child_started_at": process_liveness.process_started_at(proc.pid),
-                           "group_exit_verified": False}
+                           "group_exit_verified": False,"command_identity":proc.custody_identity()}
                 with lock:
                     state["checks"][cid].update(custody)
                     _write(directory / "state.json", state)
+                if not _stop_requested(directory):proc.admit()
                 code, status, reason = _wait_local(proc, timeout, directory)
+                custody['group_exit_verified']=status!='unknown'
                 if status in {"timed_out", "stopped", "unknown"}:
                     custody.update(group_exit_verified=(status != "unknown"), note=reason)
                 if status == "unknown":
@@ -298,7 +309,11 @@ def run(request_path: Path) -> int:
             # A parent can have written stop.json unresolved while its bounded
             # wait elapsed. This producer owns the final readback: only after
             # every check has returned without unknown custody may it heal it.
+            raw = _encoded(final)
+            if (directory / "result.json").read_bytes() != raw:
+                raise ValueError("verification result changed during Stop publication")
             _write(directory / "stop.json", {"state": "settled", "at": _now(),
+                                             "result_sha256": hashlib.sha256(raw).hexdigest(),
                                              "note": "all checks settled after stop request",
                                              "result_status": "stopped"})
         return 0 if final_status in {"passed", "passed_with_skips"} else 1

@@ -452,14 +452,14 @@ def brain_models(*, refresh=False) -> dict:
     if readers.config_path() is None:
         return deskctl_call("/brain/models")
     from .phone_settings import read_snapshot, provider
+    from localharness.endpoint_credentials import key_for_runtime
     from localharness.python_desktop_commands import probe_model
     from localharness.model_catalog import read, relay_revision
     config, _ = read_snapshot(readers.config_path())
     model = config.get('model') or {}
     codex = provider(config) == 'chatgpt'
     base = ('http://127.0.0.1:' + str((config.get('relay') or {}).get('port') or readers.RELAY_PORT_DEFAULT)) if codex else str(model.get('base_url') or '')
-    key = str(((config.get('relay') or {}).get('key') or model.get('key') or '') if codex
-              else (model.get('key') or model.get('api_key') or ''))
+    key = str((config.get('relay') or {}).get('key') or key_for_runtime(model)) if codex else key_for_runtime(model)
     framework = 'anthropic' if model.get('framework') == 'anthropic' else 'openai'
     try: revision=relay_revision(readers.tree()) if codex else ''
     except (OSError, ValueError):

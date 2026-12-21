@@ -118,11 +118,14 @@ class Inspection(unittest.TestCase):
             tree = Path(tmp)
             current = json.loads((DESK/"resources/update-inspection.json").read_text(encoding="utf8"))["version"]
             req = update_inspection.ensure(tree, {"id": "request", "to_version": current})
+            # Direct upgrades keep every preceding goal alongside the current changes.
             self.assertEqual({g["id"] for g in req["goals"]}, {
-                "coding_workshop", "worker_tree", "coding_focus", "native_input",
-                "agent_pause", "passive_feed", "fold_worker_status", "owner_context",
-                "memory_line", "update_inspection", "system_journal", "computer_latency",
-                "telegram_continuity", "emergency_stop", "compatibility",
+                "runtime", "durable_runs", "owner_inputs", "browser_playwright",
+                "resident_skills", "claude_window", "clip_voice", "active_workers",
+                "tasks_panel", "voice_cards", "stop_receipt",
+                "self_library", "room_orientation", "memory_fold",
+                "frame_scope", "room_tape", "stock_skills", "scroll_physics",
+                "vision_glm54", "provider_credentials", "compatibility",
             })
             with self.assertRaises(ValueError): update_inspection.report(tree, "request", "ok", [])
             checks = [{"id": g["id"], "status": "unverified", "evidence": "No physical access to that device"} for g in req["goals"]]

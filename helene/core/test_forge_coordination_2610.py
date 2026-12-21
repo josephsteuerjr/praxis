@@ -411,7 +411,8 @@ class Coordination(unittest.TestCase):
         d = self.unit(result={"status": "stopped", "result": "partial"})
         raw = (d / "result.json").read_bytes()
         forge._atomic_json(d / "progress.json", {"generation": "old-generation"})
-        info = {"safe": True, "generation": "old-generation", "checkpoint_sha256": "a" * 64}
+        info = {"safe": True, "generation": "old-generation", "checkpoint_sha256": "a" * 64,
+                "journal": {"prefix_size": 107, "prefix_sha256": "b" * 64, "last_seq": 2}}
         with mock.patch.object(forge, "_writer_ended", return_value=True), \
              mock.patch("forge_runtime.continuation_info", return_value=info):
             self.assertEqual(forge.control(self.tid, "resume", d.name, "wrong")["status"], "refused")
@@ -422,6 +423,8 @@ class Coordination(unittest.TestCase):
         new = self.directory / "agents" / receipt["agent_id"]
         request = json.loads((new / "request.json").read_text())
         self.assertEqual(request["continuation_source"]["checkpoint_sha256"], "a" * 64)
+        self.assertEqual(request["continuation_source"]["journal"], info["journal"])
+        self.assertEqual(json.loads((new / "resume.json").read_text())["journal"], info["journal"])
         self.assertEqual(request["previous_unit_id"], d.name)
         self.assertEqual((d / "result.json").read_bytes(), raw)
         self.assertTrue(json.loads((new / "resume.json").read_text())["old_writer_ended"])

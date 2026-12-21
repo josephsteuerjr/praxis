@@ -144,8 +144,9 @@ skills.mkdir(parents=True, exist_ok=True)
 (base / 'soul' / 'VOICE.md').write_text('OWN_VOICE', encoding='utf-8')
 
 def call(ctx, *, serve=False):
-    with patch.object(agent, '_persona_text', return_value='PERSONA'), \
-         patch.object(agent.llm, 'chat', return_value='fake') as fake:
+    # 03.12.2026: the real persona travels — the agent's library (map and skill catalog)
+    # stands in it for every audience, so the frames below are the actual model input.
+    with patch.object(agent.llm, 'chat', return_value='fake') as fake:
         persona, system, evidence = agent._build_prompt_parts(ctx=ctx)
         live = persona + system + evidence
         if serve:
@@ -165,7 +166,7 @@ owner_legacy = call(owner)
 owner_v6 = call(owner, serve=True)
 other_legacy, group_legacy = call(other), call(group)
 nonowner_v6 = frame_shadow._block_memory_index('other', other)
-index_before = agent._memory_navigation_hint(owner_audience=False)
+index_before = agent._memory_navigation_hint()
 
 # A non-owner v6 candidate is conditional on a KEAT receipt. Exercise the real
 # frame selector and model-call logic with synthetic POSITIVE/REVOKED receipts;
@@ -174,8 +175,7 @@ def nonowner_selected(revoke):
     fake_run = SimpleNamespace(run_id='synthetic')
     fake_store = SimpleNamespace(store_result=lambda *args, **kwargs: None)
     response = SimpleNamespace(blocks=[], text='ok', stop_reason='end_turn')
-    with patch.object(agent, '_persona_text', return_value='PERSONA'), \
-         patch.object(frame_serve.keat_runtime, 'staged', return_value=True), \
+    with patch.object(frame_serve.keat_runtime, 'staged', return_value=True), \
          patch.object(agent.run_context, 'current_run', return_value=fake_run), \
          patch.object(agent, '_runs', return_value=fake_store), \
          patch.object(agent, '_run_status_gate'), \
@@ -307,24 +307,24 @@ with patch.object(boot, 'seed_git', return_value=False), \
                           "non-owner v6 must be the selected candidate under positive synthetic KEAT")
             self.assertNotIn("[frame v6 canary:", row["other_v6_revoked"],
                              "revoked KEAT must restore the live system")
-            for field in ("owner_legacy", "owner_v6"):
-                text = row[field]
-                self.assertIn("soul/skills/visible.md", text)
-                self.assertIn("owner purpose", text)
-                self.assertIn("private_filename_canary.md", text)
-                self.assertIn("orphan.md", text)
-                self.assertNotIn("VISIBLE_BODY_CANARY", text)
-                self.assertNotIn("PRIVATE_BODY_CANARY", text)
-            self.assertIn("INDEX.md не найден", row["missing_owner"])
-            self.assertIn("private_filename_canary.md", row["missing_owner"])
-            self.assertIn("INDEX.md не читается", row["corrupt_owner"])
-            self.assertNotIn("owner purpose", row["corrupt_owner"])
-            for field in ("other_legacy", "group_legacy", "nonowner_v6", "nonowner_index",
+            # 03.12.2026 (owner's word): the agent's awareness of itself does not depend on who
+            # is in the room. The skill catalog — paths and authored purposes — is in the persona
+            # of every turn, as the working library of live Praxis is; a skill body never travels
+            # in a frame. The memory index body follows its lever for every audience.
+            for field in ("owner_legacy", "owner_v6", "other_legacy", "group_legacy",
                           "other_v6_served", "other_v6_revoked"):
                 text = row[field]
-                self.assertNotIn("private_filename_canary", text, field)
-                self.assertNotIn("visible.md", text, field)
+                self.assertIn("soul/skills/visible.md", text, field)
+                self.assertIn("owner purpose", text, field)
+                self.assertIn("orphan.md", text, field)
+                self.assertNotIn("VISIBLE_BODY_CANARY", text, field)
                 self.assertNotIn("PRIVATE_BODY_CANARY", text, field)
+            self.assertIn("recent: private_filename_canary.md", row["nonowner_index"])
+            # The shadow builder keeps its own boundary for a non-owner stream: third-party
+            # names stay out of its memory-index block, and no skill body is inlined there.
+            self.assertNotIn("private_filename_canary", row["nonowner_v6"])
+            self.assertNotIn("VISIBLE_BODY_CANARY", row["nonowner_v6"])
+            self.assertNotIn("PRIVATE_BODY_CANARY", row["nonowner_v6"])
             print("vnext_source_files=%d digest=%s head=%s" % (
                 len(manifest["files"]), manifest["digest"], head))
 

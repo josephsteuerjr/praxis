@@ -10,11 +10,13 @@ Praxis — git-рельсы для её само-изменений.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
 
 import logging
-import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -123,6 +125,15 @@ def changed_paths() -> list[str]:
     return out
 
 
+def tracked_paths(paths: list[str]) -> set[str]:
+    if not paths or not repo_ready():
+        return set()
+    result = _git("ls-files", "-z", "--", *paths)
+    if result.returncode != 0:
+        return set()
+    return set(filter(None, result.stdout.split("\0")))
+
+
 def recent(n: int = 3) -> list[str]:
     """PASS 5: последние коммиты одной строкой (для STATE) — «sha дата: сообщение»."""
     if not repo_ready():
@@ -168,65 +179,142 @@ def safety_point(message: str) -> str | None:
     Хранится последних SNAPSHOT_KEEP, старые рефы прунятся. -> короткий sha | None."""
     if not repo_ready():
         return None
-    git_dir = _git("rev-parse", "--absolute-git-dir").stdout.strip()
-    if not git_dir:
-        return None  # и linked worktree (.git-файл) резолвится честно, не падает
-    tmp_index = Path(git_dir) / f"praxis-snapshot-index-{os.getpid()}"
     try:
-        head = _git("rev-parse", "HEAD").stdout.strip()
-        if not head:
-            return None  # репо без коммитов — не к чему цеплять родителя
-        env = dict(os.environ, GIT_INDEX_FILE=str(tmp_index))
-
-        def _giti(*args: str):
-            return subprocess.run(["git", "-C", str(BASE), *args],
-                                  capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=TIMEOUT, env=env)
-
-        # Коды возврата проверяются: усечённый снапшот, молча притворяющийся полной
-        # страховкой, хуже честного отсутствия снапшота.
-        # 2.8.4: не `add -A` по всему дереву с пустым индексом. Статус настоящего индекса
-        # называет изменённое, в снимок идёт только оно (без игнорируемого и огромного),
-        # а временный индекс начинается с копии настоящего — с его stat-кэшем.
-        changed, _ = _admissible([path for _, path in _status_entries()])
-        if not changed:
-            return None  # дерево чистое — страховать нечего
-        changed = changed[:SNAPSHOT_MAX_PATHS]
-        real_index = Path(git_dir) / "index"
-        try:
-            shutil.copyfile(real_index, tmp_index)
-        except OSError:
-            if _giti("read-tree", "HEAD").returncode != 0:
-                log.warning("safety_point: read-tree не удался")
-                return None
-        if not _stage(changed, env=env):
+        folder = _git("rev-parse", "--absolute-git-dir")
+        if folder.returncode or not folder.stdout.strip():
             return None
-        tree = _giti("write-tree").stdout.strip()
-        head_tree = _git("rev-parse", "HEAD^{tree}").stdout.strip()
-        if not tree or tree == head_tree:
-            return None  # дерево чистое — страховать нечего
-        c = subprocess.run(
-            ["git", "-C", str(BASE),
-             "-c", "user.name=Praxis", "-c", "user.email=praxis@local",
-             "commit-tree", tree, "-p", head, "-m", message],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT, env=env)
-        sha = (c.stdout or "").strip()
-        if c.returncode != 0 or not sha:
-            log.warning("safety_point commit-tree не удался: %s", (c.stderr or "")[:200])
-            return None
-        ref = f"{SNAPSHOT_REF_NS}/{time.strftime('%Y%m%dT%H%M%S')}-{sha[:8]}"
-        _git("update-ref", ref, sha)
-        _prune_snapshot_refs()
-        log.info("safety-point %s: %s", sha[:8], message)
-        return sha[:8]
+        # A PID may recur after a container restart. Every call owns a fresh
+        # namespace even when two shell invocations share a process.
+        with tempfile.TemporaryDirectory(prefix="praxis-snapshot-", dir=folder.stdout.strip()) as tmp:
+            return _snapshot_to(Path(tmp) / "index", message)
     except Exception:
         log.warning("safety_point упал", exc_info=True)
         return None
-    finally:
+
+
+# Private, bounded, stat-only hint. No index file or lock is shared. Git's
+# one-tree merge resets the entry set to the exact HEAD, retaining stat data
+# only for identical entries. A new add -A always owns the final inventory.
+_snapshot_hint = None
+
+
+_INDEX_LIMIT = 4 * 1024 * 1024
+
+
+def _seed_from_head_index(tmp_index, head, giti):
+    """Cold POSIX start only. Inspect a detached copy, never refresh the real index."""
+    if os.name != "posix" or os.environ.get("GIT_INDEX_FILE"):
+        return False
+    source = tmp_index.parent.parent / "index"
+    try:
+        # A regular, bounded, checksummed v2 index. Other layouts take the
+        # original full read-tree path, as do missing or concurrent writes.
+        if not stat.S_ISREG(source.lstat().st_mode):
+            return False
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(source, flags), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _INDEX_LIMIT:
+                return False
+            data = stream.read(_INDEX_LIMIT + 1)
+        if (len(data) != info.st_size or not data.startswith(b"DIRC" + (2).to_bytes(4, "big"))
+                or hashlib.sha1(data[:-20], usedforsecurity=False).digest() != data[-20:]):
+            return False
+        tmp_index.write_bytes(data)
+        os.utime(tmp_index, ns=(info.st_mtime_ns,) * 2)
+        # Reject assume-unchanged, skip-worktree, fsmonitor-valid and unmerged
+        # entries. Staged content must never become the snapshot's baseline.
+        entries = giti("ls-files", "-v", "-f", "--cached", "-z")
+        if (entries.returncode or not entries.stdout.endswith("\0")
+                or any(not row.startswith("H ") for row in entries.stdout[:-1].split("\0"))):
+            return False
+        if giti("diff-index", "--cached", "--quiet", "--no-ext-diff",
+                "--ignore-submodules=none", head, "--").returncode:
+            return False
+        return giti("read-tree", "-m", head).returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _snapshot_to(tmp_index: Path, message: str) -> str | None:
+    global _snapshot_hint
+    started = time.monotonic()
+    head = _git("rev-parse", "HEAD").stdout.strip()
+    if not head:
+        return None  # репо без коммитов — не к чему цеплять родителя
+    env = dict(os.environ, GIT_INDEX_FILE=str(tmp_index))
+
+    def _giti(*args: str):
+        return subprocess.run(["git", "-C", str(BASE), "-c", "core.fsmonitor=false",
+                               "-c", "core.untrackedCache=false", *args],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=TIMEOUT, env=env)
+
+    # Коды возврата проверяются: усечённый снапшот, молча притворяющийся полной
+    # страховкой, хуже честного отсутствия снапшота.
+    key = str(BASE), str(tmp_index.parent.parent), head
+    hint = _snapshot_hint
+    restored = False
+    if os.name == "posix" and hint is not None and hint[0] == key:
         try:
-            tmp_index.unlink(missing_ok=True)
+            tmp_index.write_bytes(hint[1])
+            # Keep the original racy-clean boundary even when restoring from RAM.
+            os.utime(tmp_index, ns=(hint[2], hint[2]))
+            restored = not _giti("read-tree", "-m", head).returncode
         except OSError:
             pass
+    seed = "warm" if restored else "full"
+    if not restored:
+        tmp_index.unlink(missing_ok=True)
+        if _seed_from_head_index(tmp_index, head, _giti):
+            restored, seed = True, "head"
+        else:
+            tmp_index.unlink(missing_ok=True)
+    if not restored and _giti("read-tree", head).returncode != 0:
+        log.warning("safety_point: read-tree не удался")
+        return None
+    adding = time.monotonic()
+    # Enumerate against the private index. Neither the staged selection nor a
+    # stale flag on the user's index may conceal a change from the snapshot.
+    dirty = _giti("status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all")
+    if dirty.returncode:
+        return None
+    changed, _ = _admissible([line[3:] for line in dirty.stdout.split("\0") if line])
+    if not changed or len(changed) > SNAPSHOT_MAX_PATHS:
+        return None
+    if not _stage(changed, env=env):
+        return None
+    added = time.monotonic()
+    tree = _giti("write-tree").stdout.strip()
+    if tree and os.name == "posix":
+        try:
+            info = tmp_index.stat()
+            if info.st_size <= _INDEX_LIMIT:
+                _snapshot_hint = (key, tmp_index.read_bytes(), info.st_mtime_ns)
+        except OSError:
+            pass
+    head_tree = _git("rev-parse", head + "^{tree}").stdout.strip()
+    if not tree or tree == head_tree:
+        return None  # дерево чистое — страховать нечего
+    c = subprocess.run(
+        ["git", "-C", str(BASE),
+         "-c", "user.name=Praxis", "-c", "user.email=praxis@local",
+         "commit-tree", tree, "-p", head, "-m", message],
+        capture_output=True, text=True, timeout=TIMEOUT, env=env)
+    sha = (c.stdout or "").strip()
+    if c.returncode != 0 or not sha:
+        log.warning("safety_point commit-tree не удался: %s", (c.stderr or "")[:200])
+        return None
+    ref = f"{SNAPSHOT_REF_NS}/{time.strftime('%Y%m%dT%H%M%S')}-{sha[:8]}"
+    if _git("update-ref", ref, sha).returncode:
+        log.warning("safety_point: update-ref не удался")
+        return None
+    _prune_snapshot_refs()
+    log.info("safety-point %s: %s", sha[:8], message)
+    log.info("snapshot_timing seed=%s prepare_ms=%.1f add_ms=%.1f finish_ms=%.1f",
+             seed, (adding - started) * 1000, (added - adding) * 1000,
+             (time.monotonic() - added) * 1000)
+    return sha[:8]
 
 
 def snapshot_paths(paths: list[str], message: str) -> str | None:

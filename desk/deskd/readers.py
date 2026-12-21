@@ -552,7 +552,17 @@ def list_runs(limit: int = 80, kind: str = "", before: str = "",
             terminal = manifest.get("terminal") or {}
             chat_id = context.get("delivery_chat_id") or context.get("origin_chat_id")
             title_view = _run_title_projection(month / name, manifest) if with_titles else ("", None)
+            delay = {}
+            if manifest.get("status") == "paused" and run_kind == "chat_turn":
+                change = next((e for e in reversed(tail_jsonl(month / name / "events.jsonl", 32))
+                               if e.get("kind") == "status_changed"), {})
+                details = change.get("details") or {}
+                wait = details.get("road_wait") if isinstance(details, dict) else None
+                if isinstance(wait, dict) and change.get("to_status") == "paused":
+                    delay["road_wait"] = {key: wait.get(key) for key in
+                                          ("family", "attempt", "limit", "not_before")}
             out.append({
+                **delay,
                 "id": name,
                 "created_at": manifest.get("created_at") or "",
                 "updated_at": manifest.get("updated_at") or "",
@@ -2056,7 +2066,7 @@ _MD_GROUPS = (
 _MD_SCAN_CAP = 20_000
 
 
-def md_tree() -> list[dict]:
+def md_tree(*, skills: bool = False) -> list[dict]:
     """Её маркдауны по корням: имя, размер, свежесть. Без рекурсии в runs.
 
     Обход идёт ДО КОНЦА, и только потом сортировка по свежести. Было наоборот:
@@ -2068,7 +2078,8 @@ def md_tree() -> list[dict]:
     """
     out: list[dict] = []
     base = tree()
-    for label, rel in _MD_GROUPS:
+    groups = (("Skills", "soul/skills"),) if skills else _MD_GROUPS
+    for label, rel in groups:
         root = base / rel
         if not root.is_dir():
             continue
@@ -2077,6 +2088,8 @@ def md_tree() -> list[dict]:
             for path in root.rglob("*.md"):
                 relative = _posix_rel(path, base)
                 if relative is None or "/runs/" in relative or "/.state/" in relative:
+                    continue
+                if skills and not relative.startswith(rel + "/"):
                     continue
                 try:
                     stat = path.stat()
@@ -2323,6 +2336,7 @@ def reader_status(base: Path | None = None, now: float | None = None) -> dict:
             "busy": busy,
             "run": run,
             "since": _num(receipt.get("since")),
+            "source_id": str(receipt.get("source_id") or "") if busy else "",
             # Была ли квитанция ХОТЬ РАЗ. Раннер Hélène пишет её при старте, поэтому
             # «нет квитанции вовсе» значит не «агент сейчас выключен», а «этот агент
             # окно не читает» — так живёт Praxis на сервере, где записка
@@ -2371,6 +2385,7 @@ def runner_activity(runner: dict) -> dict | None:
     return {"run_id": rid, "phase": phase, "tool": tool,
             "chat_id": str(ctx.get("delivery_chat_id") or ctx.get("origin_chat_id") or ""),
             "kind": str(ctx.get("kind") or ""),
+            "origin_ids": [str(v) for v in (ctx.get("origin_message_ids") or []) if isinstance(v, int)],
             "event_seq": _receipt_int(manifest.get("event_seq"))}
 
 

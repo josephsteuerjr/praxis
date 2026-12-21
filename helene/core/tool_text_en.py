@@ -64,6 +64,19 @@ ALLOWED_LITERALS = (
 # ── Переводы. `d` — описание руки, `p` — описания параметров (только те, что нужны). ──
 # Пусто в `d` означает «описание руки уже по-английски, дополняются только параметры».
 EN: dict[str, dict] = {
+    "browser": {
+        "d": "Open and inspect a page in the current run's headless browser. The session survives calls and closes explicitly or at run cleanup.",
+        "p": {
+            "action": "open | read | click | input | screenshot | status | close",
+            "url": "open: http(s) URL or an existing HTML file",
+            "selector": "click/input: CSS selector",
+            "text": "input: new field text",
+            "path": "screenshot: PNG path; empty uses the run workspace",
+            "timeout_ms": "Navigation/action wait in milliseconds; default 30000",
+            "max_chars": "read: maximum body characters; default 20000",
+            "full_page": "screenshot: capture the whole page",
+        },
+    },
     "generate_image": {"d": "", "p": {}},
     "clear_owner_marks": {
         "d": "List or atomically clear owner edit marks after reading and incorporating the edits. Other file text is preserved. With no path, inspect or clear all editor-managed groups.",
@@ -128,14 +141,19 @@ EN: dict[str, dict] = {
               "limit": "how many entries to list"},
     },
     "write_skill": {
-        "d": ("Write yourself a new skill into soul/skills/<name>.md (your procedural "
-              "memory). content is the markdown body. The skill index is updated and "
-              "reindexed. from_note is the id of the note the skill grew from (when you "
-              "crystallise a lesson): it changes no text in the skill, but the chain opens "
-              "through it later via manage_notes(chain)."),
-        "p": {"name": "skill slug, becomes soul/skills/<name>.md",
-              "content": "markdown body of the skill",
-              "from_note": "id of the source note, optional"},
+        "d": ("Create or deliberately rewrite a skill and its place in your work. Read the "
+              "previous body in full before rewriting it. purpose says what the skill is for; "
+              "trigger says when to open it BEFORE acting and what skipping it costs; domains "
+              "select where short resident guidance appears: chat/group/work/wake or always; "
+              "resident is that short guidance, or '' to remove residency. A resident needs at "
+              "least one domain; an empty one needs []. from_note is the source note id or ''."),
+        "p": {"name": "skill name and address",
+              "content": "complete Markdown body of the skill",
+              "purpose": "one line: the useful result this skill provides",
+              "trigger": "one line without |: when to open before acting and what skipping costs",
+              "domains": "residency situations; [] when resident=''",
+              "resident": "short resident guidance; '' removes residency",
+              "from_note": "id of the source note, or '' when there is none"},
     },
 
 
@@ -150,6 +168,7 @@ EN: dict[str, dict] = {
               "Edit and call again, or keep authored text: spelling_confirm_text must equal text exactly. "
               "Never retry delivery with an unknown transport outcome."),
         "p": {"text": "what to say to the interlocutor",
+              "reply_route": "When a private message arrives from another channel, set this for every reply. Use turn for the original room or the exact owner:… code from the owner’s message. reply_to only selects a message within that room.",
               "reply_to": "id of the message you are answering, optional",
               "spelling_confirm_text": "Keep authored text: exact copy of text, not a flag."},
     },
@@ -295,7 +314,7 @@ EN: dict[str, dict] = {
     "my_agenda": {"d": "What you have set yourself for a deadline — your intentions, not a backlog."},
     "unschedule": {"d": "Drop a scheduled intention by id.",
                    "p": {"task_id": "id of the intention to drop"}},
-    "memory_compact": {'d': 'In THIS turn: prepare gives exact complete bounded sources and selection. Read them, author your own recap, then fold(selection,text). Originals and unselected tail remain. No auxiliary generation or hard-threshold bypass. list/read inspect; rewrite preserves prior text. read returns one exact page with sha256, next_start_char and eof; continue with start_char=next_start_char and expected_sha256=sha256. A version_conflict requires restarting at 0. Episodic memory only, not tool history.', 'p': {'action': 'prepare | fold | list | read | rewrite | status | stop', 'place': 'chat_id/place; empty = current chat; refold accepts all', 'compact_id': 'compact id (cmp-…) for read/rewrite', 'text': 'Your own recap for fold/rewrite; no helper authors it', 'tier': 'compact tier: 1 over messages, higher over compacts', 'since': 'ISO date: only compacts ending no earlier than it', 'limit': 'Maximum selected rows or listed compacts', 'selection': 'Exact selection returned by prepare, required for fold', 'start_char': 'read only: exact Unicode character offset; use next_start_char', 'expected_sha256': 'read only: sha256 from the first page; required for continuation'}},
+    "memory_compact": {'d': 'In THIS turn: prepare gives exact complete bounded sources and selection. Read them, author your own recap, then fold(selection,text). Originals and unselected tail remain. No auxiliary generation or hard-threshold bypass. list/read inspect; rewrite preserves prior text. read returns one exact page with sha256, next_start_char and eof; continue with start_char=next_start_char and expected_sha256=sha256. A version_conflict requires restarting at 0. Episodic memory only, not tool history.', 'p': {'action': 'prepare | fold | list | read | rewrite | refold | status | stop', 'place': 'chat_id/place; empty = current chat; refold accepts all', 'compact_id': 'compact id (cmp-…) for read/rewrite', 'text': 'Your own recap for fold/rewrite; no helper authors it', 'tier': 'compact tier: 1 over messages, higher over compacts', 'since': 'ISO date: only compacts ending no earlier than it', 'limit': 'prepare source count (auto up to 100, hot up to 500; default 50), rows to show (list) or reissue (refold)', 'source_kind': 'prepare only: under hard pressure auto takes the hot prefix before old refresh work; soft pressure keeps refresh first. An explicit compact_id keeps its exact target. hot takes the provable old hot prefix, keeps the latest message and skips refresh and tiers', 'budget_chars': 'prepare only: budget for complete JSON sources, default 48000; up to 96000 explicitly. One source (two for tiers) may exceed it and is never clipped', 'selection': 'Exact selection returned by prepare, required for fold', 'start_char': 'read only: exact Unicode character offset; use next_start_char', 'expected_sha256': 'read only: sha256 from the first page; required for continuation'}},
     "manage_loop": {
         "d": ("Your tool on voluntary marks of attention. A thread exists only because you "
               "decided to come back to something; it is not a task, not a transport retry, "
@@ -626,6 +645,7 @@ EN: dict[str, dict] = {
 # Отпечатки её русских описаний на момент перевода. Разошлись — перевод устарел, и
 # `test_tools_en_1509` называет руку по имени. Заполняется `--sync-sha` (см. ниже).
 BASE_SHA: dict[str, str] = {
+    "browser": 'f5a73781',
     "fs_ls": '9a9bb3e5',
 
     "end_turn": "8fb868c8",
@@ -678,7 +698,7 @@ BASE_SHA: dict[str, str] = {
 
     "web_find": "d02d3acb",
     "web_read": "fbc59a06",
-    "write_skill": "7e369c77",
+    "write_skill": "1687c868",
     "call": "1ca2c2e8",
     "describe": "5b73992b",
     "clear_owner_marks": "a0d26309",
@@ -777,7 +797,9 @@ def coverage(tools: list | None) -> dict:
 # Здесь та же дисциплина, что у схем: русские литералы в `agent.py` остаются источником
 # правды и внутренней документацией, модели уезжает проекция, у каждой строки записан
 # отпечаток оригинала. Правят русскую строку — `coverage()` краснеет её именем.
-POINTER_PURPOSE: dict[str, str] = {'clear_owner_marks': 'inspect or clear owner edit marks after incorporating the edits',
+POINTER_PURPOSE: dict[str, str] = {'tool_profile': 'inspect the tool profile and choose schemas for future runs',
+ 'browser': "open and inspect a page in the current run's headless browser",
+ 'clear_owner_marks': 'inspect or clear owner edit marks after incorporating the edits',
  'generate_image': 'generate or edit an image with the independent relay image model',
  'add_alias': 'bind an alias name to an existing dossier',
  'admit': "admit a person into my circle on the owner's word — only the owner may call this",
@@ -928,7 +950,9 @@ POINTER_HEAD: dict[str, str] = {
 
 # Отпечатки русских оригиналов: ключ → sha8. Ключи назначений — имя руки; ключи групп —
 # "group:<русское имя>"; ключи шапки — "head:<поле>".
-POINTER_SHA: dict[str, str] = {'clear_owner_marks': '6b626517',
+POINTER_SHA: dict[str, str] = {'tool_profile': 'eb901d9c',
+ 'browser': '967b9286',
+ 'clear_owner_marks': '6b626517',
  'generate_image': '7e0b4ac0',
  'add_alias': '3d8914ec',
  'admit': 'b3064134',

@@ -47,13 +47,20 @@ def main():
                 runtime = ("runtime/python.exe" if os.name=="nt" else "runtime/bin/python3")
                 for member in z.infolist():
                     name=member.filename.removeprefix("Helene/")
-                    if name==runtime or name.startswith("runtime/") and not name.startswith("runtime/bin/") and "site-packages/" not in name:
+                    if name==runtime or name.startswith("runtime/") and not name.startswith("runtime/bin/"):
                         file=Path(z.extract(member,work/"smoke"))
                         if not file.is_dir() and member.external_attr>>16&0o111:
                             file.chmod(0o755)
                 probe=Path(z.extract("Helene/tree/room_identity.py",work/"smoke"))
+                browser = b"playwright==" in z.read("Helene/app/requirements-desk.txt")
+                acceptance = (
+                    "import av, io, wave; assert av.__version__ == '18.0.0'; "
+                    "wav=io.BytesIO(); w=wave.open(wav,'wb'); w.setparams((1,2,16000,0,'NONE','')); "
+                    "w.writeframes(bytes(32000)); w.close(); wav.seek(0); "
+                    "c=av.open(wav, metadata_errors='ignore'); assert next(c.decode(audio=0)).samples>0; c.close(); "
+                ) + ("import playwright, greenlet; " if browser else "")
                 run(work/"smoke/Helene"/runtime,"-I","-c",
-                    "import runpy,sys; m=runpy.run_path(sys.argv[1]); assert m['root_chat_id']({}) is None; print(sys.version)",probe)
+                    acceptance + "import runpy,sys; m=runpy.run_path(sys.argv[1]); assert m['root_chat_id']({}) is None; print(sys.version)",probe)
         (destination/(target+"-native.json")).write_text(json.dumps({"commit":candidate["commit"],
             "target":target,"host":platform.platform(),"packaged_python":not target.startswith("server-")},indent=2))
 

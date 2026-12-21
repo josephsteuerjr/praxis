@@ -48,7 +48,9 @@ class Receipts(unittest.TestCase):
             real(path,row)
         operation=mock.Mock(return_value={'message_id':44})
         with mock.patch.object(package_notice,'write',side_effect=write):
-            with self.assertRaises(OSError): self.send(operation)
+            with self.assertRaises(UnknownDelivery) as error:
+                self.send(operation)
+            self.assertIsInstance(error.exception.__cause__, OSError)
         with self.assertRaises(UnknownDelivery): self.send(operation)
         self.assertEqual(operation.call_count,1)
 

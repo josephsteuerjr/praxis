@@ -17,6 +17,13 @@ class ResponsesProtocol(unittest.TestCase):
                 messages=messages or [{'role':'user','content':'Go'}], tools=tools,
                 max_tokens=100, thinking=False)
 
+    def test_explicit_error_never_becomes_an_empty_response_retry(self):
+        client=self.client([types.SimpleNamespace(type="error",message="test stream refusal")])
+        with self.assertRaisesRegex(llm.TornStreamError,"test stream refusal") as caught:
+            self.call(client)
+        self.assertIsNotNone(caught.exception.partial)
+        client.responses.create.assert_called_once()
+
     def test_auto_sdk_fallback_and_explicit_unsupported_mode(self):
         old = types.SimpleNamespace(base_url='https://api.openai.com/v1')
         modern = self.client([])

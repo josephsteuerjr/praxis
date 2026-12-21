@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -23,11 +24,15 @@ from unittest import mock
 
 import agent
 import capabilities
+import frame_language
 import frame_shadow
 import frame_trace
 import llm
 import resident_skills
+import run_context
+import self_map
 import self_model
+import self_wake_library
 
 REPO = Path(__file__).resolve().parent
 
@@ -102,16 +107,22 @@ class PersonaPlace(Home):
         row = next(r for r in rows if r["name"] == "persona.resident_skills")
         self.assertFalse(row["included"])
         self.assertEqual(row["reason"], "empty")
-        # Папка навыка без resident.md (её конвенция, как praxis-translation-check/) —
-        # тоже не постоянная часть.
-        self.skill("translation", materials=("check.py",))
-        after, _ = self.persona_rows()
-        self.assertEqual(after, before)
         current = self_model.current_prompt(self.base)
         self.assertIn("RESIDENT_CURRENT_SENTINEL", current)
+        # 03.12.2026 (слово владельца): между постоянными частями и CURRENT стоит своя
+        # библиотека — карта тела и каталог навыков с диска (`self_map`). Постоянных частей нет —
+        # остальная персона байт-в-байт та же, какую собирают её части.
+        library = self_map.render(self.skills)
         expected = ("# Soul\n\ntruth\n" + "\n\n---\n# Voice\n\nVOICE_SENTINEL\n"
-                    + "\n\n---\n" + current)
+                    + "\n\n---\n" + library + "\n\n---\n" + current)
         self.assertEqual(before, expected)
+        # Папка навыка без resident.md (её конвенция, как praxis-translation-check/) —
+        # тоже не постоянная часть; растёт только каталог навыков.
+        self.skill("translation", materials=("check.py",))
+        after, _ = self.persona_rows()
+        self.assertEqual(after, before.replace(library, self_map.render(self.skills)))
+        _, rows_after = self.persona_rows()
+        self.assertFalse(next(r for r in rows_after if r["name"] == "persona.resident_skills")["included"])
 
     def test_resident_part_stands_between_voice_and_current_once(self):
         self.skill("living-prose", "## Живая речь\n\nRESIDENT_SENTINEL\n\n",
@@ -124,9 +135,15 @@ class PersonaPlace(Home):
         self.assertIn("\n\n---\n## Живая речь\n\nRESIDENT_SENTINEL\n"
                       "[из: soul/skills/living-prose/resident.md · навык целиком и материалы: "
                       "soul/skills/living-prose.md, по потребности]\n\n---\n", persona)
+        # The library follows the resident parts and precedes the current record, exactly once.
+        library = self_map.render(self.skills)
+        self.assertEqual(persona.count(library), 1)
+        self.assertLess(persona.index("RESIDENT_SENTINEL"), persona.index(library))
+        self.assertLess(persona.index(library), persona.index("RESIDENT_CURRENT_SENTINEL"))
         names = [r["name"] for r in rows]
         self.assertEqual(names, ["persona.soul", "persona.voice", "persona.resident_skills",
-                                 "persona.self_current"])
+                                 "persona.self_library", "persona.self_current"])
+        self.assertTrue(next(r for r in rows if r["name"] == "persona.self_library")["included"])
         row = next(r for r in rows if r["name"] == "persona.resident_skills")
         self.assertTrue(row["included"])
 
@@ -138,11 +155,17 @@ class PersonaPlace(Home):
                         roster.index("persona.self_current"))
 
     def test_shadow_constitution_sees_the_same_part(self):
+        base = "# Soul\n\ntruth\n\n\n---\n# Voice\n\nVOICE_SENTINEL\n"
+        # The shadow's K zone carries the library too (03.12.2026), as the live persona does:
+        # constitution, voice, [resident parts], library — in that order.
         k0 = frame_shadow._zone_k()
-        self.assertEqual(k0, "# Soul\n\ntruth\n\n\n---\n# Voice\n\nVOICE_SENTINEL\n")
+        self.assertEqual(k0, base + "\n\n---\n" + self_map.render(self.skills))
         self.skill("living-prose", "RESIDENT_SENTINEL")
         k1 = frame_shadow._zone_k()
-        self.assertTrue(k1.startswith(k0 + "\n\n---\nRESIDENT_SENTINEL\n[из: "))
+        self.assertTrue(k1.startswith(base + "\n\n---\nRESIDENT_SENTINEL\n[из: "))
+        self.assertTrue(k1.endswith("\n\n---\n" + self_map.render(self.skills)))
+        self.assertEqual(agent._persona_text().replace("\n\n---\n" + self_model.current_prompt(self.base), ""),
+                         k1)
         coverage = frame_shadow._coverage([{"name": "persona.resident_skills",
                                             "included": True, "chars": 10}])
         self.assertEqual((coverage["covered"], coverage["todo"], coverage["unknown"]), (1, 0, 0))
@@ -179,7 +202,7 @@ class Rendering(Home):
 
     def test_env_cap(self):
         self.assertEqual(resident_skills.max_chars(), resident_skills.DEFAULT_MAX_CHARS)
-        for raw, expected in (("0", 0), ("1200", 1200), ("мусор", 6000), ("-5", 6000)):
+        for raw, expected in (("0", 0), ("1200", 1200), ("мусор", 0), ("-5", 0)):
             with mock.patch.dict(os.environ, {resident_skills.ENV_MAX: raw}):
                 self.assertEqual(resident_skills.max_chars(), expected, raw)
 
@@ -204,6 +227,67 @@ class Rendering(Home):
         self.assertNotEqual(f1, f2)
         (folder / "resident.md").unlink()
         self.assertEqual(resident_skills.fingerprint(self.skills), f0)
+
+
+class SituationSkills(Home):
+    def write_meta(self, slug, domains, *, trigger="when this situation matches — read first"):
+        (self.skills / slug / "skill.json").write_text(json.dumps({
+            "schema": "praxis.skill.v1", "purpose": "useful outcome",
+            "trigger": trigger, "domains": domains,
+        }, ensure_ascii=False), encoding="utf-8")
+
+    def test_legacy_resident_is_always_and_domains_select_exact_situations(self):
+        self.skill("legacy", "LEGACY")
+        self.skill("social", "GROUP RULE")
+        self.write_meta("social", ["group"])
+        self.skill("focus", "WORK RULE")
+        self.write_meta("focus", ["work", "wake"])
+        for domain, expected in (("chat", {"legacy"}), ("group", {"legacy", "social"}),
+                                 ("work", {"legacy", "focus"}), ("wake", {"legacy", "focus"})):
+            text, rows = resident_skills.render(self.skills, domain=domain)
+            included = {row["slug"] for row in rows if row["in_frame"]}
+            self.assertEqual(included, expected, domain)
+            for marker in ("LEGACY", "GROUP RULE", "WORK RULE"):
+                self.assertEqual(marker in text, marker == "LEGACY" or
+                                 (marker == "GROUP RULE" and domain == "group") or
+                                 (marker == "WORK RULE" and domain in {"work", "wake"}))
+
+    def test_actual_persona_and_shadow_use_channel_and_run_kind(self):
+        self.skill("social", "GROUP ONLY")
+        self.write_meta("social", ["group"])
+        self.skill("focus", "WORK ONLY")
+        self.write_meta("focus", ["work"])
+        group = agent.ChannelContext(is_dm=False)
+        persona = agent._persona_text(ctx=group)
+        self.assertIn("GROUP ONLY", persona)
+        self.assertNotIn("WORK ONLY", persona)
+        self.assertIn("GROUP ONLY", frame_shadow._zone_k(ctx=group))
+        run = run_context.RunContext.create(kind="task_window", goal="investigate",
+                                            principal_id="praxis:self", scope="owner")
+        with run_context.bind_run(run):
+            persona = agent._persona_text()
+            self.assertIn("WORK ONLY", persona)
+            self.assertNotIn("GROUP ONLY", persona)
+
+    def test_bad_metadata_disables_only_that_resident_and_never_the_turn(self):
+        self.skill("broken", "MUST NOT LEAK")
+        (self.skills / "broken" / "skill.json").write_text("{bad", encoding="utf-8")
+        self.skill("legacy", "STILL HERE")
+        text, rows = resident_skills.render(self.skills, domain="work")
+        self.assertNotIn("MUST NOT LEAK", text)
+        self.assertIn("STILL HERE", text)
+        broken = next(row for row in rows if row["slug"] == "broken")
+        self.assertTrue(broken["refused"].startswith("metadata:"))
+        self.assertTrue(agent._persona_text())
+
+    def test_new_metadata_becomes_the_catalog_trigger_not_an_about_summary(self):
+        self.skill("focused", "WORK")
+        self.write_meta("focused", ["work"], trigger="before editing — open this or lose the guard")
+        rows = {row["name"]: row for row in capabilities._skills_list(self.skills / "INDEX.md")}
+        row = rows["focused"]
+        self.assertEqual(row["line"], "before editing — open this or lose the guard")
+        self.assertEqual(row["purpose"], "useful outcome")
+        self.assertEqual(row["domains"], ["work"])
 
 
 class Capabilities(Home):
@@ -250,8 +334,9 @@ class Capabilities(Home):
 
     def test_owner_describe_names_mechanism_skill_and_materials(self):
         empty = capabilities.describe("owner")
-        self.assertIn("постоянные навыки: нет (постоянная часть навыка — "
-                      "soul/skills/<slug>/resident.md", empty)
+        cap = resident_skills.max_chars() or frame_language.text('skills.unlimited')
+        how = frame_language.text('skills.resident_how', cap=cap)
+        self.assertIn(frame_language.text('skills.resident_none', how=how), empty)
         self.skill("living-prose", "ОПОРА", materials=("workshop.md",))
         text = capabilities.describe("owner")
         self.assertIn("постоянные навыки: living-prose (в кадре, 5 зн.) — живая русская речь; "
@@ -278,13 +363,12 @@ SHIPPED = REPO / "soul" / "skills" / "living-prose"
 class ShippedLivingProse(unittest.TestCase):
     LINK = re.compile(r"\]\(([^)#]+)\)")
 
-    def test_fits_default_cap_with_room_for_her_own(self):
-        text, rows = resident_skills.render(REPO / "soul" / "skills",
-                                            limit=resident_skills.DEFAULT_MAX_CHARS)
+    def test_shipped_resident_is_present_in_full_by_default(self):
+        text, rows = resident_skills.render(REPO / "soul" / "skills")
         row = next(r for r in rows if r["slug"] == "living-prose")
         self.assertTrue(row["in_frame"])
         self.assertTrue(row["skill_file"])
-        self.assertLess(row["chars"], resident_skills.DEFAULT_MAX_CHARS // 2)
+        self.assertIn(row["text"], text)
 
     def test_links_resolve_inside_the_skill(self):
         files = [REPO / "soul" / "skills" / "living-prose.md", *sorted(SHIPPED.glob("*.md"))]

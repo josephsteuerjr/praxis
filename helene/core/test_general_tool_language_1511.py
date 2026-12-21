@@ -11,7 +11,7 @@ import tool_text_en
 import windows_mcp_tools
 from test_tool_language_1511 import RAW, structural
 
-REVIEWED = ('generate_image','recall','clear_owner_marks','remember','journal','manage_identity',
+REVIEWED = ('browser','generate_image','recall','clear_owner_marks','remember','journal','manage_identity',
             'manage_perception','reply','end_turn','preview_reply','switch_brain','stay_silent',
             'focus','rest','my_capabilities','read_run_result','list_active_runs','reconcile_run',
             'group_context','speak','search_chats','search_private_messages','read_other_chat','reread_this_chat',
@@ -73,7 +73,8 @@ class GeneralToolLanguages(unittest.TestCase):
                         ('run_command',{'argv':['program',RAW,'; $() * ~ \\\\ literal\\nline']}),
                         ('git',{'repo':'self','action':'diff','paths':[RAW,'path with spaces.py']}),
                         ('call',{'name':'fs_read','args_json':'{\"path\":\"literal {key} $&\"}'}),
-                        ('write_skill',{'name':'authored','content':RAW,'from_note':''})):
+                        ('write_skill',{'name':'authored','content':RAW,'purpose':RAW,'trigger':RAW,
+                                        'domains':['work'],'resident':RAW,'from_note':''})):
                         original=copy.deepcopy(arguments)
                         windows_mcp_tools.validate(arguments,by_name[name]['input_schema'])
                         self.assertEqual(arguments,original)

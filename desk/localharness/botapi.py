@@ -50,6 +50,7 @@ from collections import deque
 from pathlib import Path
 
 from transport import _append_jsonl, _registry, _write_json, is_room
+from deskd import telegram_revisions as revisions
 
 log = logging.getLogger("frame.botapi")
 
@@ -284,7 +285,8 @@ class Rooms:
         self._life = memory_life
         self.agent_name = agent_name
         self._titles: dict[str, dict] = {}   # chat_id -> {title, is_dm, size}
-        self._record_lock = threading.Lock()
+        self._record_lock = threading.RLock()
+        self.account = ""
         self.pending_inputs = None
 
     def describe(self, chat_id: str, *, title: str, is_dm: bool,
@@ -323,7 +325,7 @@ class Rooms:
                source_id: str = "", ts: float | None = None,
                source: str = "botapi", edited: bool = False, historical: bool = False,
                media: dict | None = None, reply: dict | None = None, sender_id: str = "",
-               capture=None) -> None:
+               capture=None, edit_ts=0) -> None:
         import datetime as dt
         moment = dt.datetime.fromtimestamp(ts, dt.timezone.utc) if ts else \
             dt.datetime.now(dt.timezone.utc)
@@ -349,8 +351,18 @@ class Rooms:
         if source_id:
             row["source_message_id"] = str(source_id)
             row["source"] = source
+            if self.account and source == "botapi":
+                row["telegram_account"] = self.account
         archive = self.tree / "memory" / "groups" / (str(chat_id) + ".jsonl")
         with self._record_lock:
+            state = None
+            if source=="botapi" and source_id:
+                state = revisions.status(self.tree,self.account,str(chat_id),source_id)
+                if state and (state[0]<0 or (state[0]>0 and not edited)):
+                    return
+            if edited:
+                row["edited"]=True
+                if edit_ts: row["edit_ts"]=int(edit_ts)
             # Telegram message IDs identify the mirrored post, including edits
             # and catch-up. Legacy rows can be adopted only on an exact match.
             rows = []
@@ -360,13 +372,19 @@ class Rooms:
             if row.get('reply_to_message_id') and not row.get('reply_to_text'):
                 original = next((r for r in reversed(rows)
                     if str(r.get('source_message_id') or '') == str(row['reply_to_message_id'])
+                    and r.get('telegram_account','') == row.get('telegram_account','')
                     and not r.get('deleted')), None)
                 if original is not None:
                     row['reply_to_text'] = str(original.get('text') or '')[:1000]
                     row['reply_to_sender_name'] = original.get('sender_name') or row.get('reply_to_sender_name') or ''
                     if original.get('media_kind') or original.get('media'):
                         row['reply_to_media'] = original.get('media_kind') or original.get('media')
-            existing = next((r for r in rows if str(r.get("source_message_id") or "") == str(source_id)), None)
+            existing = next((r for r in rows if str(r.get("source_message_id") or "") == str(source_id)
+                             and r.get("source") == source
+                             and r.get("telegram_account", "") == row.get("telegram_account", "")), None)
+            if existing and (existing.get("deleted") or (existing.get("edited") and not edited)
+                             or (existing.get("edit_ts") and int(edit_ts or 0)<int(existing["edit_ts"]))):
+                return
             if existing is None and source_id:
                 matches = [r for r in rows if not r.get("source_message_id") and
                            all(r.get(k) == row[k] for k in ("timestamp", "outgoing", "text", "sender_name"))]
@@ -378,12 +396,26 @@ class Rooms:
                 # Renaming must not relabel old authored messages.
                 row["sender_name"] = existing.get("sender_name") or row["sender_name"]
                 if all(existing.get(k) == v for k, v in row.items()):
+                    if state and state[1]:
+                        self.recover_revisions()
                     return
                 existing.update(row)
                 if edited:
                     existing["edited"] = True
+                    existing["revision"] = int(existing.get("revision", 0)) + 1
+                    row["revision"] = existing["revision"]
+                    if source=="botapi" and source_id:
+                        revisions.before(self.tree,self.account,str(chat_id),source_id,row["revision"])
                 _replace_archive(archive, rows)
             else:
+                if edited and source=="botapi" and source_id:
+                    row["revision"]=1
+                    revisions.before(self.tree,self.account,str(chat_id),source_id,1)
+                elif (self._life is not None and source=="botapi" and self.account
+                      and str(source_id).isdecimal()
+                      and re.fullmatch(r"-?[1-9][0-9]*(?:__topic__[1-9][0-9]*)?",str(chat_id))):
+                    revisions.before(self.tree,self.account,str(chat_id),source_id,0)
+                    state = (0,1)
                 published = capture(dict(row)) if capture is not None else None
                 if historical and rows:
                     rows.append(row)
@@ -395,9 +427,25 @@ class Rooms:
                 if published is not None:
                     published()
             self._registry(chat_id, archive)
+            if edited and source=="botapi" and source_id:
+                self._project_edit(str(chat_id),row)
+                return
+            if state == (0,1):
+                self._project_original(str(chat_id),row,pending=True)
+                return
+        self._project_original(str(chat_id),row,source=source,moment=moment)
+
+    def _project_original(self,chat_id,row,*,pending=False,source=None,moment=None):
         if self._life is None:
             return
-        is_dm = bool(self.meta(chat_id).get("is_dm", True))
+        import datetime as dt
+        source_id = str(row.get("source_message_id") or "")
+        source = row.get("source","botapi") if source is None else source
+        outgoing = bool(row["outgoing"])
+        sender = row.get("sender_name") or "?"
+        text = row["text"]
+        moment = moment or dt.datetime.fromisoformat(row["timestamp"])
+        is_dm = bool(row["source_audience"]["is_dm"])
         # ⚠ Подпись — по правилу её живого раннера, и оно РАЗНОЕ для лички и группы.
         # В личке подпись снимается с обеих сторон: роль уже говорит, кто говорит, а
         # имя перед словами собеседника превращает его в пересказываемое третье лицо
@@ -406,7 +454,7 @@ class Rooms:
         # безадресна — первая же встреча двух агентов в теме 19 это показала: реплика
         # живого агента без подписи неотличима от реплики другого агента.
         line = str(text) if (outgoing or is_dm) else f"{sender or '?'}: {text}"
-        actor = self.agent_name if outgoing else (sender or "?")
+        actor = sender
         # КЕАТ (1.0.0): расписка захвата — ДО записи в память и ОБЕИМ сторонам лички
         # (его словам и её ответам). У неё в проде ответы не захватывались, и обслуженный
         # вызов нёс одну реплику вместо разговора; здесь лента захвачена целиком.
@@ -418,13 +466,16 @@ class Rooms:
                 actor=actor,
                 direction=("out" if outgoing else "in"), source=source,
                 source_id=source_id or None,
+                **({"telegram_account": self.account} if self.account and source == "botapi" else {}),
                 is_dm=is_dm,
                 ts=moment.timestamp(),
                 dedupe_key=(f"{source}:{chat_id}:{source_id}:"
                             f"{'out' if outgoing else 'in'}"
-                            + (":" + hashlib.sha256(str(text).encode()).hexdigest() if edited else "")
+                            + (":" + self.account if self.account and source == "botapi" else "")
                             if source_id else ""),
                 **({"keat_occurrence": occurrence} if occurrence else {}))
+            if pending:
+                revisions.complete(self.tree,self.account,chat_id,source_id,0)
         except Exception:
             log.exception("событие жизни не записалось [%s]", chat_id)
 
@@ -471,22 +522,117 @@ class Rooms:
             out.append(f"{who}: {text}")
         return out
 
+    def quote_allowed(self, room: str, mid: str) -> bool:
+        """Old messages are addressable. A known deletion or foreign thread wins."""
+        peer, _ = peer_thread(room)
+        if not re.fullmatch(r"-?[1-9][0-9]*", peer):
+            return False
+        with self._record_lock:
+            state = revisions.status(self.tree, self.account, room, mid)
+            if state and state[0] < 0:
+                return False
+            if not peer.startswith("-"):
+                return True
+            # Archives are partitioned by thread. Never treat two groups with
+            # equal message numbers, or two different accounts, as one source.
+            for path in (self.tree / "memory/groups").glob(peer + "*.jsonl"):
+                if path.stem == room or peer_thread(path.stem)[0] != peer:
+                    continue
+                with path.open(encoding="utf-8") as archive:
+                    for line in archive:
+                        if mid not in line:
+                            continue
+                        row = json.loads(line)
+                        if (row.get("source") == "botapi"
+                                and row.get("telegram_account", "") == self.account
+                                and str(row.get("source_message_id")) == mid):
+                            return False
+        return True
+
     def delete(self, peer: str, message_ids: list[int]) -> None:
         ids = {str(mid) for mid in message_ids}
         with self._record_lock:
-            for path in (self.tree / "memory" / "groups").glob("*.jsonl"):
+            files = list((self.tree / "memory" / "groups").glob("*.jsonl"))
+            def match(row):
+                return (row.get("source") == "botapi" and row.get("telegram_account", "") == self.account
+                        and str(row.get("source_message_id") or "") in ids)
+            if not peer:
+                peers = {peer_thread(p.stem)[0] for p in files if not p.stem.startswith('-')
+                         for line in p.read_text(encoding="utf-8").splitlines() if line.strip() and match(json.loads(line))}
+                if len(peers) != 1:
+                    return
+                peer = peers.pop()
+            if not re.fullmatch(r"-?[1-9][0-9]*",str(peer)):
+                return
+            for mid in ids:
+                if mid.isdecimal():
+                    revisions.before(self.tree,self.account,str(peer),mid,-1)
+            for path in files:
                 base = peer_thread(path.stem)[0]
                 if (peer and base != peer) or (not peer and base.startswith('-')):
                     continue
                 rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
                 changed = False
                 for row in rows:
-                    if str(row.get('source_message_id') or '') in ids and not row.get('deleted'):
+                    if match(row) and not row.get('deleted'):
                         row['deleted'] = True
                         changed = True
                 if changed:
                     _replace_archive(path, rows)
                     self._registry(path.stem, path)
+                if self._life is not None:
+                    for row in rows:
+                        if match(row) and row.get("deleted"):
+                            native = row["source_message_id"]
+                            self._life.record_message(path.stem, "[deleted]", source="botapi", actor="Telegram",
+                                    direction="in", source_id=f"{native}:delete", telegram_account=self.account,
+                                    dedupe_key=f"botapi:{path.stem}:{native}:in:{self.account}:delete")
+
+            for mid in ids:
+                revisions.complete(self.tree,self.account,str(peer),mid,-1)
+
+    def _project_edit(self,chat_id,row):
+        import datetime as dt
+        if self._life is None:
+            return
+        native=str(row["source_message_id"])
+        rev=int(row["revision"])
+        out=bool(row.get("outgoing"))
+        dm=bool((row.get("source_audience") or {}).get("is_dm",True))
+        sender=row.get("sender_name") or "?"
+        text=str(row.get("text") or "")
+        line=text if out or dm else f"{sender}: {text}"
+        direction="out" if out else "in"
+        key=f"botapi:{chat_id}:{native}:{direction}"
+        if self.account: key+=":"+self.account
+        key+=f":{rev}:"+hashlib.sha256(text.encode()).hexdigest()
+        self._life.record_message(chat_id,line,source="botapi",actor=sender,direction=direction,
+                source_id=f"{native}:edit:{rev}",is_dm=dm,revision_order=rev,telegram_account=self.account,
+                dedupe_key=key,ts=dt.datetime.fromisoformat(row["timestamp"]).timestamp())
+        revisions.complete(self.tree,self.account,chat_id,native,rev)
+
+    def recover_revisions(self):
+        with self._record_lock:
+            for room,native,rev in revisions.pending(self.tree,self.account):
+                if not re.fullmatch(r"-?[1-9][0-9]*(?:__topic__[1-9][0-9]*)?",room) or not native.isdecimal():
+                    raise ValueError("Invalid pending Telegram revision")
+                if rev<0:
+                    self.delete(room,[int(native)])
+                    continue
+                archive=self.tree/"memory/groups"/(room+".jsonl")
+                if not archive.is_file():
+                    continue
+                with archive.open(encoding="utf-8") as rows:
+                    for line in rows:
+                        row=json.loads(line)
+                        if (row.get("source")=="botapi" and str(row.get("source_message_id"))==native
+                                and row.get("telegram_account","")==self.account and row.get("revision",0)==rev
+                                and not row.get("deleted")):
+                            if rev == 0:
+                                self._project_original(room,row,pending=True)
+                            else:
+                                self._project_edit(room,row)
+                            break
 
     def dm_archives(self) -> list[str]:
         """Чаты-лички бота (для поиска по личкам): положительный id = человек."""
@@ -569,6 +715,10 @@ def peer_thread(conversation_id: str) -> tuple[str, int | None]:
 def is_telegram_key(ref: str) -> bool:
     """Похож ли адрес на телеграмный ключ (id чата, с темой или без)."""
     return peer_thread(ref)[0].lstrip("-").isdigit()
+
+
+class _QuoteRejected(ValueError):
+    pass
 
 
 class BotTransport:
@@ -664,6 +814,10 @@ class BotTransport:
         if not isinstance(profile, dict) or not profile.get("id"):
             raise RuntimeError("Telegram did not confirm its own profile")
         self.me = dict(profile)
+        from deskd import freeze
+        freeze.bind(self.tree, profile["id"])
+        self.rooms.account = str(profile["id"])
+        self.rooms.recover_revisions()
         self.username = str(profile.get("username") or "")
         self._last_profile_ok = time.monotonic()
 
@@ -798,6 +952,11 @@ class BotTransport:
             if chat_id not in self._pending_set:
                 self._pending_set.add(chat_id)
                 (self._pending.appendleft if urgent else self._pending.append)(chat_id)
+            else:
+                return
+        wake = getattr(self, "_wake_consumer", None)
+        if wake is not None:
+            wake()
 
     # ------------------------------------------------------------- приём
     def _load_offset(self) -> int:
@@ -837,6 +996,10 @@ class BotTransport:
             remaining=deadline-time.monotonic()
             if remaining<=0 or self._stop.wait(min(remaining,1)):return
 
+    def _thaw_snapshot(self, account):
+        from deskd import freeze
+        return freeze.pending(getattr(self, "tree", None), account)
+
     def _poll_forever(self) -> None:
         offset = self._load_offset()
         wake_not_before = int(time.time()) - _RECONNECT_WAKE_GRACE
@@ -854,10 +1017,17 @@ class BotTransport:
                 elif time.monotonic() - self._last_profile_ok >= 60:
                     self.refresh_identity()
                 request_method = 'getUpdates'
+                account = str((getattr(self, "me", None) or {}).get("id") or "")
+                thaw = self._thaw_snapshot(account)
                 updates = self.client.call(
                     "getUpdates", _http_timeout=_POLL_TIMEOUT + 10,
-                    offset=offset or None, timeout=_POLL_TIMEOUT,
+                    offset=offset or None, timeout=0 if thaw else _POLL_TIMEOUT,
                     allowed_updates=["message", "edited_message", "channel_post", "edited_channel_post"])
+                if thaw and updates == []:
+                    # No negative offset and no queue jump. Other rooms must be
+                    # durably ingested even while a thawed room drains.
+                    from deskd import freeze
+                    freeze.finish(self.tree, account, thaw)
             except BotApiError as exc:
                 self._last_poll_ok = 0.0
                 self._ready = False
@@ -976,6 +1146,22 @@ class BotTransport:
         thread_id = (int(message.get("message_thread_id") or 0)
                      if message.get("is_topic_message") else None)
         conversation = f"{chat_id}__topic__{thread_id}" if thread_id else chat_id
+        from deskd import freeze
+        if freeze.blocked(getattr(self,'tree',None),conversation, when=message.get('date') or 0,
+                          mid=message.get('message_id'), account=self_id):
+            cmd = str(message.get('text') or '').strip().split(maxsplit=1)
+            panic = re.fullmatch(r'/panic(?:@([A-Za-z0-9_]+))?', cmd[0], re.I) if cmd else None
+            if (panic and not outgoing and not update.get('_catchup') and not update.get('_edited')
+                    and update.get("message") and self.owner_id and str(sender.get("id"))==str(self.owner_id)
+                    and (not panic[1] or panic[1].lower()==str(self.username).lower())):
+                self.owner_control()
+            return
+        admission = freeze.generation(getattr(self,"tree",None), conversation, self_id)
+        native=message.get("message_id")
+        if native and getattr(self,"tree",None):
+            status=revisions.status(self.tree,getattr(self.rooms,"account",""),conversation,native)
+            if status and status[0]<0:
+                return
         self.last_incoming[conversation] = int(message.get("message_id") or 0)
         created = message.get("forum_topic_created")
         if isinstance(created, dict) and created.get("name"):
@@ -1012,10 +1198,14 @@ class BotTransport:
                 media['media_error']=str(exc)
             except Exception:
                 media['media_error']='Сервер подключения Telegram ещё не передаёт файлы — нужно обновить шлюз.' if getattr(self.client,'_proxy_media_status',None)=='upgrade_required' else 'Вложение пока не загрузилось из Telegram. Повторяю автоматически, когда появится связь.'
-                telegram_media.defer(self.tree,conversation,message)
+                if not freeze.blocked(self.tree,conversation,mid=native,account=self_id,generation=admission):
+                    telegram_media.defer(self.tree,conversation,message)
+        if freeze.blocked(getattr(self,"tree",None),conversation,mid=native,account=self_id,generation=admission):
+            return
         self.rooms.record(conversation, text, outgoing=outgoing, sender=sender_name,
                           source_id=str(message.get("message_id") or ""),
                           ts=float(message.get("date") or 0) or None, edited=edited,
+                          edit_ts=message.get("edit_date") or 0,
                           historical=bool(update.get('_history') or update.get('_catchup')), media=media,
                           reply=message.get('reply_to_message'), sender_id=str(sender.get('id') or ''),
                           capture=(lambda row: self.inputs.capture(
@@ -1033,26 +1223,7 @@ class BotTransport:
             return
         autonomous = re.fullmatch(r'/(pause|resume)(?:@([A-Za-z0-9_]+))?', str(message.get('text') or '').strip(), re.I)
         if autonomous:
-            # Never replay a control from history/reconnection or accept another
-            # bot, group sender or merely allowlisted user as the owner.
-            if (not is_dm or not self.owner_id or sender_id != self.owner_id
-                    or update.get('_catchup')
-                    or (autonomous[2] and autonomous[2].lower() != self.username.lower())
-                    or not 0 <= time.time()-float(message.get('date') or 0) < 120):
-                return
-            try:
-                from deskd import autonomy
-                ledger=self.tree/'memory/.control/autonomy-telegram-seen.json'
-                source=int(message.get('message_id') or 0);seen=autonomy._read(ledger)
-                if source<=0 or (seen.get('owner')==self.owner_id and source<=int(seen.get('message_id') or 0)):
-                    return
-                autonomy._write(ledger,{'owner':self.owner_id,'message_id':source})
-                if self.autonomy_control is None: raise RuntimeError('Обнови агента до 1.6.1.')
-                answer=self.autonomy_control(autonomous[1].lower())
-                note=str(answer.get('note') or 'Команда не подтверждена.')
-            except Exception:
-                note='Команда не подтверждена. Проверь состояние агента в окне.'
-            self.client.call('sendMessage',chat_id=chat_id,text=note)
+            # Retired global commands are never forwarded to the model.
             return
         # Control has priority over wake, busy turns and model admission. Match
         # the authenticated bot username; a command for another bot is inert.
@@ -1233,7 +1404,16 @@ class BotTransport:
         return cooldown.snapshot(str(peer)) if cooldown else {
             "peer": str(peer), "state": "unknown", "source": "no_observed_deadline", "margin_seconds": 2}
 
-    def _retry_send(self, peer, method, operation):
+    def _guard_room(self, room, generation=None):
+        from deskd import freeze
+        from telegram_retry import DeliveryCancelled
+        tree = getattr(self,'tree',None)
+        account = getattr(getattr(self,'rooms',None),'account',None)
+        if freeze.blocked(tree, room, account=account, generation=generation):
+            raise DeliveryCancelled('Room frozen or changed')
+        return freeze.generation(tree,room,account)
+
+    def _retry_send(self, peer, method, operation, *, room=None, generation=None):
         from telegram_retry import Cooldown, DeliveryCancelled
         with getattr(self, '_cooldown_init_lock', threading.RLock()):
             if not hasattr(self, '_cooldown'):
@@ -1244,6 +1424,8 @@ class BotTransport:
                     else: time.sleep(seconds)
                 self._cooldown = Cooldown(guard=self._send_guard, notify=self._cooldown_note, wait=wait)
         def confirmed_operation():
+            if room:
+                self._guard_room(room,generation)
             result = operation()
             if not (result or {}).get('message_id'):
                 raise RuntimeError('Telegram не подтвердил id сообщения; доставка не считается принятой.')
@@ -1251,54 +1433,136 @@ class BotTransport:
         result, retries = self._cooldown.call(str(peer), method, confirmed_operation)
         return result, retries
 
-    def _once(self, key, method, identity, operation):
-        if not key:
-            return operation()
-        import hashlib
-        from telegram_receipts import once
+    def _intent_scope(self, explicit=''):
+        if explicit:
+            return str(explicit)
+        runs = getattr(getattr(self, 'agent', None), 'run_context', None)
+        current = runs.current_run() if runs is not None else None
+        if current is not None:
+            return current.run_id
+        channel = getattr(getattr(self, 'agent', None), '_TURN_CHANNEL', None)
+        ctx = channel.get() if channel is not None else None
+        if ctx is None:
+            return ''
+        # Legacy non-durable turns still have a per-turn channel instance.
+        if getattr(self, '_intent_channel', None) is not ctx:
+            self._intent_scope_id = os.urandom(16).hex()
+            self._intent_channel = ctx
+        return self._intent_scope_id
+
+    def _delivery_identity(self):
         base = getattr(self.client,'_base','')
         identity_source = [type(self.client).__name__,str(base),str((self.me or {}).get('id') or '')]
-        who = hashlib.sha256(json.dumps(identity_source).encode()).hexdigest()
-        return once(self.tree, key, {**identity,'method':method,'bot':who}, operation)
+        return hashlib.sha256(json.dumps(identity_source).encode()).hexdigest()
+
+    def _once(self, key, method, identity, operation, *, preflight=None, intent=None):
+        if not key:
+            if preflight:
+                preflight()
+            return operation()
+        import hashlib
+        from telegram_receipts import in_turn, once
+        who = self._delivery_identity()
+        payload = {**identity, 'method':method, 'bot':who}
+        return in_turn(self.tree, [who, method, intent] if intent else None,
+                       lambda: once(self.tree, key, payload, operation, preflight=preflight))
+
+    def _preflight(self, room, generation):
+        # The durable reservation can block on disk. Recheck Stop and room
+        # generation after it, immediately before the irreversible operation.
+        self._send_guard()
+        self._guard_room(room, generation)
 
     def deliver_text(self, chat_id: str, text: str, reply_to: str = "", *, reply_evidence=False, run_id='', delivery_key='', receipt_id=False) -> str:
+        generation = self._guard_room(chat_id)
         self._before_send(chat_id)
         peer, thread = peer_thread(chat_id)
+        target = str(reply_to or "").strip().removeprefix("#")
+        if reply_to and (not re.fullmatch(r"[1-9][0-9]{0,9}", target) or int(target) > 2147483647):
+            return self.agent.DirectSendRefusal("invalid_reply_address")
+        if target and hasattr(self.rooms, "quote_allowed") and not self.rooms.quote_allowed(str(chat_id), target):
+            return self.agent.DirectSendRefusal("reply_deleted_or_in_another_topic")
+        import hashlib
+        scope = self._intent_scope(run_id) if delivery_key else ''
+        intent = [scope, str(peer), thread, target, hashlib.sha256(text.strip().encode()).hexdigest()] if scope else None
         parts = _chunks(text)
-        first_id = None
-        cooldown_retries = 0
-        for i, part in enumerate(parts):
-            params: dict = {"chat_id": peer, "text": part}
-            if thread is not None:
-                params["message_thread_id"] = thread
-            target = str(reply_to or "").strip().lstrip("#")
-            if i == 0 and target.isdigit():
-                params["reply_parameters"] = {"message_id": int(target),
-                                              "allow_sending_without_reply": True}
+        from telegram_receipts import PartialDelivery, in_turn
+        confirmed = []
+
+        def send_parts():
+            archive_note = ""
+            cooldown_retries = 0
+            for i, part in enumerate(parts):
+                params: dict = {"chat_id": peer, "text": part}
+                if thread is not None:
+                    params["message_thread_id"] = thread
+                if i == 0 and target.isdigit():
+                    params["reply_parameters"] = {"message_id": int(target),
+                                                  "allow_sending_without_reply": False}
+                send = None
+
+                def check():
+                    nonlocal send
+                    self._preflight(chat_id, generation)
+                    prepare = getattr(type(self.client), "prepare_message", None)
+                    if prepare is not None:
+                        try:
+                            send = prepare(self.client, dict(params))
+                        except ValueError as exc:
+                            raise _QuoteRejected(str(exc)) from exc
+                        self._preflight(chat_id, generation)
+                    else:
+                        send = lambda: self.client.call("sendMessage", **params)
+
+                try:
+                    sent, retries = self._retry_send(peer, 'sendMessage', lambda: self._once(
+                        f'{delivery_key}:part:{i}' if delivery_key else '', 'sendMessage',
+                        {'peer':str(peer),'thread':thread,'reply_to':target if i==0 else '',
+                         'sha256':hashlib.sha256(part.encode()).hexdigest()},
+                        lambda:send(), preflight=check), room=chat_id, generation=generation)
+                    cooldown_retries += retries
+                except _QuoteRejected:
+                    return self.agent.DirectSendRefusal("reply_deleted_or_in_another_topic")
+                except BotApiError as exc:
+                    if exc.permanent:
+                        if i:
+                            raise  # часть уже ушла — это не «не отправила», пусть видно
+                        return self.agent.DirectSendRefusal(
+                            f"не отправлено: Telegram отказал навсегда — {exc.description}. "
+                            f"Боту можно писать только тем, кто сам ему писал, и только "
+                            f"пока не заблокировал.")
+                    else:
+                        raise
+                confirmed.append(sent["message_id"])
+                try:
+                    self.rooms.record(chat_id, part, outgoing=True,
+                                      source_id=str((sent or {}).get("message_id") or ""),
+                                      ts=float((sent or {}).get("date") or 0) or None,
+                                      **({'reply': {'message_id': int(target)}} if i == 0 and target.isdigit() else {}))
+                except Exception:
+                    # The peer already accepted this part. A failed local mirror
+                    # must not turn its positive receipt into a request to resend.
+                    log.exception("Telegram accepted message but local archive failed")
+                    import frame_language
+                    archive_note = " " + frame_language.text("outbound.result.archive_failed")
+            return archive_note, cooldown_retries
+
+        def publish():
             try:
-                import hashlib
-                sent, retries = self._retry_send(peer, 'sendMessage', lambda: self._once(
-                    f'{delivery_key}:part:{i}' if delivery_key else '', 'sendMessage',
-                    {'peer':str(peer),'thread':thread,'reply_to':target if i==0 else '',
-                     'sha256':hashlib.sha256(part.encode()).hexdigest()},
-                    lambda:self.client.call('sendMessage',**params)))
-                cooldown_retries += retries
-            except BotApiError as exc:
-                if exc.permanent:
-                    if i:
-                        raise  # часть уже ушла — это не «не отправила», пусть видно
-                    return self.agent.DirectSendRefusal(
-                        f"не отправлено: Telegram отказал навсегда — {exc.description}. "
-                        f"Боту можно писать только тем, кто сам ему писал, и только "
-                        f"пока не заблокировал.")
-                else:
-                    raise
-            if first_id is None:
-                first_id = (sent or {}).get("message_id")
-            self.rooms.record(chat_id, part, outgoing=True,
-                              source_id=str((sent or {}).get("message_id") or ""),
-                              ts=float((sent or {}).get("date") or 0) or None,
-                              **({'reply': {'message_id': int(target)}} if i == 0 and target.isdigit() else {}))
+                return send_parts()
+            except Exception as exc:
+                if 0 < len(confirmed) < len(parts):
+                    raise PartialDelivery(confirmed[0], len(confirmed), len(parts)) from exc
+                raise
+
+        # A single fence spans the gaps between parts, including an owner
+        # stop before the next reservation. Keep the per-part receipts too.
+        fence = [self._delivery_identity(), "sendMessage", intent] if intent else None
+        result = in_turn(self.tree, fence, publish) if fence else publish()
+        if isinstance(result, str):
+            return result  # definitive refusal before the first part
+        archive_note, cooldown_retries = result
+        first_id = confirmed[0]
         self.sent_now.append((str(chat_id), str(text)))
         observation = getattr(self.agent, 'addressed_replies', None)
         current = self.agent.run_context.current_run() if hasattr(self.agent, 'run_context') else None
@@ -1311,10 +1575,12 @@ class BotTransport:
         label = str(self.rooms.meta(chat_id).get("title") or "") \
             or self.contacts.label(peer)
         extra = (f", частей {len(parts)}" if len(parts) > 1 else "") + (", после ожидания Telegram" if cooldown_retries else "")
-        return f"Отправлено → {label} (Telegram, id {first_id}{extra})"
+        destination = f" [chat_id={chat_id}]" if reply_evidence else ""
+        return f"Отправлено → {label} (Telegram, id {first_id}{extra}){destination}{archive_note}"
 
     def deliver_file(self, path: Path, *, chat_id: str, caption: str = "",
                      media_kind: str = "document", voice_note: bool = False, delivery_key='') -> str:
+        generation = self._guard_room(chat_id)
         self._before_send(chat_id)
         peer, thread = peer_thread(chat_id)
         method, field = {"photo": ("sendPhoto", "photo"),
@@ -1331,9 +1597,12 @@ class BotTransport:
                     digest = hashlib.file_digest(content,'sha256').hexdigest()
                 identity = {'peer':str(peer),'thread':thread,'caption':hashlib.sha256(caption.encode()).hexdigest(),
                             'sha256':digest}
+            scope = self._intent_scope() if delivery_key else ''
             sent, retries = self._retry_send(peer, method, lambda: self._once(delivery_key, method, identity,
                 lambda: self.client.upload(method, field, Path(path), chat_id=peer, message_thread_id=thread,
-                                           caption=(caption or "")[:_CAPTION_LIMIT] or None)))
+                                           caption=(caption or "")[:_CAPTION_LIMIT] or None),
+                preflight=lambda: self._preflight(chat_id, generation),
+                intent=[scope, identity] if scope else None), room=chat_id, generation=generation)
         except BotApiError as exc:
             if exc.permanent:
                 return self.agent.DirectSendRefusal(
@@ -1347,10 +1616,16 @@ class BotTransport:
         except Exception:
             log.exception('Отправленный файл не сохранён для просмотра в чате')
             visual = {'media_error': 'Telegram принял файл; локальная копия для просмотра недоступна.'}
-        self.rooms.record(chat_id, note, outgoing=True,
-                          source_id=str((sent or {}).get("message_id") or ""), media=visual)
+        archive_note = ""
+        try:
+            self.rooms.record(chat_id, note, outgoing=True,
+                              source_id=str((sent or {}).get("message_id") or ""), media=visual)
+        except Exception:
+            log.exception("Telegram accepted file but local archive failed")
+            import frame_language
+            archive_note = " " + frame_language.text("outbound.result.archive_failed")
         return (f"Отправлен файл → {self.contacts.label(chat_id)} "
-                f"(id {(sent or {}).get('message_id')})" + (" — после ожидания Telegram" if retries else ""))
+                f"(id {(sent or {}).get('message_id')})" + (" — после ожидания Telegram" if retries else "") + archive_note)
 
     def typing(self, chat_id: str) -> None:
         peer, thread = peer_thread(chat_id)
@@ -1364,6 +1639,7 @@ class BotTransport:
     # Служебный пост о ходе (turn_pulse.TurnPulse): отправляется МИМО памяти агента —
     # это не его слово, а плашка транспорта, и в ленту она не пишется.
     def post_status(self, chat_id: str, text: str) -> int | None:
+        self._guard_room(chat_id)
         peer, thread = peer_thread(chat_id)
         params: dict = {"chat_id": peer, "text": text, "disable_notification": True}
         if thread is not None:
@@ -1373,6 +1649,7 @@ class BotTransport:
         return int(mid) if mid else None
 
     def edit_status(self, chat_id: str, message_id: int, text: str) -> bool:
+        self._guard_room(chat_id)
         peer, _thread = peer_thread(chat_id)
         self.client.call("editMessageText", chat_id=peer, message_id=int(message_id), text=text)
         return True
@@ -1404,6 +1681,11 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
     desk_hooks = dict(hooks)            # то, что положил transport.install
     desk = desks.default
 
+    def _tool_key():
+        context = getattr(agent_mod, "_TOOL_EXECUTION", None)
+        current = context.get() if context is not None else None
+        return str((current or {}).get("idempotency_key") or "")
+
     def _is_desk(ref) -> bool:
         ref = str(ref or "").strip()
         return ref in ("", desk.speaker) or desks.find(ref) is not None
@@ -1411,7 +1693,8 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
     def _reply(chat_id, text, reply_to="") -> str:
         if _is_desk(chat_id):
             return desk_hooks["reply"](chat_id, text, reply_to)
-        return bot.deliver_text(str(chat_id), str(text), str(reply_to or ""), reply_evidence=True)
+        return bot.deliver_text(str(chat_id), str(text), str(reply_to or ""), reply_evidence=True,
+                                **({"delivery_key": key} if (key := _tool_key()) else {}))
 
     def _send_message(to, text) -> str:
         # ⚠ Владелец окна и человек в Telegram — ОДИН И ТОТ ЖЕ человек с двумя
@@ -1426,7 +1709,7 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
             return desk_hooks["send_message"](to, text)
         target = ref if is_telegram_key(ref) else bot.contacts.resolve(ref)
         if target:
-            return bot.deliver_text(target, str(text))
+            return bot.deliver_text(target, str(text), **({"delivery_key": key} if (key := _tool_key()) else {}))
         if _is_desk(ref):
             return desk_hooks["send_message"](to, text)
         return agent_mod.DirectSendRefusal(
@@ -1455,7 +1738,8 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
             return f"Нет файла {path}."
         return bot.deliver_file(src, chat_id=target, caption=str(caption or ""),
                                 media_kind=str(media_kind or "document"),
-                                voice_note=bool(voice_note))
+                                voice_note=bool(voice_note),
+                                **({"delivery_key": key} if (key := _tool_key()) else {}))
 
     def _fetch_context(chat_id, limit: int = 50) -> str:
         if _is_desk(chat_id):

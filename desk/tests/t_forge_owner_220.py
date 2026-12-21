@@ -183,7 +183,7 @@ class OwnerForge(unittest.TestCase):
             reader.tasks(self.base)
 
     def test_owner_and_device_handler_scope_parity(self):
-        handlers = (deskapp._r_forge_tasks, deskapp._r_forge_task, deskapp._r_forge_events,
+        handlers = (deskapp._r_forge_live, deskapp._r_forge_tasks, deskapp._r_forge_task, deskapp._r_forge_events,
                     deskapp._r_forge_payload, deskapp._r_forge_control, deskapp._r_forge_receipt)
         query = {"task_id": self.task.name, "unit_id": self.unit.name, "sha256": self.ref["sha256"]}
         body = {"task_id": self.task.name, "action": "stop", "command_id": "a" * 32}
@@ -197,7 +197,7 @@ class OwnerForge(unittest.TestCase):
         text = json.dumps(device)
         for private in (self.task.name, self.unit.name, "fixture-model", "Private source review", "parser.py"):
             self.assertNotIn(private, text)
-        for path in ("/api/forge/tasks", "/api/forge/task", "/api/forge/events", "/api/forge/payload", "/api/forge/control"):
+        for path in ("/api/forge/live", "/api/forge/tasks", "/api/forge/task", "/api/forge/events", "/api/forge/payload", "/api/forge/control"):
             self.assertFalse(deskapp._scope_ok("device", path))
             self.assertIsNotNone(deskapp.match_route("GET", path)[0])
 

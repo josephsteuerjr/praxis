@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import contextvars as _cv
 import contextlib
 import threading
@@ -42,6 +43,40 @@ import tool_offerings
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
+
+_PROVIDER_ADMISSION = _cv.ContextVar("provider_admission", default=None)
+_BOUND_PROVIDER_CONFIG = _cv.ContextVar("bound_provider_config", default=None)
+
+
+@contextlib.contextmanager
+def bind_provider_config():
+    import copy
+    snapshot = copy.deepcopy(_config())
+    token = _BOUND_PROVIDER_CONFIG.set(snapshot)
+    try:
+        yield
+    finally:
+        _BOUND_PROVIDER_CONFIG.reset(token)
+
+
+@contextlib.contextmanager
+def observe_live_provider_config():
+    token = _BOUND_PROVIDER_CONFIG.set(None)
+    try:
+        yield
+    finally:
+        _BOUND_PROVIDER_CONFIG.reset(token)
+
+
+@contextlib.contextmanager
+def bind_provider_admission(check):
+    """Run a durable caller's last admission check on the resolved route."""
+    token = _PROVIDER_ADMISSION.set(check)
+    try:
+        yield
+    finally:
+        _PROVIDER_ADMISSION.reset(token)
+
 
 _SINGLE_PROVIDER_ATTEMPT = _cv.ContextVar('single_provider_attempt', default=False)
 
@@ -154,6 +189,11 @@ class EmptyResponseError(BrokenChannelError):
     другое непусто». Значит переспросить нечего поверх: её слова в этом ответе не было.
     Класс обязан оставаться настолько же узким, иначе согласие перестаёт покрывать код.
     """
+
+
+    def __init__(self, *args, frame=None):
+        super().__init__(*args)
+        self._empty_frame = frame
 
 
 class RunawayGenerationError(BrokenChannelError):
@@ -465,6 +505,32 @@ class LLMResponse:
     account_route: str = ""
     service_tier_requested: str | None = None
     service_tier: str | None = None
+    final_seen: bool | None = None
+    usage_seen: bool | None = None
+
+
+def failure_facts(error: BaseException) -> dict:
+    """Bounded protocol metadata. No exception messages, provider bodies or URLs."""
+    facts = {}
+    status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is int and 100 <= status <= 599:
+        facts["http_status"] = status
+    if getattr(error, "_attempt_fallback", False) is True:
+        facts["fallback"] = True
+    for name in ("model", "framework"):
+        value = getattr(error, "_attempt_" + name, None)
+        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,120}", value) and "://" not in value:
+            facts[name] = value
+    partial = getattr(error, "partial", None) or getattr(error, "_empty_frame", None)
+    if isinstance(partial, LLMResponse):
+        facts.update(visible=bool(partial.text.strip()),
+                     tools=sum(1 for b in partial.blocks if b.get("type") == "tool_use"),
+                     fragments=sum(1 for b in partial.blocks if b.get("type") == "tool_use_fragment"),
+                     final_seen=partial.final_seen, usage_seen=partial.usage_seen,
+                     stop=partial.stop_reason if partial.stop_reason in
+                     {"error", "end_turn", "tool_use", "max_tokens", "stop_sequence", "refusal"} else "other")
+    return facts
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -577,6 +643,8 @@ def _normalize(cfg: dict) -> dict:
         out["immune"] = cfg["immune"]
     # Images are an independent resource, never a text/evaluator role.
     # Absent config stays disabled; deployment installs explicit values and receipt.
+    if isinstance(cfg.get("clip_settings"), dict):
+        out["clip_settings"] = {k: cfg["clip_settings"][k] for k in ("audio", "frames") if k in cfg["clip_settings"]}
     if isinstance(cfg.get("image_channel"), dict):
         out["image_channel"] = {key: str(cfg["image_channel"].get(key) or "") for key in ("base_url", "api_key")}
     if isinstance(cfg.get("images"), dict):
@@ -662,6 +730,9 @@ def _config_stamp():
 
 def _config() -> dict:
     """Живой конфиг: перечитывается при смене отпечатка; нет файла — миграция из env."""
+    snapshot = _BOUND_PROVIDER_CONFIG.get()
+    if snapshot is not None:
+        return snapshot
     mtime = _config_stamp()
     if mtime is None:
         if _CACHE["cfg"] is None or _CACHE["mtime"] is not None:
@@ -819,8 +890,21 @@ def _client_for(framework: str):
     if cached and cached[0] == fp:
         return _custody_client(cached[1])
     if _protocol(framework) == "anthropic":
-        from anthropic import Anthropic
-        cli = Anthropic(api_key=key, base_url=base_url)
+        import anthropic
+        from urllib.parse import urlsplit
+        # The Messages SDK appends /v1. Match the exact base accepted by
+        # the model-list probe, without changing the saved key scope.
+        address = urlsplit(base_url)
+        if address.username or address.password or address.query or address.fragment:
+            raise ValueError("Invalid Anthropic endpoint")
+        base = base_url.rstrip("/")
+        if address.hostname in {"api.kimi.com","api.kimi.ai"} and address.path.rstrip("/") == "/coding/v1":
+            base = base[:-3]
+        # Never forward a custom API key on redirects. The desktop probe also
+        # requires the configured address to respond without redirection.
+        factory = getattr(anthropic, "DefaultHttpxClient", None)
+        options = {"http_client": factory(follow_redirects=False)} if factory else {}
+        cli = anthropic.Anthropic(api_key=key, base_url=base, **options)
     else:
         from openai import OpenAI
         cli = OpenAI(api_key=key, base_url=base_url)
@@ -966,7 +1050,8 @@ def _image_payload(block: dict) -> tuple[str, str]:
     return mime, base64.b64encode(path.read_bytes()).decode("ascii")
 
 
-def messages_to_anthropic(messages: list, *, scope: str | None = None) -> list:
+def messages_to_anthropic(messages: list, *, scope: str | None = None,
+                       replay_thinking: bool = True) -> list:
     """Наша история -> Anthropic; локальные image/path превращаются в base64 source."""
     out: list[dict] = []
     for m in messages or []:
@@ -985,6 +1070,12 @@ def messages_to_anthropic(messages: list, *, scope: str | None = None) -> list:
                     "type": "base64", "media_type": mime, "data": data}})
             elif _is_image_block(b):
                 raise ValueError("non-canonical image block reached anthropic adapter")
+            elif isinstance(b, dict) and b.get("type") in SIGNED_THINKING_TYPES:
+                # The exact provider tape carries its own route proof. Portable
+                # history may carry legacy Kimi state only without an old route.
+                if replay is not None or (replay_thinking and "provider_continuation" not in m
+                                          and "continuation_unavailable" not in m):
+                    blocks.append(b)
             else:
                 blocks.append(b)
         out.append(dict(message, content=blocks))
@@ -1067,6 +1158,13 @@ def is_malformed_json_input(call_input: object) -> bool:
     return isinstance(call_input, dict) and MALFORMED_JSON_KEY in call_input
 
 
+def _parse_critic_or_regular_args(raw):
+    if getattr(_PROVIDER_ADMISSION.get(), 'review_wire', None) is not None:
+        from forge_outcome import critic_object
+        return critic_object(raw)
+    return json.loads(raw)
+
+
 def blocks_from_openai(msg) -> list:
     """openai message -> блоки anthropic-формы (text + tool_use, JSON-аргументы распарсены).
 
@@ -1082,7 +1180,7 @@ def blocks_from_openai(msg) -> list:
         raw = getattr(fn, "arguments", "") or ""
         malformed = {MALFORMED_JSON_KEY: str(raw)[:MALFORMED_JSON_KEEP]}
         try:
-            args = json.loads(raw) if str(raw).strip() else {}
+            args = _parse_critic_or_regular_args(raw) if str(raw).strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
         except Exception:
             args = malformed
         if not isinstance(args, dict):
@@ -1098,19 +1196,27 @@ def blocks_from_openai(msg) -> list:
 # server_tool_use, text(dumps the RAW search-result JSON as "Output: ..."), tool_result,
 # text(the actual clean synthesized answer)] — three "text"-typed blocks, two of them scaffolding.
 # Naively joining every text block (as real Anthropic responses safely allow) leaked raw JSON into
-# replies (observed live 05.07, see soul/skills/web_search_reader.md). Any block type besides
-# text/tool_use means "opaque server-side work happened here" — text at or before the LAST such
-# block is narration/result-dump, never her voice; only text strictly after it is genuine reply.
+# replies (observed live 05.07, see soul/skills/web_search_reader.md). An unrecognized block
+# marks opaque server-side work. Only text after the LAST such block is genuine reply.
 # When no such block is present (the overwhelming common case, incl. every existing client tool_use
 # turn), this is a no-op and every text block is kept exactly as before.
-_KNOWN_BLOCK_TYPES = ("text", "tool_use", "thinking", "redacted_thinking")
+# Thinking blocks are the replay state of a thinking model, not a server-tool
+# boundary: every text stays, wherever the thinking stands (the mirror drops the
+# text before a thinking block on models other than K3.1 Pro).
+_KNOWN_BLOCK_TYPES = frozenset({"text", "tool_use", "thinking", "redacted_thinking"})
+_SIGNED_THINKING_FIELDS = {"thinking": ("thinking", "signature"),
+                           "redacted_thinking": ("data",)}
+SIGNED_THINKING_TYPES = frozenset(_SIGNED_THINKING_FIELDS)
 
 
-def _blocks_from_anthropic(resp) -> list:
+def _blocks_from_anthropic(resp, *, preserve_thinking: bool | None = None) -> list:
+    if preserve_thinking is None:
+        preserve_thinking = str(getattr(resp, "model", "") or "").strip().lower() == "k3.1-pro"
+    known_types = _KNOWN_BLOCK_TYPES | SIGNED_THINKING_TYPES if preserve_thinking else _KNOWN_BLOCK_TYPES
     raw = getattr(resp, "content", None) or []
     last_opaque = -1
     for i, b in enumerate(raw):
-        if getattr(b, "type", None) not in _KNOWN_BLOCK_TYPES:
+        if getattr(b, "type", None) not in known_types:
             last_opaque = i
     blocks = []
     for i, b in enumerate(raw):
@@ -1121,6 +1227,12 @@ def _blocks_from_anthropic(resp) -> list:
             blocks.append({"type": "text", "text": b.text})
         elif t == "tool_use":
             blocks.append({"type": "tool_use", "id": b.id, "name": b.name, "input": b.input})
+        elif preserve_thinking and t in SIGNED_THINKING_TYPES:
+            fields = {key: getattr(b, key, None) for key in _SIGNED_THINKING_FIELDS[t]}
+            # Only replay complete provider state; never synthesize a signature.
+            if all(isinstance(value, str) and (key == "thinking" or value)
+                   for key, value in fields.items()):
+                blocks.append({"type": t, **fields})
     return blocks
 
 
@@ -1289,8 +1401,12 @@ _OPENAI_COMPLETION_TOKENS_RE = re.compile(r"^(o\d|gpt-5)")
 # Preserve it even before the first visible block: server-side work may already have
 # happened. The caller must persist its evidence and stop without success or replay.
 # Other empty responses retain the existing narrow transport-retry contract.
-def _guard_answer(out: LLMResponse) -> LLMResponse:
+def _guard_answer(out: LLMResponse, *, provider_error: str | None = None) -> LLMResponse:
     """Единственная проверка «это вообще ответ?». Возвращает ответ или поднимает свой класс."""
+    # An explicit SDK error frame is distinct from an empty physical read.
+    # Preserve the original partial evidence even if it has no visible text.
+    if provider_error is not None:
+        raise TornStreamError(provider_error, partial=out)
     # An explicit budget stop is not transport emptiness, even if all tokens went
     # into hidden reasoning/server work. Retrying could repeat that work. Return
     # the incomplete response for the caller to persist and terminalize honestly.
@@ -1314,7 +1430,7 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
         # Keep its evidence on the non-retryable partial-response path.
         raise TornStreamError(out.text[:200] or "provider output has no complete visible answer", partial=out)
     if not out.blocks and not out.text.strip():
-        raise EmptyResponseError(out.text[:200] or "пустой ответ (ни текста, ни инструмента)")
+        raise EmptyResponseError("пустой ответ (ни текста, ни инструмента)", frame=out)
     # ⚠ Три пути расходились ещё и ЗДЕСЬ, и это нашлось прогоном, а не глазами. Ответ из
     # одних пробелов на стриминговом пути был пустотой (`"".join(parts).strip()` съедал его
     # до нуля блоков), а на anthropic и на не-стриминговом openai проезжал наверх готовым
@@ -1324,7 +1440,7 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
     if not out.text.strip() and not any(
             (b or {}).get("type") in {"tool_use", "tool_use_fragment"}
             for b in (out.blocks or ())):
-        raise EmptyResponseError("пустой ответ (блок есть, знаков в нём нет)")
+        raise EmptyResponseError("пустой ответ (блок есть, знаков в нём нет)", frame=out)
     if str(out.stop_reason or "") == "error":
         # Текст/блоки есть, но канал закончил ошибкой — оборванный стрим, НЕ пустота.
         log.warning("llm: стрим %s/%s оборван ошибкой уже после %d знаков и %d блоков — "
@@ -1337,17 +1453,34 @@ def _guard_answer(out: LLMResponse) -> LLMResponse:
 def _call_anthropic(cli, model: str, *, system, messages, tools, max_tokens, thinking,
                     reasoning_effort: str | None = None) -> LLMResponse:
     scope = _continuation_scope(cli, "anthropic", model)
+    # K3.1 Pro: Preserved Thinking is always on and has no request `thinking`
+    # field; the depth goes through output_config.effort and the signed blocks
+    # come back on the wire (26.11).
+    kimi = model.strip().lower() == "k3.1-pro"
     kw: dict = {"model": model, "max_tokens": max_tokens,
-                "messages": messages_to_anthropic(messages, scope=scope)}
+                "messages": messages_to_anthropic(messages, scope=scope,
+                                          replay_thinking=kimi)}
     if system:
         kw["system"] = system
     anthropic_tools = tools_to_anthropic(tools)
     if anthropic_tools:
         kw["tools"] = anthropic_tools
     controls = _anthropic_controls(cli, model, thinking, reasoning_effort)
+    if controls is None and kimi:
+        # The model names Kimi whatever the host is, and its Messages contract holds:
+        # an explicit budget is not sent as `thinking` (it only keeps the output ceiling),
+        # the depth of the role goes through output_config.effort (low/high/max).
+        controls = {}
+        if thinking:
+            kw["max_tokens"] = max(int(max_tokens), int(thinking) + 1024)
+        elif reasoning_effort and str(reasoning_effort).strip().lower() in ("low", "high", "max"):
+            kw["extra_body"] = {"output_config": {"effort": str(reasoning_effort).strip().lower()}}
     if controls is not None:
         kw.update(controls)
         if kw.get("thinking", {}).get("budget_tokens"):
+            kw["max_tokens"] = max(int(max_tokens), int(thinking) + 1024)
+        elif thinking and kimi:
+            # No budget is sent for K3.1 Pro; the output ceiling keeps its room.
             kw["max_tokens"] = max(int(max_tokens), int(thinking) + 1024)
     elif thinking:
         kw["thinking"] = {"type": "enabled", "budget_tokens": int(thinking)}
@@ -1404,8 +1537,9 @@ def _call_anthropic(cli, model: str, *, system, messages, tools, max_tokens, thi
         # model without an error. Preserve what the response says: usage/brain telemetry
         # downstream is explicitly defined as the actually observed backend, not config.
         log.warning("llm: запросила %s/%s, ответ пришёл от %s", "anthropic", model, actual_model)
+    blocks = _blocks_from_anthropic(resp, preserve_thinking=kimi)
     return _guard_answer(LLMResponse(
-        text=text_of(resp), blocks=_blocks_from_anthropic(resp),
+        text="".join(b["text"] for b in blocks if b["type"] == "text").strip(), blocks=blocks,
         stop_reason=str(getattr(resp, "stop_reason", None) or "error"),
         usage=_usage,
         framework="anthropic", model=actual_model,
@@ -1500,6 +1634,23 @@ def _effective_effort(thinking, role_effort) -> str | None:
 # the Claude shapes cover the established dated 3.x and numbered family slugs only.
 # Established sighted families in deployment; cross-leg sighted relays are configured
 # explicitly, e.g. roles.voice.vision_models = {"openai": "gpt-5.6-terra"}.
+# One allowlist, two sibling files (helene/core ships as tree/llm.py; praxis/llm.py
+# is its flat twin). They drifted in opposite directions and each green suite hid
+# it: core knew the 2026-10-23 documented ids but not glm-5.4; praxis knew glm-5.4
+# but had lost the ids (27b7fc8). Keep BOTH facts here, in both files, and pin
+# them with test_vision_switch (sighted in both twins).
+_SIGHTED_EXACT_IDS = frozenset({
+    # glm-5.4: native image input on Z.ai Messages, live-verified 03.12.2026
+    # (red/blue quadrants correct, 5x7 bitmap code read exactly, blank named blank;
+    # one count error on 11 dense dots). Same family caveat as glm-5.3 applies to
+    # glm-5.3 itself, which stays text-only below.
+    'glm-5.4',
+    # Official model/Anthropic-compatibility documentation checked 2026-10-23
+    # (desk/docs/PROVIDER-SUPPORT.md). Exact IDs, not an assumption that every
+    # compatible/local model supports vision.
+    'gpt-5.4', 'minimax-m3.1-flash', 'minimax-m3', 'kimi-k3', 'deepseek-flash',
+    'deepseek-v4-pro', 'qwen3.8-max',
+})
 _SIGHTED_GPT_RE = re.compile(
     r"(?i)^gpt-(?:4o(?:-mini)?|4\.\d+(?:-(?:mini|nano))?|"
     r"(?:5|6)(?:\.\d+)?-(?:sol|terra|luna|astra))$"
@@ -1541,12 +1692,7 @@ def accepts_images(role: str = "voice", model: str | None = None) -> bool:
     """Whether a model is in a deliberately verified sighted family."""
     name = str(model if model is not None else role_model(role) or "").strip()
     return bool(
-        # Official model/Anthropic-compatibility documentation checked
-        # 2026-10-23 (desk/docs/PROVIDER-SUPPORT.md). Exact IDs, not an
-        # assumption that every compatible/local model supports vision.
-        name.casefold() in {'gpt-5.4', 'minimax-m3.1-flash', 'minimax-m3',
-                            'kimi-k3', 'deepseek-flash', 'deepseek-v4-pro',
-                            'qwen3.8-max'}
+        name.casefold() in _SIGHTED_EXACT_IDS
         or _SIGHTED_GLM_V_RE.fullmatch(name)
         or _SIGHTED_GLM_FLASH_RE.fullmatch(name)
         or _SIGHTED_GPT_RE.match(name)
@@ -2215,7 +2361,18 @@ _CACHE_MARKS = (
 #: Технические свежие контексты Forge не проходят через agent.build_system_parts и потому
 #: объявляют отдельный структурный адрес по роли. Держать их в `_CACHE_MARKS` нельзя:
 #: там тест требует, чтобы каждому ПРОЗОВОМУ маркеру соответствовал живой основной кадр.
-_CACHE_STRUCTURAL_TAGS = ("forge_scout", "forge_worker", "forge_reviewer")
+_CACHE_STRUCTURAL_TAGS = ("forge_scout", "forge_worker", "forge_reviewer", "forge_merger")
+_FORGE_ADDRESS = _cv.ContextVar("forge_cache_address", default=None)
+
+
+@contextlib.contextmanager
+def forge_address(role: str, unit_scope: str):
+    """Bind the actual unit identity across dispatch, retry and usage accounting."""
+    token = _FORGE_ADDRESS.set((role, unit_scope))
+    try:
+        yield
+    finally:
+        _FORGE_ADDRESS.reset(token)
 _CACHE_TAGS = tuple(dict.fromkeys(
     [tag for _, tag in _CACHE_MARKS] + list(_CACHE_STRUCTURAL_TAGS)))
 _CACHE_ROOM_RE = re.compile(r"room_id=(-?\d+)")
@@ -2253,6 +2410,10 @@ def cache_address(model: str, sys_text: str) -> str:
     """Стабильный адрес разговора для `prompt_cache_key`. Пусто — значит не шлём."""
     if (os.getenv("PRAXIS_CACHE_KEY") or "").strip().lower() in ("off", "0", "no", "false"):
         return ""
+    unit = _FORGE_ADDRESS.get()
+    if unit:
+        role, scope = unit
+        return f"praxis:{model or '?'}:forge_{role}:-:{scope}"
     text = sys_text or ""
     if not text:
         return ""
@@ -2281,6 +2442,15 @@ def cache_address(model: str, sys_text: str) -> str:
     return "praxis:%s:%s:%s" % (model or "?", mark or "-", room.group(1) if room else "-")
 
 
+def _tool_cache_address(model: str, system: str, tools: list | None) -> str:
+    address = cache_address(model, system)
+    if not address or not any(tool.get("name") == "tool_profile" for tool in tools or ()):
+        return address
+    content = tool_offerings.content_fingerprint(tools)
+    digest = hashlib.sha256(f"{address}\n{content}".encode("utf-8")).hexdigest()
+    return f"praxis:profile:{digest[:44]}"
+
+
 def _max_tokens_field(cli) -> str:
     """Имя потолка ответа — по АДРЕСАТУ клиента, не по имени модели.
 
@@ -2305,10 +2475,27 @@ def _max_tokens_field(cli) -> str:
     return "max_completion_tokens" if direct_openai else "max_tokens"
 
 
+class SpeedRequestRejected(RuntimeError):
+    """A request-local rejection; it is not a hold on the ordinary Relay route."""
+
+
+class SpeedStreamRejected(TornStreamError):
+    """The speed request ended after output; preserve evidence without fallback."""
+
+
+class SpeedRouteUnavailable(SpeedRequestRejected):
+    """The actual versioned POST returned 404, not the ordinary route."""
+    status_code = 404
+
+
 def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinking,
                  reasoning_effort: str | None = None, service_tier: str | None = None) -> LLMResponse:
     scope = _continuation_scope(cli, "chat_completions", model)
-    msgs = messages_to_openai(messages, scope=scope)
+    review_guard = getattr(_PROVIDER_ADMISSION.get(), 'review_wire', None)
+    # A certified text critic has one canonical lowering. Replaying native
+    # assistant envelopes (e.g. provider-added tool indexes) changes its wire.
+    canonical = review_guard is not None and review_guard.canonical
+    msgs = messages_to_openai(messages) if canonical else messages_to_openai(messages, scope=scope)
     sys_text = system_text(system)
     if sys_text:
         msgs = [{"role": "system", "content": sys_text}] + msgs
@@ -2320,7 +2507,7 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
     tier = _request_service_tier(cli, service_tier)
     if tier is not None:
         kw["service_tier"] = tier
-    address = cache_address(model, sys_text)
+    address = _tool_cache_address(model, sys_text, tools)
     if address:
         kw["extra_body"] = {"prompt_cache_key": address}
     effort = _effective_effort(thinking, reasoning_effort)
@@ -2351,6 +2538,9 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
     ot = tools_to_openai(tools)
     if ot:
         kw["tools"] = ot
+    if review_guard is not None:
+        review_guard(cli, kw)
+    wire_start = _time.monotonic()
     resp = cli.chat.completions.create(**kw)
     # единый объект с .choices[0].message — не-стрим (фейк-клиент/обычный сервер): прежний разбор
     choices = getattr(resp, "choices", None)
@@ -2365,7 +2555,10 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
             result.continuation = {"scope": scope, "format": "chat_completions", "payload": payload}
         return _guard_answer(result)
     # итератор чанков (relay/реальный OpenAI stream); здоровье канала проверяет тот же сторож
-    result = _openai_from_stream(resp, model)
+    marks = [wire_start, None, None]
+    result = _openai_from_stream(resp, model, marks=marks)
+    result._stream_ms = [round((v-wire_start)*1000, 3) if v is not None else None for v in marks[1:]]
+    log.info("stream first_packet_ms=%s first_output_ms=%s", *result._stream_ms)
     if result.continuation:
         result.continuation["scope"] = scope
     return _guard_answer(result)
@@ -2429,6 +2622,7 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
     blocks = blocks_from_openai(msg) if msg is not None else []
     usage = getattr(resp, "usage", None)
     cached = _openai_cached_tokens(usage)
+    served = getattr(resp, "model", None)
     return LLMResponse(
         text="\n".join(b["text"] for b in blocks if b["type"] == "text").strip(),
         blocks=blocks, stop_reason=_OPENAI_STOP.get(finish, finish),
@@ -2436,7 +2630,9 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
                "in": _openai_fresh_in(usage, cached),
                "out": int(getattr(usage, "completion_tokens", 0) or 0),
                **({"cache_read": cached} if cached else {})},
-        framework="openai", model=model, service_tier=_observed_service_tier(resp))
+        framework="openai", model=model, service_tier=_observed_service_tier(resp),
+        provider_observation={"served_model": served} if isinstance(served, str) and served else {},
+        final_seen=bool(getattr(choice, "finish_reason", None)), usage_seen=usage is not None)
 
 
 def _openai_fresh_in(usage, cached: int) -> int:
@@ -2510,27 +2706,51 @@ def _stream_transport_error(exc: Exception) -> bool:
     return False
 
 
-def _openai_from_stream(stream, model: str) -> LLMResponse:
+# A versioned Relay speed request owns retries on the Relay side. Its named
+# terminal is not permission to retry or buy a second response in Core.
+_SPEED_RELAY_FAILURES = frozenset({"upstream_error", "speed_request_rejected", "upstream_torn"})
+
+
+def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=None) -> LLMResponse:
     """Собрать ответ из SSE-чанков openai-протокола (delta.content + delta.tool_calls)."""
     parts: list[str] = []
     tools_acc: dict[int, dict] = {}
     finish = "error"
+    final_seen = invalid = usage_seen = False
     reasoning = {"reasoning_content": [], "reasoning": []}
     reasoning_details = []
     u_in = u_out = u_cached = 0
     observations = provider_observation.Collector()
+    served_models = set()
     actual_tier = None
     transport_error = None
     import model_preview
     model_preview.restart()
+    speed = {}
+
+    def reject_speed():
+        if not (parts or tools_acc):
+            raise SpeedRequestRejected("Upstream rejected the Praxis speed request")
+        partial = _openai_stream_result(parts, tools_acc, "error", u_in, u_out, u_cached, model,
+                                        observation={**observations.receipt(), **speed})
+        raise SpeedStreamRejected("The Praxis speed stream failed after output began", partial=partial)
+
     try:
         for chunk in stream:
+            if marks is not None and marks[1] is None:
+                marks[1] = _time.monotonic()
             if _service_tier_present(chunk):
                 actual_tier = _observed_service_tier(chunk)
             import model_progress
             progress = model_progress.packet_of(chunk)
             if progress:model_progress.emit(progress)
             observations.merge(provider_observation.packet_of(chunk))
+            served = getattr(chunk, "model", None)
+            if isinstance(served, str) and served and len(served_models) < 2:
+                served_models.add(served)
+            tier = getattr(chunk, "service_tier", None)
+            if tier in ("default", "fast", "priority", "ultrafast"):
+                speed["service_tier"] = tier
             # 25.09: терминал реле — ДО choices и content. Диагностика лимита подписки
             # приходила текстом в content и читалась как ответ модели (см.
             # RelayTerminalError); типизированный код становится типизированной ошибкой,
@@ -2543,11 +2763,14 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
                         try:close()
                         except Exception:pass
                     raise RunawayGenerationError(metrics=progress)
+                if speed_route and term["code"] in _SPEED_RELAY_FAILURES:
+                    reject_speed()
                 typed = _terminal_error(term)
                 if typed is not None:
                     raise typed
             u = getattr(chunk, "usage", None)
             if u is not None:
+                usage_seen = True
                 u_in = int(getattr(u, "prompt_tokens", 0) or 0) or u_in
                 u_out = int(getattr(u, "completion_tokens", 0) or 0) or u_out
                 u_cached = _openai_cached_tokens(u) or u_cached
@@ -2555,7 +2778,12 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
             if not chs:
                 continue
             ch = chs[0]
+            reason = getattr(ch, "finish_reason", None)
+            if speed_route and reason in _SPEED_RELAY_FAILURES:
+                reject_speed()
             d = getattr(ch, "delta", None)
+            if final_seen and (reason or getattr(d, "content", None) or getattr(d, "tool_calls", None)):
+                invalid = True
             if d is not None:
                 for key in reasoning:
                     value = getattr(d, key, None)
@@ -2566,6 +2794,8 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
                 if isinstance(details, list):
                     reasoning_details.extend(_wire_value(details))
                 c = getattr(d, "content", None)
+                if marks is not None and marks[2] is None and (c or getattr(d, "tool_calls", None)):
+                    marks[2] = _time.monotonic()
                 if c:
                     parts.append(c)
                     model_preview.feed("text", c)
@@ -2573,25 +2803,33 @@ def _openai_from_stream(stream, model: str) -> LLMResponse:
                     idx = int(getattr(tc, "index", 0) or 0)
                     slot = tools_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
                     if getattr(tc, "id", None):
+                        if slot["id"] and slot["id"] != tc.id: invalid = True
                         slot["id"] = tc.id
                     fn = getattr(tc, "function", None)
                     if fn is not None:
                         if getattr(fn, "name", None):
+                            if slot["name"] and slot["name"] != fn.name: invalid = True
                             slot["name"] = fn.name
                         if getattr(fn, "arguments", None):
                             slot["args"] += fn.arguments
                             if slot["name"] == "reply":
                                 model_preview.feed("reply_args", fn.arguments)
-            if getattr(ch, "finish_reason", None):
-                finish = ch.finish_reason
+            if reason:
+                final_seen = True
+                finish = "error" if reason in ("upstream_torn", "upstream_error") else reason
     except Exception as exc:
         if not _stream_transport_error(exc):
             raise
         finish = "error"
         transport_error = exc
+    if invalid:
+        finish = "error"
     result = _openai_stream_result(parts, tools_acc, finish, u_in, u_out, u_cached, model,
-                                   observation=observations.receipt())
+                                   observation={**observations.receipt(),
+                                                **({"served_model": next(iter(served_models)) if len(served_models) == 1 else ""}
+                                                   if served_models else {})})
     result.service_tier = actual_tier
+    result.final_seen, result.usage_seen = final_seen, usage_seen
     payload = messages_to_openai([{"role": "assistant", "content": result.blocks}])[0]
     for key, fragments in reasoning.items():
         if fragments:
@@ -2621,7 +2859,7 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
     for idx in sorted(tools_acc):
         s = tools_acc[idx]
         if not s["name"]:
-            if _OPENAI_STOP.get(finish, finish) in {"error", "max_tokens"}:
+            if _PROVIDER_ADMISSION.get() or _OPENAI_STOP.get(finish, finish) in {"error", "max_tokens"}:
                 # Начало tool-call уже приехало, даже если имя ещё не успело. Это не
                 # исполнимый tool_use, но и не пустота: partial обязан удержать факт,
                 # чтобы общий сторож дал TornStreamError, а не same-channel retry.
@@ -2630,10 +2868,10 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
             continue
         malformed = {MALFORMED_JSON_KEY: str(s["args"])[:MALFORMED_JSON_KEEP]}
         try:
-            args = json.loads(s["args"]) if (s["args"] or "").strip() else {}
+            args = _parse_critic_or_regular_args(s["args"]) if (s["args"] or "").strip() else (malformed if _PROVIDER_ADMISSION.get() else {})
         except Exception:
             args = malformed
-        blocks.append({"type": "tool_use", "id": s["id"] or f"call_{idx}",
+        blocks.append({"type": "tool_use", "id": s["id"] or ("" if _PROVIDER_ADMISSION.get() else f"call_{idx}"),
                        "name": s["name"],
                        "input": args if isinstance(args, dict) else malformed})
     # ⚠ 15.08.2026, найдено враждебной сверкой. `finish_reason='error'` НЕ имеет права
@@ -2864,6 +3102,8 @@ def _call(framework: str, model: str, *, _resolved: bool = False, **kw) -> LLMRe
 
 
 def _fallbackable(e: Exception) -> bool:
+    if isinstance(e, (SpeedRequestRejected, SpeedStreamRejected)):
+        return False
     if isinstance(e, BrokenChannelError):
         # Вырожденный ответ канала — повод уйти на другой фреймворк. Оба вида: и пустота,
         # и оборванный стрим. Различаются они не здесь, а в повторе по СВОЕМУ каналу.
@@ -3101,6 +3341,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
     # Keep the caller's original image tape available to a different fallback leg.
     # Sanitising one text-only leg must not blind a later natively sighted leg.
     image_messages = messages
+    # The caller's tape as it came: a natively sighted fallback leg reads the pixels themselves.
+    original_messages = messages
     # Узкий взгляд — ДО маршрутизации: если картинку удалось описать одним обращением,
     # дальше едет обычная текстовая лента, и подмены модели не происходит вовсе.
     prepass_omitted = False
@@ -3162,7 +3404,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
     _sys_len = len(_sys_text)
     _sys_sha = (hashlib.sha1(_sys_text.encode("utf-8", "replace")).hexdigest()[:8]
                 if _sys_text else "")
-    _key = cache_address(model, _sys_text) if _protocol(fw) == "openai" else ""
+    _key = _tool_cache_address(model, _sys_text, tools) if _protocol(fw) == "openai" else ""
     try:
         # 25.09: эндпойнт основной ноги закрыт лимитом подписки (RelayTerminalError ниже)
         # и есть запасная нога на ДРУГОМ эндпойнте — не ходим в реле за очередным
@@ -3180,6 +3422,11 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                     code=str(_hold.get("code") or ""), slot=str(_hold.get("slot") or ""),
                     resets_at=_hold.get("until"), synthetic=True)
             _hold["probed_at"] = _time.time()
+        if admit := _PROVIDER_ADMISSION.get():
+            admit(fw, model)
+            observe = getattr(getattr(admit, "review_wire", None), "adapter", None)
+            if observe is not None:
+                observe(model, system, messages, tools, mt)
         resp, net_retries, empty_retries = _call_retrying_net(
             fw, model, retries=(1 if end_after_spoken else None),
             system=system, messages=messages, tools=tools,
@@ -3239,6 +3486,10 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                     cc=(int(_u["cache_creation"]) if "cache_creation" in _u else -1))
         return resp
     except Exception as e:
+        try:
+            e._attempt_model, e._attempt_framework = model, fw
+        except (AttributeError, TypeError):
+            pass
         if call_abandoned():
             # Ход, заказавший этот вызов, уже остановлен; вызов — призрак,
             # доделывающийся в фоне. Его сбой не событие канала: ни удержаний
@@ -3261,7 +3512,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
             # Реле назвало лимит/вход кодом: эндпойнт закрываем до часа восстановления и
             # говорим об этом словами — при смене состояния, не на каждый ход.
             _journal_hold_once(role, fw, _hold_endpoint(fw, e))
-        if end_after_spoken and isinstance(e, (BrokenChannelError, RelayTerminalError)):
+        if end_after_spoken and isinstance(e, (BrokenChannelError, RelayTerminalError, SpeedRequestRejected)):
             # Конец хода, а не смерть канала: сказанное уже доставлено, и любая смерть
             # продолжения закрывает ход сказанным — в том числе терминал реле и
             # синтетический отказ по удержанию (A1 F1: иначе запасная модель переисполняла
@@ -3335,12 +3586,16 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
             raise
         # Route each effective leg independently from the original image tape. A
         # fallback framework may use only its own explicit vision_models entry.
-        fallback_image_stats = dict(image_stats) if prepass_omitted else {}
+        # A natively sighted fallback leg reads the pixels themselves (the mirror, 28.11); every
+        # other leg gets the tape the primary leg was given: descriptions, or no pixels.
+        fallback_sighted = accepts_images(model=resolved_fb_model)
+        fallback_image_stats = {} if fallback_sighted else (dict(image_stats) if prepass_omitted else {})
         resolved_fb_model, fallback_messages, fallback_vision_used, fallback_omitted = (
-            _route_image_leg(role, other, resolved_fb_model, image_messages,
+            _route_image_leg(role, other, resolved_fb_model,
+                             original_messages if fallback_sighted else image_messages,
                              fallback_image_stats)
         )
-        fallback_omitted = fallback_omitted or prepass_omitted
+        fallback_omitted = fallback_omitted or (prepass_omitted and not fallback_sighted)
         # Vision substitution can collapse two same-account legs even when their
         # configured text models differed. Never retry the failed effective channel.
         if _same_channel(fw, model, other, resolved_fb_model):
@@ -3354,6 +3609,11 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                          system=system, messages=fallback_messages, tools=tools,
                          max_tokens=mt, thinking=None, reasoning_effort=role_effort, service_tier=selected_tier)
         except Exception as e2:
+            try:
+                e2._attempt_model, e2._attempt_framework = resolved_fb_model, other
+                e2._attempt_fallback = True
+            except (AttributeError, TypeError):
+                pass
             if getattr(e2, 'service_tier_attempted', False) and not call_abandoned():
                 st.update(service_tier_requested=getattr(e2, 'service_tier_requested', None),
                           service_tier_actual=getattr(e2, 'service_tier_actual', None))
@@ -3366,7 +3626,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                         out_tokens=0, latency_ms=(_time.time() - t1) * 1000,
                         error=f"{type(e2).__name__}: {str(e2)[:120]}",
                         fallback=True, tools_digest=_tools, vision=fallback_vision_used, images=fallback_image_stats,
-                        key=(cache_address(resolved_fb_model, _sys_text) if _protocol(other) == "openai" else ""),
+                        key=(_tool_cache_address(resolved_fb_model, _sys_text, tools) if _protocol(other) == "openai" else ""),
                         sys_sha8=_sys_sha, sys_len=_sys_len)
             raise
         _note_truncation(resp, role)   # фолбэк-модель обрывается ровно так же
@@ -3401,7 +3661,7 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                         effort=str(role_effort or ""),
                         stop=str(getattr(resp, "stop_reason", "") or ""),
                         fallback=True, tools_digest=_tools, vision=fallback_vision_used, images=fallback_image_stats,
-                        key=(cache_address(resolved_fb_model, _sys_text) if _protocol(other) == "openai" else ""),
+                        key=(_tool_cache_address(resolved_fb_model, _sys_text, tools) if _protocol(other) == "openai" else ""),
                         sys_sha8=_sys_sha, sys_len=_sys_len,
                         cc=(int(_fu["cache_creation"]) if "cache_creation" in _fu else -1))
         except Exception:
@@ -3451,6 +3711,10 @@ def _call_trace(role: str, model: str, *, ok: bool, cached: int, prompt: int,
                 sys_sha8: str = "", sys_len: int = 0, cc: int = -1,
                 images: dict | None = None, service_tier_requested=_TIER_UNSET, service_tier_actual=_TIER_UNSET) -> None:
     """Одна строка на вызов: доля кэша рядом с исходом. Никогда не роняет вызов.
+
+    `service_tier_requested` / `service_tier_actual` — скоростная линия этой ноги
+    (auto/default/priority — «Быстрый» на подписочном маршруте): что ушло на провод
+    и что подтвердила модель. Нога, которая тиров не касалась, полей не несёт.
 
     `tools` рядом с `cached` — отпечаток набора рук этого вызова. Схемы едут ВЫШЕ
     system и в `prompt_cache_key` не входят (`cache_address` ниже): без отпечатка
@@ -3586,6 +3850,8 @@ def ping(role: str) -> tuple[bool, str]:
     GLM-5.3 на Anthropic-compatible API отклоняет запросы с выключенным thinking,
     поэтому только её рукопожатие получает минимальный разрешённый бюджет. Остальные
     модели сохраняют прежний одностокенный ping; общий guard ответа не обходится.
+    Kimi k3.1-pro может ответить пустотой на такой ping, хотя обычный короткий запрос
+    проходит: только для неё делаем один повтор с нормальным prompt и запасом токенов.
     """
     try:
         rc = _config()["roles"][role]
@@ -3595,8 +3861,15 @@ def ping(role: str) -> tuple[bool, str]:
         framework = str(rc["framework"])
         model = str(rc["model"])
         thinking = 1024 if _protocol(framework) == "anthropic" and model.strip().lower() == "glm-5.3" else None
-        resp = _call(framework, model, system="", messages=[{"role": "user", "content": "ping"}],
-                     tools=None, max_tokens=1, thinking=thinking)
+        try:
+            resp = _call(framework, model, system="", messages=[{"role": "user", "content": "ping"}],
+                         tools=None, max_tokens=1, thinking=thinking)
+        except EmptyResponseError:
+            if _protocol(framework) != "anthropic" or model.strip().lower() != "k3.1-pro":
+                raise
+            resp = _call(framework, model, system="",
+                         messages=[{"role": "user", "content": "Ответь ровно: OK"}],
+                         tools=None, max_tokens=16, thinking=None)
         _usage_add(role, resp.usage, model=model)  # 18.5: пинг — тоже расход, не мимо счётчика
         return (True, "")
     except Exception as e:
@@ -3919,9 +4192,9 @@ def _call_responses(cli, model: str, *, system, messages, tools, max_tokens, thi
             elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
                 model_preview.feed("thinking", getattr(event, "delta", None))
             elif kind == "error":
-                partial = _responses_result({"status": "failed", "output": list(items.values())}, model, scope)
+                partial = _responses_result({"status": "failed", "output": [items[i] for i in sorted(items)]}, model, scope)
                 partial.service_tier = actual_tier
-                raise TornStreamError(str(getattr(event, "message", "Responses stream failed")), partial=partial)
+                return _guard_answer(partial, provider_error=str(getattr(event, "message", "Responses stream failed")))
     except Exception as exc:
         if not _stream_transport_error(exc):
             raise

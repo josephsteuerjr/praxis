@@ -153,6 +153,30 @@ class OwnerInputBoundary(unittest.TestCase):
         self.assertTrue((inbox / 'processed/one.md.done').is_file())
         self.assertEqual(archived[0]['source_id'], 'note:one')
 
+    def test_owner_window_note_enters_an_addressee_free_task_with_direct_route(self):
+        self.current = run_context.RunContext.create(
+            kind='task_window', goal='background work', principal_id='praxis:self',
+            scope='owner', delivery_chat_id=None)
+        inbox = self.root / 'memory/.control/desk_inbox'
+        inbox.mkdir(parents=True)
+        (inbox / 'direct.md').write_text('owner asks during background work', encoding='utf-8')
+        desk = SimpleNamespace(archive=lambda *a, **kw: None, life=lambda *a, **kw: None)
+        fake = SimpleNamespace(
+            _tree=self.root, _speaker='owner', transport=SimpleNamespace(is_room=lambda _: True),
+            _inbox_target=lambda _: 'window', _note_bytes=lambda p: p.read_bytes(),
+            _seal_claim=lambda *a, **kw: (True, ''), _message_text=lambda b: b.decode(),
+            _split_attachments=lambda t: (t, []), _room=lambda _: desk, _now=lambda: None,
+            _mark_done=lambda p, n, w: self.events.append('ack'))
+        messages = []
+        accepted = self.drain(
+            lambda current, tape: turn_inbox.collect(
+                fake, current, tape, source_room='window', owner_direct=True), messages)
+        self.assertTrue(accepted)
+        direct = self.saved['messages'][0]['owner_direct']
+        self.assertEqual(direct['chat_id'], 'window')
+        self.assertIn('task_window', self.saved['messages'][0]['content'])
+        self.assertEqual(self.events, ['checkpoint', 'ack'])
+
 
 if __name__ == '__main__':
     unittest.main()

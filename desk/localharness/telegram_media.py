@@ -61,6 +61,12 @@ def item(message):
 
 
 def persist(client, tree: Path, peer: str, message: dict) -> dict:
+    from deskd import freeze
+    generation = freeze.generation(tree,peer)
+    def require_room():
+        if freeze.blocked(tree,peer,mid=message.get("message_id"),generation=generation):
+            raise PermissionError("Room changed during download")
+    require_room()
     selected = item(message)
     if not selected: return {}
     kind, info = selected
@@ -79,6 +85,7 @@ def persist(client, tree: Path, peer: str, message: dict) -> dict:
         temp = path.with_name(path.name+'.'+uuid.uuid4().hex+'.part')
         try:
             client.download_media(message,temp)
+            require_room()
             if not temp.is_file() or temp.stat().st_size>LIMIT or temp.stat().st_size==0: raise ValueError('Медиа пустое или больше доступного размера.')
             _publish(temp,path)
         finally: temp.unlink(missing_ok=True)
@@ -110,16 +117,19 @@ def persist(client, tree: Path, peer: str, message: dict) -> dict:
             finally: temp.unlink(missing_ok=True)
     thumb=info.get('thumbnail') or info.get('thumb')
     if preview is None and isinstance(thumb,dict) and thumb.get('file_id'):
+        require_room()
         preview=path.with_suffix('.preview.jpg')
         temp=preview.with_name(preview.name+'.'+uuid.uuid4().hex+'.part')
         try:
             if not preview.is_file():
                 client.download_file(thumb['file_id'],temp)
                 if not temp.is_file() or not 0 < temp.stat().st_size <= LIMIT: raise ValueError('Превью недоступно.')
+                require_room()
                 _publish(temp,preview)
         except Exception:
             preview=None
         finally: temp.unlink(missing_ok=True)
+    require_room()
     if preview and preview.is_file(): result['media_preview_path']=preview.relative_to(tree).as_posix()
     return result
 
@@ -207,7 +217,9 @@ def defer(tree: Path, peer: str, message: dict):
     path=tree/'memory/.state/telegram-media-pending.json'
     jobs=package_notice.read(path)
     key=f'{peer}:{message.get("message_id")}'
-    jobs[key]={'peer':peer,'message':source(message),'retry_at':time.time()+10,'tries':0}
+    from deskd import freeze
+    jobs[key]={'peer':peer,'message':source(message),'retry_at':time.time()+10,'tries':0,
+               'generation':freeze.generation(tree,peer),'date':message.get('date') or 0}
     package_notice.write(path,jobs)
 
 def recover(tree: Path, client, rooms):
@@ -216,12 +228,23 @@ def recover(tree: Path, client, rooms):
     for key,job in list(jobs.items()):
         if not isinstance(job,dict) or time.time()<float(job.get('retry_at') or 0): continue
         peer,message=str(job.get('peer') or ''),job.get('message') or {}
-        try:
-            payload=persist(client,tree,peer,message)
-            rooms.attach_media(peer,str(message.get('message_id') or ''),source(message),payload)
+        from deskd import freeze
+        generation = tuple(job["generation"]) if job.get("generation") else None
+        def revoked():
+            return (freeze.generation(tree,peer) != generation
+                    or freeze.blocked(tree,peer,when=job.get("date") or 0,
+                                      mid=message.get("message_id"),generation=generation))
+        if revoked():
             jobs.pop(key,None)
-        except ValueError as exc:
-            rooms.attach_media(peer,str(message.get('message_id') or ''),source(message),{'media_error':str(exc)})
+            package_notice.write(path,jobs)
+            continue
+        try:
+            try:
+                payload=persist(client,tree,peer,message)
+            except ValueError as exc:
+                payload={'media_error':str(exc)}
+            if not revoked():
+                rooms.attach_media(peer,str(message.get('message_id') or ''),source(message),payload)
             jobs.pop(key,None)
         except Exception:
             job['tries']=int(job.get('tries') or 0)+1

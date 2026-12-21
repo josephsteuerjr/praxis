@@ -44,6 +44,7 @@ class WorkerTree(unittest.TestCase):
         path.mkdir(parents=True, exist_ok=True)
         (path / "request.json").write_text(json.dumps({
             "id": ident, "task_id": self.task_id, "parent_unit_id": parent,
+            "root": str(self.root.resolve()),
             "role": role, "brief": "b", "created": "now", "status": "running",
             "supervisor_pid": pid, "supervisor_started_at": "born", "run_context": {},
         }), encoding="utf-8")

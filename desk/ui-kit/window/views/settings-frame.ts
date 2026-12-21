@@ -118,7 +118,7 @@ export interface Config {
   // выключено), хранить `keep` снимков, папка `dir` (пусто — backups рядом с программой).
   backup?: { every_days?: number; keep?: number; dir?: string };
   owner?: { name?: string; room?: string };
-  model?: { framework?: string; provider?: string; provider_id?: string; api_mode?: string; base_url?: string; model?: string; key?: string; keys?: Record<string, string>; max_tokens?: number; reasoning_effort?: string; service_tier?: string; fallback_model?: string; fallback_framework?: string; fallback_base_url?: string; fallback_key?: string; fallback_api_mode?: string; fallback_provider_id?: string; vision_model?: string; pinned?: boolean };
+  model?: { framework?: string; provider?: string; provider_id?: string; api_mode?: string; base_url?: string; model?: string; key?: string; key_scope?: string; keys?: Record<string, string>; max_tokens?: number; reasoning_effort?: string; service_tier?: string; fallback_model?: string; fallback_framework?: string; fallback_base_url?: string; fallback_key?: string; fallback_key_scope?: string; fallback_api_mode?: string; fallback_provider_id?: string; vision_model?: string; pinned?: boolean };
   // `instructions` экран не показывает, но обязан сохранить: этой ручкой
   // оболочка гасит 23 КБ чужого системного промпта Codex CLI перед конституцией
   // (shell/src/main.rs, RELAY_INSTRUCTIONS). Раньше блок relay пересобирался
@@ -218,6 +218,7 @@ export interface SettingsGroup {
 export const GROUP = {
   agent: "agent",
   brain: "brain",
+  connections: "connections",
   rights: "rights",
   app: "app",
   look: "look",
@@ -409,12 +410,13 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
   const phoneSettings=phoneCard(draft, !!c.phone?.enabled, String(c.phone?.mode || ""), built.phoneBase, built.qrSvg,{onBridge:chooseBridge});
   if (built.networkSources && electron?.shell === 'python' && draft.mode !== 'remote')
     built.networkSources.append(serverBridgePanel({usage:id=>built.bridgeUsage?.(id)??[]}));
-  center.append(inGroup(phoneSettings, GROUP.brain));
+  const connectionGroup = built.groups?.some(group => group.id === GROUP.connections) ? GROUP.connections : GROUP.brain;
+  center.append(inGroup(phoneSettings, connectionGroup));
 
   // --- перенос: экспорт агента одним архивом и окно к харнессу на сервере
   center.append(inGroup(transferCard(draft, posix), GROUP.app));
   if (c.mode === "remote" && c.base) {
-    center.append(inGroup(relayAuthCard(String(c.base)), GROUP.brain));
+    center.append(inGroup(relayAuthCard(String(c.base)), connectionGroup));
   }
 
   if (electron?.shell === "python") {
@@ -1100,6 +1102,7 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
   const body = el("div", "settings-body");
   center.className = "";
   body.append(center);
+  const side = el("div", "settings-side");
   const cards = [...center.querySelectorAll<HTMLElement>("section.card")].filter((c) => c.querySelector(":scope > h3"));
 
   // ---- раскладка по группам
@@ -1123,6 +1126,7 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
 
   let visible = cards;
   if (grouped) {
+    wrap.classList.add("settings-grouped");
     const host = el("div", "settings-groups");
     cards[0].before(host);
     const tabs = el("div", "settings-tabs");
@@ -1130,6 +1134,9 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     const boxes = new Map<string, HTMLElement>();
     for (const g of live) {
       const box = el("div", "settings-group");
+      box.id = `settings-panel-${g.id}`;
+      box.setAttribute("role", "tabpanel");
+      box.setAttribute("aria-labelledby", `settings-tab-${g.id}`);
       box.hidden = true;
       for (const c of buckets.get(g.id)!) box.append(c);
       host.append(box);
@@ -1137,7 +1144,21 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     }
     // Group navigation precedes its local index in both DOM/focus and visual order.
     // The outer grid owns the full-width tab row; no responsive DOM moves needed.
-    wrap.append(tabs);
+    side.append(tabs);
+    const detailHead = el("div", "settings-mobile-detail-head");
+    const detailTitle = el("div", "settings-mobile-detail-title");
+    detailHead.append(detailTitle);
+    body.prepend(detailHead);
+    const narrow = () => !container.closest("#app")?.classList.contains("claude-layout") && matchMedia("(max-width:760px)").matches;
+    const openRoot = (focus = false) => {
+      if (!narrow()) return;
+      wrap.classList.remove("settings-detail");
+      container.closest(".scroll")?.scrollTo({ top: 0 });
+      if (focus) tabs.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+    };
+    wrap.addEventListener("settings-mobile-root", event => {
+      openRoot((event as CustomEvent<{ focus?: boolean }>).detail?.focus === true);
+    });
     let saved = "";
     try {
       saved = localStorage.getItem("settings.group") || "";
@@ -1146,7 +1167,14 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     }
     const start = cfg.needs_subscription_login && live.some(g => g.id === GROUP.brain)
       ? GROUP.brain : live.some((g) => g.id === saved) ? saved : live[0].id;
-    const pick = (id: string) => {
+    const pick = (id: string, reveal = false) => {
+      const group = live.find((g) => g.id === id);
+      if (!group) return;
+      detailTitle.textContent = group.label;
+      if (reveal && narrow()) {
+        wrap.classList.add("settings-detail");
+        container.closest(".scroll")?.scrollTo({ top: 0 });
+      }
       for (const g of live) {
         const box = boxes.get(g.id)!;
         const on = g.id === id;
@@ -1160,7 +1188,9 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
         }
       }
       for (const t of tabs.querySelectorAll<HTMLElement>("[role=tab]")) {
-        t.setAttribute("aria-selected", String(t.dataset.group === id));
+        const selected = t.dataset.group === id;
+        t.setAttribute("aria-selected", String(selected));
+        t.tabIndex = selected ? 0 : -1;
       }
       visible = buckets.get(id) || [];
       // Appearance includes a saved interface-language setting as well as
@@ -1176,18 +1206,38 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
     for (const g of live) {
       const t = el("button", "settings-tab", g.label) as HTMLButtonElement;
       t.type = "button";
+      t.id = `settings-tab-${g.id}`;
       t.dataset.group = g.id;
       t.setAttribute("role", "tab");
-      t.addEventListener("click", () => pick(g.id));
+      t.setAttribute("aria-controls", `settings-panel-${g.id}`);
+      t.tabIndex = -1;
+      t.addEventListener("click", () => {
+        pick(g.id, true);
+        if (narrow()) document.querySelector<HTMLButtonElement>("#head .mobile-back")?.focus({ preventScroll: true });
+      });
+      t.addEventListener("keydown", event => {
+        const current = live.findIndex(item => item.id === g.id);
+        let next = current;
+        if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = live.length - 1;
+        else if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (current + 1) % live.length;
+        else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (current - 1 + live.length) % live.length;
+        else return;
+        event.preventDefault();
+        const target = live[next];
+        pick(target.id);
+        tabs.querySelector<HTMLButtonElement>(`#settings-tab-${target.id}`)?.focus({ preventScroll: true });
+      });
       tabs.append(t);
     }
     // Первый показ — после сборки навигации ниже: `pick` её и построит.
-    queueMicrotask(() => pick(start));
+    queueMicrotask(() => { pick(start); openRoot(); });
   }
 
   const links: HTMLAnchorElement[] = [];
   function buildNav() {
     links.length = 0;
+    const systemLinks = nav.querySelector(".settings-system-links");
     nav.replaceChildren();
     visible.forEach((c, i) => {
       const title = c.querySelector(":scope > h3")!.textContent || "";
@@ -1206,10 +1256,12 @@ function mountSettings(container: HTMLElement, center: HTMLElement, groups: Sett
       links.push(a);
       nav.append(a);
     });
+    if (systemLinks) nav.append(systemLinks);
   }
   buildNav();
 
-  wrap.append(nav, body);
+  side.append(nav);
+  wrap.append(side, body);
   container.replaceChildren(wrap);
   if ("IntersectionObserver" in window && cards.length) {
     const seen = new Map<Element, boolean>();

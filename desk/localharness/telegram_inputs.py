@@ -198,12 +198,27 @@ class PendingInputs:
             nonce = value["nonce"]
         return lambda: self.published(key, nonce)
 
+    def _retire_frozen(self,value):
+        if value.get("run_id"):
+            return False
+        from deskd import freeze
+        if not freeze.blocked(self.tree, value["room"], when=value["created_at"],
+                              account=value["row"].get("telegram_account")):
+            return False
+        with self.lock:
+            key = identity(value)
+            live = self.items.get(key)
+            if live and not live.get("run_id") and live["nonce"] == value["nonce"]:
+                self.path(key).unlink(missing_ok=True)
+                self.items.pop(key,None)
+        return True
+
     def recover_archive(self, rooms):
         """Finish capture->archive publication before accepting new ingress."""
         with self.lock:
             values = deepcopy(list(self.items.values()))
         for value in values:
-            if value["published"]:
+            if value["published"] or self._retire_frozen(value):
                 continue
             row = value["row"]
             rooms.describe(value["room"], title=value["title"], is_dm=value["is_dm"],
@@ -237,6 +252,7 @@ class PendingInputs:
                 self.cursor += min(LIMIT, len(values))
             result, size = [], 0
             for value in values:
+                if self._retire_frozen(value): continue
                 count = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
                 if result and size + count > BYTE_LIMIT:
                     break
@@ -246,15 +262,21 @@ class PendingInputs:
                     break
             return result
 
-    def bind(self, prepared, current, *, late=False):
+    def bind(self, prepared, current, *, late=False, owner_direct=False):
         old = prepared["record"]
+        if self._retire_frozen(old):
+            raise ValueError("Frozen before binding")
         with self.lock:
             value = self.items.get(identity(old))
             if value is None or value["nonce"] != old["nonce"]:
                 raise ValueError("Telegram input changed before binding")
             if value["run_id"] not in ("", current.run_id):
                 raise ValueError("Telegram input belongs to another run")
-            if (str(current.delivery_chat_id) != value["room"]
+            if owner_direct:
+                if (not value["is_dm"] or value["room"] != value["owner_id"]
+                        or value["sender_id"] != value["owner_id"]):
+                    raise ValueError("Owner-directed Telegram input is not the owner's DM")
+            elif (str(current.delivery_chat_id) != value["room"]
                     or str(current.origin_chat_id) != value["room"]
                     or (not late and str(current.principal_id) != value["sender_id"])):
                 raise ValueError("Telegram run changed room or principal")
@@ -262,6 +284,7 @@ class PendingInputs:
                 str(current.created_at).replace("Z", "+00:00")).strftime("%Y-%m")
             value = deepcopy(value)
             value.update(run_id=current.run_id, bound_principal_id=str(current.principal_id), late=bool(late),
+                         owner_direct=bool(owner_direct),
                          run_path=month + "/" + current.run_id,
                          speech_sha256=prepared.get("speech_sha256") or "")
             self._save(value)
@@ -307,17 +330,24 @@ def prepare(runner, record, *, bound=False):
     if audio(record):
         source = source_path(runner._tree, record)
         if not bound:
-            runner._transcribe_path(source)
+            from localharness.speech_input import TELEGRAM_DM
+            dm = (record["is_dm"] and record["room"] == record["owner_id"]
+                  and record["sender_id"] == record["owner_id"]
+                  and "voice" in (record["row"].get("media_source") or {}))
+            token = TELEGRAM_DM.set(bool(dm))
+            try:
+                runner._transcribe_path(source)
+            finally:
+                TELEGRAM_DM.reset(token)
         receipt = runner.voice_admission.state(source)
         speech_sha = digest(source)
-        if (receipt.get("status") != "ready"
+        notice = receipt.get("notice") if receipt.get("status") == "error" else None
+        if ((not notice and (receipt.get("status") != "ready" or not str(receipt.get("transcript") or "").strip()))
                 or receipt.get("sha256") != speech_sha
-                or not str(receipt.get("transcript") or "").strip()
                 or (bound and speech_sha != record.get("speech_sha256"))):
             raise runner.voice_admission.VoicePending(
                 "Bound original has no matching recognized-speech receipt")
-        body = (body + "\n[Транскрипт голосового]: "
-                + str(receipt["transcript"])).strip()
+        body = (body + "\n" + (notice or "[Транскрипт голосового]: " + str(receipt["transcript"]))).strip()
     if not body.strip():
         raise ValueError("Telegram input has no admissible words")
     return {
@@ -359,11 +389,12 @@ def activation(runner, batch):
         yield
 
 
-def collect(runner, current, messages):
+def collect(runner, current, messages, *, source_room=None, owner_direct=False):
     """The existing core hook checkpoints returned additions before calling ACK."""
     if current is None or runner._bot is None:
         return [], lambda: None
-    room, principal = str(current.delivery_chat_id or ""), str(current.principal_id or "")
+    room = str(source_room if source_room is not None else current.delivery_chat_id or "")
+    principal = str(current.principal_id or "")
     store = runner._bot.inputs
     if owner_stop.paused():
         return [], lambda: None
@@ -395,13 +426,22 @@ def collect(runner, current, messages):
                 owner_stop.require_admission()
                 if not permitted(runner._bot, record):
                     continue
-                record = store.bind(item, current, late=True)
+                record = store.bind(item, current, late=True, owner_direct=owner_direct)
                 late_taken = True
+        message = item["message"]
+        if owner_direct:
+            if __package__:
+                from .owner_direct import mark
+            else:
+                from owner_direct import mark
+            message = mark(
+                message, room=room, current=current, source="telegram",
+                message_id=record["message_id"])
         ready.append(record)
-        additions.append(item["message"])
+        additions.append(message)
         observation = getattr(getattr(runner, '_agent', None), 'addressed_replies', None)
         if observation is not None and not media:
-            observation.stage([item['message']], [record['message_id']])
+            observation.stage([message], [record['message_id']])
 
     def acknowledge():
         for record in ready:
@@ -451,7 +491,12 @@ def reconcile(runner, records):
                         raise ValueError("Partial Telegram run retained for inspection")
                 else:
                     channel, _snapshot = runner._agent._load_exact_run_channel(manager, current)
-                    if (str(current.delivery_chat_id) != record["room"]
+                    if record.get("owner_direct"):
+                        if (record["room"] != str(runner._bot.owner_id)
+                                or record["sender_id"] != str(runner._bot.owner_id)
+                                or not record["is_dm"]):
+                            raise ValueError("Owner-directed Telegram binding is not the owner's DM")
+                    elif (str(current.delivery_chat_id) != record["room"]
                             or str(current.origin_chat_id) != record["room"]
                             or str(current.principal_id) != record.get('bound_principal_id', record['sender_id'])
                             or bool(channel.is_dm) != record["is_dm"]

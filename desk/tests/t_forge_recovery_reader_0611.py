@@ -207,6 +207,34 @@ class WindowsProofReader(unittest.TestCase):
             put(unit/'progress.json',{'generation':'changed-after-recovery'})
             self.assertFalse(reader.task_detail(base,task.name)['agents'][0]['custody_recovered'])
 
+    def test_a_stop_answered_by_its_proof_reads_settled_and_any_other_receipt_stays(self):
+        # 3.1.1: a Stop that proves the tree extinct answers its own receipt inside the proof.
+        with tempfile.TemporaryDirectory() as temporary:
+            base=Path(temporary);root=base/'workspace';root.mkdir()
+            task=base/'memory/.forge/tasks/code-windows-receipt';task.mkdir(parents=True)
+            def put(path,value): path.write_text(json.dumps(value),encoding='utf-8')
+            put(task/'task.json',{'id':task.name,'root':str(root),'scope':'self','status':'active'})
+            code=ROOT/'helene/core/forge_recovery.py'
+            stat=code.stat();validator=reader._recovery_validator(code,(stat.st_ino,stat.st_mtime_ns,stat.st_size))
+            custody=validator.windows_custody()
+            owner=SimpleNamespace(_mutation_lock=lambda *a:nullcontext(),_atomic_json=put,
+                                  _proc_started_at=lambda *a:'fixture-birth',_event=mock.Mock())
+            def unit(name):
+                folder=task/'agents'/name;folder.mkdir(parents=True)
+                put(folder/'request.json',{'id':name,'task_id':task.name,'root':str(root),'scope':'self',
+                    'status':'running','supervisor_pid':111,'supervisor_started_at':'fixture-birth'})
+                put(folder/'stop.json',{'state':'pending','requested_by':'root'})
+                proc=SimpleNamespace(pid=111,custody_identity=lambda:{'kind':'windows-job','job_name':custody.new_job_name()})
+                custody.bind(owner,folder,proc)
+                return folder
+            answered,untouched=unit('agent-stopped'),unit('agent-elsewhere')
+            with mock.patch.object(custody,'stop_job',return_value='job_empty'):
+                custody.reconcile(owner,answered,settle_stop=True)
+                custody.reconcile(owner,untouched)
+            rows={row['id']:row for row in reader.task_detail(base,task.name)['agents']}
+            self.assertEqual({name:(row['custody_recovered'],row['status'],row['stop']['state']) for name,row in rows.items()},
+                             {'agent-stopped':(True,'lost','settled'),'agent-elsewhere':(True,'lost','pending')})
+
 
 if __name__=='__main__':
     unittest.main()

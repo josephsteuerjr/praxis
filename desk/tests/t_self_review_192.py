@@ -406,6 +406,7 @@ class ReviewTests(unittest.TestCase):
         def chat(role, **kwargs):
             seen.append(kwargs)
             self.assertTrue(namespace['_SINGLE_PROVIDER_ATTEMPT'].get())
+            self.assertEqual(namespace['_FORGE_ADDRESS'].get()[1], worker.unit_cache_scope(request))
             self.assertEqual(kwargs["framework"], "fake-route")
             self.assertIs(kwargs["allow_fallback"], False)
             if len(seen) == 1:
@@ -426,15 +427,16 @@ class ReviewTests(unittest.TestCase):
         source = ast.parse((ROOT / 'helene/core/llm.py').read_text(encoding='utf-8'))
         helpers = [node for node in source.body
                    if (isinstance(node, ast.FunctionDef)
-                       and node.name in {'assistant_message', '_wire_value', 'single_provider_attempt'})
+                       and node.name in {'assistant_message', '_wire_value', 'single_provider_attempt', 'forge_address'})
                    or (isinstance(node, ast.Assign)
-                       and any(isinstance(target, ast.Name) and target.id == '_SINGLE_PROVIDER_ATTEMPT'
+                       and any(isinstance(target, ast.Name) and target.id in {'_SINGLE_PROVIDER_ATTEMPT', '_FORGE_ADDRESS'}
                                for target in node.targets))]
         namespace = {'LLMResponse': object, 'copy': copy, 'json': json,
                      'contextlib': contextlib, '_cv': contextvars}
         exec(compile(ast.Module(body=helpers, type_ignores=[]), 'llm.py', 'exec'), namespace)
         llm.assistant_message = namespace['assistant_message']
         llm.single_provider_attempt = namespace['single_provider_attempt']
+        llm.forge_address = namespace['forge_address']
         llm.chat = chat
         spec = importlib.util.spec_from_file_location("self_review_test_worker", ROOT / "helene/core/forge_worker.py")
         worker = importlib.util.module_from_spec(spec)

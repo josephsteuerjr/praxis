@@ -557,17 +557,28 @@ def identity_line(ident: dict) -> str:
 # ------------------------------------------------------------------------ зона K
 
 
-def _zone_k(*, soul: str | None = None, voice: str | None = None) -> str:
+def _zone_k(*, soul: str | None = None, voice: str | None = None, ctx=None) -> str:
     soul = _read(BASE / "soul" / "SOUL.md") if soul is None else soul
     voice = _read(BASE / "soul" / "VOICE.md") if voice is None else voice
     parts = [soul]
     if voice:
         parts.append("\n\n---\n" + voice)
-    # 14.11: постоянные части навыков живут в персоне сразу после VOICE — значит, и в
-    # конституции тени. Нет ни одной — байты K прежние.
-    resident, _rows = resident_skills.render(BASE / "soul" / "skills")
+    # Резидентные правила выбираются по фактической ситуации этого же ctx, как в
+    # живой персоне: direct/group/work/wake, а `always` — везде.
+    resident, _rows = resident_skills.render(BASE / "soul" / "skills", ctx=ctx)
     if resident:
         parts.append("\n\n---\n" + resident)
+    # 03.12.2026 (слово владельца): своя библиотека — карта тела и каталог навыков — стоит в
+    # персоне сразу после постоянных частей; значит, и в конституции тени, как у живого Праксис.
+    # Сборка персоны не бросает никогда — и тень не бросает из-за библиотеки.
+    import self_map
+    try:
+        library = self_map.render(BASE / "soul" / "skills")
+    except Exception:
+        log.debug("своя библиотека не собралась — конституция тени без неё", exc_info=True)
+        library = ""
+    if library:
+        parts.append("\n\n---\n" + library)
     return "".join(parts)
 
 
@@ -729,17 +740,21 @@ def _block_memory_index(audience: str = "other", ctx=None) -> str:
     и в чужой личке оно рассказывает собеседнику, кого я знаю. Тогда имён нет
     вовсе — кроме его собственного, если привязка однозначна, — и вместо них не число,
     а названная граница: «ещё 45» тоже сведение о третьих людях, только арифметикой.
-    Навыки остаются её способностями, но одно лишь наличие файла не разрешает
-    автоматически показывать его имя чужой аудитории; это указатель без имён."""
+
+    Навыки — с 03.12.2026 (слово владельца) — каталог стоит в K, конституции тени, для
+    любого потока, и здесь не повторяется: одно тело — один адрес. Пока библиотека
+    выключена рычагом `PRAXIS_SELF_LIBRARY=off`, указатель навыков едет здесь, как прежде:
+    владельцу — целиком, другому потоку — только граница без имён."""
+    import self_map
     if audience == "owner":
         body = _read(BASE / "memory" / "INDEX.md").rstrip()
         if not body:
             body = (frame_language.text('owned.frame_shadow.476d85cce207'))
-        import skill_navigation
-        skills = skill_navigation.owner_map(BASE / "soul" / "skills" / "INDEX.md")
-        return (body
-                + frame_language.text('owned.frame_shadow.9397a9511ce4')
-                + "\n\n" + skills)
+        text = body + frame_language.text('owned.frame_shadow.9397a9511ce4')
+        if not self_map.enabled():
+            import skill_navigation
+            text += "\n\n" + skill_navigation.owner_map(BASE / "soul" / "skills" / "INDEX.md")
+        return text
     people_dir = BASE / "memory" / "people"
     names = sorted(p.stem for p in people_dir.glob("*.md")
                    if not p.stem.startswith("_")) if people_dir.exists() else []
@@ -748,10 +763,11 @@ def _block_memory_index(audience: str = "other", ctx=None) -> str:
     lines = [frame_language.text('owned.frame_shadow.ebd07f1bb283')]
     lines.append(frame_language.text('owned.frame_shadow.4073648d6a02') + (f"{mine} · " if mine else "")
                  + frame_language.text('owned.frame_shadow.c4589c470b0f'))
-    # A filename's presence on disk does not make it a public name. The
-    # canonical skill map is still available to the owner; other audiences
-    # get no names or counts by default, including undescribed new skills.
-    lines.append(frame_language.text('owned.frame_shadow.16643f23b067'))
+    if not self_map.enabled():
+        # A filename's presence on disk does not make it a public name. The
+        # canonical skill map is still available to the owner; other audiences
+        # get no names or counts by default, including undescribed new skills.
+        lines.append(frame_language.text('owned.frame_shadow.16643f23b067'))
     lines.append(frame_language.text('owned.frame_shadow.81b17225aa4f'))
     return "\n".join(lines)
 
@@ -1925,7 +1941,7 @@ def build(*, ctx, history, speaker, user_msg, tools, now: datetime,
     бывает одна и её копия, разошедшаяся молча."""
     stream = _stream_key(ctx)
     epoch_n, e_text = plan.epoch_n, plan.e_text
-    k = _zone_k()
+    k = _zone_k(ctx=ctx)
     # Сводка остаётся в A (стабильна между границами); маркер границы свёртки
     # уехал в T вместе с прочим подвижным.
     fold_head = ""
@@ -2027,7 +2043,7 @@ def _coverage(live_sections, carried=frozenset(), recap_in_a: bool = False) -> d
         name = str(row.get("name") or "")
         label = str(row.get("label") or "")
         if name in {"persona.soul", "persona.voice", "persona.resident_skills",
-                    "persona.self_current",
+                    "persona.self_library", "persona.self_current",
                     "situation.channel", "situation.open", "situation.close"}:
             covered += 1
         elif name in _SITUATION_CANDIDATE_HOMES or (

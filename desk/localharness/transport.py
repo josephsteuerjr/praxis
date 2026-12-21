@@ -438,6 +438,9 @@ class Desk:
                 message_id = existing["message_id"]
                 now = dt.datetime.fromisoformat(existing["timestamp"])
             else:
+                from deskd import freeze
+                if freeze.blocked(self.tree,self.stream):
+                    raise ValueError("Room frozen")
                 row = {"timestamp": now.isoformat(timespec="seconds"), "outgoing": True,
                        "text": body, "sender_name": self.agent_name,
                        "delivery_key": key, "message_id": message_id,
@@ -480,6 +483,9 @@ class Desk:
         """
         now = dt.datetime.now(dt.timezone.utc)
         body = str(text or "")
+        from deskd import freeze
+        if not system and media_path and freeze.blocked(self.tree,self.stream):
+            raise ValueError("Room frozen")
         if display_notice is not None and not system:
             raise ValueError('Product notice requires a system row')
         if not system and not media_path:
@@ -601,10 +607,14 @@ def _honest_group_context(agent_mod, tree: Path) -> None:
             count = int(loaded.get("message_count") or 0) if isinstance(loaded, dict) else 0
         except (OSError, ValueError, TypeError):
             count = 0
-        return ("Карты комнаты в этом продукте нет: переписка лежит одним архивом "
+        # 03.12.2026: рука с именем read_chat у модели отсутствует (fetch_context и
+        # read_chat — имена функций транспорта, не рук); ленту комнаты открывает
+        # read_other_chat. Ориентир по теме и соседним темам стоит в начале хода
+        # (room_orientation.py), карта комнаты этой рукой по-прежнему не строится.
+        return ("Карты комнаты этим продукт не строит: переписка лежит одним архивом "
                 f"memory/groups/{chat_id}.jsonl, а не в раскладке group_context. "
-                f"Сообщений в комнате: {count}. Читай ленту рукой fetch_context "
-                "или read_chat — они читают тот самый архив.")
+                f"Сообщений в комнате: {count}. Читай ленту рукой read_other_chat — "
+                "она читает тот самый архив.")
 
     _group_context.__name__ = getattr(original, "__name__", "tool_group_context")
     _group_context.__doc__ = getattr(original, "__doc__", "")
@@ -636,6 +646,8 @@ def install(agent_mod, desks: Desks) -> None:
         current = agent_mod.run_context.current_run() if hasattr(agent_mod, 'run_context') else None
         if reply_evidence and observation is not None and current is not None:
             observation.safe_accepted(desks.tree, current.run_id, desk.stream, message_id, delivery_key=key)
+        if reply_evidence:
+            result = f"{result} [chat_id={desk.stream}]"
         return result
 
     def _refusal(target: str):
@@ -684,6 +696,13 @@ def install(agent_mod, desks: Desks) -> None:
             kind = "image"
         note = str(caption or "").strip()
         if rel:
+            scope = getattr(agent_mod, "_TOOL_EXECUTION", None)
+            execution = scope.get() if scope is not None else None
+            key = str((execution or {}).get("idempotency_key") or "")
+            if key:
+                message_id = desk.deliver_once(note, key=key, media_path=rel, media_kind=kind)
+                desk.sent.append(note)
+                return f"Отправлено → {desks.speaker} (окно Hélène, вложение {src.name}, id {message_id})"
             desk.archive(note, outgoing=True, media_path=rel, media_kind=kind)
             desk.life(note or f"[вложение: {src.name}]", direction="out", actor=desk.agent_name,
                       source_id=f"file-{int(time.time() * 1000)}")

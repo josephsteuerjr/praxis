@@ -1660,12 +1660,13 @@ def status_probe(*, timeout: float = 5.0) -> dict:
 #
 # Теперь: значение живёт TTL секунд (PRAXIS_BODY_PROBE_TTL, по умолчанию 60); по
 # истечении ход получает прежнее значение сразу, а новая проба идёт в фоновом потоке.
-# Ждёт только самая первая проба после старта — и та с коротким сроком
-# (PRAXIS_BODY_PROBE_TIMEOUT, по умолчанию 2 с). Отказ удлиняет TTL вдвое (до 300 с):
+# В кадре даже первая проба идёт в фоне. Пока нет ответа, состояние неизвестно.
+# PRAXIS_BODY_PROBE_TIMEOUT по умолчанию 2 с. Отказ удлиняет TTL вдвое (до 300 с):
 # отключённое тело не опрашивается каждую минуту впустую. TTL=0 возвращает старое
 # поведение байт-в-байт.
 _PROBE_TTL_CEILING = 300.0
 _PROBE_LOCK = threading.Lock()
+_PROBE_GENERATION = 0
 _PROBE_CACHE: dict = {"at": 0.0, "probe": None, "ttl": 0.0, "refreshing": False}
 
 
@@ -1685,32 +1686,38 @@ def _probe_timeout() -> float:
 
 def probe_cache_reset() -> None:
     """Сброс кэша (тесты; после смены настроек моста)."""
+    global _PROBE_GENERATION
     with _PROBE_LOCK:
+        _PROBE_GENERATION += 1
         _PROBE_CACHE.update(at=0.0, probe=None, ttl=0.0, refreshing=False)
 
 
-def _probe_store(probe: dict, ttl: float) -> None:
+def _probe_store(probe: dict, ttl: float, generation: int) -> None:
     with _PROBE_LOCK:
+        if generation != _PROBE_GENERATION:
+            return
         previous = float(_PROBE_CACHE.get("ttl") or 0.0)
         fresh = ttl if probe.get("ok") else min(_PROBE_TTL_CEILING, max(ttl, previous * 2))
         _PROBE_CACHE.update(at=time.monotonic(), probe=dict(probe), ttl=fresh)
 
 
-def _probe_refresh(timeout: float, ttl: float) -> None:
+def _probe_refresh(timeout: float, ttl: float, generation: int) -> None:
     try:
-        _probe_store(status_probe(timeout=timeout), ttl)
+        _probe_store(status_probe(timeout=timeout), ttl, generation)
     except Exception:
         pass
     finally:
         with _PROBE_LOCK:
-            _PROBE_CACHE["refreshing"] = False
+            if generation == _PROBE_GENERATION:
+                _PROBE_CACHE["refreshing"] = False
 
 
-def status_probe_cached(*, ttl: float | None = None, timeout: float | None = None) -> dict:
+def status_probe_cached(*, ttl: float | None = None, timeout: float | None = None,
+                        background: bool = False) -> dict | None:
     """Проба тела для кадра: свежее значение без ожидания на пути ответа.
 
-    Первая проба после старта — синхронная, но с коротким сроком; дальше ход получает
-    кэш, а обновление идёт в фоне. Возвращается копия: строка STATE не должна
+    В режиме background первая проба возвращает None до ответа, затем копию кэша.
+    У явной пробы и при TTL=0 сохраняется синхронный путь. Возвращается копия: строка STATE не должна
     менять кэш, а кэш — строку.
     """
     ttl = _probe_ttl() if ttl is None else max(0.0, float(ttl))
@@ -1718,19 +1725,35 @@ def status_probe_cached(*, ttl: float | None = None, timeout: float | None = Non
     if ttl <= 0:
         return status_probe(timeout=timeout)
     with _PROBE_LOCK:
+        generation = _PROBE_GENERATION
         cached = _PROBE_CACHE.get("probe")
         age = time.monotonic() - float(_PROBE_CACHE.get("at") or 0.0)
-        if cached is not None:
-            if age < float(_PROBE_CACHE.get("ttl") or 0.0):
-                return dict(cached)
+        if cached is not None and age < float(_PROBE_CACHE.get("ttl") or 0.0):
+            return dict(cached)
+        if cached is not None or background:
             if not _PROBE_CACHE.get("refreshing"):
                 _PROBE_CACHE["refreshing"] = True
-                threading.Thread(target=_probe_refresh, args=(timeout, ttl),
-                                 name="body-probe-refresh", daemon=True).start()
-            return dict(cached)
+                try:
+                    threading.Thread(target=_probe_refresh, args=(timeout, ttl, generation),
+                                     name="body-probe-refresh", daemon=True).start()
+                except Exception:
+                    _PROBE_CACHE["refreshing"] = False
+                    raise
+            return dict(cached) if cached is not None else None
     probe = status_probe(timeout=timeout)
-    _probe_store(probe, ttl)
+    _probe_store(probe, ttl, generation)
     return dict(probe)
+
+
+def warm_prompt_probe() -> None:
+    """Start an optional observation without delaying recovery or executing a hand."""
+    try:
+        if available() and _probe_ttl() > 0:
+            status_probe_cached(background=True)
+    except Exception:
+        # A failed observation is never permission to mark the body offline.
+        return
+
 
 
 def _context_available(probe: dict, kind: str) -> bool | None:

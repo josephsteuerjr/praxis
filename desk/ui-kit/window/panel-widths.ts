@@ -9,6 +9,11 @@ export function mountPanelWidths(app: HTMLElement): () => void {
   for (const side of ["rail", "panel"] as const) {
     const pane = app.querySelector<HTMLElement>(`#${side}`);
     if (!pane) continue;
+    const claude = app.classList.contains("claude-layout");
+    if (claude && side === "rail") continue;
+    const minimum = claude ? 260 : 220;
+    const maximumWidth = claude ? 560 : 700;
+    const fallback = claude ? 340 : side === "rail" ? 300 : 380;
     const key = `frame.${side}.width`;
     const variable = `--${side}-w`;
     const handle = document.createElement("div");
@@ -19,20 +24,22 @@ export function mountPanelWidths(app: HTMLElement): () => void {
     handle.setAttribute("aria-label", side === "rail" ? uiText("ui.ui.kit.window.panel.widths.8c26f9730c") : uiText("ui.ui.kit.window.panel.widths.2f522e25b5"));
     app.append(handle);
     let desired = parseFloat(getComputedStyle(app).getPropertyValue(variable));
-    if (!Number.isFinite(desired)) desired = side === "rail" ? 300 : 380;
+    if (!Number.isFinite(desired)) desired = fallback;
     try {
       const saved = Number(localStorage.getItem(key));
-      if (Number.isFinite(saved) && saved >= 220) desired = saved;
+      if (Number.isFinite(saved) && saved >= minimum) desired = saved;
     } catch { /* Browser storage may be unavailable. Geometry still works. */ }
     const apply = () => {
       const other = app.querySelector<HTMLElement>(side === "rail" ? "#panel" : "#rail");
       const otherSide = side === "rail" ? "panel" : "rail";
       const occupied = app.classList.contains(`${otherSide}-collapsed`) || (otherSide === "panel" && !app.classList.contains("with-panel")) ? 0 : (other?.getBoundingClientRect().width || 0);
       // Leave enough room for prose and the composer before widening sidebars.
-      const maximum = Math.max(220, Math.min(700, app.clientWidth - occupied - 440));
-      const width = boundedWidth(desired, maximum);
+      // Overlay panels do not consume the conversation's grid width.
+      const overlay = claude && app.clientWidth <= 1180;
+      const maximum = overlay ? maximumWidth : Math.max(minimum, Math.min(maximumWidth, app.clientWidth - occupied - (claude ? 320 : 440)));
+      const width = claude ? Math.round(Math.min(maximum, Math.max(minimum, desired))) : boundedWidth(desired, maximum);
       app.style.setProperty(variable, `${width}px`);
-      handle.setAttribute("aria-valuemin", "220");
+      handle.setAttribute("aria-valuemin", String(minimum));
       handle.setAttribute("aria-valuemax", String(maximum));
       handle.setAttribute("aria-valuenow", String(width));
     };
@@ -47,7 +54,7 @@ export function mountPanelWidths(app: HTMLElement): () => void {
     };
     const move = (e: PointerEvent) => {
       if (!drag || drag.id !== e.pointerId) return;
-      desired = Math.min(700, Math.max(220, drag.width + (e.clientX - drag.x) * (side === "rail" ? 1 : -1)));
+      desired = Math.min(maximumWidth, Math.max(minimum, drag.width + (e.clientX - drag.x) * (side === "rail" ? 1 : -1)));
       apply();
     };
     const end = () => {
@@ -65,7 +72,9 @@ export function mountPanelWidths(app: HTMLElement): () => void {
       apply(); // The opposite pane may have changed since this handle was last used.
       const current = Number(handle.getAttribute("aria-valuenow"));
       const maximum = Number(handle.getAttribute("aria-valuemax"));
-      desired = e.key === "Home" ? 220 : e.key === "End" ? maximum : boundedWidth(current + (e.key === "ArrowRight" ? 20 : -20) * (side === "rail" ? 1 : -1), maximum);
+      const next = current + (e.key === "ArrowRight" ? 20 : -20) * (side === "rail" ? 1 : -1);
+      desired = e.key === "Home" ? minimum : e.key === "End" ? maximum
+        : claude ? Math.min(maximum, Math.max(minimum, next)) : boundedWidth(next, maximum);
       apply(); save();
     };
     handle.addEventListener("pointerdown", down);
@@ -76,7 +85,7 @@ export function mountPanelWidths(app: HTMLElement): () => void {
     handle.addEventListener("keydown", keydown);
     handle.addEventListener("focus", apply);
     window.addEventListener("resize", apply);
-    const appearance = () => { const raw=Number(localStorage.getItem(key));desired=Number.isFinite(raw)&&raw>=220?raw:(side === "rail"?300:380);apply(); };
+    const appearance = () => { const raw=Number(localStorage.getItem(key));desired=Number.isFinite(raw)&&raw>=minimum?raw:fallback;apply(); };
     window.addEventListener("helene:appearance", appearance);
     const observer = new MutationObserver(apply);
     observer.observe(app, { attributes: true, attributeFilter: ["class"] });

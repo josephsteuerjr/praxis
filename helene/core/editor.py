@@ -8,7 +8,7 @@ import frame_language
 
 DESCRIPTION = (
     'YOUR EDITING HAND. Without task_id, paths are in your home: workspace/soul/memory; '
-    'core edits need proposal_id. With task_id, paths and execution belong to that Forge task. '
+    'CODEMAP.md is directly editable at home; core edits need proposal_id. With task_id, paths and execution belong to that Forge task. '
     'replace: old occurs exactly once, or all=true replaces all non-overlapping matches; write: full content (home overwrite/force are explicit); '
     'patch: unified diff in a Forge task, git apply --check then apply, no per-file SHA guarantee; '
     'batch: versioned replacements. Pass expected_sha256 from fs_read; a confirmed edit after_sha256 is valid for the next edit. '
@@ -33,10 +33,12 @@ def schema(worker=False):
     }
     if not worker:
         props.update({
-            'task_id': {'type':'string','description':'Optional Forge task; omitted edits your home.'},
-            'proposal_id': {'type':'string','description':'Home edits: proposal worktree for core files; incompatible with task_id.'},
-            'overwrite': {'type':'boolean','description':'Home write: explicitly overwrite an existing file.'},
-            'force': {'type':'boolean','description':'Home write: explicitly allow a large shrink.'},
+            'task_id': {'type':'string','description':'Forge task. Omit for home.'},
+            'proposal_id': {'type':'string','description':(
+                'Core worktree. Excludes task_id. Check preview for this replacement if present. '
+                'Review full diff before submit.')},
+            'overwrite': {'type':'boolean','description':'Home write: allow overwrite.'},
+            'force': {'type':'boolean','description':'Home write: allow large shrink.'},
         })
     return {'type':'object','properties':props,'required':['action']}
 

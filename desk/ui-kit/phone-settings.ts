@@ -1,5 +1,6 @@
 import { t as uiText } from "../lang/lang";
 import { el } from './dom';
+import { matrixPreview } from './matrix-preview';
 import { relayAccounts } from '../app/src/relay-accounts';
 import { subscriptionTransport } from './relay-subscription';
 import { lookCard } from './window/look';
@@ -185,6 +186,10 @@ export function phoneSettings(root:HTMLElement,request:SettingsRequest) {
       }
       if(id==='brain') {
         sections.get(uiText("ui.ui.kit.phone.settings.f3bdf7cce3"))?.after(subscription);
+        const matrix = el("section","phone-settings-card");
+        matrix.append(el("h3","","Matrix"),matrixPreview());
+        const telegram = sections.get("Telegram");
+        if (telegram) telegram.after(matrix); else section.append(matrix);
         sections.get('Telegram')?.append(el('p','field-hint',uiText("ui.ui.kit.phone.settings.be58c6c12d")));
         sections.get(uiText("ui.ui.kit.phone.settings.2f5eaed169"))?.append(el('p','field-hint',uiText("ui.ui.kit.phone.settings.59acf3af72")));
       }

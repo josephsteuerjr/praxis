@@ -125,7 +125,10 @@ class TestAutocommit(Base):
 class TestWriteSkill(Base):
     def test_writes_skill_and_index(self):
         before = self._head()
-        out = agent.tool_write_skill("Зеркало паузы", "Когда тяжело — сначала пауза, потом слово.")
+        out = agent.tool_write_skill("Зеркало паузы", "Когда тяжело — сначала пауза, потом слово.",
+                                     purpose="Возвращать спокойствие перед ответом",
+                                     trigger="Когда тяжело и хочется ответить сразу",
+                                     domains=["always"], resident="Сначала пауза, потом слово.")
         path = agent.SKILLS_DIR / "зеркало-паузы.md"
         self.assertTrue(path.exists(), "файл навыка не создан")
         self.assertIn("пауза", path.read_text(encoding="utf-8"))

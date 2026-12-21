@@ -52,8 +52,10 @@ class Settings(unittest.TestCase):
     def test_switching_provider_keeps_the_other_providers_stored_key(self):
         subscription=settings.prepare(self.config,{'provider':'chatgpt'})
         self.assertNotEqual(subscription['model']['key'],self.api_secret)
-        self.assertEqual(subscription['model']['keys']['api'],self.api_secret)
-        restored=settings.prepare(subscription,{'provider':'openai'})
+        self.assertEqual(subscription['model']['keys']['endpoint:openai|https://example.invalid/v1'],self.api_secret)
+        default=settings.prepare(subscription,{'provider':'openai'})
+        self.assertEqual(default['model']['key'],'')
+        restored=settings.prepare(subscription,{'provider':'openai','model.base_url':'https://example.invalid/v1'})
         self.assertEqual(restored['model']['key'],self.api_secret)
 
     def test_stable_phone_keeps_local_ingress_and_rejects_secret_or_path_urls(self):

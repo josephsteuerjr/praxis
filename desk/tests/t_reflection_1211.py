@@ -1,5 +1,5 @@
 """Real durable pulse scheduling and batched intentions without model calls."""
-import copy, json, os, sys, tempfile, threading, types, unittest
+import copy, json, os, sys, tempfile, threading, time, types, unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 ROOT=Path(__file__).resolve().parents[2]
@@ -134,6 +134,23 @@ class ReflectionTests(unittest.TestCase):
                 invoke=Mock();self.reflection.tick(invoke)
                 begin.assert_not_called();invoke.assert_not_called()
 
+    def test_damaged_pulse_ledger_is_refused_quietly_and_the_hour_waits_for_repair(self):
+        # The core refuses a ledger whose times cannot be proven instead of resetting it (3.12).
+        ledger=self.tree/'memory/.state/social_pulse.json';ledger.parent.mkdir(parents=True)
+        ledger.write_text('{"last_started_at": 1, "runs": [{"started_at": "not a time"}]}',encoding='utf-8')
+        self.call(reflection='on')
+        invoke=Mock()
+        with patch.object(appetite,'background_hold',return_value=False), \
+             patch.object(social_pulse,'STATE_PATH',ledger), self.assertLogs('helene.reflection',level='ERROR') as named:
+            for _ in range(4): self.reflection.tick(invoke)
+            self.assertEqual(ledger.read_text(encoding='utf-8'),'{"last_started_at": 1, "runs": [{"started_at": "not a time"}]}')
+            self.assertEqual(len(named.records),1);self.assertIn('invalid pulse claim',named.records[0].getMessage())
+            invoke.assert_not_called()
+            ledger.write_text(json.dumps({'last_started_at':time.time()}),encoding='utf-8')   # repaired by hand
+            with patch.object(social_pulse,'begin',wraps=social_pulse.begin) as begin:self.reflection.tick(invoke)
+            self.assertEqual(begin.call_count,1)                            # the next tick consults the ledger again
+            invoke.assert_not_called()                                     # a fresh claim: the hour is not due yet
+
     def test_praxis_pulse_claim_is_durable_and_no_catchup_storm(self):
         path=self.tree/'pulse.json';now=[10000.0];calls=[]
         begin=social_pulse.begin;finish=social_pulse.finish;observe=social_pulse.observability
@@ -162,21 +179,25 @@ class RunnerReflection(unittest.TestCase):
         for status in ('done','failed','cancelled','running',''):
             with self.subTest(status=status):
                 outcomes=[]
-                window=Mock(side_effect=lambda goal,**kw:kw['on_run']('own-run'))
+                window=Mock(side_effect=lambda goal,**kw:kw['on_run'](kw['hourly'].run_id))
                 agent=types.SimpleNamespace(task_window=window,_runs=lambda:types.SimpleNamespace(manifest=lambda _: {'status':status}))
-                reflection=types.SimpleNamespace(tick=lambda invoke:outcomes.append(invoke('pulse','own goal',mailbox_index='mail')))
+                reflection=types.SimpleNamespace(tick=lambda invoke:outcomes.append(invoke('pulse_0123456789ab','own goal',mailbox_index='mail')))
                 with patch.object(runner,'_reflection',reflection),patch.object(runner,'_agent',agent), \
                      patch.object(runner,'_desk',object()),patch.object(runner,'_brain_ready',return_value=True), \
                      patch.object(runner,'_busy',{'busy':False}),patch.object(runner.owner_stop,'paused',return_value=False), \
                      patch.object(runner.owner_stop,'stopped',return_value=False),patch.object(runner,'_set_busy') as busy, \
                      patch.object(runner,'_bot',types.SimpleNamespace(connected=lambda:True)), \
                      patch.object(runner,'_turn_in_window',side_effect=AssertionError('no synthetic chat turn')) as chat:
-                    runner._reflection_tick()
+                    with patch.object(social_pulse,'bind_window') as bind:
+                        runner._reflection_tick()
+                    hour=window.call_args.kwargs['hourly']
+                    bind.assert_called_once_with(hour)
+                    self.assertEqual(hour.pulse_id,'pulse_0123456789ab')
                     chat.assert_not_called()
                     self.assertEqual(window.call_args.args,('own goal',))
                     self.assertEqual(window.call_args.kwargs['transport'],'connected')
                     self.assertEqual(window.call_args.kwargs['mailbox_index'],'mail')
-                    busy.assert_any_call(True,'own-run');busy.assert_called_with(False,'own-run')
+                    busy.assert_any_call(True,hour.run_id);busy.assert_called_with(False,hour.run_id)
                 self.assertEqual(outcomes,['silent' if status=='done' else 'failed'])
 
     def test_pause_stop_and_busy_prevent_claiming_an_hour(self):

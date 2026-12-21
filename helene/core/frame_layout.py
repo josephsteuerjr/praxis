@@ -1152,10 +1152,13 @@ def _feed(ctx, snap: dict) -> tuple[Own, str]:
     authors = {str(row[1]) for row in targets if len(row) > 1}
     bits = dialogue + [own(frame_language.text('layout.feed_counts',
                                                messages=len(targets), authors=len(authors)))]
-    if ctx is not None and getattr(ctx, "addressed", False):
-        bits.append(own(frame_language.text('owned.frame_layout.18f41eec6220')))
-    else:
-        bits.append(own(frame_language.text('owned.frame_layout.58fc87a02c7d')))
+    if getattr(ctx, "chat_id", None) is not None:
+        if getattr(ctx, "is_dm", False):
+            bits.append(own(frame_language.text('prompt.one_on_one')))
+        elif getattr(ctx, "addressed", False):
+            bits.append(own(frame_language.text('owned.frame_layout.18f41eec6220')))
+        else:
+            bits.append(own(frame_language.text('owned.frame_layout.58fc87a02c7d')))
     if ctx is not None and not getattr(ctx, "is_dm", True) and len(authors) > 1:
         bits.append(own(frame_language.text('owned.frame_layout.bf04cde4b30f')))
     return DOT.join(bits), ""

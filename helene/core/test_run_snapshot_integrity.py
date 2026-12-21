@@ -1361,7 +1361,8 @@ class FrameDidNotMove(unittest.TestCase):
         # 10.11 (владелец, «сними»): outbound-сегмент говорит «держит только кред-пол» и рельсов
         # 53 — заказанное изменение кадра, перемерено тем же кодом.
         # 14.11 edition: localized capabilities and current tool catalog; same fixed environment.
-        self.assertEqual(self._digest(line), "519abed9fbbf9e01",
+        # 3.2.0: the run-owned browser adds one sovereign hand, measured by this same fixed call.
+        self.assertEqual(self._digest(line), "aeef0c7ae928270e",
                          f"строка состояния изменилась: {line!r}")
 
     def test_the_rails_registry_did_not_grow(self):
@@ -1424,8 +1425,9 @@ class FrameDidNotMove(unittest.TestCase):
                 # Same fixed environment and frozen voice/editor normalization as before.
                 # 10.11 (владелец, «сними»): строка группы больше не обещает outbound-советника.
                 # 14.11 edition: approved translated capabilities/current catalog.
-                ("describe('group')", capabilities.describe("group"), "afe43ea00171f586"),
-                ("describe('known')", capabilities.describe("known"), "6f8ec18cb5d899e3"),
+                # 3.2.0: browser is the only added hand in these measured capabilities.
+                ("describe('group')", capabilities.describe("group"), "5a4ea08cbb03901a"),
+                ("describe('known')", capabilities.describe("known"), "fc6eb2317fffc105"),
             )
         for name, value, expected in probes:
             with self.subTest(probe=name):
@@ -1435,7 +1437,7 @@ class FrameDidNotMove(unittest.TestCase):
     def test_the_gutter_is_applied_only_inside_render(self):
         """Автоматический часовой: снимок пишется из ТОЙ ЖЕ строки, что едет в промпт.
 
-        `extra` на 11987 / 13122 / 13896 — один МАТЕРИАЛ с промптом, но другой
+        `extra` — один МАТЕРИАЛ с промптом, но другой
         ОБЪЕКТ (конкатенация создаёт новую строку).  Значит писатель снимка
         физически не может дотянуться до кадра — но только пока гуттер
         накладывается ВНУТРИ `run_snapshot.render`, на локальную копию.
@@ -1443,11 +1445,8 @@ class FrameDidNotMove(unittest.TestCase):
         source = Path(agent.__file__).read_text(encoding="utf-8").split("\n")
         callers = [index for index, line in enumerate(source)
                    if "## Runtime continuity" in line or "## Lower-role evidence" in line]
-        # Три места: 11987 (`## Lower-role evidence`), 13122 и 13896
-        # (`## Runtime continuity`).  Четвёртое совпадение — `# Runtime continuity
-        # for this run` на 11908 — сюда не входит: там одна решётка, и это чисто
-        # промптовый блок, снимка он не касается вовсе.
-        self.assertEqual(len(callers), 3, "материал кадра переехал — пересобрать часового")
+        # Один блок голоса, один адресного ответа, два рабочего окна.
+        self.assertEqual(len(callers), 4, "материал кадра переехал — пересобрать часового")
         for index in callers:
             window = "\n".join(source[max(0, index - 6):index + 6])
             self.assertNotIn("run_snapshot", window,

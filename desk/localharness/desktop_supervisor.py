@@ -229,7 +229,8 @@ def relay_spec(config: Path, cfg: dict, tree: Path, python: Path, *,
     if not isinstance(relay, dict) or not isinstance(images, dict):
         raise ValueError("relay/images configuration is not an object")
     relay_on = relay.get("enabled") is True
-    if not relay_on and images.get("enabled") is not True:
+    from localharness.standalone_relay import audio_enabled
+    if not relay_on and images.get("enabled") is not True and not audio_enabled(cfg):
         return None
     from localharness.standalone_relay import executable as relay_executable
     exe = relay_executable(install_base, cfg)

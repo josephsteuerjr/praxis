@@ -56,7 +56,19 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
         pid = forge._spawn_runner(self.script, d/'request.json', d/'supervisor.log')
         proc = forge._RUNNERS[pid]
         self.addCleanup(lambda: forge._RUNNERS.pop(pid, None))
-        self.addCleanup(proc.stop_tree)
+        def settle():
+            import psutil
+            owned = []
+            for name in ('child.pid', 'grandchild.pid'):
+                try:
+                    owned.append(psutil.Process(int((d/name).read_text())))
+                except (FileNotFoundError, psutil.NoSuchProcess):
+                    pass
+            ok, reason = proc.stop_tree()
+            self.assertTrue(ok, reason)
+            _, alive = psutil.wait_procs(owned, timeout=5)
+            self.assertFalse(alive)
+        self.addCleanup(settle)
         request = forge._read_json(d/'request.json')
         request.update(supervisor_pid=pid, supervisor_started_at=forge._proc_started_at(pid), status='running')
         forge._atomic_json(d/'request.json', request)
@@ -96,7 +108,13 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
             self.assertEqual(result['status'], 'settled', result)
             self.assertEqual(forge.control(self.tid, 'stop', d.name, generation)['status'], 'settled')
         self.assert_tree_gone(d)
-        self.assertEqual(self.history(d), before)
+        # The Stop answers the receipt it was asked about (it said `unresolved`); all other history stays.
+        after = self.history(d)
+        receipt = json.loads(after.pop('stop.json'))
+        self.assertEqual(after, {name: raw for name, raw in before.items() if name != 'stop.json'})
+        self.assertEqual((receipt['state'], receipt['note']),
+                         ('settled', 'Windows process tree extinct; historical outcome retained'))
+        self.assertEqual(receipt['observed_at'], forge._read_json(d/custody.FILE)['observed_at'])
         self.assertEqual((self.root/'work.txt').read_text(), 'keep working copy')
         self.assertFalse((d/'result.json').exists())
         self.assertTrue(forge._writer_ended(d))
@@ -121,6 +139,23 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
         self.assertIsNone(sibling_proc.poll())
         self.assertFalse((sibling/custody.FILE).exists())
 
+    def test_stop_answers_the_receipt_it_opened_inside_the_same_proof(self):
+        # The control answer said `settled` while the receipt the Stop had just opened stayed
+        # `pending` for the unit's whole life: the receipt is a subject of the proof, and
+        # nobody wrote it before the subjects were taken.
+        d = self.unit(); self.launch(d)
+        result = forge.control(self.tid, 'stop', d.name)
+        self.assertEqual(result['status'], 'settled', result)
+        receipt = forge._read_json(d/'stop.json')
+        self.assertEqual((receipt['state'], receipt['requested_by'], receipt['target']),
+                         ('settled', 'root', d.name))
+        self.assertIn('extinct', receipt['note'])
+        self.assertEqual(forge._unit_state(d)['custody_recovered'], True)
+        after = self.history(d)
+        again = forge.control(self.tid, 'stop', d.name)
+        self.assertEqual(again['status'], 'settled', again)
+        self.assertEqual(self.history(d), after)
+
     def test_historical_failure_survives_recovery(self):
         d = self.unit('verify-failed', 'verifications'); self.launch(d)
         forge._atomic_json(d/'result.json', {'status':'failed', 'checks':[{'exit':139}]})
@@ -128,6 +163,14 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
         self.assertIn('extinct', forge.verify(self.tid, 'stop', verification_id=d.name))
         self.assertEqual(self.history(d), before)
         self.assertEqual(forge._unit_state(d)['status'], 'failed')
+
+    def test_pid_reuse_at_signal_boundary_refuses_even_after_precheck(self):
+        pid = os.getpid()
+        with mock.patch.object(forge, '_kill_identity', return_value=''), \
+                mock.patch.object(subprocess, 'run') as signal:
+            for stamp in ('', 'native:0.0'):
+                self.assertEqual(forge._kill_tree_state(forge._kill_tree(pid, stamp)), 'unknown')
+            signal.assert_not_called()
 
     def test_wrong_generation_never_signals(self):
         d = self.unit(); proc = self.launch(d)
@@ -140,7 +183,7 @@ p = subprocess.Popen([sys.executable, '-c', child, str(d/'grandchild.pid')])
         d = self.unit('proc-denied', 'processes'); proc = self.launch(d)
         forge._atomic_json(d/'result.json', {'status':'done'})
         with mock.patch.object(custody, 'stop_job', side_effect=PermissionError('fixture access denied')):
-            self.assertIn('unconfirmed', forge.process(self.tid, 'stop', process_id=d.name))
+            self.assertIn('fixture access denied', forge.process(self.tid, 'stop', process_id=d.name))
         self.assertEqual(forge._unit_state(d)['status'], 'unknown')
         self.assertIsNone(proc.poll())
         self.assertFalse((d/custody.FILE).exists())
@@ -345,6 +388,40 @@ class LegacyRecovery(unittest.TestCase):
         with mock.patch.object(custody,'boot_boundary',return_value=self.boundary(1)):
             self.assertEqual(self.prepare(d)['status'],'refused')
         self.assertFalse((d/custody.WITNESS).exists())
+
+    def unmarked(self, name, identity):
+        """A legacy unit without the birth mark; `identity` is what the process owner recorded, if anything."""
+        d=self.unit(name)
+        forge._atomic_json(d/'stop.json',{'state':'unresolved','note':'tree exit unproven'})
+        request=forge._read_json(d/'request.json')
+        request.update(supervisor_pid=2147483000,supervisor_started_at='',status='running',process_identity=identity)
+        forge._atomic_json(d/'request.json',request)
+        return d
+
+    def prepare_named(self, d):
+        return forge.control(self.tid,'prepare_recovery',d.name,'',
+            host_binding='verified-local-execution-host',reason='original execution host independently confirmed for fixture')
+
+    def test_recorded_identity_stands_in_for_a_missing_birth_mark(self):
+        # 3.1.1: a unit launched without the birth mark carried the process owner's identity of its
+        # supervisor instead. Its Stop could not be proven, and recovery refused it as unconfirmed.
+        identity={'pid':2147483000,'birth':1794269359.723761,'adapter':'psutil-v1'}
+        with mock.patch.object(custody,'boot_boundary',return_value=self.boundary(1)):
+            plain=self.unmarked('agent-plain',None)
+            refused=self.prepare_named(plain)
+            self.assertEqual((refused['status'],refused['reason']),
+                ('refused','agent-plain: supervisor exit or identity is unconfirmed; use Stop first'))
+            self.assertFalse((plain/custody.WITNESS).exists())
+            marked=self.unmarked('agent-marked',identity)
+            self.assertEqual(self.prepare_named(marked)['status'],'prepared')
+            self.assertTrue((marked/custody.WITNESS).exists())
+            # The identity must name this very supervisor, and the supervisor must be gone.
+            for n,(changes,alive) in enumerate((({'pid':2147483001},False),({'adapter':'unknown'},False),
+                                               ({'birth':'1794269359.7'},False),({},True))):
+                other=self.unmarked(f'agent-other-{n}',{**identity,**changes})
+                with mock.patch.object(forge,'_pid_alive',return_value=alive):
+                    self.assertEqual(self.prepare_named(other)['status'],'refused',changes)
+                self.assertFalse((other/custody.WITNESS).exists())
 
 
 if __name__ == '__main__':

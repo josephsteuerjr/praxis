@@ -16,4 +16,4 @@ import { setGuideQrRenderer } from "../../ui-kit/window/connection-guide";
 setGuideQrRenderer(text=>QRCode.toString(text,{type:"svg",margin:4,width:240,color:{dark:"#262320",light:"#00000000"}}));
 setAnimationPlayer(() => import('lottie-web/build/player/lottie_light').then(module => module.default));
 
-start({ settingsEdition: agentEdition, productName: "Hélène" });
+start({ settingsEdition: agentEdition, productName: "Hélène", claudeLayout: true });

@@ -424,13 +424,20 @@ class FoldIsOfferedNotForced(unittest.TestCase):
         writer.assert_not_called()
 
     def test_state_evidence_shows_the_offer(self):
+        import frame_language
+        # 03.12.2026: the note is the catalogued text of the live Praxis memory-headroom work
+        # (hard is urgency, not an auto-fold), and the offer carries its typed pressure.
         ml._note_fold_offer(
-            "-100777", {"count": 410, "tokens": 5, "fold": 160})
+            "-100777", {"count": 410, "tokens": 5, "fold": 160},
+            pressure={"chars": 9, "token_cap": 1000, "tape_chars": 0,
+                      "hard_reasons": ["token_cap"], "other_reasons": []})
         block = agent.build_state_evidence_block(self_only=True)
         self.assertIn("fold_offers", block)
         self.assertIn("-100777", block)
-        self.assertIn("memory_compact(prepare, place)", block)
-        self.assertIn("fold(selection,text)", block)
+        note = frame_language.text('owned.agent.f2a5f19663d5')
+        self.assertIn(note[:40], block)
+        self.assertIn('"tokens":5', block)
+        self.assertIn("token_cap", block)
 
 
 def contextlib_all(patches):

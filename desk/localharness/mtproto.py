@@ -47,6 +47,7 @@ class MtprotoClient:
         self._me = None
         self._handler_installed = False
         session.parent.mkdir(parents=True, exist_ok=True)
+        self._tree = session.parent.parent
         self._media_root = session.parent / 'media-cache'
         self._media_thumbs = {}
         self._proxy_url = proxy_url
@@ -106,6 +107,9 @@ class MtprotoClient:
             raise botapi.BotApiError("connect", 401,
                                      "аккаунт не вошёл в Telegram — сделай вход в настройках")
         self._me = await self.client.get_me()
+        from deskd import freeze
+        if getattr(self,"_tree",None):
+            freeze.bind(self._tree,self._me.id)
         await self.client.catch_up()
 
     # ------------------------------------------------------------- приём
@@ -133,6 +137,23 @@ class MtprotoClient:
         from telethon.tl.types import Channel, MessageActionTopicCreate
 
         m = event.message
+        from deskd import freeze
+        reply = getattr(m, "reply_to", None)
+        topic = None
+        if getattr(reply, "forum_topic", False):
+            topic = getattr(reply, "reply_to_top_id", None) or getattr(reply, "reply_to_msg_id", None)
+        if isinstance(getattr(m,"action",None), MessageActionTopicCreate):
+            topic = m.id
+        room = str(event.chat_id) + (f"__topic__{topic}" if topic else "")
+        tree = getattr(self,"_tree",None)
+        if freeze.blocked(tree,room, when=m.date.timestamp() if m.date else 0,
+                          mid=m.id,account=getattr(getattr(self,"_me",None),"id",None)):
+            if not historical and not m.media and str(m.message or "").strip().lower().startswith("/panic"):
+                self._seq += 1
+                return dict(update_id=self._seq, message={"chat":{"id":event.chat_id},
+                            "from":{"id":m.sender_id},"message_id":m.id,"text":m.message,
+                            "is_topic_message":bool(topic),"message_thread_id":topic})
+            return None
         try:
             chat = await event.get_chat()
         except Exception:
@@ -164,6 +185,8 @@ class MtprotoClient:
             "chat": {"id": int(event.chat_id), "type": ctype, "title": title},
             "from": frm,
         }
+        if getattr(m,"edit_date",None):
+            message["edit_date"]=int(m.edit_date.timestamp())
         text = m.message or ""
         if m.media is not None:
             message["caption"] = text
@@ -187,6 +210,24 @@ class MtprotoClient:
         if m.media is not None:
             import hashlib
             import telegram_media
+            import uuid
+            account = getattr(getattr(self, "_me", None), "id", None)
+            generation = freeze.generation(tree,room,account)
+            async def cache_file(path, **args):
+                if freeze.blocked(tree,room,mid=m.id,account=account,generation=generation):
+                    return False
+                if path.is_file():
+                    return True
+                temp = path.with_name(uuid.uuid4().hex + path.suffix)
+                try:
+                    await self.client.download_media(m,file=str(temp),**args)
+                    if freeze.blocked(tree,room,mid=m.id,account=account,generation=generation):
+                        return False
+                    if temp.is_file() and 0 < temp.stat().st_size <= telegram_media.LIMIT:
+                        telegram_media._publish(temp,path)
+                    return True
+                finally:
+                    temp.unlink(missing_ok=True)
             try:
                 self._media_root.mkdir(parents=True,exist_ok=True)
                 file=getattr(m,'file',None)
@@ -194,12 +235,17 @@ class MtprotoClient:
                 if ext not in {'.jpg','.jpeg','.png','.webp','.gif','.tgs','.webm','.mp4','.ogg','.mp3','.m4a','.wav','.pdf','.txt'}: ext='.bin'
                 cache=self._media_root/(hashlib.sha256(f'{event.chat_id}:{m.id}'.encode()).hexdigest()[:24]+ext)
                 if int(getattr(file,'size',0) or 0)>telegram_media.LIMIT: raise ValueError('Медиа больше доступного размера.')
-                if not cache.is_file(): await self.client.download_media(m,file=str(cache))
-                message['_media_local']=str(cache)
+                if not await cache_file(cache):
+                    return None
+                if cache.is_file():
+                    message['_media_local']=str(cache)
                 thumb=cache.with_suffix('.thumb.jpg')
                 if not thumb.is_file():
-                    try: await self.client.download_media(m,file=str(thumb),thumb=-1)
-                    except Exception: pass
+                    try:
+                        if not await cache_file(thumb,thumb=-1):
+                            return None
+                    except Exception:
+                        pass
                 if thumb.is_file(): self._media_thumbs[f'thumb:{event.chat_id}:{m.id}']=thumb
             except Exception:
                 pass  # text/update still reaches the archive
@@ -394,9 +440,39 @@ class MtprotoClient:
             return "md"
         return None
 
-    async def _send_message(self, params: dict) -> dict:
+    def prepare_message(self, params):
+        # Address lookup is read-only. A timeout here cannot leave a coroutine
+        # capable of sending later. The caller checks Stop again after the lookup.
+        if params.get("reply_parameters") and int(params["chat_id"]) < 0:
+            self._run(self._check_quote(params), timeout=30)
+        return lambda: self._run(self._send_checked(params), timeout=30)
+
+    async def _check_quote(self, params):
         chat = int(params["chat_id"])
-        reply_to = params.get("reply_to_message_id") or params.get("message_thread_id")
+        parent = (params.get("reply_parameters") or {}).get("message_id")
+        if parent and chat < 0:
+            # Telethon's reply target takes precedence over the thread. Verify
+            # historical quotes outside the local archive against the same peer.
+            message = await self.client.get_messages(chat, ids=int(parent))
+            header = getattr(message, "reply_to", None)
+            topic = None
+            if getattr(header, "forum_topic", False):
+                topic = getattr(header, "reply_to_top_id", None) or getattr(header, "reply_to_msg_id", None)
+            if type(getattr(message, "action", None)).__name__ == "MessageActionTopicCreate":
+                topic = int(parent)
+            if (not message or int(message.id) != int(parent)
+                    or getattr(message, "chat_id", chat) != chat
+                    or topic != params.get("message_thread_id")):
+                raise ValueError("unconfirmed Telegram reply address")
+
+    async def _send_message(self, params: dict) -> dict:
+        await self._check_quote(params)
+        return await self._send_checked(params)
+
+    async def _send_checked(self, params: dict) -> dict:
+        chat = int(params["chat_id"])
+        parent = (params.get("reply_parameters") or {}).get("message_id")
+        reply_to = parent or params.get("reply_to_message_id") or params.get("message_thread_id")
         msg = await self.client.send_message(
             chat, str(params.get("text") or ""),
             reply_to=int(reply_to) if reply_to else None,
@@ -439,6 +515,33 @@ class MtprotoTransport(botapi.BotTransport):
         self._connection_state = 'syncing'
         limit = max(1, int((self._cfg.get('telegram') or {}).get('history_initial_limit') or 100))
         self.client._run(self.client.sync_history(self.tree, self._ingest, limit, self._stop.is_set), timeout=300)
+
+    async def _confirm_room(self, account, ticket):
+        from deskd import freeze
+        k, _ = ticket
+        peer = int(k.rsplit("/", 1)[-1].split("__topic__", 1)[0])
+        try:
+            if str(self.client._me.id) != account:
+                return
+            rows = await asyncio.wait_for(self.client.client.get_messages(peer, limit=1), timeout=12)
+            if rows is None or str(self.client._me.id) != account:
+                return
+            high = int(rows[0].id) if rows else 0
+            freeze.finish(self.tree, account, [ticket], high=high)
+        except Exception as exc:
+            log.warning("Telegram room sync pending (%s)", type(exc).__name__)
+
+    def _thaw_snapshot(self, account):
+        # The local adapter queue is not Telegram's server cursor. Fetch only
+        # the latest message ID in each affected peer off the polling thread.
+        pending = super()._thaw_snapshot(account)
+        jobs = getattr(self, "_thaw_jobs", {})
+        self._thaw_jobs = {t:job for t,job in jobs.items() if not job.done()}
+        for ticket in pending:
+            if ticket not in self._thaw_jobs:
+                self._thaw_jobs[ticket] = asyncio.run_coroutine_threadsafe(
+                    self._confirm_room(account, ticket), self.client._loop)
+        return ()
 
     def _load_offset(self) -> int:
         # Adapter IDs are per process; Telegram's session owns persistent pts.

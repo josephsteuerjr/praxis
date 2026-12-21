@@ -32,6 +32,8 @@ def _error(error):
     if isinstance(error, llm.RelayTerminalError):
         value['terminal'] = {key: getattr(error, key) for key in
             ('code', 'slot', 'resets_at', 'attempts', 'synthetic')}
+    if isinstance(error, llm.EmptyResponseError) and getattr(error, "_empty_frame", None) is not None:
+        value["empty_frame"] = asdict(error._empty_frame)
     if isinstance(error, llm.TornStreamError):
         value['partial'] = asdict(error.partial) if error.partial is not None else None
     if isinstance(error, llm.RunawayGenerationError):value['metrics'] = error.metrics
@@ -60,11 +62,14 @@ def _raise_adapter(value):
     if terminal is not None:
         cls = llm._RELAY_TERMINAL_CLASSES.get(terminal.get('code'), llm.RelayTerminalError)
         raise cls(message, **terminal)
-    if name == 'TornStreamError':
+    if name in ('TornStreamError', 'SpeedStreamRejected'):
         partial = value.get('partial')
-        raise llm.TornStreamError(message, partial=llm.LLMResponse(**partial) if partial else None)
+        raise getattr(llm, name)(message, partial=llm.LLMResponse(**partial) if partial else None)
     if name == 'RunawayGenerationError':raise llm.RunawayGenerationError(message, metrics=value.get('metrics'))
-    if name in ('EmptyResponseError', 'BrokenChannelError'):
+    if name == 'EmptyResponseError' and value.get('empty_frame'):
+        raise llm.EmptyResponseError(message, frame=llm.LLMResponse(**value['empty_frame']))
+    if name in ('EmptyResponseError', 'BrokenChannelError',
+               'SpeedRequestRejected', 'SpeedRouteUnavailable'):
         raise getattr(llm, name)(message)
     known = {'ValueError': ValueError, 'TypeError': TypeError, 'RuntimeError': RuntimeError,
              'TimeoutError': TimeoutError, 'OSError': OSError}
@@ -112,6 +117,7 @@ def _validate_result(result, identity):
         fields = {'text':str,'blocks':list,'stop_reason':str,'usage':dict,'framework':str,
                   'model':str,'vision':bool,'provider_observation':dict,
                   'continuation':dict,'account_route':str,
+                  'final_seen':(bool,type(None)), 'usage_seen':(bool,type(None)),
                   'service_tier_requested':(str,type(None)), 'service_tier':(str,type(None))}
         value = result['response']
         if not isinstance(value,dict) or set(value) != set(fields) or any(type(value[k]) not in (t if isinstance(t,tuple) else (t,)) for k,t in fields.items()):
@@ -301,7 +307,8 @@ def call(framework, model, kwargs, config, *, run_id='', base=None, single_attem
     home = Path(base or step_control.base_path()).resolve()
     # Freeze before admission. No config fingerprint or payload is published.
     frozen = json.loads(json.dumps({'framework': framework, 'model': model, 'kwargs': kwargs,
-        'config': config, 'single_attempt': bool(single_attempt)}, ensure_ascii=False))
+        'config': config, 'single_attempt': bool(single_attempt),
+        'strict_worker': llm._PROVIDER_ADMISSION.get() is not None}, ensure_ascii=False))
     task_id = str(context.forge_task_id) if context and context.run_id == run_id else ''
     key = (str(home), run_id, task_id) if task_id else (str(home), run_id)
     with _lock:
@@ -352,7 +359,11 @@ def worker(generation, run_id):
             identity = {key: request[key] for key in ('version', 'generation', 'run_id', 'lease', 'attempt')}
             try:
                 with model_progress.observe(lambda metrics: _write_all(output, _encode(dict(identity, progress=metrics)))):
-                    with llm.single_provider_attempt() if request['single_attempt'] else contextlib.nullcontext():
+                    # The parent admits the exact route before IPC. The child
+                    # retains its strict argument parser, never the parent's callback.
+                    strict = (llm.bind_provider_admission(lambda *_: None)
+                              if request.get('strict_worker') else contextlib.nullcontext())
+                    with strict, (llm.single_provider_attempt() if request['single_attempt'] else contextlib.nullcontext()):
                         response = llm._call(request['framework'], request['model'], _resolved=True, **request['kwargs'])
                 result = {'response': asdict(response)}
             except Exception as error:result = {'error': _error(error)}

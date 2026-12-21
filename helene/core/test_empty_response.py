@@ -279,7 +279,9 @@ class OneGuardNotFourCopies(unittest.TestCase):
         adapter = src[src.index("def _stream_transport_error"):
                       src.index("# --------------------------------------------------------------------------- #",
                                 src.index("def _stream_transport_error"))]
-        self.assertIn("return _guard_answer(partial)", adapter)
+        # Check the physical error path regardless of the local accumulator name.
+        self.assertRegex(adapter, r"if transport_error is not None:\s+try:\s+return _guard_answer\(\w+\)")
+        self.assertIn("return _guard_answer(partial)", src[src.index("def _call_responses("):])
 
     def test_every_return_of_both_frameworks_goes_through_it(self):
         src = Path(llm.__file__).read_text(encoding="utf-8")

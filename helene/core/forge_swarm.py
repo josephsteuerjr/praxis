@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 from collections import deque
 import json
 import os
@@ -28,7 +29,7 @@ def _atomic(path: Path, data: dict) -> None:
 def _load(path: Path, default=None):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return default
 
 
@@ -38,7 +39,9 @@ def _plan_path(task_dir: Path) -> Path:
 
 def load(task_dir: Path) -> dict:
     row = _load(_plan_path(task_dir), {})
-    return row if isinstance(row, dict) else {}
+    if not isinstance(row, dict) or row and row.get("version", 1) not in (1, 2):
+        raise ValueError("Invalid swarm plan or unsupported version")
+    return row
 
 
 def _node_id(value: str) -> str:
@@ -122,13 +125,30 @@ def dependency_reason(node: dict, by_id: dict) -> str:
 
 
 @frame_language.pinned
-def refresh(task_dir: Path, agent_state: Callable[[str], dict]) -> dict:
+def refresh(task_dir: Path, agent_state: Callable[[str], dict], *, persist: bool = True) -> dict:
     """Read/modify/write; callers serialize with Forge's task mutation mutex."""
     plan = load(task_dir)
     if not plan:
         return {}
     before = [dict(node) for node in plan.get("nodes") or []]
     legacy = plan.get('version', 1) == 1
+    if legacy and persist:
+        raw = _plan_path(task_dir).read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        directory = Path(task_dir) / "migrations"
+        directory.mkdir(parents=True, exist_ok=True)
+        backup = directory / ("swarm-v1-" + digest + ".preimage")
+        if not backup.exists():
+            with backup.open("xb") as out:
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+        if backup.read_bytes() != raw:
+            raise ValueError("Invalid swarm migration preimage")
+        receipt = directory / ("swarm-v1-v2-" + digest + ".json")
+        if not receipt.exists():
+            _atomic(receipt, dict(schema=1, from_version=1, to_version=2, source_sha256=digest,
+                                  backup=backup.name, reason="exact dependency acceptance", at=_now()))
     if legacy:
         # v1 made dependency failure terminal even before a node had run.
         # Restore only those unexecuted reservations; owner Stop and every
@@ -180,7 +200,7 @@ def refresh(task_dir: Path, agent_state: Callable[[str], dict]) -> dict:
             remaining[child] -= 1
             if not remaining[child]:
                 ready.append(child)
-    if legacy or plan.get("nodes") != before:
+    if persist and (legacy or plan.get("nodes") != before):
         plan["updated"] = _now()
         _atomic(_plan_path(task_dir), plan)
     return plan

@@ -45,7 +45,7 @@ class ReadOutcomes(unittest.TestCase):
         for call,kwargs,expected in [(agent.tool_fs_read,dict(path='b.txt',task_id=task),'ok'),
                                      (agent.tool_fs_read,dict(path='missing.txt',task_id=task),'refused'),
                                      (agent.tool_fs_ls,dict(task_id=task),'ok'),
-                                     (agent.tool_fs_search,dict(pattern='needle',task_id=task),'ok'),
+                                     (agent.tool_fs_search,dict(pattern='needle',glob='**/*.txt',task_id=task),'ok'),
                                      (agent.tool_coding_inspect,dict(task_id=task,action='nonsense'),'refused'),
                                      (agent.tool_coding_inspect,dict(task_id='code-missing'),'refused')]:
             out,outcome=self.outcome(call,**kwargs)

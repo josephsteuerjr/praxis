@@ -23,11 +23,44 @@ export function audioHTML(m: PaperMedia, data: string) {
   return uiText("ui.ui.kit.paper.audio.02851ba6b9", {p0: String(data), p1: String(esc(title(m)))});
 }
 
+/* 3.1.1: when one voice card is asked about its transcription again. Pure, so the test drives
+   it without a window. Every card that had not reached `ready` used to be asked each 2.5 s:
+   a missing file or a refused attachment was asked for as long as the chat stayed open, and a
+   chat with a handful of such cards sent eight requests a second. */
+export const VOICE_POLL_MS = 2500;
+export const VOICE_BACKOFF_MAX_MS = 5 * 60 * 1000;
+export interface VoiceProbe { status?: string; retryRequested?: boolean; failures?: number; askAt?: number }
+/** The channel has said all it will: ready, refused, or failed with no retry requested. */
+export function voiceProbeSettled(probe: VoiceProbe | undefined): boolean {
+  const status = probe?.status;
+  return status === 'ready' || status === 'unavailable' || (status === 'error' && !probe?.retryRequested);
+}
+export function voiceProbeDue(probe: VoiceProbe | undefined, now: number): boolean {
+  return !probe || (!voiceProbeSettled(probe) && now >= (probe.askAt ?? 0));
+}
+export function voiceProbeAnswered(status: { status: string; retry_requested?: boolean }, now: number): VoiceProbe {
+  return { status: status.status, retryRequested: !!status.retry_requested, failures: 0, askAt: now + VOICE_POLL_MS };
+}
+/** No usable answer. `refused`: the channel said for good that there is nothing to transcribe. */
+export function voiceProbeUnanswered(probe: VoiceProbe | undefined, now: number, refused: boolean): VoiceProbe {
+  if (refused) return { status: 'unavailable', failures: 0, askAt: 0 };
+  const failures = Math.min((probe?.failures ?? 0) + 1, 12), kept = probe && !voiceProbeSettled(probe) ? probe : undefined;
+  return { status: kept?.status, retryRequested: kept?.retryRequested, failures,
+    askAt: now + Math.min(VOICE_POLL_MS * 2 ** (failures - 1), VOICE_BACKOFF_MAX_MS) };
+}
+/** A 4xx answer (not 408/429 "ask later") is a refusal; a lost connection or a 5xx is not. */
+export function voiceRefusal(error: unknown): boolean {
+  const said = error as { status?: unknown; message?: unknown } | null;
+  const status = typeof said?.status === 'number' ? said.status : Number(/:\s*(\d{3})\s*$/.exec(String(said?.message ?? ''))?.[1]);
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
 /** Audio belongs to the mounted conversation, not its scrolling/virtualized row. */
 export function mountPaperAudio(root: HTMLElement, client: MediaClient) {
   type Track = {media: PaperMedia; audio: HTMLAudioElement; waveform: HTMLElement; wave?: Wave; waveMedia?: HTMLAudioElement; waveLoading?: Promise<void>; blob?: Blob; url?: string; loading?: Promise<void>; error?: string; listeners: (() => void)[]};
   const tracks = new Map<string, Track>();
   const statuses = new Map<string, Awaited<ReturnType<NonNullable<MediaClient['voice']>>>>();
+  const probes = new Map<string, VoiceProbe>();
   const retrying = new Set<string>();
   let polling = false;
   let active: Track | undefined, disposed = false, generation = 0, volume = 1, speed = 1;
@@ -102,15 +135,24 @@ export function mountPaperAudio(root: HTMLElement, client: MediaClient) {
     for (const [k,t] of tracks) if (!kept.has(k) && t !== active) drop(k,t);
     paint(); void pollVoice();
   }
+  function unanswered(k: string, e: unknown, refused: boolean) {
+    statuses.set(k,{status:'unavailable',error:String(e)});
+    probes.set(k,voiceProbeUnanswered(probes.get(k),Date.now(),refused));
+  }
+  function answered(k: string, status: Awaited<ReturnType<NonNullable<MediaClient['voice']>>>) {
+    statuses.set(k,status);
+    probes.set(k,voiceProbeAnswered(status,Date.now()));
+  }
   async function pollVoice() {
     if(disposed || polling || !client.voice || document.hidden) return;
     polling = true;
     try {
+      const askedAt=Date.now();
       for(const node of nodes()) {
         const m=media(node), k=key(node);
-        if(!(m.path.startsWith('memory/.control/desk_inbox/attachments/') || m.path.startsWith('memory/telegram-media/')) || statuses.get(k)?.status === 'ready') continue;
-        try { const status=await client.voice(m); if(!disposed) statuses.set(k,status); }
-        catch(e) { if(!disposed) statuses.set(k,{status:'unavailable',error:String(e)}); }
+        if(!(m.path.startsWith('memory/.control/desk_inbox/attachments/') || m.path.startsWith('memory/telegram-media/')) || !voiceProbeDue(probes.get(k),askedAt)) continue;
+        try { const status=await client.voice(m); if(!disposed) answered(k,status); }
+        catch(e) { if(!disposed) unanswered(k,e,voiceRefusal(e)); }
         if(disposed) break;
       }
       paint();
@@ -181,7 +223,8 @@ export function mountPaperAudio(root: HTMLElement, client: MediaClient) {
     }
     if((e.target as Element).closest('[data-voice-retry]') && client.voice) {
       const k=key(node); if(retrying.has(k)) return; retrying.add(k); paint();
-      void client.voice(media(node),true).then(status=>{if(!disposed) statuses.set(k,status);},()=>{if(!disposed) statuses.set(k,{status:'unavailable',error:uiText("ui.ui.kit.paper.audio.ed84939867")});}).finally(()=>{retrying.delete(k);paint();});
+      // A retry the channel did not take is asked about again later; the card keeps its own answer until then.
+      void client.voice(media(node),true).then(status=>{if(!disposed) answered(k,status);},()=>{if(!disposed) unanswered(k,uiText("ui.ui.kit.paper.audio.ed84939867"),false);}).finally(()=>{retrying.delete(k);paint();});
       return;
     }
     if(!(e.target as Element).closest('[data-audio-toggle]')) return;
@@ -228,7 +271,7 @@ export function mountPaperAudio(root: HTMLElement, client: MediaClient) {
     const next=(event as CustomEvent<{scope?:string}>).detail?.scope;
     if(!next || next===scope)return;
     scope=next;++generation;cancelAuto();autoplay.length=0;active=undefined;
-    for(const [k,t] of tracks)drop(k,t);statuses.clear();paint();
+    for(const [k,t] of tracks)drop(k,t);statuses.clear();probes.clear();paint();
   };
   const preferences=(event:Event)=>{if((event as CustomEvent<{autoplay?:boolean}>).detail?.autoplay===false){++generation;cancelAuto();autoplay.length=0;pausePaperAudio();}};
   addEventListener('helene:voice-incoming',incoming);addEventListener('helene:recording',hush);addEventListener('helene:recording-ended',quietEnd);

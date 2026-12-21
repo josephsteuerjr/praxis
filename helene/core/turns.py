@@ -944,14 +944,19 @@ def recent_work_note(chat_id, scope: str, budget: int = 6000) -> dict | None:
     if not row or not str(row.get('note') or '').strip():
         return None
     note = str(row['note'])
-    return dict(authored_note=note[:budget], truncated=len(note) > budget,
-                ts=row.get('ts'), run_id=row.get('run_id'), delivery=row.get('delivery'),
-                source='memory/.state/turns.jsonl',
+    clipped = len(note) > budget
+    marker = {}
+    if (scope == "owner" and row.get("held") == "unspoken" and not row.get("out")
+            and row.get("delivery") == "authored"):
+        marker["reply_status"] = "unspoken"
+    return dict(**marker, authored_note=note[:budget], truncated=clipped,
+                ts=row.get('ts'), run_id=row.get('run_id'),
+                delivery=row.get('delivery'), source='memory/.state/turns.jsonl',
                 read_more='recent_turns; full results via read_run_result(run_id, result_id)')
 
 
 @frame_language.pinned
-def state_line(boot_ts: float | None = None) -> str:
+def state_line(boot_ts: float | None = None, *, prior_hour_id: str = "") -> str:
     """Одна строка для STATE (owner tier-0): самое свежее прожитое — факт, не припоминание."""
     with _LOCK:
         ring = _load_ring()
@@ -963,6 +968,11 @@ def state_line(boot_ts: float | None = None) -> str:
     cut = unclaimed_line()
     if not last:
         return cut
+    if prior_hour_id and last.get("run_id") == prior_hour_id and last.get("kind") == "task_window":
+        # The verified closure is already in lower-role evidence. Keep other
+        # actions and the original journal, including unrelated turns, intact.
+        last = {**last, "tools": [item for item in last.get("tools") or ()
+                                 if not item.startswith(("task_control(", "end_turn("))]}
     pre = frame_language.text('owned.turns.b889dfe433da') if boot_ts and float(last.get("ts") or 0) < boot_ts else ""
     line = frame_language.text('owned.turns.bf41df6cb8d4', v0=pre, v1=format_line(last))
     return f"{line}\n{cut}" if cut else line

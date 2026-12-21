@@ -24,7 +24,10 @@ _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _RECORDS = {"result": "result.json", "request": "request.json"}
 _MAX_RECORD = 16 * 1024 * 1024
 _RESULT_CACHE: dict[str, tuple[tuple, dict, dict]] = {}
-_TERMINAL = frozenset({'done', 'completed', 'cancelled', 'canceled', 'stopped', 'failed', 'error', 'lost', 'abandoned', 'closed'})
+# Recorded worker outcomes the core counts as finished (forge._TERMINAL_AGENT_STATES,
+# forge_recovery.TERMINAL). A stalled or timed-out worker left its closed task in the
+# active set forever: the Tasks panel kept it under "active" and polled at the busy rate.
+_TERMINAL = frozenset({'done', 'completed', 'cancelled', 'canceled', 'stopped', 'failed', 'error', 'lost', 'stalled', 'timed_out', 'abandoned', 'closed'})
 
 
 class ReadError(ValueError):
@@ -176,6 +179,77 @@ def _recovered_status(folder: Path, result: dict) -> str | None:
         return None
     status = str(result.get('status') or 'lost')
     return status if status in validator.TERMINAL else 'lost'
+
+
+def live_workers(tree: Path) -> dict:
+    """Owner-only, bounded projection of physical workers observed by Forge."""
+    root = _inside(Path(tree), Path(tree) / "memory" / ".forge")
+    # No task store on a new installation. A populated store without a
+    # coordinator snapshot, in contrast, is an unverified read.
+    try:
+        (root / "tasks").stat()
+    except FileNotFoundError:
+        return {"workers": [], "incomplete": False, "valid_ms": 6000}
+    index = _read(root, "live-workers.json", required=True)
+    if index.get("schema") != 1 or not isinstance(index.get("workers"), list):
+        raise ReadError("Invalid live worker index", 503)
+    workers, incomplete, valid_ms = [], bool(index.get("incomplete")), 6000
+    for pair in index["workers"]:
+        try:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError()
+            tid, uid = map(identity, pair)
+            folder = unit_dir(tree, tid, uid)
+            task = folder.parents[1]
+            record = _read(task, "task.json", True)
+            request = _read(folder, "request.json", True)
+            proof = _read(folder, "liveness.json", True)
+            process = request.get("process_identity")
+            pid = request.get("supervisor_pid")
+            if (record.get("id") != tid or record.get("status") != "active"
+                    or request.get("task_id") != tid or request.get("id") != uid
+                    or request.get("status") != "running"
+                    or proof.get("schema") != 1 or proof.get("state") != "alive"
+                    or proof.get("request_bound") is not True or proof.get("task_id") != tid
+                    or proof.get("unit_id") != uid or proof.get("supervisor_pid") != pid
+                    or type(pid) is not int or pid <= 0 or not isinstance(process, dict)
+                    or process.get("pid") != pid or process.get("adapter") != "psutil-v1"
+                    or not process.get("birth") or proof.get("process_identity") != process):
+                continue
+            observed = dt.datetime.fromisoformat(str(proof["observed_at"]).replace("Z", "+00:00"))
+            age = (dt.datetime.now(dt.timezone.utc) - observed).total_seconds()
+            if not 0 <= age < 6:
+                incomplete = True
+                continue
+            progress = _read(folder, "progress.json")
+            if (progress.get("phase") in {"waiting", "paused", "stopped", "finished", "done", "error"}
+                    or _read(task, "control.json").get("action") in {"stop", "cancel", "pause"}
+                    or any(_bytes(folder, name) is not None for name in
+                           ("stop.json", "stop-request.json", "custody-recovery.json",
+                            "custody-history-recovery.json", "result.json"))):
+                continue
+            valid_ms = min(valid_ms, int((6 - age) * 1000))
+            workers.append({"task_id": tid, "id": uid, "birth": process["birth"],
+                            "generation": str(progress.get("generation") or ""),
+                            "role": request.get("role"), "model": progress.get("model") or request.get("model")})
+        except (ReadError, OSError, KeyError, TypeError, ValueError):
+            incomplete = True
+    result = {"workers": workers, "incomplete": incomplete, "valid_ms": valid_ms}
+    if "history" in index:
+        history = index["history"]
+        result["history"] = []
+        if not isinstance(history, list):
+            result["incomplete"] = True
+            return result
+        for pair in history[:100]:
+            try:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError("Invalid history pair")
+                result["history"].append([identity(pair[0]),identity(pair[1])])
+            except ValueError:
+                # The historical index is advisory. Preserve verified neighbors.
+                result["incomplete"] = True
+    return result
 
 
 def _unit(folder: Path, task_id: str) -> dict:

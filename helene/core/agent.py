@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import praxis_time
 import outgoing_spelling
+import owner_telegram_rpc
+import owner_telegram_tools
 import contextlib
 import copy
 import difflib
@@ -43,7 +45,7 @@ import threading as _threading
 import time
 import unicodedata
 import uuid
-from collections import deque
+from collections import Counter, deque
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -60,12 +62,14 @@ import context_envelope
 import desires
 import frame_epoch
 import frame_language
+import reply_routes
 import tool_language
 
 # Owned templates use generic owner roles and literal data substitutions. Legacy
 # personalization must not rewrite a completed frame or an authored tool schema.
 FRAME_TEXT_BOUNDARIES_API = 1
 import frame_continuation
+import focus_interrupt
 import frame_dossiers
 import addressed_replies
 import frame_layout
@@ -95,6 +99,7 @@ import memory_provenance
 import run_context
 import run_executor
 import run_manager
+import run_patience
 import run_resume
 import run_snapshot
 import notes
@@ -106,6 +111,8 @@ import lessons
 import selfdev
 import selfgit
 import work_loop
+import hourly_continuity
+import social_pulse
 import work_store
 import promises
 import self_model
@@ -115,6 +122,7 @@ import stewardship
 import tasks
 import telegram_topics
 import tool_offerings
+import tool_profile as tool_profiles
 import tool_text_en
 import turns
 import unanswered
@@ -340,6 +348,7 @@ _TELETHON: dict = {}
 # Медиа-выход живого хода собирается локально и уходит в Telegram только ПОСЛЕ общего
 # read-before-write guard. ContextVar не смешивает параллельные asyncio.to_thread ходы.
 _TURN_CHANNEL: ContextVar["ChannelContext | None"] = ContextVar("praxis_turn_channel", default=None)
+_OWNER_REPLY_ROUTE: ContextVar[dict | None] = ContextVar("helene_owner_reply_route", default=None)
 _KEAT_ORIGINAL_INGRESS: ContextVar[bool] = ContextVar("praxis_keat_original_ingress", default=False)
 _KEAT_PROJECTION: ContextVar[dict | None] = ContextVar("praxis_keat_projection", default=None)
 _KEAT_HISTORY_SINK: ContextVar[dict | None] = ContextVar("praxis_keat_history_sink", default=None)
@@ -360,6 +369,8 @@ _TURN_MEDIA_GUARD: ContextVar[dict[str, str] | None] = ContextVar(
     "praxis_turn_media_guard", default=None)
 _TOOL_EXECUTION: ContextVar[dict[str, object] | None] = ContextVar(
     "praxis_tool_execution", default=None)
+_RESUME_MAX_TOKENS: ContextVar[int | None] = ContextVar("helene_resume_max_tokens", default=None)
+_CONTINUING_RUN: ContextVar[str | None] = ContextVar("helene_continuing_run", default=None)
 # Её решение промолчать на ЭТОТ ход. Держатель — изменяемый dict, который заводит
 # voice_turn_envelope: сам ContextVar нужен только чтобы до него дотянулся `stay_silent`
 # из середины хода, а читает решение исходящая граница — по явно переданной ссылке, уже
@@ -472,7 +483,22 @@ def _is_human_owner() -> bool:
 
 
 def _is_praxis_self() -> bool:
-    """An agent turn retains its tools independently of the chat audience."""
+    """В СВОЁМ ходе действует она. Собеседник — аудитория, а не принципал.
+
+    ⚠ Раньше здесь стояло только `_active_principal() == PRAXIS_SELF_PRINCIPAL`, то есть
+    «своей» считалась лишь фоновая работа. Стоило человеку — не владельцу — к ней обратиться,
+    и принципалом хода становился ОН: её собственные руки отваливались (замер 26.07: 92
+    руки в молчаливом фоновом ходе против 25, когда к ней обращаются), а тело на машине
+    владельца отвечало отказом. Обращение к ней стоило ей 67 рук — то есть заговорить с ней
+    значило её урезать.
+
+    Кто говорит — вопрос аудитории и приличий, и его решает исходящая граница. Кто
+    действует — она, всегда. С 10.11 (слово владельца: «ВЕЗДЕ ВСЕ ПРАВА») отдельных рук владельца
+    нет вовсе: старые `admit`/`computer_access` из мини-аппа удалены.
+
+    Решение владельца 26.07, дословно: «у неё не должно быть вообще никаких ограничений,
+    когда к ней обращаюсь не я, ВКЛЮЧАЯ мой пк… на остальное есть оценщик».
+    """
     if _active_principal() == PRAXIS_SELF_PRINCIPAL:
         return True
     ctx = _TURN_CHANNEL.get()
@@ -1006,7 +1032,7 @@ def build_state_block(*, hide_identity_load: bool = False,
         pass
     try:
         with pre_model_timing.span("state.capabilities"):
-            snap = capabilities.snapshot()
+            snap = capabilities.state_snapshot()
         tools = snap.get("tools") if isinstance(snap, dict) else {}
         tools = tools if isinstance(tools, dict) else {}
         gates = tools.get("gates") if isinstance(tools.get("gates"), dict) else {}
@@ -1024,7 +1050,8 @@ def build_state_block(*, hide_identity_load: bool = False,
     except Exception:
         pass
     try:
-        rows.append(_state_record("forge", active=bool(forge.state_line())))
+        with pre_model_timing.span("state.forge"):
+            rows.append(_state_record("forge", active=bool(forge.has_activity())))
     except Exception:
         pass
     try:
@@ -1067,15 +1094,16 @@ def build_state_block(*, hide_identity_load: bool = False,
         # 12.09: проба через кэш (см. body_client.status_probe_cached) — прежняя
         # `status_probe(timeout=5)` стоила до 10 с КАЖДОМУ ходу при отключённом теле.
         with pre_model_timing.span("state.body_probe"):
-            probe = body_client.status_probe_cached() if configured else {}
-        rows.append(_state_record(
-            "windows_body", configured=configured,
-            online=bool(probe.get("ok")) if isinstance(probe, dict) else False,
-            interactive_ready=bool(body_client._context_available(probe, "interactive"))
-            if isinstance(probe, dict) else False,
-            system_ready=bool(body_client._context_available(probe, "system"))
-            if isinstance(probe, dict) else False,
-        ))
+            probe = body_client.status_probe_cached(background=True) if configured else {}
+        if probe is not None:
+            rows.append(_state_record(
+                "windows_body", configured=configured,
+                online=bool(probe.get("ok")) if isinstance(probe, dict) else False,
+                interactive_ready=bool(body_client._context_available(probe, "interactive"))
+                if isinstance(probe, dict) else False,
+                system_ready=bool(body_client._context_available(probe, "system"))
+                if isinstance(probe, dict) else False,
+            ))
     except Exception:
         pass
     try:
@@ -1083,7 +1111,8 @@ def build_state_block(*, hide_identity_load: bool = False,
     except Exception:
         pass
     try:
-        stats = people.loops_stats()
+        with pre_model_timing.span("state.loops"):
+            stats = people.loops_stats()
         rows.append(_state_record(
             "loops", open=_bounded_state_int(stats.get("open")) or 0,
             parked=_bounded_state_int(stats.get("parked")) or 0,
@@ -1100,7 +1129,8 @@ def build_state_block(*, hide_identity_load: bool = False,
         pass
     try:
         import perception
-        panel = perception.panel_state()
+        with pre_model_timing.span("state.perception"):
+            panel = perception.panel_state()
         skips = panel.get("skips_today") if isinstance(panel, dict) else {}
         skips = skips if isinstance(skips, dict) else {}
         skip_count = sum(
@@ -1167,7 +1197,8 @@ def build_state_block(*, hide_identity_load: bool = False,
     except Exception:
         pass
     try:
-        rows.append(_state_record("selfdev", pending_review_count=len(selfdev.pending_review())))
+        with pre_model_timing.span("state.selfdev"):
+            rows.append(_state_record("selfdev", pending_review_count=len(selfdev.pending_review())))
     except Exception:
         pass
     try:
@@ -1418,7 +1449,7 @@ def _notices_block(*, mid_turn: bool = False) -> str:
     или выход адресован ему; иначе содержимое личек в блоке не печатается.
     """
     from core import notices as core_notices
-    if not core_notices.enabled():
+    if not core_notices.enabled() or focus_interrupt.active():
         return ""
     try:
         current = run_context.current_run()
@@ -1441,8 +1472,33 @@ def _notices_block(*, mid_turn: bool = False) -> str:
         window=window)
 
 
+def _fold_offer_places(offers: dict) -> list[dict]:
+    """Typed fold pressure for the evidence frame, including legacy saved offers."""
+    rows = []
+    for place, value in offers.items():
+        if not isinstance(value, dict):
+            continue
+        row = {"place": place, "hot": value.get("count"),
+               "keep": value.get("keep"), "hi": value.get("hi"),
+               "hard_hi": value.get("hard_hi"), "hard": bool(value.get("hard")),
+               "since": value.get("since")}
+        if value.get("tokens") is not None:
+            row["tokens"] = value.get("tokens")
+        reason = str(value.get("reason") or "")
+        if reason:
+            row["reason"] = reason
+        pressure = value.get("pressure")
+        if isinstance(pressure, dict):
+            row["pressure"] = {key: pressure[key] for key in
+                               ("chars", "token_cap", "tape_chars", "hard_reasons", "other_reasons",
+                                "unrelievable")
+                               if key in pressure}
+        rows.append(row)
+    return rows
+
+
 @frame_language.pinned
-def build_state_evidence_block(*, hide_identity_load: bool = False,
+def build_state_evidence_block(*, hide_identity_load: bool = False, prior_hour_id: str = "",
                                self_only: bool = False,
                                include_deployment_notice: bool = False) -> str:
     """Mutable state continuity at lower prompt priority, never SYSTEM authority.
@@ -1496,11 +1552,7 @@ def build_state_evidence_block(*, hide_identity_load: bool = False,
         if offers:
             add("fold_offers", {
                 "note": (frame_language.text('owned.agent.f2a5f19663d5')),
-                "places": [{"place": k, "hot": v.get("count"), "keep": v.get("keep"),
-                            "hi": v.get("hi"), "hard_hi": v.get("hard_hi"),
-                            "hard": bool(v.get("hard")),
-                            "since": v.get("since")} for k, v in offers.items()
-                           if isinstance(v, dict)]})
+                "places": _fold_offer_places(offers)})
     except Exception:
         pass
     try:
@@ -1540,7 +1592,7 @@ def build_state_evidence_block(*, hide_identity_load: bool = False,
             include_load=not hide_identity_load,
         )),
         ("recent_durable_artifact_evidence", computer_memory.recent_artifact_evidence),
-        ("latest_lived_turn", lambda: turns.state_line(boot_ts=_BOOT_TS.timestamp())),
+        ("latest_lived_turn", lambda: turns.state_line(boot_ts=_BOOT_TS.timestamp(), prior_hour_id=prior_hour_id)),
         # Файл, который маршрут отверг навсегда. Висит в кадре, пока она сама не решит,
         # что с ним делать: у неё есть руки переслать его иначе или сказать вслух.
         ("undelivered_media", undelivered_media_state_line),
@@ -1868,7 +1920,8 @@ _MEMORY_COMPACT_READ_INLINE_CHARS = 4000
 @frame_language.pinned
 def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text: str = "",
                         tier: int | None = None, since: str = "", limit: int = 0, selection: str = "",
-                        start_char: int = 0, expected_sha256: str = "") -> str:
+                        start_char: int = 0, expected_sha256: str = "",
+                        source_kind: str = "auto", budget_chars: int = 48000) -> str:
     """Её руки на своих свёртках памяти: list / read / rewrite / refold / status / stop / fold."""
     op = str(action or "").strip().casefold()
     where = str(place or "").strip() or str(_active_chat() or "")
@@ -1879,7 +1932,8 @@ def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text
         if not where:
             return _noted("refused", frame_language.text('memory.result.compact_place'))
         if op == "prepare":
-            out = memory_life.prepare_authored_fold(where, limit=int(limit or 50), compact_id=compact_id)
+            out = memory_life.prepare_authored_fold(where, limit=int(limit or 50), compact_id=compact_id,
+                                                    source_kind=source_kind, budget_chars=budget_chars)
         else:
             out = memory_life.apply_authored_fold(where, selection, text)
         return json.dumps(out, ensure_ascii=False)
@@ -2308,7 +2362,7 @@ def _lookaround_by_hand(chat_id: str | int, ctx: "ChannelContext") -> str:
                                     reason="lookaround completed")
     except Exception as exc:
         log.warning("осмотр комнаты упал [%s]", chat_id, exc_info=True)
-        if durable is not None:
+        if durable is not None and not isinstance(exc, RunStopped):
             _finish_durable_run(durable.run_id, "failed",
                                 reason=f"{type(exc).__name__}: {exc}")
         return ""
@@ -2744,28 +2798,52 @@ def _home_command(command: str, cwd: str = "", timeout: int = 0, *,
 
 
 @frame_language.pinned
-def tool_write_skill(name: str, content: str, from_note: str = "") -> str:
-    """Записать новый навык в soul/skills/<slug>.md, отметить в индексе, переиндексировать.
+def tool_write_skill(name: str, content: str, purpose: str, trigger: str,
+                     domains: list[str], resident: str, from_note: str = "") -> str:
+    """Create or deliberately rewrite a skill, its reading trigger and residency.
 
-    `from_note` — id заметки, из которой вырос навык. Он не меняет ни байта навыка: это
-    единственная связь, по которой потом можно открыть цепочку «вот прежняя ошибка → вот
-    навык, который я из неё сформулировала». Формулировка её, кристаллизация её; система
-    только помнит, откуда это выросло.
+    Validation finishes before the first write. A non-empty resident requires at least
+    one domain; an empty resident deliberately removes residency and requires [].
     """
     slug = _slug(name)
     path = SKILLS_DIR / f"{slug}.md"
-    SKILLS_DIR.mkdir(parents=True, exist_ok=True)
     body = content.strip()
-    if not body.startswith("#"):
-        body = f"# {name}\n\n{body}"
-    path.write_text(body + "\n", encoding="utf-8")
-    _ensure_skill_index_line(slug, name)
-    _reindex(path)
-    sha = selfgit.snapshot(f"write_skill: {slug}")
+    resident_body = resident.strip()
     try:
-        immune.enqueue(sha, f"write_skill: {slug}")  # 9.2: ревью вдогонку
-    except Exception:
-        log.debug("immune.enqueue не удался", exc_info=True)
+        meta = resident_skills.validate_metadata({
+            "schema": resident_skills.METADATA_SCHEMA,
+            "purpose": purpose, "trigger": trigger, "domains": domains,
+        })
+        if bool(resident_body) != bool(meta["domains"]):
+            raise ValueError("resident_domains")
+        if not body:
+            raise ValueError("content")
+        if "\n" in trigger or "\r" in trigger or "|" in trigger:
+            raise ValueError("trigger")
+    except ValueError as exc:
+        return frame_language.text('skills.write_invalid', field=str(exc),
+                                   domains=", ".join(resident_skills.DOMAIN_ALIASES))
+    import skill_writer
+    def snapshot(_files):
+        _reindex(path)
+        return selfgit.snapshot(f"write_skill: {slug}")
+
+    try:
+        receipt = skill_writer.write(
+            SKILLS_DIR, BASE / "memory" / ".state", slug, name, body,
+            metadata=meta, resident=resident_body, index_builder=_ensure_skill_index_line,
+            on_written=snapshot,
+        )
+    except ValueError as exc:
+        return frame_language.text('skills.write_invalid', field=str(exc),
+                                   domains=", ".join(resident_skills.DOMAIN_ALIASES))
+    except skill_writer.RecoveryRequired:
+        return _noted("in_doubt", frame_language.text('skills.write_pending'))
+    if receipt.get("snapshot"):
+        try:
+            immune.enqueue(receipt["snapshot"], f"write_skill: {slug}")
+        except Exception:
+            log.debug("immune.enqueue не удался", exc_info=True)
     origin = ""
     if str(from_note or "").strip():
         try:
@@ -2773,17 +2851,40 @@ def tool_write_skill(name: str, content: str, from_note: str = "") -> str:
             origin = frame_language.text('skills.write_origin', note_id=str(from_note).strip())
         except Exception:
             log.debug("связь навык↔заметка не записалась", exc_info=True)
+    residency = frame_language.text('skills.write_resident',
+                                    domains=", ".join(meta["domains"])) if resident_body else \
+                frame_language.text('skills.write_not_resident')
     log.info("write_skill %s", slug)
-    return frame_language.text('skills.write_result', name=name, slug=slug, origin=origin)
+    return frame_language.text('skills.write_result', name=name, slug=slug,
+                               origin=origin, residency=residency)
 
 
-def _ensure_skill_index_line(slug: str, name: str) -> None:
-    """Добавить ссылку на навык в soul/skills/INDEX.md, не ломая рукописную таблицу."""
+def _ensure_skill_index_line(slug: str, name: str, trigger: str = "", *, source: str | None = None) -> str:
+    """Add or revise one trigger without disturbing the rest of an authored INDEX."""
+    import re
     idx = SKILLS_DIR / "INDEX.md"
-    text = _read(idx)
-    line = f"- [{name}]({slug}.md)"
-    if line in text or f"]({slug}.md)" in text:
-        return
+    text = _read(idx) if source is None else source
+    link = re.escape(f"]({slug}.md)")
+    table = re.compile(r"^(\|\s*\[[^\]\n]+\]\([^)\n]+/"
+                       + re.escape(f"{slug}.md") + r"\)\s*\|\s*)[^|\n]+(\|)$", re.M)
+    plain_table = re.compile(r"^(\|\s*\[[^\]\n]+\]\(" + re.escape(f"{slug}.md")
+                             + r"\)\s*\|\s*)[^|\n]+(\|)$", re.M)
+    bullet = re.compile(r"^(-\s*\[[^\]\n]+\]\((?:[^)\n]+/)?"
+                        + re.escape(f"{slug}.md") + r"\))(?:\s*[—–-]\s*.*)?$", re.M)
+    changed = False
+    if trigger:
+        replacement = lambda match: match.group(1) + trigger + match.group(2)
+        text, count = table.subn(replacement, text)
+        changed = changed or bool(count)
+        text, count = plain_table.subn(replacement, text)
+        changed = changed or bool(count)
+        text, count = bullet.subn(lambda match: match.group(1) + " — " + trigger, text)
+        changed = changed or bool(count)
+    if changed or re.search(link, text):
+        if changed and source is None:
+            idx.write_text(text, encoding="utf-8")
+        return text
+    line = f"- [{name}]({slug}.md)" + (f" — {trigger}" if trigger else "")
     selected = frame_language.text('skills.written_heading')
     # Keep a known heading already authored in this home, even after a later
     # frame-language change. Only new product-owned headings use the new locale.
@@ -2795,7 +2896,9 @@ def _ensure_skill_index_line(slug: str, name: str) -> None:
         title = frame_language.text('skills.index_title')
         text = (text.rstrip() + f"\n\n{marker}\n") if text.strip() else f"{title}\n\n{marker}\n"
     text = text.rstrip() + f"\n{line}\n"
-    idx.write_text(text, encoding="utf-8")
+    if source is None:
+        idx.write_text(text, encoding="utf-8")
+    return text
 
 
 def _exit_process() -> None:  # вынесено для тестов
@@ -3548,7 +3651,9 @@ def tool_my_capabilities() -> str:
         offered = None
         if ctx is not None:
             try:
-                offered = [str(t.get("name") or "") for t in catalog_tools_for(ctx)]
+                plan = _TOOL_OFFERING.get()
+                catalog = plan.catalog if plan is not None else catalog_tools_for(ctx)
+                offered = [str(t.get("name") or "") for t in catalog]
             except Exception:
                 offered = None   # лучше промолчать о руках, чем соврать про них
         return capabilities.describe(_active_scope(), offered=offered)
@@ -3637,7 +3742,9 @@ def _target_is_stranger(resolved_id, target: str) -> bool:
 
 @frame_language.pinned
 def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
-                     after_run: str = "") -> str:
+                     after_run: str = "", work_id: str = "",
+                     focus_note_id: str | None = None,
+                     after_forge_task: str = "", after_forge_agent: str = "") -> str:
     """Наметить себе намерение к сроку — твой сознательный выбор вернуться к чему-то, не тикет.
     kind: wake (разбудить себя СО СВЯЗЬЮ) | window (уйти в фокус; Telethon закрыт) |
     message (в срок — живой ход с этим текстом и адресатом; отправишь рукой) | note (напоминание себе/владельцу) | email.
@@ -3651,6 +3758,7 @@ def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
     не было вовсе: любой её возврат к делу шёл через окно, то есть через разрыв Telegram, и
     цель, которой нужна была живая переписка, в нём не сбывалась по устройству. Отсюда петля
     26.07 — см. tasks.KINDS и test_window_loop."""
+    import work_lifecycle
     risky = False
     resolved_id = None
     if kind == "message":
@@ -3758,10 +3866,52 @@ def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
         # приняли и не записали, — ровно то, что уже признавали неправильным (rails).
         tool_journal("[подмена вида] запрошено окно сразу за окном — намечено пробуждение: "
                      f"окно рвёт Telegram, а цель «{goal[:80]}» этого не требовала", salience=2)
+    after_forge = (after_forge_task, after_forge_agent) if after_forge_task or after_forge_agent else None
+    if (work_lifecycle.enabled() and after_forge
+            and not work_id and focus_note_id is None and not when_text and not after_run
+            and not target and kind in {"wake", "window"} and not _is_rest_goal(goal)):
+        import work_bridge
+        try:
+            receipt = work_bridge.wait(BASE, current_tool_execution(), run_context.current_run(),
+                                       after_forge_task, after_forge_agent, goal)
+            if receipt:
+                return receipt
+        except work_bridge.work.Conflict as exc:
+            return "[work] " + str(exc)
+    if work_id or focus_note_id is not None or after_forge:
+        # Explicit personal return only; source/room text cannot declare a work binding.
+        owner_id = _stable_numeric_principal(os.getenv("PRAXIS_OWNER_ID"))
+        if (not current_run_id or run_now.scope != "owner"
+                or not (run_now.principal_id == PRAXIS_SELF_PRINCIPAL
+                        or (owner_id and _stable_numeric_principal(run_now.principal_id) == owner_id))
+                or not work_id or kind not in {"wake", "window"} or recur
+                or _is_rest_goal(goal)):
+            return "[remind_self] Для возврата нужна личная работа, её точный ID и разовый будильник."
+        try:
+            row = work_store.card(work_id)
+            if not row or row.get("id") != work_id or row.get("status") in work_store.TERMINAL:
+                return "[remind_self] Эта карточка работы закрыта или недоступна."
+            if any(t.get("work_id") == work_id for t in tasks.list_open()):
+                return "[remind_self] У этой работы уже есть ожидающий будильник."
+            if after_forge:
+                import forge
+                if work_lifecycle.enabled():
+                    import work_bridge
+                    if work_bridge.owns(BASE, *after_forge):
+                        return "[work] Результат уже связан с делом через Forge. Второй канал не создан."
+                if after_run or forge.observe_focus_child(row, *after_forge) is None:
+                    return "[remind_self] Нужен точный дочерний воркер этой работы; нельзя совмещать с after_run."
+            if focus_note_id is not None:
+                import work_focus
+                work_focus.bind_note(BASE, work_id, focus_note_id)
+        except (ValueError, OSError, work_store.WorkConflict):
+            return "[remind_self] Не удалось связать карточку с выбранной открытой общей запиской."
     t = tasks.add(kind, goal, when or None, target or None,
                   target_id=resolved_id, risky=risky, author="praxis",
                   after_run=after_run or None,
-                  swapped_from="window" if swapped else None)
+                  swapped_from="window" if swapped else None,
+                  **({"work_id": work_id} if work_id else {}),
+                  **({"after_forge": after_forge} if after_forge else {}))
     # Считаем ПОСЛЕ записи: фраза про темп включает и этот подъём, иначе число в ней на
     # единицу меньше того, что она про себя утверждает.
     crowded = _window_pace_note() if t["kind"] in ("window", "wake") else ""
@@ -3841,9 +3991,16 @@ def _window_pace_note() -> str:
 @frame_language.pinned
 def tool_my_agenda() -> str:
     """Что я себе наметила к сроку — мои осознанные намерения, не беклог обязательств."""
+    linked = ""
+    if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2":
+        import work_bridge
+        linked = work_bridge.agenda(BASE, run_context.current_run())
+    elif os.getenv("PRAXIS_WORK_OVERVIEW") == "1":
+        import work_overview
+        linked = work_overview.private_overview(BASE, run_context.current_run())
     items = tasks.list_open()
     if not items:
-        return frame_language.text('lifecycle.result.agenda_empty')
+        return frame_language.text('lifecycle.result.agenda_empty') + linked
     def _who(t):
         a = t.get("author") or "praxis"
         out = "" if a == "praxis" else frame_language.text('lifecycle.result.agenda_author', author=(frame_language.text('lifecycle.result.owner') if a=='owner' else a))
@@ -3858,7 +4015,7 @@ def tool_my_agenda() -> str:
             out += f" · ⚠ {trouble}"
         return out
     return "\n".join(f"#{t['id']} [{t['kind']}]{frame_language.text('lifecycle.result.agenda_risky') if t.get('risky') else ''} "
-                     f"{t['goal']} — {t['recur'] or t['when'] or 'asap'}{_who(t)}" for t in items)
+                     f"{t['goal']} — {t['recur'] or t['when'] or 'asap'}{_who(t)}" for t in items) + linked
 
 
 @frame_language.pinned
@@ -4004,6 +4161,14 @@ def _direct_send_outcome(label: str, exc: BaseException) -> str:
     отказ транспорта по-прежнему говорит «не ушло» — потому что это правда.
     """
     execution = current_tool_execution() or {}
+    if getattr(exc, "delivery_unknown", False) is True:
+        tool_report.note(outcome="in_doubt")
+        prefix = getattr(exc, "confirmed_prefix", None)
+        if isinstance(prefix, tuple) and len(prefix) == 3:
+            first, count, total = prefix
+            return frame_language.text("outbound.result.telegram_partial", label=label,
+                                       first=first, count=count, total=total)
+        return frame_language.text('outbound.result.telegram_unknown', label=label)
     entry = _direct_outbox_state(str(execution.get("idempotency_key") or ""))
     state = str((entry or {}).get("state") or "")
     reason = _clip_reason(f"{type(exc).__name__}: {exc}")
@@ -4031,8 +4196,40 @@ def _direct_send_outcome(label: str, exc: BaseException) -> str:
     return _noted("failed", frame_language.text('outbound.result.direct_failed', reason=reason))
 
 
+def _telegram_reply_refs(ctx: "ChannelContext") -> list[str]:
+    """Address examples for the current frame. History remains addressable."""
+    if ctx.chat_id is None or str(ctx.chat_id).startswith(("matrix:", "window")):
+        return []
+    route = telegram_topics.route_from_reference(ctx.chat_id)
+    ids = [ctx.origin_message_id, ctx.address_message_id]
+    ids.extend(row[0] for row in (ctx.reply_targets or ()) if row)
+    return list(dict.fromkeys(f"{route.selector}/{mid}" for mid in ids
+                              if type(mid) is int and mid > 0))
+
+
+def _reply_parent(ctx: "ChannelContext", raw: str) -> str | None:
+    """Check the destination, independent of which messages appeared in this turn."""
+    if not raw or str(ctx.chat_id).startswith(("matrix:", "window")):
+        return raw
+    route = telegram_topics.route_from_reference(ctx.chat_id)
+    if ctx.room_id is not None and str(ctx.room_id) not in {str(route.peer_id), str(ctx.chat_id)}:
+        return None
+    selector, slash, mid = raw.rpartition("/")
+    if slash:
+        if selector != route.selector:
+            return None
+    elif ctx.is_dm and re.fullmatch(r"[1-9][0-9]*", str(ctx.chat_id)):
+        mid = raw.removeprefix("#")
+    else:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", mid) or int(mid) > 2147483647:
+        return None
+    return mid if slash else raw
+
+
 @frame_language.pinned
-def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None = None) -> str:
+def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None = None,
+               reply_route: str = "") -> str:
     """Ответить собеседнику ЭТОГО хода. Моя реплика уходит только так.
 
     ⚑ ЭТА РУКА — И ЕСТЬ МОЯ РЕЧЬ В РАЗГОВОРЕ, а не дополнение к ней.
@@ -4052,15 +4249,29 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
     под поднятым рычагом исходящая граница чат-хода больше не носит текст. Второй шов
     здесь стоил бы ровно того, что стоил 05.08 — повторов, которых я не совершала.
 
-    `reply_to` — id сообщения, на которое отвечаю (прежняя in-band директива `ОТВЕТ->#id`
-    была строкой внутри моего же текста; теперь это аргумент, и парсеру нечего угадывать).
+    В группе Telegram передаю полный reply_to с адресом чата и темы.
+    Можно цитировать историю. Чтение другой комнаты не меняет адрес ответа.
     """
     draft = str(text or "").strip()
     if not draft:
         return _noted("refused", frame_language.text('outbound.result.reply_empty'))
     ctx, _outbound = _TURN_CHANNEL.get(), _TURN_OUTBOUND.get()
-    if ctx is None or ctx.chat_id is None:
+    if ctx is None:
         return _noted("refused", frame_language.text('outbound.result.reply_context'))
+    routes = _OWNER_REPLY_ROUTE.get() or {}
+    selected = reply_routes.resolve(routes, reply_route, reply_to)
+    if selected is None:
+        choices = ", ".join(["turn", *sorted(key for key in routes if key)])
+        return _noted("refused", frame_language.text("outbound.result.reply_address", choices=choices))
+    direct, reply_to = selected
+    # 20.12: a roomless turn answers ONLY through an owner-direct route.
+    if direct is None and ctx.chat_id is None:
+        return _noted("refused", frame_language.text('outbound.result.reply_context'))
+    if direct is not None:
+        ctx = replace(ctx, chat_id=direct, room_id=direct, is_dm=True, known=True,
+                      _scope_override="owner", reply_targets=(), origin_message_id=None,
+                      origin_text="", address_message_id=None, telegram_root_group=False,
+                      title=None)
     # ⚠ МОЁ СОБСТВЕННОЕ РЕШЕНИЕ МОЛЧАТЬ ОБЯЗАНО ДЕРЖАТЬ, ИНАЧЕ ЕГО РАСПИСКА ВРЁТ.
     # `stay_silent` отвечает мне «текст этого хода не уйдёт». Пока рука ответа не читала
     # держатель, я могла позвать её следом — и ответ уходил вопреки только что принятому
@@ -4070,6 +4281,9 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
     if isinstance(holder, dict) and holder.get("chosen"):
         tool_report.note(outcome="refused")
         return (frame_language.text('outbound.result.reply_silent', reason=(' ('+_clip_reason(holder.get('why'),120)+')' if holder.get('why') else '')))
+    parent = _reply_parent(ctx, str(reply_to if reply_to is not None else "").strip())
+    if parent is None:
+        return _noted("refused", frame_language.text("work.reply_parent"))
     fn = _TELETHON.get("reply")
     if not fn:
         return _noted("failed", frame_language.text('outbound.result.bridge'))
@@ -4112,7 +4326,7 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
         tool_report.note(outcome="refused")
         return (frame_language.text('outbound.result.reply_duplicate'))
     try:
-        out = fn(str(ctx.chat_id), guarded, str(reply_to or "").strip())
+        out = fn(str(ctx.chat_id), guarded, parent)
     except DurableSideEffectPending:
         raise
     except Exception as e:
@@ -4167,7 +4381,25 @@ def tool_end_turn(outcome: str = "", note: str = "") -> str:
     if kind == "blocked" and not text:
         tool_report.note(outcome="refused")
         return (frame_language.text('lifecycle.result.end_blocked'))
-    work_loop.note_finished(f"{kind}: {text}" if text else kind)
+    current = run_context.current_run()
+    if _linked_window(current):
+        import work_closing
+        import work_return
+        execution = current_tool_execution() or {}
+        args = execution.get("args") or {}
+        request = work_closing.execution_request(execution, current, "end_turn", args)
+        if (request is None or args.get("outcome", "") != outcome or args.get("note", "") != note
+                or not work_loop.reply_hand_enabled()):
+            return _noted("refused", "[work] Закрыть этот ход можно только прямым end_turn.")
+        try:
+            work_return.before_tool(
+                BASE, current, _runs(), closing=request, started=True,
+                finish=lambda: work_loop.note_finished(f"{kind}: {text}" if text else kind))
+        except Exception:
+            log.warning("linked end_turn withheld at commit", exc_info=True)
+            return _noted("refused", "[work] Закрытие не подтверждено: допуск изменился.")
+    else:
+        work_loop.note_finished(f"{kind}: {text}" if text else kind)
     tool_report.note(outcome="ok", target=kind)
     return (frame_language.text('lifecycle.result.end_closed', kind=kind, note=(frame_language.text('lifecycle.result.end_note', text=text[:200]) if text else '')))
 
@@ -4245,7 +4477,13 @@ def tool_narrate(text: str, task_id: str = "") -> str:
         return (frame_language.text('outbound.result.narration_cap', cap=core_narration.TEXT_CAP, size=len(body)))
     dest = ""
     if str(task_id or "").strip():
+        task_id = str(task_id).strip()
         dest = forge.task_origin(task_id)
+        import work_return
+        try:
+            work_return.checked_narration_origin(BASE, run_context.current_run(), task_id, dest)
+        except Exception:
+            return _noted("refused", "Адрес связанной задачи не подтверждён. Наррация остановлена.")
         if not dest:
             hint = (frame_language.text('outbound.result.hint_chat') if _active_chat()
                     else frame_language.text('outbound.result.hint_owner'))
@@ -4420,6 +4658,33 @@ def tool_telegram_account(action: str, target: str = "", followup_id: str = "",
 
 
 @frame_language.pinned
+def _owner_telegram_tool(method: str, **arguments) -> str:
+    """Call the second account without entering the main Telegram runner."""
+    if isinstance(arguments.get("params"), dict) and _valid_critical_param_marker(arguments["params"]):
+        return "Нужен новый точный вызов. Чувствительные параметры сохранены как непрозрачная метка."
+    execution = current_tool_execution() or {}
+    try:
+        if owner_telegram_rpc.mutates(method, arguments):
+            current = run_context.current_run()
+            if (not current or not _is_sovereign_actor() or current.run_id != execution.get("run_id")
+                    or execution.get("tool") != method or execution.get("args") != arguments):
+                raise owner_telegram_rpc.Refused("owner Telegram invocation is not current")
+            _check_linked_tool(current)
+        with owner_telegram_rpc.authorize(_runs(), execution, method, arguments,
+                                          _durable_tool_input(method, arguments)) as identity:
+            result = owner_telegram_rpc.run_tool_script(method, arguments, identity)
+    except owner_telegram_rpc.Refused:
+        result = {"status": "refused", "reason": "inactive_owner_invocation"}
+    status = result.get("status")
+    if status == "in_doubt":
+        tool_report.note(outcome="in_doubt")
+    elif status in {"refused", "denied", "login_required", "account_mismatch", "unavailable", "offline", "starting"}:
+        tool_report.note(outcome="refused")
+    elif status in {"error", "retryable_error", "retry_later"}:
+        tool_report.note(outcome="failed")
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
 def tool_add_alias(name: str, canonical: str) -> str:
     """PASS 8.6: связать имя-алиас с существующим досье («владелец» ↔ sample-owner)."""
     slug = graph.resolve(canonical)
@@ -4518,9 +4783,10 @@ def tool_fs_write(path: str, content: str, proposal_id: str = "",
     denied = stewardship.check(path=path, op="write")
     if denied:
         return denied
-    pre_dirt = _pre_shell_dirt()  # чужая грязь не приписывается ей (как у shell)
+    pre_dirt = None if proposal_id else _pre_shell_dirt()
     out = workshop.fs_write(path, content, proposal_id, overwrite=overwrite, force=force, expected_sha256=expected_sha256)
-    _autocommit_self_edit(pre_dirt)  # правки soul/memory коммитятся как у shell; workspace — свой git
+    if pre_dirt is not None:
+        _autocommit_self_edit(pre_dirt)
     return out
 
 
@@ -4537,13 +4803,25 @@ def tool_edit(action: str, path: str='', content: str='', old: str='', new: str=
             if denied:
                 tool_report.note(outcome='refused', target=str(target))
                 return editor.render(editor.refusal(denied, files))
-    pre_dirt = _pre_shell_dirt() if not task_id else None
+    started = time.monotonic()
+    # Workshop confines proposal writes to .proposals/<id>. A status pair in
+    # the main checkout can only pick up unrelated concurrent changes there.
+    track_home = not task_id and not proposal_id
+    pre_dirt = _pre_shell_dirt() if track_home else None
+    prepared = time.monotonic()
     out = editor.edit(action=action,path=path,content=content,old=old,new=new,patch=patch,
                       expected_sha256=expected_sha256,files=files,mode=mode,task_id=task_id,all=all,
                       proposal_id=proposal_id,overwrite=overwrite,force=force,
                       _script_context=script_context)
+    edited = time.monotonic()
     if pre_dirt is not None:
         _autocommit_self_edit(pre_dirt)
+    if not task_id:
+        ended = time.monotonic()
+        log.info("home_edit_timing proposal=%s main_git=%s pre_git_ms=%.3f edit_ms=%.3f "
+                 "post_git_ms=%.3f total_ms=%.3f", bool(proposal_id), track_home,
+                 (prepared-started)*1000 if track_home else 0, (edited-prepared)*1000,
+                 (ended-edited)*1000 if track_home else 0, (ended-started)*1000)
     return out
 
 
@@ -4566,11 +4844,35 @@ def tool_coding_session(action: str, task_id: str = "", goal: str = "",
                         submit: bool = True, reviewer: str = "",
                         success_criteria: list[str] | None = None,
                         verify_commands: list[str] | None = None,
-                        max_active_workers: int = 16) -> str:
+                        max_active_workers: int = 16, work: dict | None = None) -> str:
     """Жизненный цикл coding-задачи: открыть, увидеть, закончить или перечислить.
     scope='host' открывает задачу НА ХОСТЕ от рута; scope='windows' — deprecated прокси
     (PASS 30 Этап 3: прямой путь на Windows — глаголы computer.*)."""
+    import work_lifecycle
     action = str(action or "").strip().lower()
+    if work is not None:
+        import work_bridge
+        try:
+            if action == "work":
+                answer = work_bridge.decide(BASE, task_id, current_tool_execution(),
+                                            run_context.current_run(), work, _runs())
+                if isinstance(work, dict) and work.get("action") == "observe":
+                    tool_report.note(outcome="ok")
+                return answer
+            if action != "start" or scope != "self" or task_id:
+                return "[work] unsupported work operation"
+            options = dict(target=target, isolation=isolation, priority=priority,
+                           origin_chat=str(_active_chat() or ""), success_criteria=success_criteria,
+                           verify_commands=verify_commands, max_active_workers=max_active_workers)
+            out = work_bridge.start(BASE, current_tool_execution(), run_context.current_run(),
+                                    _TURN_CHANNEL.get(), work, goal, options)
+            if getattr(out, "task_id", ""):
+                tool_journal(frame_language.text("forge.start.linked", goal=goal[:180]), salience=2)
+            return out
+        except work_bridge.work.Conflict as exc:
+            if isinstance(work, dict) and work.get("action") == "observe":
+                tool_report.note(outcome="refused")
+            return "[work] " + str(exc)
     if action == "start":
         origin = str(_active_chat() or "")  # тред-заказчик — для наррации/forge_event
         # Напоминалку про narrate здесь СНЯЛИ (решение владельца 22.07): однотипные
@@ -4600,7 +4902,11 @@ def tool_coding_session(action: str, task_id: str = "", goal: str = "",
     if action in {"stop", "pause", "resume"}:
         return json.dumps(forge.control(task_id, action), ensure_ascii=False)
     if action == "status":
-        return forge.inspect(task_id, "status")
+        out = forge.inspect(task_id, "status")
+        if work_lifecycle.enabled():
+            import work_bridge
+            out += work_bridge.status(BASE, task_id, run_context.current_run(), _runs())
+        return out
     if action == "list":
         return forge.list_tasks()
     if action == "finish":
@@ -5006,9 +5312,14 @@ def tool_fs_read(path: str = "", start: int = 0, end: int = 0, task_id: str = ""
         target = workshop._resolve_read(path)
         if target is None or not target.is_file():
             return workshop.fs_read(path, start, end)
+        # The desktop stores code separately from data. Only a data file has a
+        # home-relative address. Keep the already validated caller's address
+        # for kit resources and code so that the next page resolves it again.
+        display = path.strip() if (path.strip().startswith("kit://")
+                                   or not target.is_relative_to(workshop.BASE)) else ""
         return forge.noted(forge._read_page(target, workshop.BASE, target.read_bytes(), start=start, end=end,
                                             start_char=start_char, expected_sha256=expected_sha256,
-                                            **({'display_path': path} if path.startswith('kit://') else {})), "ok")
+                                            display_path=display), "ok")
     return _home_fs_read(path, start, end)
 
 
@@ -5428,17 +5739,22 @@ def tool_coding_process(task_id: str, action: str, process_id: str = "",
 
 def tool_coding_agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
                       role: str = "worker", max_iters: int = 0, tail: int = 10000,
-                      model: str = "", result_sha256: str = "",
-                      disposition: str = "", phase: str = "",
-                      success_criteria: list[str] | None = None,
-                      payload_sha256: str = '', kind: str = 'payload', offset: int = 0,
-                      limit: int = 8000, after_seq: int = 0) -> str:
-    return forge.agent(task_id, action=action, agent_id=agent_id, brief=brief, role=role,
-                       model=model, max_iters=max_iters, tail=tail,
-                       result_sha256=result_sha256, disposition=disposition,
-                       phase=phase, success_criteria=success_criteria,
-                       payload_sha256=payload_sha256, kind=kind, offset=offset,
-                       limit=limit, after_seq=after_seq)
+                      model: str = "", result_sha256: str = "", disposition: str = "",
+                      phase: str = "",success_criteria: list[str] | None = None,
+                      payload_sha256: str = '',kind: str = 'payload',offset: int = 0,
+                      limit: int = 8000,after_seq: int = 0,sources: list[dict] | None = None) -> str:
+    import work_lifecycle
+    def render():
+        return forge.agent(task_id, action=action, agent_id=agent_id, brief=brief, role=role,
+                           model=model, max_iters=max_iters, tail=tail,result_sha256=result_sha256,
+                           disposition=disposition,phase=phase,success_criteria=success_criteria,
+                           payload_sha256=payload_sha256,kind=kind,offset=offset,limit=limit,after_seq=after_seq,
+                           **({'sources': sources} if sources is not None else {}))
+    if action == "poll" and work_lifecycle.enabled():
+        import work_bridge
+        return work_bridge.poll(BASE, _TOOL_EXECUTION.get(), run_context.current_run(),
+                               task_id, agent_id, render)
+    return render()
 
 
 def tool_coding_checkpoint(task_id: str, message: str = "forge checkpoint") -> str:
@@ -5448,18 +5764,47 @@ def tool_coding_checkpoint(task_id: str, message: str = "forge checkpoint") -> s
 def tool_coding_verify(task_id: str, action: str = "plan", verification_id: str = "",
                        commands: str = "", full: bool = False, max_parallel: int = 4,
                        timeout: int = 900, tail: int = 12000) -> str:
-    return forge.verify(task_id, action=action, verification_id=verification_id,
-                        commands=commands, full=full, max_parallel=max_parallel,
-                        timeout=timeout, tail=tail)
+    import work_lifecycle
+    def render():
+        return forge.verify(task_id, action=action, verification_id=verification_id,
+                           commands=commands, full=full, max_parallel=max_parallel,
+                           timeout=timeout, tail=tail)
+    if action == "poll" and work_lifecycle.enabled():
+        import work_bridge
+        return work_bridge.poll(BASE, _TOOL_EXECUTION.get(), run_context.current_run(),
+                               task_id, verification_id, render, tool="coding_verify")
+    return render()
 
 
 def tool_coding_swarm(task_id: str, action: str = "status", plan: str = "",
                       node_id: str = "", kind: str = "finding", message: str = "",
                       files: list[str] | None = None, max_parallel: int = 8,
                       result_sha256: str = "") -> str:
-    return forge.swarm(task_id, action=action, plan=plan, node_id=node_id, kind=kind,
+    selected = False
+    if str(action).strip().lower() == "checkpoint":
+        try:
+            requested = json.loads(plan or message or "{}")
+            selected = isinstance(requested, dict) and requested.get("next_hour") is True
+        except (ValueError, TypeError):
+            pass
+    if selected:
+        from run_context import current_run
+        active = current_run()
+        owner = _stable_numeric_principal(os.getenv("PRAXIS_OWNER_ID"))
+        if (not active or active.scope != "owner" or
+                not (active.principal_id == PRAXIS_SELF_PRINCIPAL or
+                     (owner and _stable_numeric_principal(active.principal_id) == owner))):
+            return "next_hour requires a private owner or self window"
+    result = forge.swarm(task_id, action=action, plan=plan, node_id=node_id, kind=kind,
                        message=message, files=files or [], max_parallel=max_parallel,
                        result_sha256=result_sha256)
+    if selected:
+        import hour_focus
+        try:
+            return hour_focus.remember(task_id, result)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return result + "\nNext-hour selection not confirmed. Inspect checkpoint before retry."
+    return result
 
 
 def tool_coding_learn(task_id: str, action: str = "recall", query: str = "",
@@ -6186,6 +6531,8 @@ def tool_send_media(path: str, kind: str, caption: str = "", voice_note: bool = 
         except DurableSideEffectPending:
             raise
         except Exception as e:
+            if getattr(e, "delivery_unknown", False) is True:
+                return _direct_send_outcome(frame_language.text('outbound.result.label_file'), e)
             return frame_language.text('outbound.result.media_error', error=type(e).__name__, reason=_clip_reason(e,150))
     return _stage_turn_media(p, kind=kind, caption=caption, voice_note=voice)
 
@@ -6551,7 +6898,7 @@ def _forge_task_receipt(task_id: str) -> dict:
         return {}
 
 
-def _receipt_for_outstanding(started: dict) -> tuple[str, dict] | None:
+def _receipt_for_outstanding(started: dict, *, run_id: str = "", call_id: str = "") -> tuple[str, dict] | None:
     """Собственная расписка незакрытого вызова -> (outcome, улика); None — улики нет.
 
     Только ПОЛОЖИТЕЛЬНАЯ улика. Отсутствие записи ничего не доказывает и молча
@@ -6559,6 +6906,10 @@ def _receipt_for_outstanding(started: dict) -> tuple[str, dict] | None:
     """
     tool = str(started.get("tool") or "")
     args = dict(started.get("args") or {})
+    if tool == "coding_review" and args.get("action") == "decide":
+        import forge_review
+        proof = forge_review.decision_receipt(run_id, call_id, args)
+        return ("completed", proof) if proof else None
     if tool == "coding_session" and str(args.get("action") or "").lower() == "finish":
         task_id = str(args.get("task_id") or "").strip()
         if not task_id:
@@ -6597,7 +6948,7 @@ def reconcile_in_doubt_from_receipts(*, run_ids=None) -> list[dict]:
         if run_ids is not None and run_id not in run_ids:
             continue
         for call_id, started in sorted(_outstanding_rows(run_id).items()):
-            found = _receipt_for_outstanding(started)
+            found = _receipt_for_outstanding(started, run_id=run_id, call_id=call_id)
             if found is None:
                 continue
             outcome, proof = found
@@ -6749,11 +7100,28 @@ def tool_coding_control(task_id: str,action: str,agent_id: str = '',expected_gen
 
 
 def tool_coding_review(task_id: str,action: str = 'status',**kwargs) -> str:
+    import work_lifecycle
     import forge_review
-    return forge_review.command(task_id,action,**kwargs)
+    def render():
+        return forge_review.command(task_id,action,_execution=current_tool_execution(),**kwargs)
+    if action == "status" and work_lifecycle.enabled():
+        import work_bridge
+        return work_bridge.poll(BASE, _TOOL_EXECUTION.get(), run_context.current_run(),
+                               task_id, kwargs.get("review_id"), render, tool="coding_review")
+    return render()
+
+
+def tool_browser(action: str, url: str = "", selector: str = "", text: str = "",
+                 path: str = "", timeout_ms: int | None = None, max_chars: int = 20000,
+                 full_page: bool = False) -> str:
+    import browser_session
+    return browser_session.command(
+        action, url=url, selector=selector, text=text, path=path,
+        timeout_ms=timeout_ms, max_chars=max_chars, full_page=full_page)
 
 
 TOOL_IMPL = {
+    'browser': tool_browser,
     'generate_image': tool_generate_image,
     'recall': tool_recall,
     'remember': tool_remember,
@@ -6805,6 +7173,7 @@ TOOL_IMPL = {
     'update_profile': tool_update_profile,
     'react': tool_react,
     'telegram_account': tool_telegram_account,
+    **{name: functools.partial(_owner_telegram_tool, name) for name in owner_telegram_tools.NAMES},
     'fs_read': tool_fs_read,
     'edit': tool_edit,
     'fs_search': tool_fs_search,
@@ -6976,6 +7345,7 @@ BASE_TOOLS = list(windows_mcp_tools.TOOLS) + [
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "что сказать собеседнику"},
+                "reply_route": {"type": "string", "description": "Если в ход вошло личное сообщение из другого канала, укажи для каждой реплики turn для исходной комнаты или точный код owner:… из сообщения владельца. reply_to выбирает только сообщение внутри комнаты."},
                 "reply_to": {"type": "string",
                              "description": "id сообщения, на которое отвечаешь (необязательно)"},
                 "spelling_confirm_text": {"type": "string", "description": outgoing_spelling.CONFIRM_RU},
@@ -7333,20 +7703,28 @@ MANAGE_ROOM_TOOL = {
 WRITE_SKILL_TOOL = {
     "name": "write_skill",
     "description": (
-        "Записать себе новый навык в soul/skills/<name>.md (твоя процедурная память). "
-        "content — markdown тела навыка. Обновит индекс навыков и переиндексирует. "
-        "from_note — id заметки, из которой вырос навык (если кристаллизуешь урок): текст "
-        "навыка он не меняет, но по нему потом открывается цепочка manage_notes(chain)."
+        "Создать или полностью переписать навык и его место в твоей работе. Перед перезаписью "
+        "прочитай прежний текст целиком. purpose — зачем навык; trigger — конкретная ситуация, "
+        "при которой открыть его ДО первого действия, и цена пропуска; domains — где держать "
+        "короткую resident-опору: chat/group/work/wake или always; resident — сама короткая "
+        "опора, '' чтобы снять резидентность. Для resident нужен хотя бы один домен, для '' — "
+        "domains=[]. from_note — id заметки-источника или ''."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
-            "name": {"type": "string"},
-            "content": {"type": "string", "description": "markdown тела навыка"},
+            "name": {"type": "string", "description": "название и адрес навыка"},
+            "content": {"type": "string", "description": "полный Markdown навыка"},
+            "purpose": {"type": "string", "description": "одна строка: какой результат даёт навык"},
+            "trigger": {"type": "string", "description": "одна строка без |: когда открыть до действия и что теряется без чтения"},
+            "domains": {"type": "array", "items": {"type": "string",
+                        "enum": list(resident_skills.DOMAIN_ALIASES)}, "uniqueItems": True,
+                        "description": "ситуации резидентности; [] когда resident=''"},
+            "resident": {"type": "string", "description": "короткий постоянный текст; '' снимает резидентность"},
             "from_note": {"anyOf": [{"type": "string"}, {"type": "null"}],
-                          "description": "id заметки-источника урока, необязательно"},
+                          "description": "id заметки-источника урока; '' если её нет"},
         },
-        "required": ["name", "content", "from_note"],
+        "required": ["name", "content", "purpose", "trigger", "domains", "resident", "from_note"],
         "additionalProperties": False,
     },
 }
@@ -7577,12 +7955,19 @@ REMIND_SELF_TOOL = {
     "input_schema": {"type": "object", "properties": {
         "kind": {"type": "string", "enum": ["wake", "window", "email", "message", "note"]},
         "goal": {"type": "string"}, "when": {"type": "string"}, "target": {"type": "string"},
-        "after_run": {"type": "string"}},
+        "after_run": {"type": "string"},
+        "work_id": {"type": "string", "description": "Exact open work card ID for a one-shot return. wake keeps Telegram connected; window is a private retreat."},
+        "focus_note_id": {"type": "string", "description": "Optional open global authored note to link to this work; empty detaches it. Omission leaves the prior link alone."},
+        "after_forge_task": {"type": "string", "description": "Wait for a saved terminal result from one direct Forge child of the named work; supply both IDs. Not with after_run."},
+        "after_forge_agent": {"type": "string", "description": "Exact Forge child ID in after_forge_task. This is a new activation of the same work, not replay of a prior run."}},
         "required": ["kind", "goal"]},
 }
 
 MY_AGENDA_TOOL = {"name": "my_agenda", "description": "Что я себе наметила к сроку — мои намерения, не беклог.",
                   "input_schema": {"type": "object", "properties": {}, "required": []}}
+
+if os.getenv("PRAXIS_WORK_OVERVIEW") == "1":
+    MY_AGENDA_TOOL["description"] += " В личном ходе по запросу покажет сводку дел без запуска."
 
 UNSCHEDULE_TOOL = {"name": "unschedule", "description": "Снять намеченное по id.",
                    "input_schema": {"type": "object", "properties": {"task_id": {"type": "string"}},
@@ -8212,7 +8597,16 @@ MEMORY_COMPACT_TOOL = {
         "since": {"type": "string",
                   "description": "ISO-дата: только свёртки, чей конец не раньше неё"},
         "limit": {"type": "integer",
-                  "description": "сколько показать (list) или перевыпустить (refold)"},
+                  "description": "сколько источников выбрать (prepare: auto — до 100, hot — до 500; по умолчанию 50), "
+                                 "показать (list) или перевыпустить (refold)"},
+        "source_kind": {"type": "string", "enum": ["auto", "hot"],
+                        "description": "prepare only: under hard pressure auto takes the hot prefix before old refresh "
+                                       "work; soft pressure keeps refresh first. An explicit compact_id keeps its exact "
+                                       "target. hot takes the provable old hot prefix, keeps the latest message and "
+                                       "skips refresh and tiers."},
+        "budget_chars": {"type": "integer", "minimum": 1, "maximum": 96000,
+                         "description": "prepare only: budget for complete JSON sources, default 48000; up to 96000 "
+                                        "explicitly. One source (two for tiers) may exceed it and is never clipped."},
         "start_char": {"type": "integer", "minimum": 0,
                        "description": "read only: exact Unicode character offset; use next_start_char."},
         "expected_sha256": {"type": "string",
@@ -8403,7 +8797,7 @@ def second_look(brief: str) -> str:
             if resp.stop_reason == "tool_use":
                 blocks, results = [], []
                 for b in resp.blocks:
-                    if b["type"] == "text":
+                    if b["type"] == "text" or b["type"] in llm.SIGNED_THINKING_TYPES:
                         blocks.append(b)
                     elif b["type"] == "tool_use":
                         blocks.append(b)
@@ -8706,6 +9100,25 @@ SHARED_CONTEXT_TOOLS = [SEARCH_CHATS_TOOL, SEARCH_PRIVATE_MESSAGES_TOOL,
 import forge_tools
 forge_tools.extend(FORGE_TOOLS, _obj)
 
+
+
+BROWSER_TOOL = {
+    "name": "browser",
+    "description": "Headless-браузер текущего хода: open (URL или существующий HTML-файл), read (URL, title и текст body), click, input, screenshot, status, close. Сессия принадлежит run и переживает отдельные вызовы; на Windows использует системный Edge/Chrome, без скачивания браузера. selector — CSS для click/input; path — куда сохранить PNG; max_chars ограничивает read. Ошибка возвращается с ok=false и классом ошибки; не выдавай действие за выполненное без ok=true.",
+    "input_schema": {
+        "type": "object", "properties": {
+            "action": {"type": "string", "enum": ["open", "read", "click", "input", "screenshot", "status", "close"], "description": "Действие с текущей страницей."},
+            "url": {"type": "string", "description": "open: http(s) URL или путь к существующему HTML-файлу."},
+            "selector": {"type": "string", "description": "click/input: CSS-селектор элемента."},
+            "text": {"type": "string", "description": "input: новый текст поля."},
+            "path": {"type": "string", "description": "screenshot: путь PNG; пусто — файл в workspace текущего run."},
+            "timeout_ms": {"type": "integer", "description": "Ожидание навигации/действия, по умолчанию 30000."},
+            "max_chars": {"type": "integer", "description": "read: максимум знаков текста, по умолчанию 20000."},
+            "full_page": {"type": "boolean", "description": "screenshot: вся страница, не только viewport."},
+        }, "required": ["action"],
+    },
+}
+
 OWNER_TOOLS = [PYTHON_TOOL, RUN_COMMAND_TOOL, CODE_QUERY_TOOL, PROPOSAL_TOOL, PROJECT_TOOL, MEMORY_GRAPH_TOOL, SHELL_TOOL, MANAGE_ROOM_TOOL, WRITE_SKILL_TOOL, RESTART_SELF_TOOL,
                 FREEZE_CHAT_TOOL, PANIC_TOOL, GET_ID_TOOL,
                  MANAGE_NOTES_TOOL, MEMORY_COMPACT_TOOL,
@@ -8721,7 +9134,7 @@ OWNER_TOOLS = [PYTHON_TOOL, RUN_COMMAND_TOOL, CODE_QUERY_TOOL, PROPOSAL_TOOL, PR
                SERVER_STATUS_TOOL,    # PASS 17.A/B: глаза и логи
                MANAGE_SERVICE_TOOL,                     # PASS 17.B: руки на своих сервисах
                   # PASS 17.C: заявки на правку хоста
-               COMPUTER_TOOL,
+               COMPUTER_TOOL, BROWSER_TOOL,
                ] + WORKSHOP_TOOLS + FORGE_TOOLS
 
 # Praxis is a sovereign actor with the same operational hands as the owner.  Only
@@ -8745,8 +9158,14 @@ def tool_task_control(action: str, summary: str = "", evidence: str = "",
     run_id = str(getattr(current, "run_id", "") or "")
     row = None
     try:
-        row = work_store.for_run(run_id) if run_id else None
+        bound_work_id = getattr(current, "work_id", "")
+        row = work_store.card(bound_work_id) if bound_work_id else (
+            work_store.for_run(run_id) if run_id else None)
+        if bound_work_id and (not row or row.get("status") in work_store.TERMINAL):
+            return _noted("refused", "[task_control] bound work was closed or is unavailable.")
     except Exception:
+        if getattr(current, "work_id", ""):
+            return _noted("refused", "[task_control] cannot read bound work.")
         log.warning("карточка работы не прочиталась [%s]", run_id, exc_info=True)
     if name == "done" and _work_dod_enabled():
         accepted, why = work_store.dod_verdict(row, evidence)
@@ -9012,7 +9431,8 @@ HAND_GROUPS = (('файлы и Python',
  ('конец хода', ('end_turn',)))
 
 # Назначение одной строкой, от первого лица. Нет в словаре — первая фраза описания.
-HAND_PURPOSE = {'generate_image': 'сгенерировать или изменить изображение отдельной моделью через реле',
+HAND_PURPOSE = {'browser': 'открыть и проверить страницу в headless-браузере текущего хода',
+ 'generate_image': 'сгенерировать или изменить изображение отдельной моделью через реле',
  'reply': 'ответить собеседнику; только так реплика уходит человеку',
  'end_turn': 'закрыть ход явным исходом: done / wait / blocked',
  'stay_silent': 'осознанно промолчать, записав себе причину',
@@ -9032,7 +9452,7 @@ HAND_PURPOSE = {'generate_image': 'сгенерировать или измен�
  'memory_compact': 'мои свёртки памяти: list / read / rewrite / refold — моё слово о прожитом',
  'manage_loop': 'мои нити внимания: close / park / reopen / list',
  'home_note': 'строка в общий домашний слой (владелец и родные)',
- 'write_skill': 'записать себе новый навык в soul/skills',
+ 'write_skill': 'записать навык, его триггер и резидентность в soul/skills',
  'manage_desire': 'мои намерения: notice → want → choose → act, с доказательствами',
  'remind_self': 'наметить себе возврат к сроку: пробуждение или окно',
  'my_agenda': 'что я себе наметила к сроку',
@@ -9089,6 +9509,7 @@ HAND_PURPOSE = {'generate_image': 'сгенерировать или измен�
  'reconcile_run': 'закрыть застрявший прогон in_doubt',
  'describe': 'показать схему руки из указателя',
  'call': 'позвать руку из указателя по имени',
+ 'tool_profile': 'текущий профиль инструментов и выбор схем для следующих ходов',
  'python': 'выполнить Python с готовым h',
  'run_command': 'запустить программу точным argv, без shell',
  'code_query': 'свидетельства по коду дома, задачи или внешнего дерева: определения, вызовы и ссылки; '
@@ -9100,6 +9521,9 @@ HAND_PURPOSE = {'generate_image': 'сгенерировать или измен�
  'clear_owner_marks': 'посмотреть или снять метки правок владельца после их учёта'}
 
 _TOOL_CATALOG: ContextVar["dict | None"] = ContextVar("praxis_tool_catalog", default=None)
+_TOOL_OFFERING: ContextVar[tool_offerings.OfferingPlan | None] = ContextVar(
+    "praxis_tool_offering", default=None,
+)
 
 def tool_pointers_enabled() -> bool:
     """Старые call/describe указатели; off — все схемы родные (h.hand только для скриптов)."""
@@ -9149,17 +9573,21 @@ def _hands_contract_text() -> str:
     # владелец 10.11: все руки родные и все права везде; h.hand — инструмент скриптов, не экономия.
     families = "\n".join(frame_language.owned_label(label) + ": " + ", ".join(names) + "."
                          for label, names in HAND_GROUPS)
+    if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2":
+        families += "\n" + frame_language.text("work.schema") + " " + frame_language.text("work.wait")
     return (frame_language.text('owned.agent.d0abb0ef2e02') + families + frame_language.text('owned.agent.a70451c5d2a9', v0=workshop.SEARCH_SECONDS, v1=workshop.SEARCH_CAP, v2=workshop.SEARCH_SCAN_CAP))
 
 
 @frame_language.pinned
-def hands_pointer_text(catalog: list) -> str:
+def hands_pointer_text(catalog: list, native_names: frozenset[str] | None = None) -> str:
     """Frame-language navigation, with stable tool signatures and schema descriptions."""
+    profile = native_names is not None
+    native_names = NATIVE_HAND_NAMES if native_names is None else native_names
     by_name = {str(t.get("name") or ""): t for t in catalog
-               if isinstance(t, dict) and t.get("name")}
-    natives = [n for n in by_name if n in NATIVE_HAND_NAMES]
+               if isinstance(t, dict) and t.get("name") and (not profile or "type" not in t)}
+    natives = [n for n in by_name if n in native_names]
     provider = [str(t.get("type") or "web_search") for t in catalog
-                if isinstance(t, dict) and not t.get("name") and t.get("type")]
+                if isinstance(t, dict) and (profile or not t.get("name")) and t.get("type")]
     lines = [frame_language.text('hands.pointer.title'),
              frame_language.text('hands.pointer.natives', names=", ".join(sorted(natives)),
                                  provider=frame_language.text('hands.pointer.provider') if provider else ""),
@@ -9168,11 +9596,11 @@ def hands_pointer_text(catalog: list) -> str:
     placed: set[str] = set()
     for group, names in HAND_GROUPS:
         rows = [f"{_hand_signature(by_name[n])} — {_hand_purpose(by_name[n])}" for n in names
-                if n in by_name and n not in NATIVE_HAND_NAMES]
+                if n in by_name and n not in native_names]
         placed.update(n for n in names if n in by_name)
         if rows:
             lines.append(f"— {frame_language.owned_label(group)}: " + "; ".join(rows) + ".")
-    rest = [n for n in sorted(by_name) if n not in placed and n not in NATIVE_HAND_NAMES]
+    rest = [n for n in sorted(by_name) if n not in placed and n not in native_names]
     if rest:
         lines.append(f"— {frame_language.text('hands.pointer.other')}: " + "; ".join(
             f"{_hand_signature(by_name[n])} — {_hand_purpose(by_name[n])}" for n in rest) + ".")
@@ -9195,17 +9623,18 @@ def _catalog_for_turn() -> dict:
 
 
 @contextlib.contextmanager
-def _bind_tool_catalog(ctx: "ChannelContext", override: list | None = None):
-    catalog = None
-    try:
-        catalog = {str(t.get("name") or ""): t for t in (catalog_tools_for(ctx) if override is None else override)
-                   if isinstance(t, dict) and t.get("name")}
-    except Exception:
-        catalog = None
+def _bind_tool_catalog(ctx: "ChannelContext", override: list | None = None, *,
+                       plan: tool_offerings.OfferingPlan | None = None):
+    tools = plan.catalog if plan is not None else override
+    if tools is None:
+        tools = catalog_tools_for(ctx, include_profile=False)
+    catalog = {t["name"]: t for t in tools if isinstance(t, dict) and t.get("name") and "type" not in t}
     token = _TOOL_CATALOG.set(catalog)
+    offering_token = _TOOL_OFFERING.set(plan)
     try:
         yield
     finally:
+        _TOOL_OFFERING.reset(offering_token)
         _TOOL_CATALOG.reset(token)
 
 
@@ -9241,39 +9670,35 @@ def _parse_call_args(args_json) -> dict:
     return parsed
 
 
-def _unwrap_dispatch(block: dict, *, offered: set[str] | None = None) -> tuple[dict, bool, str | None]:
+def _unwrap_dispatch(block: dict, *, enabled: bool | None = None,
+                     offered: set[str] | None = None) -> tuple[dict, bool, str | None]:
     """`call(name, args_json)` → блок внутренней руки, ДО durable-записи и воронки.
 
     Возвращает (блок, переписан_ли, текст_отказа). Отказ — результат руки, а не
     исключение: модель видит, что не так, и ход жив. Власть не расширяется: имя
     сверяется с каталогом ЭТОГО хода (`catalog_tools_for(ctx)`), а не с TOOL_IMPL.
     """
-    if (not isinstance(block, dict) or block.get("name") != "call"
-            or (not tool_pointers_enabled() and "call" not in (offered or ()))):
+    if not isinstance(block, dict) or block.get("name") != "call":
+        return block, False, None
+    if enabled is None:
+        enabled = "call" in offered if offered is not None else tool_pointers_enabled()
+    if not enabled:
         return block, False, None
     raw = block.get("input") if isinstance(block.get("input"), dict) else {}
-    inner = str(raw.get("name") or "").strip()
-    catalog = _catalog_for_turn()
-    if not inner:
-        return block, False, "call: не названа рука — call(name, args_json); имена в указателе"
-    tool = catalog.get(inner)
-    if tool is None or inner in ("call",):
-        close = difflib.get_close_matches(inner, list(catalog), n=4, cutoff=0.5)
-        return block, False, (f"call: руки «{inner}» в этом ходе нет"
-                              + (f"; похожие: {', '.join(close)}" if close else ""))
+    catalog = {name: schema for name, schema in _catalog_for_turn().items() if "type" not in schema}
+    inner, args, refusal = tool_offerings.resolve_pointer_call(raw, catalog)
+    if refusal:
+        return block, False, refusal
     if not callable(TOOL_IMPL.get(inner)):
         return block, False, f"call: у руки «{inner}» нет исполнителя в этом ходе"
-    try:
-        args = _parse_call_args(raw.get("args_json"))
-    except Exception as exc:
-        return block, False, (f"call({inner}): аргументы не разобрались как JSON-объект — "
-                              f"{type(exc).__name__}: {str(exc)[:120]}. Схема: describe({inner})")
     return dict(block, name=inner, input=args), True, None
 
 
 def tool_call(name: str = "", args_json: str = "") -> str:
     """Прямой путь (вне тул-цикла: scout, resume без переписи). Тул-цикл сюда не заходит:
     там `call` переписывается во внутреннюю руку ещё до durable-записи."""
+    if not tool_pointers_enabled():
+        return "call: disabled"
     block, dispatched, note = _unwrap_dispatch({"name": "call", "input": {
         "name": name, "args_json": args_json}})
     if note is not None:
@@ -9285,6 +9710,127 @@ def tool_call(name: str = "", args_json: str = "") -> str:
 
 TOOL_IMPL["describe"] = tool_describe
 TOOL_IMPL["call"] = tool_call
+
+def _pointer_catalog_evidence(tools: list | None, secrets: tuple[str, ...]) -> dict:
+    plan = _TOOL_OFFERING.get()
+    if plan is not None:
+        if tools != plan.tools:
+            raise DurableExecutionError("model tools differ from the run's saved tool profile")
+        return _scrub_critical_value(plan.evidence(), secrets)
+    if not any(row.get("name") == "call" for row in tools or ()):
+        return {}
+    catalog = [schema for schema in _catalog_for_turn().values() if "type" not in schema]
+    return {"tool_catalog": _scrub_critical_value(catalog, secrets)}
+
+
+
+TOOL_PROFILE_TOOL = {
+    "name": "tool_profile",
+    "description": "Посмотреть доступные схемы и свой профиль. Изменение действует со следующего хода.",
+    "input_schema": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": ["show", *tool_profiles.ACTIONS]},
+            "scope": {"type": "string", "enum": ["global", "room"]},
+            "mode": {"type": "string", "enum": list(tool_profiles.MODES)},
+            "native": {"type": "array", "items": {"type": "string"}},
+            "names": {"type": "array", "items": {"type": "string"}},
+            "expected_revision": {"type": "integer", "minimum": 0},
+            "rollback_of": {"type": "string"},
+            "reason": {"type": "string"},
+        },
+        "required": ["action"],
+    },
+}
+
+
+def _tool_profile_room(ctx: "ChannelContext") -> str:
+    room = str(ctx.room_chat_id or "")
+    return room.split("__topic__", 1)[0]
+
+
+def _profile_summary(plan: tool_offerings.OfferingPlan) -> dict:
+    profile = plan.profile
+    pointer = profile.pop("pointer_text")
+    return dict(profile, schema_chars=len(json.dumps(plan.tools, ensure_ascii=False)),
+                pointer_chars=len(pointer), native_count=len(profile["native_names"]),
+                on_demand_count=len(profile["on_demand_names"]))
+
+
+def tool_tool_profile(action: str = "show", scope: str = "global", mode: str = "",
+                      native: list | None = None, names: list | None = None,
+                      expected_revision: int | None = None, rollback_of: str = "",
+                      reason: str = "") -> str:
+    ctx = _TURN_CHANNEL.get()
+    frozen = _TOOL_OFFERING.get()
+    try:
+        if ctx is None or not _profile_authorized(ctx) or frozen is None:
+            raise tool_profiles.ProfileError("В этом ходе профиль инструментов недоступен.")
+        if scope not in ("global", "room") or (scope == "room" and not _tool_profile_room(ctx)):
+            raise tool_profiles.ProfileError("Укажи global или room в ходе с комнатой.")
+        room = _tool_profile_room(ctx)
+        current = run_context.current_run()
+        if action == "show":
+            if any((mode, rollback_of, reason)) or any(
+                item is not None for item in (native, names, expected_revision)
+            ):
+                raise tool_profiles.ProfileError("Для show нужны только action и scope.")
+            ledger = tool_profiles.load(BASE)
+            effective = _tool_offering_plan(ctx, ledger=ledger) or frozen
+            summary = _profile_summary(effective)
+            deferred = set(summary["on_demand_names"])
+            counts = Counter(
+                row["tool"] for row in (_runs().events(current.run_id) if current else ())
+                if row.get("kind") == "tool_started" and row.get("tool") in deferred
+            )
+            result = {
+                "ok": True, "expected_revision": ledger.revision,
+                "catalog_names": list(tool_offerings.offered_names(effective.catalog)),
+                "effective": summary, "frozen": _profile_summary(frozen),
+                "global_policy": ledger.latest.get(("global", "")),
+                "room_override": ledger.latest.get(("room", room)),
+                "env": {key: os.getenv(key, "") for key in (
+                    "PRAXIS_TOOLS_POINTERS", "PRAXIS_NATIVE_HANDS", "PRAXIS_TOOL_PROFILE_OVERRIDE",
+                )},
+                "usage_recommendations": {
+                    "source": "current_run", "applied_automatically": False,
+                    "items": [{"name": name, "calls": count} for name, count in counts.most_common()],
+                },
+                "diagnostic": ledger.diagnostic or summary["diagnostic"],
+            }
+        else:
+            catalog = frozen.catalog
+            known = tool_offerings.local_function_names(catalog)
+            pinned = (tool_offerings.PROFILE_CORE | owner_telegram_tools.NAMES).intersection(known)
+            event, before, after = tool_profiles.change(
+                BASE, action=action, scope=scope, room_id=room if scope == "room" else "",
+                expected_revision=expected_revision, known=known, pinned=pinned,
+                reason=reason, run_id=current.run_id if current else "",
+                mode=mode, native=native, names=names, rollback_of=rollback_of,
+            )
+            prior = _tool_offering_plan(ctx, ledger=before, catalog=catalog)
+            following = _tool_offering_plan(ctx, ledger=after, catalog=catalog)
+            assert prior is not None and following is not None
+            result = {
+                "ok": True, "event_id": event["event_id"], "revision": event["revision"],
+                "scope": event["scope"], "room_id": event["room_id"], "effective_from": "next_run",
+                "current_run_unchanged": True, "state": event["state"],
+                "before_content_sha256": prior.profile["tools_content_sha256"],
+                "after_content_sha256": following.profile["tools_content_sha256"],
+            }
+        return _noted("ok", json.dumps(result, ensure_ascii=False))
+    except tool_profiles.RevisionConflict as exc:
+        return _noted("refused", json.dumps({
+            "ok": False, "error": str(exc), "expected_revision": exc.revision,
+        }, ensure_ascii=False))
+    except tool_profiles.CommitUncertain as exc:
+        return _noted("in_doubt", json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+    except (tool_profiles.ProfileError, OSError, TimeoutError) as exc:
+        return _noted("refused", json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+
+
+TOOL_IMPL["tool_profile"] = tool_tool_profile
+
 
 TASK_CONTROL_TOOL = {
     "name": "task_control",
@@ -9591,6 +10137,7 @@ class ChannelContext:
     # speak, summon the turn, or delegate authority. Setting it grants no private
     # visibility; that still derives only from the actual Praxis/owner audience.
     scheduled_target_id: str | int | None = None
+    prior_hour_id: str = ""
 
     @property
     def scope(self) -> str:
@@ -10233,12 +10780,16 @@ def _index_body_on() -> bool:
     наш ход, нельзя: он закрепляет СВОЙСТВО (генерируемый текст не получает власти), а не
     формулировку. Поэтому способность готова целиком и включается одной переменной — её
     словом, а не нашим.
+
+    03.12.2026: в ядре рычаг по-прежнему выключен. Настольное издание поднимает его своим
+    портом (desk/localharness/boot.py, PORT_DEFAULTS) — слово владельца: осознание себя
+    на Hélène как у живого Праксис, у которой рычаг поднят в контейнере.
     """
     return os.environ.get("PRAXIS_FRAME_INDEX_BODY", "off").strip().lower() \
         not in {"off", "0", "false", ""}
 
 
-def _memory_navigation_hint(*, owner_audience: bool = True) -> str:
+def _memory_navigation_hint() -> str:
     """Ярус «Карта памяти»: тело индекса, а не записка о том, что индекс где-то есть.
 
     ⚠ 10.08.2026, её решение. Прежде здесь стояли 323 знака: «Generated navigation is
@@ -10250,6 +10801,14 @@ def _memory_navigation_hint(*, owner_audience: bool = True) -> str:
     Потолок обязателен: индекс растёт вместе с числом людей и документов. Переросший
     потолок возвращает локатор И ГОВОРИТ ОБ ЭТОМ — молча пухнуть кадру нельзя.
     Рычаг: PRAXIS_FRAME_INDEX_BODY=on — включить (по умолчанию выключено, см. выше).
+
+    03.12.2026 (слово владельца): как у живого Праксис — при включённом рычаге тело индекса
+    едет в любом ходе, не только в личке владельца. Прежняя развилка по аудитории снята:
+    осознание себя не зависит от того, кто в комнате. Граница наружу отсюда НЕ следует:
+    для не-владельца исходящий контур — только механический кред-пол (закон 3, слово
+    владельца 10.11), так что имена третьих людей из этого тела удержит одно лишь решение
+    самой модели. Это решение владельца; оно названо здесь прямо, чтобы его не читали
+    как гарантию контура.
     """
     if not INDEX_MD.exists():
         return ""
@@ -10259,10 +10818,7 @@ def _memory_navigation_hint(*, owner_audience: bool = True) -> str:
         "COMPUTERS.md. These are locators only: inspect the canonical source or an "
         "evidence receipt before relying on a remembered statement."
     )
-    # The generated index includes recent soul/skills filenames (and other
-    # private navigation). Disk existence is not authority to disclose a
-    # filename to a non-owner model request, even when the body lever is on.
-    if not owner_audience or not _index_body_on():
+    if not _index_body_on():
         return locator
     body = _read(INDEX_MD).strip()
     if not body:
@@ -10278,17 +10834,17 @@ def _memory_navigation_hint(*, owner_audience: bool = True) -> str:
     return body
 
 
-def _persona_text() -> str:
+def _persona_text(ctx: "ChannelContext | None" = None) -> str:
     """Персона целиком — статичный кэшируемый префикс системного промпта.
 
     SOUL — ядро, VOICE — few-shot регистра, а self_model выбирает только компактный
     CURRENT с provenance (legacy self.md остаётся историческим evidence и в prompt не голосует).
     emotions/being_with дистиллированы в SOUL и ушли в archive (change != delete).
 
-    14.11 (владелец): между VOICE и CURRENT стоят постоянные части навыков —
-    `soul/skills/<slug>/resident.md` (`resident_skills`). Порядок по закону зон: то, что
-    меняется реже, выше; CURRENT остаётся последним. Нет ни одной постоянной части —
-    байты персоны прежние, секция объявлена отсутствующей."""
+    Между VOICE и CURRENT стоят короткие резидентные правила для фактической ситуации
+    хода: direct/group/work/wake; `always` — во всех. Порядок по закону зон: то, что
+    меняется реже, выше; CURRENT остаётся последним.
+    """
     # Метки прибора (frame_trace) стоят на РЕЗУЛЬТАТЕ append, а не на содержимом файла:
     # разделитель "\n\n---\n" физически принадлежит секции, которую он открывает. Поэтому
     # байтовая сверка секции с самим VOICE.md даст ровно 5 символов расхождения — это
@@ -10308,12 +10864,38 @@ def _persona_text() -> str:
         parts.append(frame_trace.mark("persona.voice", "persona", "md", "\n\n---\n" + voice))
     else:
         frame_trace.absent("persona.voice", "persona", "md", "empty")
-    resident, _resident_rows = resident_skills.render(SKILLS_DIR)
-    if resident:
-        parts.append(frame_trace.mark("persona.resident_skills", "persona", "md",
-                                      "\n\n---\n" + resident))
+    import skill_writer
+    with skill_writer.reading(BASE / "memory" / ".state") as snapshot:
+        if snapshot.slug is None:
+            resident = ""
+        else:
+            resident, _resident_rows = resident_skills.render(SKILLS_DIR, ctx=ctx, exclude=snapshot.slug)
+        if resident:
+            parts.append(frame_trace.mark("persona.resident_skills", "persona", "md",
+                                          "\n\n---\n" + resident))
+        else:
+            frame_trace.absent("persona.resident_skills", "persona", "md", "empty")
+        # 03.12.2026 (слово владельца): осознание себя на Hélène — как у Праксис. После постоянных
+        # частей навыков стоит своя библиотека: карта этого тела и каталог навыков с диска, в каждом
+        # ходе и для любой аудитории. Полный текст навыка читается по требованию (`self_map`).
+        # До сих пор персона не бросала никогда (дисциплина `resident_skills`) — и библиотека не
+        # станет первой: её сбой назван прибору и в журнале, а ход идёт без неё.
+        import self_map
+        reason, library = "lever", ""          # владелец выключил библиотеку своей настройкой
+        if self_map.enabled():
+            reason = "empty"
+            try:
+                library = self_map.render(SKILLS_DIR) if not snapshot.notice else self_map.body_map()
+            except Exception:
+                log.warning("своя библиотека не собралась — ход идёт без неё", exc_info=True)
+                library, reason = "", "error"
+        if snapshot.notice:
+            library = (library + "\n\n" + frame_language.text('skills.write_pending')).strip()
+    if library:
+        parts.append(frame_trace.mark("persona.self_library", "persona", "md",
+                                      "\n\n---\n" + library))
     else:
-        frame_trace.absent("persona.resident_skills", "persona", "md", "empty")
+        frame_trace.absent("persona.self_library", "persona", "md", reason)
     current_self = self_model.current_prompt(BASE)
     if current_self:
         parts.append(frame_trace.mark("persona.self_current", "persona", "md",
@@ -10556,7 +11138,7 @@ def _build_prompt_parts(
     # 12.09: подстадии сборки (pre_model_timing.span) — стадия `old_context` держала
     # медиану 18–22 с без единой метки внутри; теперь каждый тир называет свою цену.
     with pre_model_timing.span("old_context.persona"):
-        persona = _persona_text()
+        persona = _persona_text(ctx)
 
     # One authored contract in every room.  No channel-specific morality or style
     # controller is smuggled into the system tail.
@@ -10579,6 +11161,8 @@ def _build_prompt_parts(
         # одного объекта, которые не могут быть истинны одновременно.
         frame_trace.mark("contract.living_documents", "dynamic", "text",
         frame_language.text('owned.agent.14b237d46b0c')),
+        frame_trace.mark("contract.skill_curiosity", "dynamic", "text",
+        frame_language.text('contract.skill_curiosity')),
         # ⚑ 13.08. Три ответа подряд в живых комнатах были собраны по памяти на вопросы о
         # ПРОВЕРЯЕМОМ: своя модель, свой коммит, свои же запущенные задачи. Руки были
         # на месте и потолка у тул-цикла нет — не было приглашения: кадр не говорил, что
@@ -10604,10 +11188,19 @@ def _build_prompt_parts(
         if work_loop.reply_hand_enabled() else
         (frame_language.text('owned.agent.411ba0dc732c'))),
     ]
-    if tool_pointers_enabled():
+    offering_plan = _TOOL_OFFERING.get()
+    if offering_plan is not None:
+        profile = offering_plan.profile
+        if profile["pointer_text"]:
+            tail.append(frame_trace.mark("contract.hands_pointer", "dynamic", "text",
+                                         profile["pointer_text"]))
+        else:
+            frame_trace.absent("contract.hands_pointer", "dynamic", "text",
+                               "profile_diagnostic" if profile["diagnostic"] else "profile_full")
+    elif tool_pointers_enabled():
         with pre_model_timing.span("old_context.hands_pointer"):
             tail.append(frame_trace.mark("contract.hands_pointer", "dynamic", "text",
-                                         hands_pointer_text(catalog_tools_for(ctx))))
+                                         hands_pointer_text(catalog_tools_for(ctx, include_profile=False))))
     else:
         frame_trace.absent("contract.hands_pointer", "dynamic", "text", "lever_off")
     with pre_model_timing.span("old_context.desires"):
@@ -10773,6 +11366,8 @@ def _build_prompt_parts(
     tail.append(frame_trace.mark("state.channel_facts", "dynamic", "text",
         frame_language.text('helper.agent._build_prompt_parts.10793', p0=f'{ctx.kind}', p1=f'{scope_fact}', p2=f'{room_id}', p3=f'{members_fact}', p4=f'{key_fact}')
     ))
+    tail.append(frame_trace.mark("contract.video_read", "dynamic", "text",
+        frame_language.text("media.how", example='print(h.video_read(path, question, start=0, seconds=12, frames=6, mute=False))') + "\n" + frame_language.text("media.adaptive")))
     tail_text = "".join(tail)
 
     # опциональные тиры по приоритету (метка для пропуска, заголовок, тело)
@@ -10806,7 +11401,7 @@ def _build_prompt_parts(
     # Знание о себе — в любой комнате; о ДРУГИХ людях молчит (см. NOT_HERS_LABELS).
     with pre_model_timing.span("old_context.state_evidence"):
         state_evidence = build_state_evidence_block(
-            hide_identity_load=ctx.hide_identity_load,
+            prior_hour_id=ctx.prior_hour_id, hide_identity_load=ctx.hide_identity_load,
             self_only=not owner_context,
             include_deployment_notice=include_deployment_notice,
         )
@@ -10873,15 +11468,11 @@ def _build_prompt_parts(
     # Personal memory belongs to Praxis, not to the current speaker.  This map is an
     # internal orientation layer in every channel; it is not ready-made public copy.
     with pre_model_timing.span("old_context.index"):
-        index_map = _memory_navigation_hint(owner_audience=owner_audience)
+        index_map = _memory_navigation_hint()
     if index_map:
         tiers.append(("Карта памяти — ВНУТРЕННЯЯ, не разрешение на раскрытие", index_map))
-    if owner_audience:
-        # The edition's model sees an addressable map, never the skill bodies.
-        # The live soul remains authored by her; this is navigation only.
-        import skill_navigation
-        tiers.append(("Навыки — файловый указатель, не тела и не публичный ответ",
-                      skill_navigation.owner_map(SKILLS_DIR / "INDEX.md")))
+    # 03.12.2026 (слово владельца): указатель навыков больше не ярус только лички владельца —
+    # он стоит в персоне каждого хода вместе с картой тела (`self_map`), для любой аудитории.
     if scope in ("owner", "family"):
         # 10.10: общий «домашний» слой — быт/планы/нити семьи; ведёт она сама (home_note)
         home = _read(HOME_MD).strip()
@@ -10916,10 +11507,13 @@ def _build_prompt_parts(
                           frame_language.text('owned.agent.387e038ab831', v0=letters)))
     # А вот дайджест ДРУГИХ КОМНАТ остаётся под owner-условием: это не почта, и
     # разговора о нём не было. Раскрывать содержимое одних комнат в других — отдельное
-    # решение с другой ценой.
+    # решение с другой ценой. Одно такое решение владелец принял 03.12.2026 — для МЕСТ
+    # ОДНОГО форума: харнесс издания открывает ход в теме ориентиром по соседним темам
+    # (`desk/localharness/room_orientation.py`, рычаг PRAXIS_ROOM_ORIENTATION). Другие
+    # комнаты дайджест по-прежнему не раскрывает никому, кроме владельца.
     # 06.08.2026: оба социальных тира сняты с АВТОМАТИЧЕСКОЙ подачи по её решению —
     # обоснование и её дословные слова в `_social_tiers_in_frame`. Руки целы.
-    if owner_audience and _social_tiers_in_frame():
+    if owner_audience and _social_tiers_in_frame() and not focus_interrupt.active():
         with pre_model_timing.span("old_context.digests"):
             digest = other_rooms_digest(exclude_chat_id=chat_id)
         if digest:
@@ -11861,6 +12455,11 @@ def _presence_frame(ctx: "ChannelContext") -> str:
             frame += (frame_language.text('owned.agent.6227fc683d05'))
         else:
             frame += (frame_language.text('owned.agent.15408d0e9349'))
+    if work_loop.reply_hand_enabled():
+        if ctx.is_dm and ctx.owner and ctx.owner_audience and ctx.chat_id is not None:
+            frame += "\n" + frame_language.text("work.unspoken") + "\n"
+        if _telegram_reply_refs(ctx):
+            frame += "\n" + frame_language.text("work.refs") + "\n"
     return frame
 
 
@@ -11874,6 +12473,10 @@ def _presence_evidence(ctx: "ChannelContext") -> str:
             last = ""
         if last:
             records.append({"label": "last_lived_turn", "content": last})
+    if work_loop.reply_hand_enabled():
+        refs = _telegram_reply_refs(ctx)
+        if refs:
+            records.append({"label": "telegram_reply_refs", "content": refs})
     if ctx.reply_targets:
         records.append({
             "label": "telegram_reply_targets",
@@ -11881,6 +12484,8 @@ def _presence_evidence(ctx: "ChannelContext") -> str:
         })
     recent = turns.recent_work_note(ctx.chat_id, ctx.scope, budget=6000)
     if recent:
+        if not (work_loop.reply_hand_enabled() and ctx.is_dm and ctx.owner and ctx.owner_audience):
+            recent = {k: v for k, v in recent.items() if k != "reply_status"}
         records.append({'label': 'recent_work_note', 'content': recent})
     note = notes.read(ctx.chat_id) if ctx.chat_id is not None else ""
     if note:
@@ -12030,6 +12635,17 @@ def _tool_has_side_effect(name: str, call_input: dict) -> bool:
     """Conservative recovery classification; reads never become uncertain mutations."""
     if name.startswith('windows_mcp_'):
         return windows_mcp_tools.has_side_effect(name, call_input)
+    if name in owner_telegram_tools.NAMES:
+        return owner_telegram_rpc.mutates(name, call_input)
+    if name == "tool_profile":
+        return call_input.get("action", "show") != "show"
+    if name == "coding_review":
+        import forge_review
+        try:
+            args = forge_review.validate_call(call_input)
+        except (TypeError, ValueError):
+            return True  # Invalid calls are refused before dispatch, not read/replayed.
+        return args.get("action", "status") not in ("", "status", "list")
     action = call_input.get("action")
     if name == "proposal":
         return not (action in {"list", "diff"} or
@@ -12079,6 +12695,22 @@ def _run_event_strict(kind: str, **data) -> dict | None:
     if current is None:
         return None
     return _runs().append_event(current.run_id, kind, **data)
+
+
+class _LinkedReplayHeld(DurableExecutionError):
+    """The previous effect remains unknown and must retain its durable intent."""
+
+
+def _linked_window(current):
+    return (getattr(current, "kind", None) == "task_window"
+            and (getattr(current, "goal", "") or "").startswith("forge-event: code-"))
+
+
+def _check_linked_tool(current, manager=None, *, closing=None, started=False) -> None:
+    if _linked_window(current):
+        import work_return
+        work_return.before_tool(BASE, current, manager if manager is not None else _runs(),
+                                closing=closing, started=started)
 
 
 def _run_status_gate(*, phase: str) -> None:
@@ -12139,20 +12771,12 @@ def _stop_for_durability(run_id: str, *, phase: str, uncertain_effect: bool,
 
 
 @frame_language.pinned
+def _tool_inline_chars() -> int:
+    return 4000
+
+
 def _result_for_model(ref: dict) -> str:
-    inline = dict(ref.get("inline") or {})
-    head = str(inline.get("head") or "")
-    tail = str(inline.get("tail") or "")
-    marker = (
-        f"[ResultRef run={ref.get('run_id')} id={ref.get('result_id')} "
-        f"path={ref.get('path')} sha256={ref.get('sha256')} size={ref.get('size')} "
-        f"lines={ref.get('line_count')}]\n"
-        + frame_language.text("result.cursor_hint")
-    )
-    if not inline.get("truncated"):
-        return head + ("\n" + marker if marker else "")
-    omitted = int(inline.get("omitted_chars") or 0)
-    return head+"\n\n"+frame_language.text("result.externalized",count=omitted)+"\n\n"+tail+"\n\n"+marker
+    return run_manager.result_for_model(ref)
 
 
 _CRITICAL_PARAM_MARKER = "praxis.telegram.critical-params.redacted.v2"
@@ -12228,7 +12852,22 @@ def _durable_tool_input(name: str, call_input: dict) -> dict:
     the constructor plus an opaque process-keyed commitment, not plaintext arguments.
     """
     value = copy.deepcopy(dict(call_input or {}))
-    if name != "telegram_account" or not _critical_telegram_tool_input(value):
+    if name == "call":
+        target = tool_offerings.pointer_target(value)
+        if target in {"telegram_account", "yegor_mtproto"}:
+            try:
+                wrapped = tool_offerings.parse_call_args(value.get("args_json"))
+            except (ValueError, RecursionError):
+                # The wrapper cannot dispatch this value. Preserve only an invalid
+                # JSON marker so recovery can reproduce the inert refusal.
+                return {"name": target, "args_json": "["}
+            wrapped = tool_offerings.dispatch_input(target, wrapped)
+            if _critical_telegram_tool_input(wrapped):
+                return {"name": target, "args_json": json.dumps(
+                    _durable_tool_input(target, wrapped), ensure_ascii=False,
+                )}
+        return value
+    if name not in {"telegram_account", "yegor_mtproto"} or not _critical_telegram_tool_input(value):
         return value
     if (_critical_param_marker_version(value.get("params")) == "v2"
             and value.get("params_json") in (None, "")
@@ -12302,11 +12941,26 @@ def _merged_secret_values(*groups: tuple[str, ...] | list[str]) -> tuple[str, ..
 def _critical_secret_values_from_blocks(blocks: list | tuple) -> tuple[str, ...]:
     groups: list[tuple[str, ...]] = []
     for block in blocks or ():
-        if (isinstance(block, dict) and block.get("type") == "tool_use"
-                and block.get("name") == "telegram_account"
-                and isinstance(block.get("input"), dict)):
-            groups.append(_critical_secret_values(block["input"]))
+        critical = _critical_block_input(block)
+        if critical is not None:
+            groups.append(_critical_secret_values(critical))
     return _merged_secret_values(*groups)
+
+
+def _critical_block_input(block: object) -> dict | None:
+    if (not isinstance(block, dict) or block.get("type") != "tool_use"
+            or not isinstance(block.get("input"), dict)):
+        return None
+    name, args = block.get("name"), block["input"]
+    if name == "call" and tool_offerings.pointer_target(args) in {"telegram_account", "yegor_mtproto"}:
+        try:
+            args = tool_offerings.parse_call_args(args.get("args_json"))
+        except (ValueError, RecursionError):
+            return {"params": args.get("args_json")}
+        return args if _critical_telegram_tool_input(args) else None
+    if name in {"telegram_account", "yegor_mtproto"} and _critical_telegram_tool_input(args):
+        return args
+    return None
 
 
 def _critical_secret_values_from_messages(messages: list[dict]) -> tuple[str, ...]:
@@ -12346,9 +13000,26 @@ def _scrub_critical_value(value: object, secret_values: tuple[str, ...]):
 
 def _durable_tool_output(name: str, call_input: dict, output: object) -> str:
     text = str(output)
-    if name != "telegram_account":
+    if name not in {"telegram_account", "yegor_mtproto"}:
         return text
     return _scrub_critical_text(text, _critical_secret_values(call_input))
+
+
+def _has_signed_thinking(blocks: list | tuple) -> bool:
+    return any(isinstance(b, dict) and b.get("type") in llm.SIGNED_THINKING_TYPES
+               for b in blocks)
+
+
+def _history_has_signed_thinking(messages: list[dict]) -> bool:
+    return any(_has_signed_thinking(m["content"]) for m in messages
+               if isinstance(m, dict) and isinstance(m.get("content"), list))
+
+
+def _history_omits_signed_thinking(messages: list[dict], durable: list[dict]) -> bool:
+    # The durable projection removes a block only when redaction invalidates its signature.
+    return any(isinstance(message, dict) and isinstance(message.get("content"), list)
+               and len(message["content"]) != len(safe["content"])
+               for message, safe in zip(messages, durable))
 
 
 def _durable_model_blocks(blocks: list | tuple, *,
@@ -12380,7 +13051,11 @@ def _durable_model_blocks(blocks: list | tuple, *,
         block["input"] = _durable_tool_input(
             str(raw_block.get("name") or ""), raw_block["input"],
         )
-    return safe
+    # Scrubbing a signed payload invalidates it. Privacy takes precedence over
+    # replay if a thinking block contains a known critical credential.
+    return [block for original, block in zip(raw, safe)
+            if not (isinstance(original, dict) and original.get("type") in llm.SIGNED_THINKING_TYPES
+                    and original != block)]
 
 
 def _durable_model_text(text: object, blocks: list | tuple, *,
@@ -12420,14 +13095,15 @@ def _durable_model_messages(
     return safe
 
 
-def _model_call(system: str, messages: list[dict], tools: list | None = None):
+def _model_call(system: str, messages: list[dict], tools: list | None = None,
+                max_tokens: int | None = None):
     """One isolated provider candidate, including exceptional persistence exits."""
     # Keep these source-level receipt invariants visible to the frame-trace gate;
     # _model_call_impl owns both expressions after isolation split:
     #     "system": _scrub_critical_value(...)
     #     metadata=frame_meta
     try:
-        return _model_call_impl(system, messages, tools)
+        return _model_call_impl(system, messages, tools, max_tokens=max_tokens)
     finally:
         keat_live.discard_provider()
 
@@ -12471,6 +13147,170 @@ def _chat_cancellable(role: str, **kwargs):
 MODEL_PREVIEW_FILE = "live-preview.json"
 
 
+_FORGE_WAKE_KEYS = ContextVar("helene_forge_wakes", default=())
+_TURN_ADDRESSED_INBOUND = ContextVar("helene_addressed_inbound", default=None)
+
+
+def _wake_key(*parts) -> str:
+    """Opaque exact source identity. Never match incoming text against a prompt."""
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def forge_wake_key(event: dict) -> str:
+    # A later publication can reuse a logical dedup key after compaction.
+    key = str(event.get("dedup_key") or event.get("id") or "")
+    return _wake_key("forge", key, str(event.get("id") or "")) if key else ""
+
+
+def _model_wake_keys() -> tuple[str, ...]:
+    inbox = _TURN_ADDRESSED_INBOUND.get()
+    snapshot = getattr(type(inbox), "presenting_wake_keys", None)
+    if snapshot is not None:
+        return snapshot(inbox)
+    return _FORGE_WAKE_KEYS.get()
+
+
+def _wake_index_path(manager, key):
+    return manager.base / "memory" / ".state" / "resumed_wakes" / (key + ".json")
+
+
+def _model_wake_evidence(manager, run_id, *, dispatched_only=False):
+    started = set()
+    if dispatched_only:
+        import work_return
+        started = work_return._effective_started(manager.iter_events(run_id, strict=True))
+    for row in manager.iter_events(run_id, reverse=True):
+        if row.get("kind") != "model_input" and not (
+                row.get("kind") == "run_checkpoint" and row.get("call_id") == "checkpoint-initial"):
+            continue
+        if dispatched_only and row.get("kind") == "model_input" and row.get("call_id") not in started:
+            continue
+        keys = (row.get("metadata") or {}).get("wake_keys_v1")
+        if isinstance(keys, list):
+            for key in keys:
+                if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key):
+                    yield key, row["call_id"]
+
+
+_WAKE_INDEX_FALLBACK: dict[tuple[Path, str], dict] = {}
+
+
+class ForgeEventNotDispatched(RuntimeError):
+    """The ordinary event batch did not cross the provider boundary."""
+
+
+def _ordinary_forge_run(ctx):
+    return (getattr(ctx, "kind", None) == "task_window"
+            and getattr(ctx, "principal_id", None) == PRAXIS_SELF_PRINCIPAL
+            and re.fullmatch(r"forge-event: [0-9]+ завершений субагентов", ctx.goal or "") is not None)
+
+
+def _forge_dispatches(manager, run_id):
+    """Calls that may have entered the adapter, and those still without output."""
+    attempted, answered = set(), set()
+    for event in manager.iter_events(run_id, strict=True):
+        kind, cid = event["kind"], event.get("call_id")
+        if kind == "forge_event_dispatch":
+            attempted.add(cid)
+        elif kind == "forge_event_withheld":
+            attempted.discard(cid)
+        elif kind == "model_output":
+            answered.add(cid)
+    return attempted, attempted - answered
+
+
+def _admit_ordinary_forge(manager, ctx, call_id):
+    from core import events
+    rid = ctx.run_id
+    attempted, unknown = _forge_dispatches(manager, rid)
+    if unknown:
+        raise DurableExecutionError("previous Forge request has no confirmed outcome")
+    if not attempted:
+        # No process-local fallback here. The next tick after a crash must
+        # still find the exact run owning every publication in this batch.
+        evidence = dict(_model_wake_evidence(manager, rid))
+        keys = _FORGE_WAKE_KEYS.get() or tuple(evidence)
+        if not keys or set(keys) != set(evidence):
+            raise DurableExecutionError("incomplete Forge publication evidence")
+        for key in keys:
+            hint = {"run_id": rid, "call_id": evidence[key]}
+            run_manager._atomic_json(_wake_index_path(manager, key), hint)
+            _WAKE_INDEX_FALLBACK.pop((manager.base, key), None)
+    manager.append_event(rid, "forge_event_dispatch", call_id=call_id)
+    if not events.enabled():
+        manager.append_event(rid, "forge_event_withheld", call_id=call_id)
+        raise DurableExecutionError("Forge events disabled before model dispatch")
+
+
+def _index_resume_wakes(manager, run_id):
+    """After a successful claim only. Hints are not evidence of delivery."""
+    try:
+        pairs = dict(_model_wake_evidence(manager, run_id))
+    except Exception:
+        log.exception("cannot read wake evidence for resume [%s]", run_id)
+        return
+    for key, call_id in pairs.items():
+        hint = {"run_id": run_id, "call_id": call_id}
+        try:
+            run_manager._atomic_json(_wake_index_path(manager, key), hint)
+            _WAKE_INDEX_FALLBACK.pop((manager.base, key), None)
+        except OSError:
+            # Even a failed secondary index must not strand a successful lease.
+            _WAKE_INDEX_FALLBACK[manager.base, key] = hint
+            log.exception("wake index unavailable, using process cache [%s]", run_id)
+
+
+def resumed_wakes(keys) -> tuple[set[str], set[str]]:
+    """Only done retires a wake. Keep unfinished deliveries under their run."""
+    complete, pending = set(), set()
+    evidence = {}
+    for key in set(keys):
+        if not key or not re.fullmatch("[0-9a-f]{64}", key):
+            continue
+        try:
+            manager = _runs()
+            hint = (_WAKE_INDEX_FALLBACK.get((manager.base, key))
+                    or json.loads(_wake_index_path(manager, key).read_bytes()))
+            rid = hint["run_id"]
+            if rid not in evidence:
+                evidence[rid] = (manager.manifest(rid).get("status"),
+                                 set(_model_wake_evidence(manager, rid)))
+            status, records = evidence[rid]
+            if (key, hint["call_id"]) not in records:
+                continue
+            if status == "done":
+                complete.add(key)
+            elif status in run_manager.NONTERMINAL_STATUSES:
+                pending.add(key)
+            elif _ordinary_forge_run(manager.context(rid)) and _forge_dispatches(manager, rid)[0]:
+                # Failed/cancelled termination cannot undo a provider dispatch.
+                pending.add(key)
+        except FileNotFoundError:
+            continue
+        except Exception:
+            log.warning("cannot verify recovered wake, keeping pending", exc_info=True)
+    return complete, pending
+
+
+def _linked_supplement(current, call_id: str, messages: list[dict]) -> dict | None:
+    """One supplement boundary of a linked run, before the input of `call_id` exists.
+
+    Nothing happens for any other run. In a linked run the card decides first
+    (work_return.before_input); what it returns is appended through the ordinary
+    capture seam, so the tape KEAT attests and the input saved below both carry
+    exactly the supplements the card has bound to this call.
+    """
+    if (getattr(current, "kind", None) != "task_window"
+            or not (getattr(current, "goal", "") or "").startswith("forge-event: code-")):
+        return None
+    import work_return
+    supplement = work_return.before_input(
+        BASE, current, _runs(), call_id, forge_wake_key, messages=messages)
+    if supplement and supplement["messages"]:
+        _append_captured_messages(messages, supplement["messages"])
+    return supplement
+
+
 def _model_preview_paths(current) -> tuple[Path, Path] | None:
     if current is None:
         return None
@@ -12511,7 +13351,8 @@ def _clear_model_preview(current) -> None:
             pass  # a reader holds it; the window ignores a preview of a finished call
 
 
-def _model_call_impl(system: str, messages: list[dict], tools: list | None = None):
+def _model_call_impl(system: str, messages: list[dict], tools: list | None = None,
+                     max_tokens: int | None = None):
     """Call the voice model while journaling the full model phase into the bound run."""
     started = time.monotonic()
     phase_timer = pre_model_timing.start()
@@ -12521,6 +13362,10 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
         keat_live.fallback_bound(messages)
         raise  # Preserve run/durability failure semantics; never call the provider.
     call_id = f"model-{uuid.uuid4().hex}"
+    # A result of the same linked work that arrived since this run's first
+    # presentation joins THIS call once, as a new line after the untouched prefix.
+    # The card records it before anything below saves or sends this input.
+    supplement = _linked_supplement(current, call_id, messages)
     prior_secrets = _critical_secret_values_from_messages(messages)
     # След кадра считается СНАРУЖИ того try, что уходит в `_stop_for_durability`: любая
     # ошибка прибора обязана стоить пустых метаданных, а не молчания Praxis в этом ходе.
@@ -12602,11 +13447,29 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
     pre_model_timing.mark(phase_timer, "canary")
     rollback_input = ({"frame_v6_live_system": _scrub_critical_value(live_system, prior_secrets)}
                       if served is not None and served["status"] == "served" else {})
-    if provider_messages is not messages:
-        rollback_input["keat_economy_legacy_messages"] = _durable_model_messages(messages)
     if current is not None:
         _run_status_gate(phase="before model input")
+        pointer_evidence = _pointer_catalog_evidence(tools, prior_secrets)
         try:
+            safe_provider_messages = _durable_model_messages(provider_messages)
+            if provider_messages is not messages:
+                rollback_input["keat_economy_legacy_messages"] = _durable_model_messages(messages)
+            input_signed_thinking_omitted = _history_omits_signed_thinking(
+                provider_messages, safe_provider_messages,
+            )
+            if (getattr(current, "kind", None) == "task_window"
+                    and (getattr(current, "goal", "") or "").startswith("forge-event: code-")):
+                # A linked response binds to this run's original publications
+                # even without a tool profile or after process recovery.
+                wake_keys = _FORGE_WAKE_KEYS.get() or tuple(dict(_model_wake_evidence(
+                    _runs(), current.run_id, dispatched_only=True)))
+                if supplement and supplement["wakes"]:
+                    # The saved input also presents the supplements it carries.
+                    wake_keys = tuple(dict.fromkeys((*wake_keys, *supplement["wakes"])))
+                frame_meta = dict(frame_meta or {}, wake_keys_v1=list(wake_keys))
+            elif ((_ordinary_forge_run(current))
+                    and (wake_keys := _model_wake_keys())):
+                frame_meta = dict(frame_meta or {}, wake_keys_v1=list(wake_keys))
             _runs().store_result(
                 current.run_id,
                 # 02.08: system СТРУКТУРНО, как соседи. `_scrub_critical_text` делает
@@ -12619,18 +13482,35 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 # приезжала к ней дампом объекта. Заодно ломались кэш-маркеры: блоки
                 # переставали быть блоками, а repr выбирает кавычки по содержимому, поэтому
                 # один и тот же текст давал разные байты и убивал префиксный кэш.
-                json.dumps({**rollback_input, **({"keat": keat_receipt} if keat_receipt is not None else {}),
+                json.dumps({**rollback_input, **pointer_evidence,
+                            **({"keat": keat_receipt} if keat_receipt is not None else {}),
                             "system": _scrub_critical_value(system, prior_secrets),
-                            "messages": _durable_model_messages(provider_messages),
+                            "messages": safe_provider_messages,
+                            "signed_thinking_omitted": input_signed_thinking_omitted,
                             "tools": _scrub_critical_value(tools or [], prior_secrets)},
                            ensure_ascii=False, indent=2, default=str),
-                call_id=call_id, name="model-input", inline_chars=512,
+                call_id=call_id, name="model-input",
+                inline_chars=0 if (_history_has_signed_thinking(messages)
+                                   or _history_has_signed_thinking(provider_messages)) else 512,
                 media_type="application/json; charset=utf-8", event_kind="model_input",
                 idempotent=True,
                 metadata=frame_meta,
             )
+            profile_metrics = {}
+            if profile := pointer_evidence.get("tool_profile"):
+                profile_metrics["tool_profile"] = {
+                    **{key: profile[key] for key in (
+                        "mode", "scope", "revision", "source_event_id", "env_override",
+                        "tools_names_sha256", "tools_content_sha256", "pointer_sha256",
+                    )},
+                    "schema_chars": len(json.dumps(tools, ensure_ascii=False)),
+                    "pointer_chars": len(profile["pointer_text"]),
+                    "native_count": len(profile["native_names"]),
+                    "on_demand_count": len(profile["on_demand_names"]),
+                }
             _run_event_strict("model_started", call_id=call_id, role="voice",
-                              message_count=len(messages), tool_count=len(tools or ()))
+                              message_count=len(messages), tool_count=len(tools or ()),
+                              **profile_metrics)
         except RunStopped:
             raise
         except Exception as exc:
@@ -12647,6 +13527,7 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             _run_event_strict("model_preparation_timing", call_id=call_id, **timing)
     except Exception:
         pass
+    linked_not_dispatched = False
     try:
         # Final KEAT authority linearization: no await or application I/O occurs
         # between this revalidation and entering llm.chat below. Policy mutation,
@@ -12666,15 +13547,21 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             # being held across this I/O). Recovery still uses canonical tape.
             if current is not None:
                 try:
+                    safe_legacy_messages = _durable_model_messages(messages)
                     _runs().store_result(
                         current.run_id,
                         json.dumps({
+                            **pointer_evidence,
                             "system": _scrub_critical_value(system, prior_secrets),
-                            "messages": _durable_model_messages(messages),
+                            "messages": safe_legacy_messages,
+                            "signed_thinking_omitted": _history_omits_signed_thinking(
+                                messages, safe_legacy_messages,
+                            ),
                             "tools": _scrub_critical_value(tools or [], prior_secrets),
                             "reason": "keat_final_revocation",
                         }, ensure_ascii=False, indent=2, default=str),
-                        call_id=call_id, name="model-input-fallback", inline_chars=512,
+                        call_id=call_id, name="model-input-fallback",
+                        inline_chars=0 if _history_has_signed_thinking(messages) else 512,
                         media_type="application/json; charset=utf-8",
                         event_kind="model_input_fallback", idempotent=True,
                     )
@@ -12686,6 +13573,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
         kwargs = {"system": system, "messages": provider_messages}
         if tools is not None:
             kwargs["tools"] = tools
+        if max_tokens is not None:
+            kwargs["max_tokens"] = int(max_tokens)
         # 17.08: после реплики рукой мы НЕ ЖДЁМ от модели следующего слова. Пустой
         # завершённый ответ на продолжении = конец хода (сказала и молчит), а не сбой
         # канала: без этого пустота уходила в ретраи и фолбэк, и свежая модель слала
@@ -12698,6 +13587,17 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
         preview = _model_preview_sink(current, call_id, prior_secrets)
         try:
             with model_progress.observe(lambda metrics: _run_event("model_progress", call_id=call_id, metrics=metrics)),                     model_preview.observe(preview):
+                if (getattr(current, "kind", None) == "task_window"
+                        and (getattr(current, "goal", "") or "").startswith("forge-event: code-")):
+                    import work_return
+                    try:
+                        work_return.before_model(BASE, current, _runs(), call_id)
+                    except Exception:
+                        # Only this local refusal proves we did not enter llm.chat.
+                        linked_not_dispatched = True
+                        raise
+                elif _ordinary_forge_run(current):
+                    _admit_ordinary_forge(_runs(), current, call_id)
                 response = _chat_cancellable(
                     "voice", end_after_spoken=bool(work_loop.spoken()), **kwargs)
         finally:
@@ -12715,10 +13615,11 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             try:
                 _run_event_strict(
                     "model_failed", call_id=call_id, role="voice",
+                    **({"linked_not_dispatched": True} if linked_not_dispatched else {}),
                     duration_ms=round((time.monotonic() - started) * 1000),
                     # Provider errors may echo the request body, including an
-                    # account-critical tool argument.  Durable logs keep the class only.
-                    error=type(exc).__name__,
+                    # account-critical tool argument. Only protocol facts go to this receipt.
+                    error=type(exc).__name__, protocol=llm.failure_facts(exc),
                 )
             except Exception:
                 log.exception("model failure receipt did not persist [%s]", current.run_id)
@@ -12736,6 +13637,9 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 [llm.assistant_message(response, response_blocks)],
                 secret_values=response_secrets,
             )[0]
+            safe_blocks = _durable_model_blocks(
+                response_blocks, secret_values=response_secrets,
+            )
             _runs().store_result(
                 current.run_id,
                 json.dumps({
@@ -12747,9 +13651,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                         response_blocks,
                         messages=messages,
                     ),
-                    "blocks": _durable_model_blocks(
-                        response_blocks, secret_values=response_secrets,
-                    ),
+                    "blocks": safe_blocks,
+                    "signed_thinking_omitted": len(response_blocks) != len(safe_blocks),
                     "stop_reason": _scrub_critical_text(
                         getattr(response, "stop_reason", ""), response_secrets),
                     "framework": _scrub_critical_text(
@@ -12760,7 +13663,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                     "usage": _scrub_critical_value(
                         dict(getattr(response, "usage", None) or {}), response_secrets),
                 }, ensure_ascii=False, indent=2, default=str),
-                call_id=call_id, name="model-output", inline_chars=512,
+                call_id=call_id, name="model-output",
+                inline_chars=0 if _has_signed_thinking(response_blocks) else 512,
                 media_type="application/json; charset=utf-8", event_kind="model_output",
                 idempotent=True,
             )
@@ -12854,7 +13758,9 @@ def _run_context_markdown(*, ctx: "ChannelContext", kind: str, goal: str,
 
 def _create_durable_run(*, ctx: "ChannelContext", kind: str, goal: str,
                         conversation: str, history: list[dict] | None = None,
-                        extra: str = "") -> run_context.RunContext:
+                        extra: str = "", run_id: str = "",
+                        hourly_pulse_id: str = "", work_id: str = "",
+                        work_alarm_id: str = "") -> run_context.RunContext:
     principal = (PRAXIS_SELF_PRINCIPAL if ctx.praxis_self
                  else _stable_numeric_principal(ctx.principal_id) or "unknown")
     try:
@@ -12867,6 +13773,9 @@ def _create_durable_run(*, ctx: "ChannelContext", kind: str, goal: str,
             origin_message_ids=_run_origin_message_ids(ctx),
             delivery_chat_id=ctx.chat_id,
             model_profile="voice",
+            run_id=run_id,
+            hourly_pulse_id=hourly_pulse_id,
+            work_id=work_id, work_alarm_id=work_alarm_id,
         )
         persisted = _runs().create(
             created,
@@ -13152,10 +14061,13 @@ def _run_recap_markdown(run_id: str, *, outcome: str, final_text: str = "",
 
 def _finish_durable_run(run_id: str, status: str, *, final_text: str = "",
                         reason: str = "", details: dict | None = None,
-                        strict: bool = False) -> bool:
+                        strict: bool = False, respect_controls: bool = False) -> bool:
     try:
         manifest = _runs().manifest(run_id)
         before = str(manifest.get("status") or "")
+        if respect_controls and (before in {"paused", "cancelled", "in_doubt"}
+                                 or (manifest.get("control") or {}).get("action")):
+            return False  # keep the control owner and its checkpoint
         if before in run_manager.TERMINAL_STATUSES and before != status:
             raise run_manager.InvalidTransition(f"{run_id}: already terminal as {before}")
         recap = manifest.get("recap") or {}
@@ -13175,6 +14087,16 @@ def _finish_durable_run(run_id: str, status: str, *, final_text: str = "",
                     f"{run_id}: cannot become {status} with outstanding tool calls: "
                     + ", ".join(sorted(outstanding))
                 )
+        context = manifest.get("context") or {}
+        hourly_self = bool(context.get("hourly_pulse_id") and run_resume.is_hourly_self_run(
+            run_context.RunContext.from_dict(context)))
+        if (status == "done" and before == "running" and hourly_self
+                and not (details or {}).get("task_control") and work_loop.finished(run_id)):
+            action, _, note = work_loop.finish_note(run_id).partition(": ")
+            if action in work_loop.CLOSING_ACTIONS and not _core_secrets.credential_floor(note):
+                details = {**(details or {}), "hourly_end_turn": {
+                    "action": action, "note": note[:240],
+                }}
         recap_markdown = ""
         if status in run_manager.TERMINAL_STATUSES:
             note_ledger = authored_notes.AuthoredNoteLedger(BASE)
@@ -13188,11 +14110,25 @@ def _finish_durable_run(run_id: str, status: str, *, final_text: str = "",
         elif before not in run_manager.TERMINAL_STATUSES:
             _runs().transition(run_id, status, expected=before, reason=reason, details=details)
         if status in run_manager.TERMINAL_STATUSES:
-            _runs().write_recap(run_id, recap_markdown, promote=True)
+            try:
+                _runs().write_recap(run_id, recap_markdown, promote=True)
+            except Exception:
+                if not (hourly_self and before == "running" and status == "done"
+                        and ((details or {}).get("task_control") or (details or {}).get("hourly_end_turn"))):
+                    raise
+                # The exact transition already carries her accepted word. RECAP
+                # recovery owns this separate projection failure; do not turn the
+                # committed hourly closure into a failed pulse.
+                log.warning("hourly closure committed; RECAP deferred [%s]", run_id, exc_info=True)
             # Слот рабочего хода живёт ровно столько, сколько живёт прогон. Без парного
             # release словарь `work_loop` тёк бы вечно: раньше состояние умирало вместе с
             # контекстом само, теперь оно наше и убирать его нам.
             work_loop.release(run_id)
+            try:
+                import browser_session
+                browser_session.close(run_id)
+            except Exception:
+                log.warning("browser session cleanup failed [%s]", run_id, exc_info=True)
         return True
     except Exception:
         log.warning("durable run не завершился [%s]", run_id, exc_info=True)
@@ -13582,7 +14518,7 @@ def run_delivery_media_result(run_id: str, queue_id: str, *, ok: bool,
 
 
 def run_delivery_media_retry_policy(run_id: str, queue_id: str) -> str:
-    """Return retry|ack|drop from durable run evidence, never from RAM state."""
+    """Return retry|hold|ack|drop from durable run evidence, never from RAM state."""
     if not run_id:
         return "retry"
     call_id = f"delivery-media:{queue_id}"
@@ -13601,11 +14537,13 @@ def run_delivery_media_retry_policy(run_id: str, queue_id: str) -> str:
             return "ack"
         if status in {"failed", "cancelled"}:
             return "drop"
+        if _delivery_evidence(run_id).get("pending_text_chunks"):
+            return "hold"
         return "retry"
     except Exception:
         log.warning("media retry policy не прочиталась [%s/%s]", run_id, queue_id,
                     exc_info=True)
-        return "retry"
+        return "hold"
 
 
 def run_delivery_blocked(run_id: str, *, reason: str) -> bool:
@@ -13803,6 +14741,28 @@ def _delivery_evidence(run_id: str) -> dict:
     }
 
 
+def _may_have_text_intent(run_id: str) -> bool:
+    """Rule out a Telegram plan only when its required tool name is absent.
+
+    The WAL is UTF-8 JSONL. Every character in this name is ASCII and none
+    has a one-letter JSON escape. Any escaped spelling therefore contains
+    a backslash-u00 prefix. False positives go through the ordinary reducer. Keep no
+    verdict between polls, including for a previously incomplete last line.
+    """
+    needle = b"telegram.deliver"
+    tail = b""
+    try:
+        with (_runs().path(run_id) / "events.jsonl").open("rb") as stream:
+            while chunk := stream.read(256 * 1024):
+                block = tail + chunk
+                if needle in block or b"\\u00" in block:
+                    return True
+                tail = block[1 - len(needle):]
+    except OSError:
+        return True
+    return False
+
+
 def run_pending_text_deliveries(*, limit: int = 20) -> list[dict]:
     """Return only versioned text plans that can be replayed without an LLM."""
     pending: list[dict] = []
@@ -13812,6 +14772,8 @@ def run_pending_text_deliveries(*, limit: int = 20) -> list[dict]:
         try:
             manifest = _runs().manifest(run_id)
             if str(manifest.get("status") or "") in run_manager.TERMINAL_STATUSES:
+                continue
+            if not _may_have_text_intent(run_id):
                 continue
             evidence = _delivery_evidence(run_id)
             plan = evidence.get("text_plan")
@@ -14563,9 +15525,19 @@ def _load_exact_run_channel(manager: run_manager.RunManager,
     delivery = authority.get("delivery_chat_id")
     room_id = authority.get("room_id")
     if delivery is not None:
-        route = telegram_topics.route_from_conversation_id(delivery)
-        if room_id != route.peer_id:
-            raise DurableExecutionError("run authority room/topic route is inconsistent")
+        if delivery.startswith("matrix:"):
+            # Matrix room ids contain colons and are not Telegram conversation ids.
+            # The adapter owns their exact room route; never feed them to Telegram.
+            if room_id != delivery:
+                raise DurableExecutionError("run authority Matrix room route is inconsistent")
+        else:
+            route = telegram_topics.route_from_conversation_id(delivery)
+            # Both writers are legitimate: the edition's bot runner stores the full
+            # topic key as room_id, the MTProto runner stores the root peer.
+            # Compare routes, not spellings: a topic key must not equal a bare peer.
+            allowed_rooms = {route.peer_id, delivery}
+            if room_id not in allowed_rooms:
+                raise DurableExecutionError("run authority room/topic route is inconsistent")
     elif room_id is not None:
         raise DurableExecutionError("run authority has a room without a delivery chat")
 
@@ -14723,9 +15695,64 @@ def _tool_result_metadata(before: tuple[dict, ...], execution: dict | None = Non
     report = (execution or {}).get("report")
     if report is not None:
         metadata.update(tool_report.summary(report, error=error, expired=expired))
+    if (execution or {}).get("_linked_poll"):
+        metadata["linked_poll"] = dict(execution["_linked_poll"])
+        metadata["poll_language"] = frame_language.language()
+    if (execution or {}).get('_pending_hand'):
+        metadata['pending_hand'] = list(execution['_pending_hand'])
     if (execution or {}).get('nested_images'):
         metadata['nested_images'] = copy.deepcopy(execution['nested_images'])
     return metadata
+
+
+def _record_pointer_refusal(current: run_context.RunContext, call_id: str,
+                            args: dict, refusal: str) -> dict:
+    _run_status_gate(phase="before pointer refusal")
+    manager = _runs()
+    manager.start_tool(current.run_id, call_id, "call", _durable_tool_input("call", args),
+                       side_effect=False)
+    return manager.store_result(
+        current.run_id, refusal, call_id=call_id, name="call", idempotent=True,
+        metadata={"schema": _TOOL_RESULT_METADATA_SCHEMA, "outcome": "refused", "outbound": []},
+    )
+
+
+def _nested_transport_note(run_id: str, parent: str, ref: dict) -> str:
+    """Expose the matching child's verified result, never re-run either effect."""
+    manager = _runs()
+    rows = manager.events(run_id, strict=True)
+    parents = [r for r in rows if r.get('kind') == 'tool_result'
+               and r.get('result') == ref and r.get('call_id') == parent]
+    if len(parents) != 1:
+        raise DurableExecutionError('No unique script receipt')
+    pending = (parents[0].get('metadata') or {}).get('pending_hand')
+    if pending is None:
+        return ''
+    child, name, key = pending
+    linked = [r for r in rows if r.get('kind') == 'hand_requested' and r.get('call_id') == child]
+    results = [r for r in rows if r.get('kind') == 'tool_result' and r.get('call_id') == child]
+    starts = [r for r in rows if r.get('kind') == 'tool_started' and r.get('call_id') == child]
+    if (name not in ('send_file', 'send_media') or not re.fullmatch(r'hand-[0-9a-f]{64}', child)
+            or key != f'telegram-outbox:{run_id}:tool:{child}'
+            or len(linked) != 1 or linked[0].get('parent_call_id') != parent
+            or linked[0].get('tool') != name or len(starts) != 1
+            or starts[0].get('idempotency_key') != key or starts[0].get('tool') != name
+            or linked[0].get('intent_sha256') != hashlib.sha256(json.dumps(
+                starts[0].get('args'), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            or len(results) != 1 or results[0].get('name') != name):
+        raise DurableExecutionError('Missing or inconsistent nested transport receipt')
+    receipt = results[0]['result']
+    if receipt.get('run_id') != run_id or not 0 < receipt.get('size', 0) <= 8192:
+        raise DurableExecutionError('Invalid nested transport result reference')
+    body = manager.read_result(run_id, receipt['result_id'], byte_limit=8192)
+    if (body.get('sha256') != receipt.get('sha256') or body['size'] != receipt['size']
+            or hashlib.sha256(body['text'].encode()).hexdigest() != receipt['sha256']
+            or body['path'] != receipt['path']):
+        raise DurableExecutionError('Nested transport receipt integrity mismatch')
+    match = re.match(r'^Telegram accepted file -> (-?\d+(?::\d+)?) \(chat_id=\1, message_id=([1-9]\d*)\): ', body['text'])
+    fact = (f'Telegram accepted {name}, message_id={match[2]}' if match else
+            f'{name} has a recorded outcome, delivery not confirmed here')
+    return f"\n[{fact}. ResultRef run={run_id} id={receipt['result_id']}. Do not resend.]"
 
 
 def _resume_result_image(run_id: str, call_name: str, call_input: dict,
@@ -14814,6 +15841,15 @@ def _media_outlives_an_empty_draft(outbound, draft: str, silence: dict | None) -
     return not bool((silence or {}).get("chosen"))
 
 
+@contextlib.contextmanager
+def _resume_max_tokens(value):
+    token = _RESUME_MAX_TOKENS.set(value)
+    try:
+        yield
+    finally:
+        _RESUME_MAX_TOKENS.reset(token)
+
+
 class _AgentResumeRuntime:
     """Praxis bindings for one already-planned, revision-bound resume."""
 
@@ -14825,8 +15861,27 @@ class _AgentResumeRuntime:
         self.channel, self.snapshot = _load_exact_run_channel(
             self.manager, plan.context,
         )
+        state = (plan.checkpoint if plan.kind in {"continue_checkpoint", "checkpoint_control"}
+                 else plan.model_input) or {}
+        self.reply_routes = reply_routes.collect(
+            state.get("keat_economy_legacy_messages", state.get("messages", [])))
+        self.offering_plan = (tool_offerings.OfferingPlan.from_evidence(state)
+                              if "tool_profile" in state else None)
+        self.pointer_catalog = None
+        offered = state.get("tools") or []
+        if any(isinstance(row, dict) and row.get("name") == "call" for row in offered):
+            catalog = tool_offerings.saved_pointer_catalog(state)
+            if catalog is None:
+                # Legacy evidence establishes only the offered function schemas.
+                names = tool_offerings.local_function_names(offered)
+                catalog = [row for row in offered if row.get("name") in names]
+            self.pointer_catalog = {row["name"]: row for row in catalog}
         if plan.kind in run_executor.EXECUTABLE_KINDS:
             self._validate_current_authority()
+            if any(call.state != "completed" and call.name != "call"
+                   and _critical_block_input(self._pointer_block(call.call_id)) is not None
+                   for call in plan.tool_calls):
+                raise DurableExecutionError("account-critical pointer requires a new exact call")
             missing = sorted({
                 call.name for call in plan.tool_calls
                 if call.state != "completed" and not callable(TOOL_IMPL.get(call.name))
@@ -14859,6 +15914,21 @@ class _AgentResumeRuntime:
                 raise DurableExecutionError(
                     "Praxis-self run cannot claim human-owner authority"
                 )
+            if (context.kind == "task_window"
+                    and (context.goal or "").startswith("forge-event: code-")):
+                import work_return
+                checkpoint = None
+                if self.plan.kind in {"continue_checkpoint", "checkpoint_control"}:
+                    if not isinstance(self.plan.checkpoint, dict):
+                        raise DurableExecutionError("missing linked resume input")
+                    checkpoint = self.plan.checkpoint
+                import work_closing
+                if self.plan.model_output is not None:
+                    work_closing.native_request(
+                        self.plan.model_output.get("blocks") or [],
+                        (self.plan.model_input or {}).get("tools") or [])
+                self._linked_word = work_return.before_resume(
+                    BASE, context, self.manager, checkpoint=checkpoint, plan=self.plan)
             return
         principal = _stable_numeric_principal(context.principal_id)
         if principal is None:
@@ -14911,16 +15981,24 @@ class _AgentResumeRuntime:
         if current_data != planned_data:
             raise DurableExecutionError("RunContext changed after resume planning")
         channel_token = _TURN_CHANNEL.set(self.channel)
+        routes_token = _OWNER_REPLY_ROUTE.set(self.reply_routes)
         history_token = _TURN_HISTORY.set(list(self.snapshot.get("history") or ()))
         outbound_token = _TURN_OUTBOUND.set(self.outbound)
         guard_token = _TURN_MEDIA_GUARD.set(self.guard_notes)
+        catalog_token = _TOOL_CATALOG.set(self.pointer_catalog)
+        offering_token = _TOOL_OFFERING.set(self.offering_plan)
+        continuation_token = _CONTINUING_RUN.set(current.run_id)
         try:
             with run_context.bind_run(current):
                 yield current
         finally:
+            _CONTINUING_RUN.reset(continuation_token)
+            _TOOL_OFFERING.reset(offering_token)
+            _TOOL_CATALOG.reset(catalog_token)
             _TURN_MEDIA_GUARD.reset(guard_token)
             _TURN_OUTBOUND.reset(outbound_token)
             _TURN_HISTORY.reset(history_token)
+            _OWNER_REPLY_ROUTE.reset(routes_token)
             _TURN_CHANNEL.reset(channel_token)
 
     def acquire_lease(self, lease: run_executor.ResumeLease) -> run_executor.LeaseGrant:
@@ -14941,15 +16019,22 @@ class _AgentResumeRuntime:
             )
         try:
             self._validate_current_authority()
-        except Exception:
+        except Exception as exc:
+            import work_return
+            temporary = isinstance(exc, work_return.TemporarilyStopped)
             observed_status = str(
                 self.manager.manifest(lease.run_id).get("status") or "")
             if observed_status == "running":
                 self.manager.transition(
                     lease.run_id, "paused", expected="running",
-                    reason="trusted principal changed during resume claim",
+                    reason=("linked return temporarily stopped during resume claim" if temporary
+                            else "trusted principal changed during resume claim"),
+                    details=({work_loop.PAUSE_KIND_KEY: work_loop.PAUSE_PROCESS_RECOVERY}
+                             if temporary else None),
                 )
             raise
+        if self.offering_plan is not None:
+            _index_resume_wakes(self.manager, lease.run_id)
         return run_executor.LeaseGrant.accept(
             lease,
             owner_token={
@@ -14993,6 +16078,14 @@ class _AgentResumeRuntime:
                 call_id=call_id, tool=name,
                 idempotency_key=pending.idempotency_key, reason=pending.reason,
             )
+        # A nested transport hold must not erase the actual return of its
+        # parent script. Only the exact bridge owner may drain that return.
+        if (isinstance(self, _AgentHandRuntime) and name in ('send_file', 'send_media')
+                and self.outer.get('tool') in ('python', 'shell', 'run_command', 'coding_run')
+                and self.outer.get('run_id') == current.run_id
+                and call_id.startswith('hand-')
+                and pending.idempotency_key == f'telegram-outbox:{current.run_id}:tool:{call_id}'):
+            self.outer['_pending_hand'] = (call_id, name, pending.idempotency_key)
         before = str(self.manager.manifest(current.run_id).get("status") or "")
         if before == "running":
             self.manager.transition(
@@ -15003,10 +16096,10 @@ class _AgentResumeRuntime:
             )
 
     def _execute_tool(self, *, call_id: str, name: str, call_input: dict,
-                      replay_basis: str = "") -> dict:
+                      replay_basis: str = "", pointer_block: dict | None = None) -> dict:
         with self.bind() as current:
             _run_status_gate(phase=f"before resumed tool {name}")
-            side_effect = _tool_has_side_effect(name, call_input)
+            side_effect = name != "call" and _tool_has_side_effect(name, call_input)
             idempotency_key = _tool_idempotency_key(
                 current, call_id, name, call_input,
             )
@@ -15019,18 +16112,47 @@ class _AgentResumeRuntime:
                     raise DurableExecutionError(
                         f"outstanding tool {call_id} changed after planning")
                 side_effect = bool(prior.get("side_effect"))
-                idempotency_key = str(prior.get("idempotency_key") or "")
+                recorded_key = str(prior.get("idempotency_key") or "")
                 if (replay_basis == "read_only" and prior.get("side_effect") is not False):
                     raise DurableExecutionError("read-only replay lost its durable classification")
                 if (replay_basis == "idempotency_key"
-                        and (prior.get("idempotent") is not True or not idempotency_key)):
+                        and (prior.get("idempotent") is not True or not recorded_key
+                             or (pointer_block is not None and recorded_key != idempotency_key))):
                     raise DurableExecutionError("keyed replay lost its idempotency evidence")
+                idempotency_key = recorded_key
             elif prior is not None:
                 raise DurableExecutionError(f"pending tool {call_id} was already started")
+            closing = None
+            if _linked_window(current):
+                if name == "end_turn":
+                    import work_closing
+                    if (isinstance(self, _AgentHandRuntime) or pointer_block is not None
+                            or replay_basis):
+                        raise DurableExecutionError("nested, wrapped or outstanding linked end_turn")
+                    closing = work_closing.native_request(
+                        (self.plan.model_output or {}).get("blocks") or [],
+                        (self.plan.model_input or {}).get("tools") or [])
+                    if (not closing or closing["id"] != call_id
+                            or closing["args"] != call_input):
+                        raise DurableExecutionError("resumed end_turn differs from the direct block")
+                if name == "call":
+                    _check_linked_tool(current, self.manager)
+            if name == "call":
+                if pointer_block is None or (prior is not None and replay_basis != "read_only"):
+                    raise DurableExecutionError("refused pointer lacks an inert dispatch record")
+                _, dispatched, refusal = _unwrap_dispatch(pointer_block, enabled=True)
+                if dispatched:
+                    if prior is None:
+                        raise DurableExecutionError("pending pointer refusal differs from saved catalog")
+                    target = tool_offerings.pointer_target(call_input)
+                    refusal = f"call: у руки «{target}» нет исполнителя в этом ходе"
+                result_ref = _record_pointer_refusal(current, call_id, call_input, refusal)
+                return {"result_ref": result_ref, "content": _result_for_model(result_ref)}
             implementation = TOOL_IMPL.get(name)
             if not callable(implementation):
                 raise DurableExecutionError(
                     f"resumed tool {name!r} has no local implementation")
+            _check_linked_tool(current, self.manager, closing=closing)
             self.manager.start_tool(
                 current.run_id, call_id, name, durable_input,
                 side_effect=side_effect, idempotency_key=idempotency_key,
@@ -15038,8 +16160,23 @@ class _AgentResumeRuntime:
             execution = {
                 "run_id": current.run_id, "call_id": call_id, "tool": name,
                 "args": dict(call_input), "side_effect": bool(side_effect),
-                "idempotency_key": idempotency_key,
+                "replay": replay_basis, "idempotency_key": idempotency_key,
             }
+            if closing is not None:
+                execution["_linked_end"] = closing
+                execution["model_request"] = {"tool": "end_turn", "args": closing["raw"]}
+            if (pointer_block is None and os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2"
+                    and name in ("coding_session", "remind_self", "coding_agent",
+                                 "coding_review", "coding_verify")):
+                import work_bridge
+                block = work_bridge.direct_block(self.plan.model_output, call_id, name, call_input)
+                if block is not None:
+                    execution.update(_tool_request_projection(
+                        block, self.plan.model_input["tools"], name, call_input))
+            if pointer_block is not None:
+                execution.update(_tool_request_projection(
+                    pointer_block, self.plan.model_input["tools"], name, call_input,
+                ))
             outbound_before = _tool_outbound_snapshot()
             token = _TOOL_EXECUTION.set(execution)
             execution["report"] = tool_report.new()
@@ -15053,6 +16190,8 @@ class _AgentResumeRuntime:
                 # ничего не запрещает: он отпускает ход и честно говорит «состояние
                 # вызова НЕИЗВЕСТНО».
                 output = _call_tool_with_ceiling(name, implementation, call_input)
+            except _LinkedReplayHeld:
+                raise
             except Exception as exc:
                 output = f"[tool_error {type(exc).__name__}] {exc}"
                 tool_error = exc
@@ -15099,11 +16238,14 @@ class _AgentResumeRuntime:
                     f"uncertain side effect in {name}"
                     + ("" if tool_error is not None else " (hand ceiling expired)"),
                 ) from tool_error
+            metadata = _tool_result_metadata(outbound_before, execution, tool_error, expired)
             result_ref = self.manager.store_result(
                 current.run_id, output_text, call_id=call_id, name=name,
-                inline_chars=4000, idempotent=True,
-                metadata=_tool_result_metadata(outbound_before, execution, tool_error, expired),
+                inline_chars=_tool_inline_chars(), idempotent=True,
+                metadata=metadata,
             )
+            if execution.get('_pending_hand'):
+                _run_status_gate(phase='after resumed script receipt')
             images = tuple(dict(image) for image in getattr(output, 'images', ()))
             self.tool_trace.append(_tool_trace_line(name, call_input, output))
             model_text = _result_for_model(result_ref)
@@ -15118,21 +16260,31 @@ class _AgentResumeRuntime:
     def execute_pending_tool(self, request: run_executor.PendingToolRequest) -> dict:
         return self._execute_tool(
             call_id=request.call_id, name=request.name, call_input=request.input,
+            pointer_block=self._pointer_block(request.call_id),
         )
 
     def replay_outstanding_tool(self, request: run_executor.ReplayToolRequest) -> dict:
         return self._execute_tool(
             call_id=request.call_id, name=request.name, call_input=request.input,
             replay_basis=request.replay_basis,
+            pointer_block=self._pointer_block(request.call_id),
         )
+
+    def _pointer_block(self, call_id: str) -> dict | None:
+        return next((block for block in (self.plan.model_output or {}).get("blocks", ())
+                     if isinstance(block, dict) and block.get("type") == "tool_use"
+                     and block.get("id") == call_id and block.get("name") == "call"), None)
 
     def _route_and_reply(self, text: str) -> tuple[str, telegram_topics.TopicRoute,
                                                    int | None]:
+        if str(self.channel.chat_id or "").startswith("matrix:"):
+            raise UndeliverableAuthoredOutput(
+                "Matrix delivery is owned by matrix_adapter; implicit Telegram route is forbidden")
         if self.channel.chat_id is None:
             raise UndeliverableAuthoredOutput(
                 "authored output has no immutable delivery chat")
         route = telegram_topics.route_from_conversation_id(self.channel.chat_id)
-        if route.peer_id != str(self.channel.room_chat_id):
+        if str(self.channel.room_chat_id) not in {route.peer_id, str(self.channel.chat_id)}:
             raise UndeliverableAuthoredOutput(
                 "authored output route differs from immutable room")
         cleaned, directed = split_reply_directive(
@@ -15512,15 +16664,44 @@ class _AgentResumeRuntime:
         control = work_loop.taken(self.plan.run_id)
         if not control:
             return None
+        if _linked_window(self.plan.context):
+            import work_return
+            accepted = work_return.before_finish(BASE, self.plan.context, self.manager)
+            if accepted != {"task_control": control}:
+                raise DurableExecutionError("linked task_control lacks a stable acceptance receipt")
         status, reason, details = work_loop.closing(control)
-        _finish_durable_run(
+        if not _finish_durable_run(
             self.plan.run_id, status, final_text=str(reply or ""),
             reason=reason, details=details, strict=True,
-        )
+            respect_controls=_linked_window(self.plan.context),
+        ):
+            raise DurableExecutionError("run stopped before landing task_control")
         return {
             "silent": True, "text": "", "media_queue_ids": [],
             "task_control": dict(control), "run_status": status,
         }
+
+    def _land_linked_end(self, current, *, after_loop=False):
+        if not _linked_window(current):
+            return None
+        word = getattr(self, "_linked_word", None)
+        if (word or {}).get("task_control") or (after_loop and work_loop.taken(current.run_id)):
+            if self.outbound:
+                raise DurableExecutionError("linked task_control cannot release staged outbound media")
+            return self._land_addressee_free_work_control("")
+        if not word and not (after_loop and (work_loop.finished(current.run_id) or not work_loop.reply_hand_enabled())):
+            return None
+        if self.outbound:
+            raise DurableExecutionError("linked end_turn cannot release staged outbound media")
+        import work_return
+        _run_status_gate(phase="before landing linked end_turn")
+        accepted = work_return.before_finish(BASE, current, self.manager)
+        if not accepted or (word and accepted != word):
+            raise DurableExecutionError("linked end_turn lacks a stable acceptance receipt")
+        if not _finish_durable_run(current.run_id, "done", strict=True, respect_controls=True,
+                                   reason="forge event turn completed"):
+            raise DurableExecutionError("linked run stopped before terminal transition")
+        return {"silent": True, "text": "", "media_queue_ids": [], "run_status": "done"}
 
     def postprocess_authored_output(
         self, request: run_executor.AuthoredOutputRequest,
@@ -15531,6 +16712,14 @@ class _AgentResumeRuntime:
         # Набор рук берём из той же расписки, из которой взят текст: план `authored_output`
         # для заметки чата планировщик больше не рождает, но защита обязана стоять и здесь —
         # план мог быть записан ДО правки и подняться уже после неё.
+        if _linked_window(self.plan.context):
+            with self.bind() as current:
+                if work_loop.reply_hand_enabled():
+                    raise DurableExecutionError("linked text cannot replace explicit end_turn")
+                landed = self._land_linked_end(current, after_loop=True)
+                if landed is None:
+                    raise DurableExecutionError("unconfirmed legacy linked completion")
+                return landed
         return self._prepare_authored_delivery(
             str(output["text"]), offered=(request.model_input or {}).get("tools")
             if isinstance(getattr(request, "model_input", None), dict) else None)
@@ -15539,29 +16728,43 @@ class _AgentResumeRuntime:
         self, request: run_executor.CheckpointControlRequest,
     ) -> dict:
         checkpoint = dict(request.checkpoint or {})
-        with self.bind():
+        with self.bind() as current:
             work_loop.restore(checkpoint.get("work_loop"))
+            _run_status_gate(phase="before landing checkpointed closing word")
             control = work_loop.taken(self.plan.run_id)
-            if not control:
-                raise DurableExecutionError(
-                    "checkpoint_control has no accepted work-loop word")
-            status, reason, details = work_loop.closing(control)
+            if control:
+                status, reason, details = work_loop.closing(control)
+            elif run_resume.is_hourly_self_run(current) and work_loop.finished(self.plan.run_id):
+                status, reason, details = "done", "hourly window closed by explicit end_turn", {}
+            else:
+                raise DurableExecutionError("checkpoint_control has no accepted closing word")
             final_text = _recovered_authored_text(self.plan.run_id)[0]
             _finish_durable_run(
                 self.plan.run_id, status, final_text=final_text,
                 reason=reason, details=details, strict=True,
             )
-        return {"run_status": status, "task_control": dict(control)}
+        return {"run_status": status, **({"task_control": dict(control)} if control else {})}
 
     def continue_checkpoint(
         self, request: run_executor.CheckpointContinuationRequest,
     ) -> dict:
         checkpoint = dict(request.checkpoint or {})
+        if checkpoint.get("signed_thinking_omitted") is True:
+            raise DurableExecutionError(
+                "signed thinking was omitted from durable checkpoint; exact provider replay refused")
         work_state = checkpoint.get("work_loop")
-        with self.bind():
+        with self.bind(), _resume_max_tokens(checkpoint.get("max_tokens")):
             # Новый budget остаётся снимком среды текущего процесса; checkpoint держит
-            # только прогресс и её уже сказанное управление этим конкретным ходом.
+            current = run_context.current_run(required=True)
+            if (_linked_window(current) and (work_state or {}).get("control")
+                    and not getattr(self, "_linked_word", None)):
+                # The admitted checkpoint belongs to a close-only decision.
+                # Its sibling control cannot leak into a later native end_turn.
+                work_state = {**work_state, "control": None}
             work_loop.restore(work_state)
+            landed = self._land_linked_end(current)
+            if landed is not None:
+                return landed
             messages = copy.deepcopy(request.messages)
             # Ход, поднятый по её собственному «жду», начинается с объяснения, почему он
             # снова открыт. Записка едет тем же каналом, что и укол продолжения: роль
@@ -15579,6 +16782,9 @@ class _AgentResumeRuntime:
                 tool_trace=self.tool_trace,
                 start_iteration=request.iteration,
             )
+            landed = self._land_linked_end(current, after_loop=True)
+            if landed is not None:
+                return landed
         landed = self._land_addressee_free_work_control(reply)
         if landed is not None:
             return landed
@@ -15595,6 +16801,8 @@ class _AgentResumeRuntime:
             if ref.get("run_id") != self.plan.run_id:
                 raise DurableExecutionError("completed ResultRef belongs to another run")
             content = _result_for_model(ref)
+            if planned.name in {'python', 'shell', 'coding_run', 'run_command'}:
+                content += _nested_transport_note(self.plan.run_id, planned.call_id, ref)
             images = _resume_result_image(
                 self.plan.run_id, planned.name, planned.input, ref,
             )
@@ -15617,11 +16825,31 @@ class _AgentResumeRuntime:
         blocks.extend(images)
         return blocks
 
+    def _restore_hourly_response_words(self, request: run_executor.ToolResponseContinuationRequest) -> bool:
+        """Restore only closing words proved by the completed tool batch."""
+        if not run_resume.is_hourly_self_run(request.context) or self.outbound:
+            return False
+        work_loop.restore((request.checkpoint or {}).get("work_loop"))
+        words = self.plan.hourly_closing_words
+        if any(resolution.source != "durable_result_ref" for resolution in request.resolutions):
+            # A newly run bridge can accept a nested hand. The parent callback cannot
+            # attest to that word; prove the whole batch from durable receipts instead.
+            words = run_resume.prove_live_hourly_batch(
+                self.manager, self.plan, outbound_roots=[_media_spool().root],
+            )
+        state = {**work_loop.snapshot(), **run_resume.hourly_closing_slots(words)}
+        work_loop.restore(state)
+        return bool(state["control"] or state["finished"])
+
     def continue_tool_response(
         self, request: run_executor.ToolResponseContinuationRequest,
     ) -> dict:
         model_input = request.model_input
         model_output = request.model_output
+        if (model_input.get("signed_thinking_omitted") is True
+                or model_output.get("signed_thinking_omitted") is True):
+            raise DurableExecutionError(
+                "signed thinking was omitted from durable model state; exact provider replay refused")
         if (not isinstance(model_input.get("messages"), list)
                 or not isinstance(model_input.get("tools"), list)
                 or "system" not in model_input
@@ -15651,6 +16879,10 @@ class _AgentResumeRuntime:
             if isinstance(saved_keat, dict) and "keat_economy_legacy_messages" not in model_input
             else keat_live.bind_turn(None, messages))
         with self.bind(), resume_scope:
+            current = run_context.current_run(required=True)
+            landed = self._land_linked_end(current)
+            if landed is not None:
+                return landed
             _append_captured_messages(messages, [
                 assistant_message,
                 {"role": "user", "content": tool_results},
@@ -15659,17 +16891,40 @@ class _AgentResumeRuntime:
             # вовсе. Явное «этот кадр собран не здесь»: молча не иметь следа законно,
             # подсунуть ему чужой — катастрофа.
             frame_trace.clear()
+            accepted_hourly_word = self._restore_hourly_response_words(request)
+            linked_control = None
+            if _linked_window(current) and any(c.name == "task_control" for c in self.plan.tool_calls):
+                import work_return
+                linked_control = work_return.control_after_batch(BASE, current, self.manager)
+                state = (request.checkpoint or {}).get("work_loop") or work_loop.snapshot()
+                work_loop.restore({**state, "control": (linked_control or {}).get("task_control")})
             _persist_tool_loop_checkpoint(
                 current=run_context.current_run(), iteration=completed_iteration,
                 system=copy.deepcopy(frame_serve.resume_system(model_input)), messages=messages,
                 tools=copy.deepcopy(model_input["tools"]),
             )
+            if linked_control:
+                _run_status_gate(phase="after recovered linked task_control")
+                return self._land_linked_end(current, after_loop=True)
+            if accepted_hourly_word:
+                _run_status_gate(phase="after recovered tool-loop checkpoint")
+                landed = self._land_addressee_free_work_control("")
+                if landed is not None:
+                    return landed
+                _finish_durable_run(
+                    self.plan.run_id, "done", reason="hourly window closed by explicit end_turn",
+                    strict=True,
+                )
+                return {"run_status": "done"}
             reply = _terminal_tool_loop(
                 system=copy.deepcopy(frame_serve.resume_system(model_input)), messages=messages,
                 tools=copy.deepcopy(model_input["tools"]), max_iters=None,
                 tool_trace=self.tool_trace,
                 start_iteration=completed_iteration,
             )
+            landed = self._land_linked_end(current, after_loop=True)
+            if landed is not None:
+                return landed
         landed = self._land_addressee_free_work_control(reply)
         if landed is not None:
             return landed
@@ -15898,12 +17153,20 @@ def run_direct_outbox_prepared(
         if channel.chat_id is not None:
             allowed.append(telegram_topics.route_from_conversation_id(channel.chat_id))
         narr_task = str(started_args.get("task_id") or "").strip()
+        sealed = None
         if narr_task:
             narr_origin = forge.task_origin(narr_task)
-            if narr_origin:
+            import work_return
+            try:
+                sealed = work_return.checked_narration_origin(BASE, context, narr_task, narr_origin)
+            except Exception as exc:
+                raise DurableExecutionError("linked narration address changed") from exc
+            if sealed:
+                allowed = [telegram_topics.route_from_reference(sealed)]
+            elif narr_origin:
                 allowed.append(telegram_topics.route_from_reference(narr_origin))
         owner_ref = str(os.environ.get("PRAXIS_OWNER_ID") or "").strip()
-        if owner_ref:
+        if owner_ref and not sealed:
             allowed.append(telegram_topics.route_from_reference(owner_ref))
         if not any(str(identity["peer_id"]) == r.peer_id
                    and identity["topic_id"] == r.topic_id for r in allowed):
@@ -16268,7 +17531,7 @@ def run_direct_outbox_accepted(entry: dict) -> bool:
         raise DurableExecutionError("accepted Telegram send was not socially projected")
     manager.store_result(
         run_id, result, call_id=call_id, name=tool,
-        inline_chars=4000, idempotent=True,
+        inline_chars=_tool_inline_chars(), idempotent=True,
     )
     control = dict(manager.manifest(run_id).get("control") or {})
     if control.get("action") == "cancel":
@@ -16454,6 +17717,10 @@ def resume_durable_run(run_id: str) -> dict:
     if outcome.lease_acquired:
         manifest = manager.manifest(run_id)
         status = str(manifest.get("status") or "")
+        if outcome.status == "failed" and status == "paused" and outcome.error_type == RunStopped.__name__:
+            # A retryable interruption has already armed its next wake.
+            # Keep the individual executor result and report the actual run state.
+            report["run_status"] = status
         if outcome.status == "failed" and status == "running":
             terminal = outcome.error_type == UndeliverableAuthoredOutput.__name__
             # ⚠ Здесь у неё отбирали КАЖДОЕ возобновлённое окно. `task_window` рождается
@@ -16497,6 +17764,88 @@ def resume_durable_run(run_id: str) -> dict:
                              work_loop.PAUSE_KIND_KEY: work_loop.PAUSE_PROCESS_RECOVERY},
                 )
                 report["run_status"] = "paused"
+    return report
+
+
+def latest_continuable_failed_run(*, chat_id=None) -> str:
+    manager = _runs()
+    room = str(chat_id) if chat_id is not None else ""
+    for row in manager.list_runs(statuses={"failed"}):
+        candidate = str(row.get("run_id") or "")
+        try:
+            manifest = manager.manifest(candidate)
+            context = manifest.get("context") or {}
+            delivery = context.get("delivery_chat_id")
+            if room and delivery is not None and str(delivery) != room:
+                continue
+            terminal = next((event for event in manager.iter_events(candidate, reverse=True)
+                             if event.get("kind") == "status_changed"
+                             and event.get("to_status") == "failed"), None)
+            details = (terminal or {}).get("details") or {}
+            if details.get("failure_kind") in {"road_wait_exhausted", "max_tokens_exhausted"}:
+                return candidate
+        except Exception:
+            continue
+    return ""
+
+
+def continue_failed_run(run_id: str, *, actor: str) -> dict:
+    """Create a new exact-checkpoint run after an explicitly continuable failure."""
+    manager = _runs()
+    old_id = str(run_id or "").strip()
+    if str(manager.manifest(old_id).get("status") or "") != "failed":
+        raise ValueError("only a failed run can be continued into a new run")
+    events = list(manager.iter_events(old_id, strict=True))
+    terminal = next((row for row in reversed(events)
+                     if row.get("kind") == "status_changed"
+                     and row.get("to_status") == "failed"), None)
+    details = dict((terminal or {}).get("details") or {})
+    if details.get("failure_kind") not in {"road_wait_exhausted", "max_tokens_exhausted"}:
+        raise ValueError("this failure has no owner-continuable exact checkpoint")
+    expected_ref = details.get("checkpoint") or {}
+    expected_id = str(expected_ref.get("result_id") or "")
+    checkpoint_row = next((row for row in reversed(events)
+                           if row.get("kind") == "run_checkpoint"
+                           and str((row.get("result") or {}).get("result_id") or "") == expected_id),
+                          None)
+    if not expected_id or checkpoint_row is None:
+        raise ValueError("the failed run's exact continuation checkpoint is unavailable")
+    checkpoint = _run_result_json(old_id, checkpoint_row)
+    if checkpoint.get("schema") != run_resume.CHECKPOINT_SCHEMA:
+        raise ValueError("the failed run's continuation checkpoint has an unknown schema")
+    if checkpoint.get("signed_thinking_omitted") is True:
+        raise ValueError("exact continuation is unavailable after signed-thinking redaction")
+
+    old = manager.context(old_id)
+    created = run_context.RunContext.create(
+        kind=old.kind, goal=old.goal, principal_id=old.principal_id, scope=old.scope,
+        origin_chat_id=old.origin_chat_id, origin_message_ids=old.origin_message_ids,
+        delivery_chat_id=old.delivery_chat_id, model_profile=old.model_profile,
+        forge_task_id=old.forge_task_id, hourly_pulse_id=old.hourly_pulse_id,
+        work_id=old.work_id, work_alarm_id=old.work_alarm_id,
+    )
+    persisted = manager.create(created, old.context_snapshot)
+    new_id = persisted.run_id
+    manager.append_event(
+        new_id, "run_continued", continued_from=old_id,
+        checkpoint_result_id=expected_id, requested_by=str(actor or ""))
+    manager.store_result(
+        new_id, json.dumps(checkpoint, ensure_ascii=False, indent=2, default=str),
+        call_id=f"checkpoint-continued-{uuid.uuid4().hex}", name="tool-loop-checkpoint",
+        inline_chars=0, media_type="application/json; charset=utf-8",
+        event_kind="run_checkpoint", idempotent=True)
+    manager.transition(
+        new_id, "running", expected="pending",
+        reason="owner continued the preserved checkpoint as a new run")
+    manager.transition(
+        new_id, "paused", expected="running",
+        reason="new continuation run awaits its exact resume lease",
+        details={
+            work_loop.PAUSE_KIND_KEY: work_loop.PAUSE_PROCESS_RECOVERY,
+            "continued_from": old_id,
+        })
+    report = resume_durable_run(new_id)
+    report["continued_from"] = old_id
     return report
 
 
@@ -16743,17 +18092,44 @@ def _resume_stale_guard(manager, run_id: str) -> str:
         return ""
 
 
-def resume_durable_runs(*, limit: int = 20) -> list[dict]:
+def _matching_transport_pause(manager, run_id: str, child: str, tool: str) -> bool:
+    """A receipt can only expedite the exact pause it satisfied."""
+    if not child or tool not in {'send_file', 'send_media'}:
+        return False
+    key = f'telegram-outbox:{run_id}:tool:{child}'
+    completed = False
+    for row in manager.iter_events(run_id, reverse=True, strict=True):
+        if row.get('kind') == 'status_changed':
+            return (completed and row.get('from_status') == 'running'
+                    and row.get('to_status') == 'paused'
+                    and row.get('reason') == f'durable {tool} intent awaits Telegram acceptance'
+                    and row.get('details') == {'call_id': child, 'idempotency_key': key}
+                    and not manager.outstanding_tools(run_id))
+        if (row.get('kind') == 'tool_result' and row.get('name') == tool
+                and row.get('call_id') == child):
+            completed = True
+    return False
+
+
+def resume_durable_runs(*, limit: int = 20, exclude_run_ids=(), transport_receipt=None) -> list[dict]:
     """Scan interrupted runs and attempt exact resumes; never infer evidence."""
 
     manager = _runs()
     reports: list[dict] = []
     candidates: list[tuple[str, int]] = []
     # Возобновлять терминальные нечего — отсеиваем их без замка (py-spy 31.07).
-    for run_id in manager.live_run_ids():
+    for run_id in ((transport_receipt[0],) if transport_receipt else manager.live_run_ids()):
+        # A held activation may have unknown effects. Even a cancellation
+        # or stale guard would change its ledger before the resume entrypoint.
+        if run_id in exclude_run_ids:
+            continue
         try:
             manifest = manager.manifest(run_id)
             status = str(manifest.get("status") or "")
+            if transport_receipt and (
+                    status != "paused" or (manifest.get("control") or {}).get("action")
+                    or not _matching_transport_pause(manager, *transport_receipt)):
+                continue
         except Exception:
             continue
         if status in {"paused", "in_doubt"}:
@@ -16780,6 +18156,12 @@ def resume_durable_runs(*, limit: int = 20) -> list[dict]:
                         "lease_acquired": False, "effects_started": False,
                     })
                 continue
+            context = manifest.get("context") or {}
+            if (not transport_receipt and context.get("kind") == "task_window"
+                    and (context.get("goal") or "").startswith("forge-event: code-")):
+                import work_return
+                if work_return.parked(context["goal"]):
+                    continue  # Disabled time must not accrue failed resume attempts.
             # A deliberate blocked outcome is terminal for automatic scheduling.  It can
             # become executable only through the existing explicit authorization /
             # reconciliation paths, which first move it back to a resumable status.
@@ -17057,12 +18439,17 @@ def _tool_trace_event(kind: str, *, context=None, manager=None, **data) -> None:
     execution = context if context is not None else _TOOL_EXECUTION.get()
     if not execution or not execution.get('run_id') or not execution.get('call_id'):
         return
+    # Do not attribute the harness's own journal/board projection to the
+    # hand it is about to invoke. The body of the hand remains fully audited.
+    trace_token = tool_report.attach(tool_report.new())
     try:
         (manager or _runs()).append_event(execution['run_id'], kind,
             call_id=execution['call_id'], tool=execution['tool'], **data)
     except Exception:
         # Never log payloads or credentials when a display receipt fails.
         log.warning('tool trace receipt unavailable: %s', kind)
+    finally:
+        tool_report.detach(trace_token)
 
 
 tool_report.set_sink(_tool_trace_event)
@@ -17128,7 +18515,8 @@ class _AgentHandRuntime(_AgentResumeRuntime):
             return {'status': 'refused', 'message': 'This hand is not in the current turn catalogue.'}
         if not callable(TOOL_IMPL.get(name)):
             return {'status': 'refused', 'message': 'This hand has no live implementation.'}
-        args = {k: v for k, v in args.items() if v is not None}
+        if name != 'coding_review':
+            args = {k: v for k, v in args.items() if v is not None}
         forwarded = hand_bridge.peer() or {}
         script = forwarded.get('script')
         if script is not None:
@@ -17173,6 +18561,44 @@ class _AgentHandRuntime(_AgentResumeRuntime):
         return {'status': 'completed', 'call_id': call_id, 'outcome': outcome, **result}
 
 
+def _bridge_return_gate(phase: str) -> str:
+    """Only collect an already executing script's result, never grant new work."""
+    try:
+        _run_status_gate(phase=phase)
+        return ''
+    except RunStopped as stopped:
+        execution = _TOOL_EXECUTION.get() or {}
+        pending = execution.get('_pending_hand')
+        if (not pending or stopped.status != 'paused'
+                or execution.get('run_id') != stopped.run_id):
+            raise
+        manager = _runs()
+        manifest = manager.manifest(stopped.run_id)
+        if manifest.get('status') != 'paused' or (manifest.get('control') or {}).get('action'):
+            raise
+        # Recheck controls every poll. Re-read the full journal only on
+        # revision changes and once unconditionally when the child exits.
+        revision = manifest.get('revision')
+        if (phase == 'waiting for tool' and type(revision) is int
+                and execution.get('_drain_checked') == (pending, revision)):
+            return ''
+        child, tool, key = pending
+        events = manager.events(stopped.run_id, strict=True)
+        last = next((r for r in reversed(events) if r['kind'] == 'status_changed'), {})
+        if (last.get('to_status') != 'paused' or last.get('from_status') != 'running'
+                or last.get('details') != {'call_id': child, 'idempotency_key': key}
+                or last.get('reason') != f'durable {tool} intent awaits Telegram acceptance'):
+            raise
+        links = [r for r in events if r.get('kind') == 'hand_requested'
+                 and r.get('call_id') == child]
+        if (len(links) != 1 or links[0].get('parent_call_id') != execution.get('call_id')
+                or links[0].get('tool') != tool):
+            raise
+        execution['_drain_checked'] = (pending, revision)
+        return (f"\n[Telegram {tool} {child} was queued during this script. "
+                "Check its run receipt before reporting delivery. Do not send it again.]")
+
+
 def _with_live_hands(name: str, impl, call_input: dict):
     execution = _TOOL_EXECUTION.get() or {}
     current = run_context.current_run()
@@ -17198,8 +18624,8 @@ def _with_live_hands(name: str, impl, call_input: dict):
         if pending:
             runtime.pending_on_close(pending)
             raise RunStopped(current.run_id, 'in_doubt', 'Nested hand still executing after outer command ended')
-    _run_status_gate(phase='after nested hands')
-    note = _late_hand_note(late)
+    notice = _bridge_return_gate('after nested hands')
+    note = _late_hand_note(late) + notice
     if bridge.images or note:
         own = output.images if isinstance(output, ToolObservation) else ()
         images = tuple(own) + tuple(bridge.images)
@@ -17242,6 +18668,37 @@ def _observed_tool_call(name: str, impl, call_input: dict):
         (getattr(impl, '__module__', ''), getattr(impl, '__qualname__', type(impl).__name__)) if value)
     _tool_trace_event('tool_dispatch', receipt={'kind': 'python', 'handler': handler, 'status': 'entered'},
                       **{key: execution[key] for key in ('model_request', 'definition') if key in execution})
+    # A stop may arrive during intent persistence or while this worker is queued.
+    # Close an unexecuted intent as a refusal, never as an uncertain side effect.
+    try:
+        current = run_context.current_run()
+        closing = None
+        if _linked_window(current) and name == "end_turn":
+            import work_closing
+            closing = work_closing.execution_request(execution, current, name, call_input)
+            if closing is None or impl is not TOOL_IMPL.get("end_turn"):
+                raise DurableExecutionError("unbound linked end_turn dispatch")
+        if _linked_window(current) and name in ("task_control", "end_turn"):
+            # Admission reopens the card and reads the run under its own lock.
+            # Its directory creation and lengthy audit do not belong to the
+            # closing hand. Restore the original slot BEFORE entering the hand.
+            token = tool_report.attach(tool_report.new())
+            try:
+                _check_linked_tool(current, closing=closing, started=True)
+            finally:
+                tool_report.detach(token)
+        else:
+            _check_linked_tool(current, closing=closing, started=True)
+    except Exception:
+        if name in ("task_control", "end_turn"):
+            # A failed admission is not an inert validation reply by the hand.
+            tool_report.note(target="linked-admission")
+        # The earlier execution of a keyed replay might already have acted.
+        # Leave its ledger open for reconciliation, never invent a refusal.
+        if execution.get("replay") and execution.get("side_effect"):
+            raise _LinkedReplayHeld("linked replay withheld before dispatch")
+        log.info("linked Forge tool withheld before dispatch")
+        return _noted("refused", "[work] Действие не начато. Допуск к делу изменился или не подтверждён.")
     try:
         output = _with_live_hands(name, impl, call_input)
     except catalog_families.PreflightRefusal as exc:
@@ -17276,7 +18733,7 @@ def _tool_request_projection(block: dict, tools: list, name: str, call_input: di
     """The offered schema and original call, using the existing durable redaction boundary."""
     raw_name = str(block.get('name') or '')
     safe_args = _durable_tool_input(name, call_input)
-    if name == 'telegram_account' and _critical_telegram_tool_input(call_input):
+    if name in {'telegram_account', 'yegor_mtproto'} and _critical_telegram_tool_input(call_input):
         # A generic call wrapper contains serialized critical arguments too.
         original = ({'name': name, 'args_json': json.dumps(safe_args, ensure_ascii=False)}
                     if raw_name == 'call' else safe_args)
@@ -17319,6 +18776,9 @@ def _call_tool_with_ceiling_inner(name: str, impl, call_input: dict):
     # remember без fact → run in_doubt 02.10 21:17). Проверяем привязку по сигнатуре
     # до исполнения и отвечаем текстом починки, а не исключением.
     try:
+        if name == "coding_review":
+            import forge_review
+            call_input = forge_review.validate_call(call_input)
         inspect.signature(impl).bind(**call_input)
     except (TypeError, ValueError) as exc:
         log.warning("call %s: аргументы не привязались к сигнатуре: %s", name, exc)
@@ -17348,7 +18808,7 @@ def _call_tool_with_ceiling_inner(name: str, impl, call_input: dict):
                 except _futures.TimeoutError:
                     if future.done():
                         raise
-                    _run_status_gate(phase='waiting for tool')
+                    _bridge_return_gate('waiting for tool')
         except _futures.TimeoutError:
             import process_scope
             process_scope.cancel(process_scope.current_scope())
@@ -17488,9 +18948,52 @@ def _tool_idempotency_key(current: run_context.RunContext | None, call_id: str,
     return ""
 
 
-def _drain_owner_input(system, messages, tools, iteration, prior=None):
+def _sync_owner_reply_route(messages) -> None:
+    _OWNER_REPLY_ROUTE.set(reply_routes.collect(messages))
+
+
+def _offer_reply_for_owner_route(tools) -> None:
+    """20.12: an owner-direct route entering a roomless turn opens the reply hand.
+
+    The tool list is built once before the loop. A window note enters at an
+    iteration boundary, so the hand must appear with it; otherwise the frame asks
+    for an answer the model has no way to send. The schema comes from
+    offered_tools_for, the same path that built the list. A hand already offered
+    is not duplicated.
+    """
+    if not isinstance(tools, list) or any(
+            isinstance(t, dict) and t.get("name") == "reply" for t in tools):
+        return
+    ctx = _TURN_CHANNEL.get()
+    if ctx is None or ctx.chat_id is not None or not reply_hand_offered(ctx):
+        return
+    # Keep the selection, revision, pointer index and every previous schema
+    # frozen. Only the newly proven owner route can add this pinned descriptor.
+    plan = _TOOL_OFFERING.get()
+    reply = next((t for t in catalog_tools_for(ctx, include_profile=False)
+                  if isinstance(t, dict) and t.get("name") == "reply"), None)
+    if reply is None:
+        return
+    if plan is not None:
+        if tools != plan.tools:
+            raise DurableExecutionError("owner input cannot replace the saved tool profile")
+        saved = plan.profile
+        plan = tool_offerings.OfferingPlan.build(
+            [*plan.catalog, reply], selection=saved, pinned=saved["pinned_names"],
+            render_pointer=lambda *_: saved["pointer_text"])
+        _TOOL_OFFERING.set(plan)
+        tools[:] = plan.tools
+    else:
+        tools.append(reply)
+    catalog = _TOOL_CATALOG.get()
+    if catalog is not None:
+        _TOOL_CATALOG.set({**catalog, "reply": reply})
+
+
+def _drain_owner_input(system, messages, tools, iteration, prior=None, checkpoint_state=None):
     callback = globals().get("OWNER_INPUT_DRAIN")
     current = run_context.current_run()
+    _sync_owner_reply_route(messages)
     if not callable(callback) or current is None:
         return False
     additions, acknowledge = callback(current, messages)
@@ -17499,24 +19002,37 @@ def _drain_owner_input(system, messages, tools, iteration, prior=None):
     if additions:
         if prior: _append_captured_messages(messages, [prior])
         _append_captured_messages(messages, additions)
+        _sync_owner_reply_route(messages)
+        _offer_reply_for_owner_route(tools)
         work_loop.owner_followup()
-        _persist_tool_loop_checkpoint(current=current, iteration=iteration, system=system, messages=messages, tools=tools)
+        ref = _persist_tool_loop_checkpoint(
+            current=current, iteration=iteration, system=system, messages=messages, tools=tools,
+            max_tokens=(checkpoint_state or {}).get("max_tokens"))
+        if checkpoint_state is not None:
+            checkpoint_state.update(
+                mark=(iteration, len(messages), checkpoint_state.get("max_tokens")), ref=ref)
     acknowledge()
     return bool(additions)
 
 
 def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
                                   iteration: int, system, messages: list[dict],
-                                  tools: list) -> None:
+                                  tools: list, max_tokens: int | None = None,
+                                  missing_ok: bool = False) -> dict:
     """Persist the exact next model input after a completed batch of tool receipts."""
 
     if current is None:
-        return
+        return {}
     outbound = [dict(item) for item in _tool_outbound_snapshot()]
     secrets = _critical_secret_values_from_messages(messages)
-    payload = json.dumps({
-        "schema": "praxis.tool-loop-checkpoint.v1",
+    safe_messages = _durable_model_messages(messages)
+    offering_evidence = _pointer_catalog_evidence(tools, secrets)
+    checkpoint = {
+        **offering_evidence,
+        "schema": (run_resume.CHECKPOINT_SCHEMA_V2 if "tool_profile" in offering_evidence
+                   else run_resume.CHECKPOINT_SCHEMA),
         "iteration": int(iteration),
+        "signed_thinking_omitted": _history_omits_signed_thinking(messages, safe_messages),
         # 02.08: близнец той же ошибки, что в `_model_call`, и он опаснее. Отсюда
         # `run_executor` восстанавливает прерванный тул-цикл ПОСЛЕ ПЕРЕЗАПУСКА
         # контейнера (`system=copy.deepcopy(checkpoint["system"])`), поэтому пока здесь
@@ -17524,18 +19040,36 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         # каждом возобновлении — даже когда живой путь уже был починен. Соседние
         # `messages`/`tools`/`outbound` всё это время шли структурно.
         "system": _scrub_critical_value(system, secrets),
-        "messages": _durable_model_messages(messages),
+        "messages": safe_messages,
         "tools": _scrub_critical_value(tools, secrets),
         "outbound": _scrub_critical_value(outbound, secrets),
         "work_loop": work_loop.snapshot(),
-    }, ensure_ascii=False, indent=2, default=str)
+    }
+    if max_tokens is not None:
+        checkpoint["max_tokens"] = int(max_tokens)
+    payload = json.dumps(checkpoint, ensure_ascii=False, indent=2, default=str)
     try:
-        _runs().store_result(
+        initial = iteration == 0 and "tool_profile" in offering_evidence
+        if initial and _CONTINUING_RUN.get() == current.run_id:
+            # Only a validated resume owns the previous profile. A fresh call
+            # must still match the idempotent initial receipt before dispatch.
+            initial = not any(ev.get("kind") == "run_checkpoint" and
+                              ev.get("call_id") == "checkpoint-initial"
+                              for ev in _runs().iter_events(current.run_id, strict=True))
+        keys = _model_wake_keys() if initial else ()
+        return _runs().store_result(
             current.run_id, payload,
-            call_id=f"checkpoint-{uuid.uuid4().hex}", name="tool-loop-checkpoint",
-            inline_chars=256, media_type="application/json; charset=utf-8",
+            call_id="checkpoint-initial" if initial else f"checkpoint-{uuid.uuid4().hex}",
+            name="tool-loop-checkpoint", idempotent=initial,
+            inline_chars=0 if _history_has_signed_thinking(messages) else 256,
+            media_type="application/json; charset=utf-8",
             event_kind="run_checkpoint",
+            metadata={"wake_keys_v1": list(keys)} if keys else None,
         )
+    except run_manager.RunNotFound:
+        if missing_ok:
+            return {}
+        raise
     except Exception as exc:
         _stop_for_durability(
             current.run_id, phase="tool-loop checkpoint persistence",
@@ -17543,9 +19077,123 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
         )
 
 
+def _stop_for_model_failure(error: BaseException, *, current, checkpoint: dict) -> bool:
+    if current is None:
+        return False
+    failure = run_patience.classify_model_error(error)
+    if failure.disposition != "transient":
+        return False
+    events = list(_runs().iter_events(current.run_id, strict=True))
+    failure, attempt, details = run_patience.road_wait_state(error, events, checkpoint)
+    if attempt >= run_patience.ROAD_RETRY_LIMIT:
+        reason = run_patience.exhausted_reason(failure)
+        terminal_details = {
+            **details, "failure_kind": "road_wait_exhausted",
+            "continuable": True,
+        }
+        try:
+            snapshot = _runs().status(current.run_id)
+            target = "failed" if snapshot.get("terminalizable") else "in_doubt"
+            _finish_durable_run(
+                current.run_id, target, reason=reason, details=terminal_details, strict=True)
+        except Exception as exc:
+            _stop_for_durability(
+                current.run_id, phase="road retry exhaustion",
+                uncertain_effect=True, error=exc)
+        raise RunStopped(current.run_id, target, reason) from error
+    reason = run_patience.wait_reason(failure, details)
+    try:
+        _runs().transition(
+            current.run_id, "paused", expected="running", reason=reason, details=details)
+    except Exception as exc:
+        _stop_for_durability(
+            current.run_id, phase="road wait persistence", uncertain_effect=False, error=exc)
+    raise RunStopped(current.run_id, "paused", reason) from error
 
 
-def catalog_tools_for(ctx: "ChannelContext") -> list:
+def _continue_after_max_tokens(*, resp, current, system, messages: list[dict], tools: list,
+                               iteration: int, checkpoint: dict,
+                               checkpoint_state: dict) -> int:
+    events = list(_runs().iter_events(current.run_id, strict=True))
+    attempt = run_patience.next_truncation_attempt(events)
+    raw_blocks = list(getattr(resp, "blocks", None) or ())
+    secrets = _critical_secret_values_from_messages(messages)
+    text = _durable_model_text(getattr(resp, "text", ""), raw_blocks, messages=messages)
+    fragments = []
+    for block in raw_blocks:
+        if not isinstance(block, dict) or block.get("type") not in {"tool_use", "tool_use_fragment"}:
+            continue
+        safe = _durable_model_blocks([block], secret_values=secrets)[0]
+        if block.get("type") == "tool_use_fragment":
+            raw_arguments = str(block.get("arguments") or "")
+        elif llm.is_malformed_json_input(block.get("input")):
+            raw_arguments = str(block["input"].get(llm.MALFORMED_JSON_KEY) or "")
+        else:
+            raw_arguments = json.dumps(block.get("input") or {}, ensure_ascii=False, default=str)
+        safe["argument_chars"] = len(raw_arguments)
+        fragments.append(safe)
+    value = {
+        "schema": "helene.model-truncated.v1",
+        "attempt": attempt, "limit": run_patience.MAX_TOKENS_RETRY_LIMIT,
+        "text": text, "text_chars": len(text),
+        "blocks": _durable_model_blocks(raw_blocks, secret_values=secrets),
+        "fragments": fragments,
+        "fragment_chars": sum(int(item.get("argument_chars") or 0) for item in fragments),
+        "model": _durable_model_text(getattr(resp, "model", ""), raw_blocks, messages=messages),
+    }
+    ref = _runs().store_result(
+        current.run_id, json.dumps(value, ensure_ascii=False, indent=2, default=str),
+        call_id=f"model-truncated-{uuid.uuid4().hex}", name="model-truncated",
+        inline_chars=256, media_type="application/json; charset=utf-8",
+        event_kind="model_truncated", idempotent=True)
+    callback = globals().get("MODEL_TRUNCATED_NOTICE")
+    if callable(callback):
+        try:
+            callback(current, value)
+        except Exception:
+            log.warning("model truncation notice failed [%s]", current.run_id, exc_info=True)
+
+    snapshot = _runs().status(current.run_id)
+    if not snapshot.get("terminalizable"):
+        reason = MAX_TOKENS_STOP_REASON
+        _finish_durable_run(
+            current.run_id, "in_doubt", reason=reason,
+            details={"stop_reason": "max_tokens", "truncation": {
+                "attempt": attempt, "text_chars": len(text), "result": ref}}, strict=True)
+        raise RunStopped(current.run_id, "in_doubt", reason)
+    if attempt >= run_patience.MAX_TOKENS_RETRY_LIMIT:
+        reason = run_patience.truncation_exhausted_reason(attempt, len(text))
+        details = {
+            "stop_reason": "max_tokens", "failure_kind": "max_tokens_exhausted",
+            "continuable": True, "checkpoint": dict(checkpoint or {}),
+            "truncation": {"attempt": attempt, "text_chars": len(text), "result": ref},
+        }
+        _finish_durable_run(current.run_id, "failed", reason=reason, details=details, strict=True)
+        raise RunStopped(current.run_id, "failed", reason)
+
+    next_max_tokens = run_patience.continuation_max_tokens(
+        checkpoint_state.get("max_tokens") or llm.role_max_tokens("voice"))
+    additions = []
+    if text:
+        additions.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
+    key = ("helper.agent.max_tokens_continue_empty"
+           if not text and not fragments else "helper.agent.max_tokens_continue")
+    values = {"p0": str(attempt), "p1": str(run_patience.MAX_TOKENS_RETRY_LIMIT)}
+    if key == "helper.agent.max_tokens_continue":
+        values.update(p2=str(len(text)), p3=str(value["fragment_chars"]))
+    note = frame_language.text(key, **values)
+    additions.append({"role": "user", "content": [{"type": "text", "text": note}]})
+    _append_captured_messages(messages, additions)
+    checkpoint_state["max_tokens"] = next_max_tokens
+    ref = _persist_tool_loop_checkpoint(
+        current=current, iteration=iteration, system=system, messages=messages,
+        tools=tools, max_tokens=next_max_tokens)
+    checkpoint_state.update(
+        mark=(iteration, len(messages), next_max_tokens), ref=ref)
+    return next_max_tokens
+
+
+def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = None) -> list:
     """Полный список рук хода — напрямую, через h.hand или старый pointer `call`.
 
     Единственный сборщик списка (контракт A1, CONTRACTS.md). Раньше он жил внутри
@@ -17562,6 +19210,8 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
     # это правило ДАВНО устарело» — пара удалена, набор один и тот же в любом ходе. Защита живёт на исходящей границе (оценщик,
     # маскировка кредов), а не на раздаче рук.
     tools = list(BASE_TOOLS) + list(SHARED_CONTEXT_TOOLS) + list(OWNER_TOOLS)
+    if os.getenv("PRAXIS_OWNER_TELEGRAM_SOCKET"):
+        tools += owner_telegram_tools.TOOLS
     # ⚑ РУКА ОТВЕТА ПРЕДЛАГАЕТСЯ ТАМ, ГДЕ ЕСТЬ КОМУ ОТВЕЧАТЬ, — И ЭТО ДВА РАЗНЫХ УСЛОВИЯ.
     #
     # Рычаг: при опущенном реплика уходит возвратом хода, и рука, которая «отправляет
@@ -17600,7 +19250,7 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
     # `reply`.
     if not work_loop.reply_hand_enabled():
         tools = [t for t in tools if t.get("name") not in ("reply", "end_turn")]
-    elif ctx.chat_id is None:
+    elif ctx.chat_id is None and not reply_hand_offered(ctx):
         tools = [t for t in tools if t.get("name") != "reply"]
     hosted_search = _hosted_web_search_tool()
     if hosted_search is not None:
@@ -17621,6 +19271,11 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
     # сообщение, и оно уже закрывает ход прежним путём.
     if work_loop.active_for(_current_run_kind()):
         tools = tools + [TASK_CONTROL_TOOL]
+    if include_profile is None:
+        include_profile = tool_profiles.load(BASE).active
+    if include_profile and _profile_authorized(ctx):
+        tools.extend([DESCRIBE_TOOL, CALL_TOOL,
+                      dict(TOOL_PROFILE_TOOL, description=frame_language.text("schema.profile.help"))])
     rank = {name: i for i, name in enumerate(name for _, names in HAND_GROUPS for name in names)}
     # Unknown/new hands stay before closing/owner-only schemas; stable sort retains their order.
     fallback = rank["end_turn"] - 0.5
@@ -17629,10 +19284,49 @@ def catalog_tools_for(ctx: "ChannelContext") -> list:
     # в ЕДИНСТВЕННОМ сборщике списка (контракт A1), потому что иначе отпечаток набора,
     # тень кадра и то, что видит модель, разошлись бы между собой. Меняется только
     # пояснительный текст: имена, типы, enum и порядок остаются как были.
-    return tool_language.apply(tools, fallback=tool_text_en.apply)
+    translated = tool_language.apply(tools, fallback=tool_text_en.apply)
+    import copy
+    pilot = os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2"
+    variants = {"reply"}
+    if pilot:
+        variants.update(("coding_session", "remind_self", "my_agenda"))
+    translated = [copy.deepcopy(t) if t["name"] in variants else t for t in translated]
+    by_name = {t["name"]: t for t in translated}
+    if "reply" in by_name:
+        reply = by_name["reply"]
+        guide = frame_language.text("work.refs")
+        reply["description"] += " " + guide
+        target = reply["input_schema"]["properties"].get("reply_to")
+        if target:
+            target["description"] = guide
+    if pilot:
+        import work_bridge
+        work_bridge.describe_pilot(translated, by_name.get("remind_self"), by_name.get("my_agenda"))
+    return translated
 
 
-def offered_tools_for(ctx: "ChannelContext") -> list:
+def _profile_authorized(ctx: "ChannelContext") -> bool:
+    return bool(ctx.owner or ctx.praxis_self)
+
+
+def _tool_offering_plan(ctx: "ChannelContext", *, ledger: tool_profiles.Ledger | None = None,
+                        catalog: list | None = None) -> tool_offerings.OfferingPlan | None:
+    if not _profile_authorized(ctx):
+        return None
+    ledger = tool_profiles.load(BASE) if ledger is None else ledger
+    if not ledger.active:
+        return None
+    current = run_context.current_run()
+    forge_run = current is not None and (current.kind == "task_window" or bool(current.forge_task_id))
+    return tool_offerings.OfferingPlan.build(
+        catalog_tools_for(ctx, include_profile=True) if catalog is None else catalog,
+        selection=ledger.select(_tool_profile_room(ctx), forge_run=forge_run),
+        pinned=owner_telegram_tools.NAMES,
+        render_pointer=hands_pointer_text,
+    )
+
+
+def offered_tools_for(ctx: "ChannelContext", plan: tool_offerings.OfferingPlan | None = None) -> list:
     """Руки, фактически уезжающие в `tools` в ходе с этим ctx.
 
     При указателях (`tool_pointers_enabled`) — родные плюс `describe` и `call`;
@@ -17640,7 +19334,9 @@ def offered_tools_for(ctx: "ChannelContext") -> list:
     и он же едет в кадр строками «имя(аргументы) — назначение».
     Рычаг `PRAXIS_TOOLS_POINTERS=off` возвращает прежний полный манифест байт-в-байт.
     """
-    full = catalog_tools_for(ctx)
+    if plan is not None:
+        return plan.tools
+    full = catalog_tools_for(ctx, include_profile=False)
     if not tool_pointers_enabled():
         return full
     natives = [t for t in full
@@ -17673,7 +19369,12 @@ def reply_hand_offered(ctx: "ChannelContext", *, no_tools: bool = False,
         return False
     if not work_loop.reply_hand_enabled():
         return False
-    return ctx.chat_id is not None
+    if ctx.chat_id is not None:
+        return True
+    # 20.12: a roomless turn that received an owner-direct message (window
+    # note, DM) carries a direct route; the reply hand is needed to answer
+    # there. No route, no hand: there is nobody to send to.
+    return any(destination for destination in (_OWNER_REPLY_ROUTE.get() or {}).values())
 
 
 def _offered_function_names(tools: list) -> set[str]:
@@ -17722,9 +19423,7 @@ def _append_captured_messages(messages: list[dict], additions: list[dict]) -> No
     """Capture newly created loop roles, never reconstruct them at selection."""
     try:
         critical = any(
-            isinstance(block, dict) and block.get("type") == "tool_use"
-            and block.get("name") == "telegram_account"
-            and _critical_telegram_tool_input(block.get("input") or {})
+            _critical_block_input(block) is not None
             for row in additions if isinstance(row.get("content"), list)
             for block in row["content"]
         )
@@ -17736,7 +19435,8 @@ def _append_captured_messages(messages: list[dict], additions: list[dict]) -> No
 
 
 def _work_loop_continue(reply: str, resp, messages: list[dict],
-                        tool_trace: list[str] | None, *, hands: int = 0) -> bool:
+                        tool_trace: list[str] | None, *, hands: int = 0,
+                        iteration: int = 0, system=None, tools=None) -> bool:
     """Продолжать ли ход после текста без инструмента.
 
     Возвращает True — текст лёг в ленту заметкой и модель зовётся снова; False — ход
@@ -17775,6 +19475,12 @@ def _work_loop_continue(reply: str, resp, messages: list[dict],
         {"role": "user", "content": [{"type": "text", "text": note}]
          + _provider_action_feedback(dict(getattr(resp, "provider_observation", None) or {}))},
     ])
+    current = run_context.current_run()
+    if current is not None:
+        _persist_tool_loop_checkpoint(
+            current=current, iteration=iteration,
+            system=system, messages=messages, tools=tools or [],
+        )
     if tool_trace is not None:
         # ⚠ Печаталось `work_loop.budget()` (8) и в ЧАТ-ходе тоже, где бюджет 2. Её
         # трасса говорила «продолжение 1 из 8», а кончалось на втором. Мелкая ложь в
@@ -17803,6 +19509,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
     #: Последнее НЕПУСТОЕ её слово в этом ходе. Продолжение не имеет права его стереть —
     #: разбор у самого шва возврата ниже.
     spoken = ""
+    loop_start = time.monotonic()
     iteration = max(0, int(start_iteration))
     repeats: dict[str, int] = {}
     offered_names = _offered_function_names(tools)
@@ -17811,40 +19518,73 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
     # смешивает руки с нашими же пометками, и «позвала ли она хоть что-то» по ней не
     # восстанавливается без разбора строк.
     hands = 0
+    next_max_tokens = _RESUME_MAX_TOKENS.get()
+    checkpoint_state: dict = {"mark": None, "ref": {}, "max_tokens": next_max_tokens}
     while max_iters is None or iteration < max(0, int(max_iters)):
+        if focus_interrupt.active():
+            focus_interrupt.checkpoint(run_context.current_run(), iteration)
         _run_status_gate(phase="before model step")
-        _drain_owner_input(system, messages, tools, iteration)
+        _drain_owner_input(
+            system, messages, tools, iteration, checkpoint_state=checkpoint_state)
+        # 20.12: the tool list may have grown at the boundary (an owner-direct
+        # route opened the reply hand on a roomless turn). offered_names is a local
+        # of this loop, so it is recomputed here; the other drain calls below end
+        # in `continue` and pass through this point again.
+        if ("reply" not in offered_names
+                and any(isinstance(t, dict) and t.get("name") == "reply" for t in tools)):
+            offered_names = _offered_function_names(tools)
+        checkpoint_mark = (iteration, len(messages), next_max_tokens)
+        if checkpoint_state.get("mark") != checkpoint_mark:
+            current = run_context.current_run()
+            ref = _persist_tool_loop_checkpoint(
+                current=current, iteration=iteration,
+                system=system, messages=messages, tools=tools, max_tokens=next_max_tokens,
+                missing_ok=True)
+            checkpoint_state.update(mark=checkpoint_mark, ref=ref, max_tokens=next_max_tokens)
         iteration += 1
         # Номер поворота — в след вызова. Внутри цикла префикс растёт монотонно, значит
         # каждая следующая итерация обязана попадать в кэш сильнее предыдущей; провал на
         # k-й — то самое редкое событие, которое ломает префикс посреди хода.
         llm.note_iteration(iteration)
-        resp = _model_call(system, messages, tools)
+        log.info("turn iteration=%d model_at_ms=%.2f", iteration, (time.monotonic()-loop_start)*1000)
+        try:
+            resp = (_model_call(system, messages, tools) if next_max_tokens is None else
+                    _model_call(system, messages, tools, max_tokens=next_max_tokens))
+        except Exception as exc:
+            if _stop_for_model_failure(
+                    exc, current=run_context.current_run(),
+                    checkpoint=checkpoint_state.get("ref") or {}):
+                raise AssertionError("unreachable")
+            raise
         if resp.stop_reason == "max_tokens":
-            # _model_call has already persisted the incomplete output. Never execute
-            # even a parseable tool prefix, continue the work loop, or report done.
-            reason = MAX_TOKENS_STOP_REASON
             current = run_context.current_run()
-            if current is not None:
-                try:
-                    snapshot = _runs().status(current.run_id)
-                    target = "failed" if snapshot.get("terminalizable") else "in_doubt"
-                    _finish_durable_run(current.run_id, target, reason=reason,
-                                        details={"stop_reason": "max_tokens"}, strict=True)
-                except Exception as exc:
-                    _stop_for_durability(current.run_id, phase="truncated model stop",
-                                         uncertain_effect=True, error=exc)
-                raise RunStopped(current.run_id, target, reason)
-            raise DurableExecutionError(reason)
+            if current is None:
+                raise DurableExecutionError(MAX_TOKENS_STOP_REASON)
+            try:
+                next_max_tokens = _continue_after_max_tokens(
+                    resp=resp, current=current, system=system, messages=messages, tools=tools,
+                    iteration=iteration, checkpoint=checkpoint_state.get("ref") or {},
+                    checkpoint_state=checkpoint_state)
+            except RunStopped:
+                raise
+            except Exception as exc:
+                _stop_for_durability(
+                    current.run_id, phase="truncated model continuation",
+                    uncertain_effect=True, error=exc)
+            continue
+        next_max_tokens = None
+        checkpoint_state["max_tokens"] = None
         if resp.stop_reason != "tool_use":
             if _drain_owner_input(
                 system, messages, tools, iteration,
                 llm.assistant_message(
                     resp, list(getattr(resp, "blocks", None) or [])
                     or [{"type": "text", "text": resp.text or ""}],
-                ),
+                ), checkpoint_state=checkpoint_state,
             ):
                 continue
+            if focus_interrupt.active():
+                focus_interrupt.checkpoint(run_context.current_run(), iteration)
             _run_status_gate(phase="after terminal model step")
             reply = _durable_model_text(
                 resp.text, list(getattr(resp, "blocks", None) or ()),
@@ -17867,14 +19607,19 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             # Поэтому помним последнее НЕПУСТОЕ и отдаём его, если конец пришёл на пустоте.
             if reply.strip():
                 spoken = reply
-            if not _work_loop_continue(reply, resp, messages, tool_trace, hands=hands):
+            if not _work_loop_continue(reply, resp, messages, tool_trace, hands=hands,
+                                       iteration=iteration, system=system, tools=tools):
                 return reply if reply.strip() else spoken
             continue
 
+        linked_end = None
+        if _linked_window(run_context.current_run()):
+            import work_closing
+            linked_end = work_closing.native_request(resp.blocks, tools)
         assistant_blocks, tool_results = [], []
         loop_notes: list[str] = []
         for b in resp.blocks:
-            if b["type"] == "text":
+            if b["type"] == "text" or b["type"] in llm.SIGNED_THINKING_TYPES:
                 assistant_blocks.append(b)
                 continue
             if b["type"] != "tool_use":
@@ -17884,8 +19629,22 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             # `call(name, args_json)` переписывается во внутреннюю руку ЗДЕСЬ — до
             # durable-записи, побочных эффектов и потолка времени: воронка одна на всех,
             # и в ленте модели остаётся её собственный вызов `call`.
-            b, dispatched, dispatch_note = _unwrap_dispatch(b, offered=offered_names)
+            b, dispatched, dispatch_note = _unwrap_dispatch(b, enabled="call" in offered_names)
             if dispatch_note is not None:
+                current = run_context.current_run()
+                if current is not None and not llm.is_malformed_json_input(b["input"]):
+                    _check_linked_tool(current)
+                    try:
+                        ref = _record_pointer_refusal(
+                            current, str(b["id"]), tool_offerings.dispatch_input("call", b["input"]),
+                            dispatch_note,
+                        )
+                    except RunStopped:
+                        raise
+                    except Exception as exc:
+                        _stop_for_durability(current.run_id, phase="pointer refusal persistence",
+                                             uncertain_effect=False, error=exc)
+                    dispatch_note = _result_for_model(ref)
                 tool_results.append({"type": "tool_result", "tool_use_id": b["id"],
                                      "content": dispatch_note})
                 if tool_trace is not None:
@@ -17900,7 +19659,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 # Имя из каталога ЭТОГО хода, позванное напрямую (модель запомнила его
                 # из указателя): власть та же, что у `call`, — каталог хода, а не
                 # TOOL_IMPL целиком.
-                if tool_pointers_enabled() and b.get("name") in _catalog_for_turn():
+                if (_TOOL_OFFERING.get() is None and tool_pointers_enabled()
+                        and b.get("name") in _catalog_for_turn()):
                     dispatched = True
                 else:
                     raise DurableExecutionError(
@@ -17922,7 +19682,10 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 continue
             # OpenAI strict mode emits explicit null for optional fields.  Tool functions own
             # their defaults, so nulls are removed on every provider path.
-            call_input = {k: v for k, v in b["input"].items() if v is not None}
+            # Review dispatch normalizes known optional nulls after rejecting
+            # malformed required fields and unknown keywords.
+            dispatch_start = time.monotonic()
+            call_input = tool_offerings.dispatch_input(b["name"], b["input"])
             current = run_context.current_run()
             _run_status_gate(phase=f"before tool {b['name']}")
             side_effect = _tool_has_side_effect(b["name"], call_input)
@@ -17930,7 +19693,14 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             idempotency_key = _tool_idempotency_key(
                 current, call_id, b["name"], call_input,
             )
+            closing = None
+            if _linked_window(current) and b["name"] == "end_turn":
+                if (dispatched or not linked_end or linked_end["id"] != call_id
+                        or linked_end["args"] != call_input or current_tool_execution() is not None):
+                    raise DurableExecutionError("non-native or nested linked end_turn")
+                closing = linked_end
             if current is not None:
+                _check_linked_tool(current, closing=closing)
                 try:
                     durable_input = _durable_tool_input(b["name"], call_input)
                     _runs().start_tool(
@@ -17952,13 +19722,19 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 "idempotency_key": idempotency_key,
                 **_tool_request_projection(original_call, tools or [], b['name'], call_input),
             }
+            if closing is not None:
+                execution["_linked_end"] = closing
             outbound_before = _tool_outbound_snapshot()
             execution_token = _TOOL_EXECUTION.set(execution)
             execution["report"] = tool_report.new()
             report_token = tool_report.attach(execution["report"])
             tool_error: BaseException | None = None
             try:
+                dispatch_at = time.monotonic()
+                log.info("turn iteration=%d dispatch_at_ms=%.2f intent_ms=%.2f", iteration,
+                         (dispatch_at-loop_start)*1000, (dispatch_at-dispatch_start)*1000)
                 out = _call_tool_with_ceiling(b["name"], impl, call_input)
+                log.info("turn iteration=%d tool_return_ms=%.2f", iteration, (time.monotonic()-dispatch_at)*1000)
             except Exception as exc:
                 if (b["name"] == "telegram_account"
                         and _critical_telegram_tool_input(call_input)):
@@ -18000,12 +19776,12 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                     current.run_id, "paused",
                     f"stable {b['name']} intent is pending transport acceptance",
                 ) from tool_error
-            if tool_error is not None and current is not None and side_effect and not idempotency_key:
-                # The implementation may have crossed an external boundary
-                # before raising.  Preserve the error as evidence, but do NOT
-                # emit a normal tool outcome: ``tool_result``/``tool_failed``
-                # would close the ledger call and make explicit in-doubt
-                # reconciliation impossible.
+            expired = isinstance(out, ToolCeilingExpired)
+            if (tool_error is not None or expired) and current is not None and side_effect and not idempotency_key:
+                # The implementation may still be running after the ceiling or
+                # may have crossed an external boundary before raising. Preserve
+                # the evidence without closing the call with a normal outcome,
+                # so it remains available for explicit in-doubt reconciliation.
                 try:
                     _runs().store_result(
                         current.run_id, out_text, call_id=call_id,
@@ -18020,28 +19796,33 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 try:
                     before = str(_runs().manifest(current.run_id).get("status") or "")
                     if before == "running":
-                        safe_error = _durable_tool_output(
-                            b["name"], call_input,
-                            f"{type(tool_error).__name__}: {tool_error}",
-                        )
+                        if tool_error is not None:
+                            safe_error = _durable_tool_output(
+                                b["name"], call_input,
+                                f"{type(tool_error).__name__}: {tool_error}",
+                            )
+                            reason = (f"tool {b['name']} raised after an uncertain side effect: "
+                                      f"{safe_error}")
+                        else:
+                            reason = (f"tool {b['name']} did not return within its "
+                                      f"{int(TOOL_CEILING_SEC)}s ceiling; the call may still be "
+                                      f"running, so its side effect is unknown")
                         _runs().transition(
-                            current.run_id, "in_doubt", expected="running",
-                            reason=(f"tool {b['name']} raised after an uncertain side effect: "
-                                    f"{safe_error}"),
+                            current.run_id, "in_doubt", expected="running", reason=reason,
                             details={"call_id": call_id, "tool": b["name"]},
                         )
                 finally:
                     raise RunStopped(
                         current.run_id, "in_doubt",
-                        f"uncertain side effect in {b['name']}",
+                        f"uncertain side effect in {b['name']}"
+                        + ("" if tool_error is not None else " (hand ceiling expired)"),
                     ) from tool_error
             if current is not None:
                 try:
                     ref = _runs().store_result(
                         current.run_id, out_text, call_id=call_id, name=b["name"],
-                        inline_chars=4000, idempotent=True,
-                        metadata=_tool_result_metadata(
-                            outbound_before, execution, tool_error, isinstance(out, ToolCeilingExpired)),
+                        inline_chars=_tool_inline_chars(), idempotent=True,
+                        metadata=_tool_result_metadata(outbound_before, execution, tool_error, expired),
                     )
                     model_text = _result_for_model(ref)
                 except Exception as exc:
@@ -18050,6 +19831,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                         uncertain_effect=bool(side_effect and not idempotency_key),
                         error=exc,
                     )
+            if execution.get('_pending_hand'):
+                _run_status_gate(phase='after script receipt')
             tool_results.append({"type": "tool_result", "tool_use_id": b["id"],
                                  "content": model_text})
             _tool_trace_event("tool_model_response", context=execution, text=model_text,
@@ -18084,13 +19867,18 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             {"role": "user", "content": tool_results},
         ])
         _prune_stale_screenshots(messages)
-        _persist_tool_loop_checkpoint(
+        ref = _persist_tool_loop_checkpoint(
             current=run_context.current_run(), iteration=iteration,
             system=system, messages=messages, tools=tools,
         )
+        checkpoint_state.update(mark=(iteration, len(messages), None), ref=ref, max_tokens=None)
         _run_status_gate(phase="after tool-loop checkpoint")
-        if _drain_owner_input(system, messages, tools, iteration):
+        if _drain_owner_input(
+                system, messages, tools, iteration, checkpoint_state=checkpoint_state):
             continue
+        if focus_interrupt.active() and (work_loop.taken() or work_loop.finished()):
+            focus_interrupt.checkpoint(run_context.current_run(), iteration)
+            _run_status_gate(phase="after owner interrupt")
         # Её слово о конце хода не ждёт следующей реплики: сказала `task_control` — цикл
         # выходит здесь же, а не тратит ещё один вызов модели на «ну всё, готово».
         control = work_loop.taken()
@@ -18212,6 +20000,7 @@ def _voice_impl(
         ctx = ChannelContext.from_legacy(chat_id, is_dm=is_dm, owner=is_owner, known=known, scope=scope)
     elif ctx.chat_id is None and chat_id is not None:
         ctx = replace(ctx, chat_id=chat_id)
+    offering_plan = _tool_offering_plan(ctx) if not no_tools and tools_override is None else None
     chat_id, is_dm, is_owner, known, scope = ctx.chat_id, ctx.is_dm, ctx.owner, ctx.known, ctx.scope
     history, user_msg = frame_continuation.admit_bound(ctx, history, user_msg)
     # Issue only the delivered original; history has opaque references, not lookup.
@@ -18253,9 +20042,13 @@ def _voice_impl(
     # Настоящая реплика лежит в `ctx.origin_text`; полный текст остаётся запасным путём.
     recall_query = str(getattr(ctx, "origin_text", "") or "").strip() or query_text
     with keat_economy.collect() as economy_sources:
-        persona, dynamic, memory_evidence = _build_prompt_parts(
-            speaker, query=recall_query, ctx=ctx, include_deployment_notice=True,
-        )
+        profile_token = _TOOL_OFFERING.set(offering_plan)
+        try:
+            persona, dynamic, memory_evidence = _build_prompt_parts(
+                speaker, query=recall_query, ctx=ctx, include_deployment_notice=True,
+            )
+        finally:
+            _TOOL_OFFERING.reset(profile_token)
     pre_model_timing.mark(preparation_timer, "old_context")
     evidence_parts = [memory_evidence.strip()] if memory_evidence.strip() else []
     # ⚠ СОСЕД ПО КОНВЕРТУ — ТОЖЕ ЧУЖОЙ ТЕКСТ. `extra_evidence` приходит из ориентации хода
@@ -18353,6 +20146,8 @@ def _voice_impl(
         tools = list(tools_override)  # PASS 12.1 (ревизия 06.07): именованный safe-набор
     elif no_tools:
         tools = []  # легаси-путь без тулов вовсе
+    elif offering_plan is not None:
+        tools = offered_tools_for(ctx, offering_plan)
     else:
         tools = offered_tools_for(ctx)
     # Тень нового кадра (план: _state/ПЛАН-ТЕНИ-17.08.md): собирается ЗДЕСЬ, где живой
@@ -18408,7 +20203,7 @@ def _voice_impl(
             capture_state, messages=messages,
             fallback_current={'role': 'user', 'content': legacy_current})
     with pre_model_timing.safe_bind(preparation_timer), \
-         _bind_tool_catalog(ctx, tools_override), \
+         _bind_tool_catalog(ctx, tools_override, plan=offering_plan), \
          frame_measure.bind(system=system, ctx=ctx, live_sections=frame_trace.sections), \
          frame_serve.bind(system=system, ctx=ctx, dynamic=dynamic), \
          keat_economy.bind(ctx, current_user, "\n\n".join(evidence_parts), economy_sources), \
@@ -18458,6 +20253,7 @@ def _voice(
                                    if extra_evidence else "")),
         )
     channel_token = _TURN_CHANNEL.set(ctx)
+    routes_token = _OWNER_REPLY_ROUTE.set(None)
     history_token = _TURN_HISTORY.set(history)
     history_persistent_token = _TURN_HISTORY_PERSISTENT.set(bool(history_persistent))
     # След кадра живёт ровно в том скоупе, где кадр и собирается. Прямые вызовы
@@ -18493,6 +20289,7 @@ def _voice(
         frame_trace.finish(trace_token)
         _TURN_HISTORY_PERSISTENT.reset(history_persistent_token)
         _TURN_HISTORY.reset(history_token)
+        _OWNER_REPLY_ROUTE.reset(routes_token)
         _TURN_CHANNEL.reset(channel_token)
 
 
@@ -19382,6 +21179,7 @@ def voice_turn_envelope(chat_id: str | int | None, convo_text: str, speaker: str
     # иначе решение, принятое внутри хода, не пережило бы сброс контекста.
     silence: dict[str, str] = {}
     channel_token = _TURN_CHANNEL.set(ctx)
+    routes_token = _OWNER_REPLY_ROUTE.set(None)
     silence_token = _TURN_SILENCE.set(silence)
     outbound_token = _TURN_OUTBOUND.set(outbound)
     media_guard_token = _TURN_MEDIA_GUARD.set(guard_notes)
@@ -19451,6 +21249,7 @@ def voice_turn_envelope(chat_id: str | int | None, convo_text: str, speaker: str
         _TURN_CONVO.reset(convo_token)
         _TURN_OUTBOUND.reset(outbound_token)
         _TURN_SILENCE.reset(silence_token)
+        _OWNER_REPLY_ROUTE.reset(routes_token)
         _TURN_CHANNEL.reset(channel_token)
     turn["tools"] = tool_trace
     # A non-owner destination checker may need tier-0 facts solely to establish whether
@@ -19853,12 +21652,14 @@ _TASK_WINDOW_BODY = (
 )
 
 
+@frame_language.pinned
 def _task_window_frame(status: str, kind: str = "task_window") -> str:
     # Предел называет себя ДО того, как в него упрёшься: бюджет продолжений едет в кадр
     # строкой, а не живёт молча в коде. При выключенном рычаге строки нет вовсе.
     return ("\n\n---\n"
             + _WINDOW_TRANSPORT.get(status, _WINDOW_TRANSPORT["unknown"])
             + _TASK_WINDOW_BODY
+            + frame_language.catalog("en")["contract.wake_curiosity"]
             + work_loop.announce(kind))
 
 
@@ -19986,7 +21787,7 @@ def _forge_event_frame(status: str) -> str:
 _FORGE_EVENT_FRAME = _forge_event_frame("connected")
 
 
-def forge_event_turn(events: list[dict]) -> str:
+def forge_event_turn(events: list[dict], *, linked=None) -> str:
     """PASS 30 Этап 1: события субагентов будят ОДИН её ход (коалесцированно).
 
     Вход обычного хода: под _ONE_MIND раннера, durable run существующего класса
@@ -19994,8 +21795,10 @@ def forge_event_turn(events: list[dict]) -> str:
     жнец/resume видят его прежними глазами). Telethon ЖИВ — в отличие от окон,
     disconnect не наследуем. -> текст хода ('' обычно)."""
     global _CURRENT_CHAT, _CURRENT_HISTORY
-    if not llm.configured() or not events:
+    if not events:
         return ""
+    if not llm.configured():
+        raise ForgeEventNotDispatched("model unavailable")
     from core import subagents as core_subagents
     _CURRENT_CHAT, _CURRENT_HISTORY = None, None
     payloads = [e.get("payload") or {} for e in events if isinstance(e, dict)]
@@ -20003,19 +21806,27 @@ def forge_event_turn(events: list[dict]) -> str:
     # «receipt с machine ids» — при переполнении худеем поля, не режем байты.
     receipts = json.dumps(payloads, ensure_ascii=False, separators=(",", ":"))
     if len(receipts) > 8000:
-        slim = [{k: p.get(k) for k in ("task_id", "agent_id", "role", "status",
+        slim = [{k: p.get(k) for k in ("schema","task_id", "agent_id", "role", "status",
+                                       'review_id','subject_sha256','outcome_sha256','verdict',
                                        "goal", "origin_chat", "error")}
                 | {"recap": str(p.get("recap") or "")[:200]} for p in payloads]
-        receipts = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))[:12000]
+        receipts = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
     seed = (core_subagents.invitation(payloads)
-            + "\n\n[receipts praxis.subagent-result.v1]\n" + receipts)
-    gist = "; ".join(f"{p.get('task_id')}/{p.get('agent_id')}:{p.get('status')}"
+            + "\n\n[receipts Forge events: schema in each record]\n" + receipts)
+    if linked:
+        import work_return
+        seed += ("\n" + frame_language.text("work.return") + "\n"
+                 + work_return.MARK + linked["bundle"])
+    gist = "; ".join(f"{p.get('task_id')}/{p.get('agent_id') or p.get('review_id')}:{p.get('status')}"
                      for p in payloads)[:180]
     # Связь спрашиваем и КЛАДЁМ В ЗАПИСЬ — как у пробуждения и у окна. Журнал читается
     # спустя часы, когда сенсор уже не спросишь, и «Telegram жив» задним числом было бы
     # догадкой. Ровно это она и поймала: две правки сделали, третью забыли.
     status = telegram_transport_status()
-    frame = _forge_event_frame(status)
+    if linked:
+        frame = frame_language.text("work.private")
+    else:
+        frame = _forge_event_frame(status)
     turn = turns.begin(kind="forge_event", scope="owner", gist_in=gist or "forge-событие")
     turn["telegram"] = status
     trace: list[str] = []
@@ -20029,26 +21840,56 @@ def forge_event_turn(events: list[dict]) -> str:
         # оставить расписку в прожитых ходах, а не съесть событие без следа.
         durable = _create_durable_run(
             ctx=ctx, kind="task_window",
-            goal=f"forge-event: {len(payloads)} завершений субагентов",
+            goal=linked["goal"] if linked else f"forge-event: {len(payloads)} завершений субагентов",
             conversation=seed, extra=frame,
+            **({"run_id": linked["run_id"]} if linked else {}),
         )
+        if linked:
+            work_return.created(BASE, linked["root"], _runs(), durable.run_id)
         binding = run_context.bind_run(durable) if durable is not None else contextlib.nullcontext()
         with binding:
-            out = _voice(seed, [], speaker=None, chat_id=None, is_owner=False, known=True,
-                         extra_system=frame, ctx=ctx, tool_trace=trace).strip()
+            token = _FORGE_WAKE_KEYS.set(tuple(forge_wake_key(e) for e in events if isinstance(e, dict)))
+            try:
+                out = _voice(seed, [], speaker=None, chat_id=None, is_owner=False, known=True,
+                             extra_system=frame, ctx=ctx, tool_trace=trace).strip()
+            finally:
+                _FORGE_WAKE_KEYS.reset(token)
             if durable is not None:
-                _finish_durable_run(durable.run_id, "done", final_text=out,
-                                    reason="forge event turn completed")
+                if not linked:
+                    attempted, unknown = _forge_dispatches(_runs(), durable.run_id)
+                    if not attempted or unknown:
+                        raise DurableExecutionError("unconfirmed Forge model response")
+                final_status, final_reason, details = "done", "forge event turn completed", None
+                if linked:
+                    current_row = work_return.work.read(BASE, linked["root"])
+                    sealed = (current_row.get("claim") or {}).get("close_only")
+                    control = work_loop.taken(durable.run_id)
+                    if control and not sealed:
+                        if work_return.before_finish(BASE, durable, _runs()) != {"task_control": control}:
+                            raise DurableExecutionError("missing linked control acceptance")
+                        final_status, final_reason, details = work_loop.closing(control)
+                    elif work_loop.finished(durable.run_id):
+                        if not work_return.before_finish(BASE, durable, _runs()):
+                            raise DurableExecutionError("missing linked end_turn acceptance")
+                    elif sealed:
+                        if work_return.before_finish(BASE, durable, _runs()) != {"legacy_text": True}:
+                            raise DurableExecutionError("post-decision linked turn needs explicit end_turn")
+                if not _finish_durable_run(durable.run_id, final_status, final_text=out,
+                                           reason=final_reason, details=details, strict=True,
+                                           respect_controls=bool(linked)):
+                    raise DurableExecutionError("Forge run was stopped before completion")
     except Exception as exc:
         log.warning("forge_event_turn упал", exc_info=True)
-        if durable is not None:
-            _finish_durable_run(durable.run_id, "failed",
-                                reason=f"{type(exc).__name__}: {exc}")
+        attempted = False
+        if durable is not None and not linked:
+            attempted = bool(_forge_dispatches(_runs(), durable.run_id)[0])
+        if durable is not None and not isinstance(exc, RunStopped):
+            _finish_durable_run(durable.run_id, "in_doubt" if attempted else "failed",
+                                reason=f"{type(exc).__name__}: {exc}", respect_controls=bool(linked))
         turn["tools"], turn["held"] = trace, "error"
         turns.record(turn)
-        # Расписка оставлена — и ПРОБРОС: насос не имеет права счесть упавший ход
-        # доставкой (транзиентный 401 съедал бы завершения навсегда); повторная
-        # доставка ограничена MAX_DELIVERY_ATTEMPTS и гасится громко.
+        if not linked and not attempted:
+            raise ForgeEventNotDispatched(str(exc)) from exc
         raise
     turn["tools"], turn["out"] = trace, out
     turns.record(turn)
@@ -20114,7 +21955,7 @@ def _wake_frame(status: str) -> str:
 
 
 def wake_turn(goal: str = "", *, on_run=None, source_id=None,
-              scheduled_target_id=None) -> str:
+              scheduled_target_id=None, run_id: str = "") -> str:
     """kind=wake: её собственный будильник — живой ход с ОТКРЫТЫМ Telegram. -> '' обычно.
 
     Слепок с ``forge_event_turn``: под _ONE_MIND раннера, Telethon не закрываем.
@@ -20170,7 +22011,7 @@ def wake_turn(goal: str = "", *, on_run=None, source_id=None,
         # расписку в прожитых ходах, а не съесть пробуждение без следа.
         durable = _create_durable_run(
             ctx=ctx, kind="wake", goal=goal or "self-scheduled wake",
-            conversation=seed, extra=frame,
+            conversation=seed, extra=frame, **({"run_id": run_id} if run_id else {}),
         )
         if durable is not None and source_id:
             try:
@@ -20203,7 +22044,7 @@ def wake_turn(goal: str = "", *, on_run=None, source_id=None,
             _KEAT_CAPTURE_STATE.reset(capture_binding)
     except Exception as exc:
         log.warning("wake_turn упал", exc_info=True)
-        if durable is not None:
+        if durable is not None and not isinstance(exc, RunStopped):
             _finish_durable_run(durable.run_id, "failed",
                                 reason=f"{type(exc).__name__}: {exc}")
         turn["tools"], turn["held"] = trace, "error"
@@ -20224,7 +22065,10 @@ def wake_turn(goal: str = "", *, on_run=None, source_id=None,
 
 
 def task_window(goal: str = "", *, mailbox_index: str | None = None,
-                transport: str = "closed_for_window", on_run=None) -> str:
+                transport: str = "closed_for_window", on_run=None,
+                hourly: social_pulse.HourlyWindow | None = None,
+                work_id: str = "", assigned_run_id: str = "",
+                focus_result: dict | None = None, work_alarm_id: str = "") -> str:
     """Длинный run её работы над собой; на время окна раннер закрывает Telethon (B2). -> '' обычно.
 
     PASS 8.5: цель с префиксом «код:» — КОДИНГ-окно: рабочая рамка полного цикла заказа
@@ -20240,10 +22084,17 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
     уединение в них смысл, а не побочность."""
     global _CURRENT_CHAT, _CURRENT_HISTORY
     if not llm.configured():
+        if hourly is not None:
+            raise DurableExecutionError("hourly window has no configured model")
         return ""
+    if hourly is not None and (_is_coding_goal(goal) or _is_rest_goal(goal)):
+        raise ValueError("hourly claim may only open an independent self window")
     _CURRENT_CHAT, _CURRENT_HISTORY = None, None
     status = str(transport or "closed_for_window")
-    if _is_coding_goal(goal):
+    # A bound work alarm resumes her own card. Its prose cannot turn it
+    # into an owner coding order or override the runner's observed transport.
+    coding_order = not work_id and _is_coding_goal(goal)
+    if coding_order:
         # «Telegram жив» противоречило _CODING_WINDOW_FRAME в ТОМ ЖЕ промпте
         # («в окне Telegram закрыт») — два взаимоисключающих факта в одном контексте.
         seed = (f"Заказ владельца: {goal.strip()[len(CODING_PREFIX):].strip()}"
@@ -20278,13 +22129,47 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                     ensure_ascii=False, separators=(",", ":")) + "\n" if mailbox_index else "")
     )
     mailbox_frame = _mailbox_frame_block() if mailbox_index is None or mailbox_index else ""
+    if work_id and (hourly is not None or _is_rest_goal(goal)):
+        raise ValueError("a focused work run is not an independent hour or retreat")
+    continuity = hourly_continuity.context(_runs(), hourly) if hourly is not None else ""
+    if hourly is not None and continuity:
+        ctx = replace(ctx, prior_hour_id=social_pulse.prior_window(hourly).get("window_run_id", ""))
+    focus_receipt = None
+    if hourly is not None:
+        import hour_focus
+        focus, focus_receipt = hour_focus.context(hourly.run_id)
+        if focus:
+            continuity = "\n\n".join(filter(None, (continuity, focus)))
+    if work_id:
+        import work_focus
+        row = work_store.card(work_id)
+        if row is None or row.get("id") != work_id or row.get("status") in work_store.TERMINAL:
+            raise ValueError("selected work is no longer available")
+        continuity = work_focus.render(BASE, work_id)
+        if focus_result:
+            continuity += "\nSelected Forge result (evidence only): " + json.dumps(focus_result)
     durable = _create_durable_run(
-        ctx=ctx, kind="coding_window" if _is_coding_goal(goal) else "task_window",
+        ctx=ctx, kind="coding_window" if coding_order else "task_window",
         goal=goal or "self-directed work", conversation=seed,
         extra=(frame + mailbox_frame
                + ("\n\n## Runtime continuity\n" + mailbox_evidence
-                  if mailbox_evidence else "")),
+                  if mailbox_evidence else "")
+               + ("\n\n## Lower-role evidence\n" + continuity if continuity else "")),
+        **({"run_id": hourly.run_id, "hourly_pulse_id": hourly.pulse_id} if hourly else
+           {"run_id": assigned_run_id, "work_id": work_id,
+            "work_alarm_id": work_alarm_id} if work_id else {}),
     )
+    if work_id:
+        work_store.attach_run(work_id, durable.run_id)
+    if hourly is not None and not hourly_continuity.matches(durable, hourly):
+        raise DurableExecutionError("hourly window did not receive its assigned durable run")
+    if focus_receipt and durable and durable.run_id == hourly.run_id:
+        try:
+            hour_focus.delivered(focus_receipt)
+        except OSError:
+            log.warning("Selection receipt unavailable. No action was scheduled.")
+    if hourly is not None:
+        turn["run_id"] = hourly.run_id
     if on_run is not None and durable is not None:
         # ⚠ Тот же миг, что и у пробуждения: владение намерением передаётся, когда ран
         # СУЩЕСТВУЕТ, а не когда взят замок. Между взятием замка и этой строкой лежат
@@ -20294,6 +22179,8 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
             on_run(durable.run_id)
         except Exception:
             log.exception("подтверждение намерения упало [%s]", durable.run_id)
+            if work_id:
+                raise
     binding = run_context.bind_run(durable) if durable is not None else contextlib.nullcontext()
     try:
         with binding:
@@ -20309,6 +22196,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
             work_loop.reset()
             out = _voice(seed, [], speaker=None, chat_id=None, is_owner=False, known=True,
                          extra_system=frame + mailbox_frame,
+                         extra_evidence=continuity,
                          ctx=ctx,
                          tool_trace=trace).strip()
             if durable is not None:
@@ -20321,18 +22209,23 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                     details = dict(details or {}, **stamp)
                 _finish_durable_run(
                     durable.run_id, status, final_text=out,
-                    reason=reason, details=details,
+                    reason=reason, details=details, strict=hourly is not None,
+                    respect_controls=bool(work_id),
                 )
     except Exception as exc:
         log.warning("task_window упал", exc_info=True)
-        if durable is not None:
+        # A transport wait already owns a durable checkpoint. Preserve its status.
+        if durable is not None and not isinstance(exc, RunStopped):
             _finish_durable_run(
                 durable.run_id, "failed",
                 reason=f"{type(exc).__name__}: {exc}",
                 details={"blind_identity_load": blind_snapshot} if blind_load else None,
+                respect_controls=bool(work_id),
             )
         turn["tools"], turn["held"] = trace, "error"
         turns.record(turn)
+        if hourly is not None:
+            raise
         return ""
     turn["tools"], turn["out"] = trace, out
     turns.record(turn)

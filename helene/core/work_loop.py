@@ -67,6 +67,7 @@ DEFAULT_CONTINUATIONS = 8
 PAUSE_KIND_KEY = "pause_kind"
 PAUSE_HER_WAIT = "her_word_wait"
 PAUSE_PROCESS_RECOVERY = "process_recovery"
+PAUSE_ROAD_WAIT = "road_wait"
 
 # Пол ожидания: раньше этого срока «жду» не будят. Без пола возобновление подняло бы ход в
 # ту же секунду, он снова сказал бы «жду» — и это была бы пятая по счёту вечная петля в

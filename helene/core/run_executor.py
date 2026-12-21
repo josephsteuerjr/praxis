@@ -48,11 +48,15 @@ from typing import Any, Callable, Literal
 from run_context import RunContext
 import tool_offerings
 from run_resume import (
-    CHECKPOINT_SCHEMA,
     PLAN_SCHEMA,
     OutboundDescriptor,
+    ResumeEvidenceError,
     ResumePlan,
     ToolCallResume,
+    is_hourly_self_run,
+    resume_tool_intent,
+    validate_checkpoint,
+    validate_offering_pair,
 )
 
 
@@ -286,24 +290,24 @@ def _context(plan: ResumePlan) -> RunContext:
 
 def _checkpoint(plan: ResumePlan) -> dict[str, Any]:
     value = plan.checkpoint
-    if not isinstance(value, dict) or value.get("schema") != CHECKPOINT_SCHEMA:
+    if not isinstance(value, dict):
         raise ResumeExecutionError("continue_checkpoint lacks a valid exact checkpoint")
-    if "system" not in value or not isinstance(value.get("messages"), list):
-        raise ResumeExecutionError("checkpoint lacks exact system/messages")
-    if not isinstance(value.get("tools"), list) or not isinstance(value.get("outbound"), list):
-        raise ResumeExecutionError("checkpoint lacks exact tools/outbound")
-    # The next-input checkpoint before the first provider call has iteration zero.
-    _strict_int(value.get("iteration"), "checkpoint.iteration", minimum=0)
+    try:
+        validate_checkpoint(value)
+    except ResumeEvidenceError as exc:
+        raise ResumeExecutionError(str(exc)) from exc
     return copy.deepcopy(value)
 
 
-def _result_ref(run_id: str, value: Any) -> dict[str, Any]:
+def _result_ref(run_id: str, call_id: str, value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or value.get("schema") != "praxis.result-ref.v1":
         raise ResumeExecutionError("completed tool lacks a durable ResultRef")
     if value.get("run_id") != run_id:
         raise ResumeExecutionError("completed tool ResultRef belongs to another run")
     if not str(value.get("result_id") or "") or not str(value.get("sha256") or ""):
         raise ResumeExecutionError("completed tool ResultRef is incomplete")
+    if "call_id" in value and value["call_id"] != call_id:
+        raise ResumeExecutionError("completed tool ResultRef belongs to another call")
     return copy.deepcopy(value)
 
 
@@ -338,26 +342,53 @@ def _preflight_tool_replay(plan: ResumePlan, callbacks: ResumeExecutorCallbacks)
         raise ResumeExecutionError("tool replay plan does not match model tool blocks")
     seen: set[str] = set()
     offered = _offered_tool_names(plan)
+    try:
+        catalog_rows = tool_offerings.saved_pointer_catalog(plan.model_input)
+        if plan.checkpoint is not None:
+            validate_checkpoint(plan.checkpoint)
+        validate_offering_pair(plan.checkpoint, plan.model_input)
+    except (tool_offerings.ToolOfferingError, ResumeEvidenceError) as exc:
+        raise ResumeExecutionError(str(exc)) from exc
+    catalog = {row["name"]: row for row in catalog_rows} if catalog_rows is not None else None
     needs_pending = False
     needs_replay = False
+    has_wrapped_refusal = False
+    hourly_run = is_hourly_self_run(plan.context)
     for block, call in zip(blocks, calls):
         if not isinstance(call, ToolCallResume):
             raise ResumeExecutionError("tool replay contains an invalid call plan")
-        raw_input = block.get("input")
-        normalized_input = ({key: value for key, value in raw_input.items()
-                             if value is not None}
-                            if isinstance(raw_input, dict) else None)
-        if (not call.call_id or call.call_id in seen or block.get("id") != call.call_id
-                or block.get("name") != call.name or normalized_input != call.input):
-            raise ResumeExecutionError("tool replay call order/content differs from model output")
-        if call.name not in offered:
+        raw_name, raw_input = block.get("name"), block.get("input")
+        if not isinstance(raw_name, str) or raw_name not in offered:
             raise ResumeExecutionError(
-                f"tool {call.name!r} was not offered in the exact model input")
+                f"tool {raw_name!r} was not offered in the exact model input")
+        if not isinstance(raw_input, dict):
+            raise ResumeExecutionError("tool replay inputs must be objects")
+        try:
+            name, normalized_input, wrapped = resume_tool_intent(
+                raw_name, raw_input, offered, catalog, state=call.state, hourly_run=hourly_run,
+                recorded_refusal=(raw_name == call.name == "call" and call.state != "pending_start"),
+            )
+        except ResumeEvidenceError as exc:
+            raise ResumeExecutionError(str(exc)) from exc
+        if name == "coding_review" and call.state != "pending_start":
+            legacy = tool_offerings.without_nulls(normalized_input)
+            if call.input == legacy:
+                normalized_input = legacy
+        if wrapped and not (call.closing_word or call.closing_refused is True):
+            raise ResumeExecutionError("wrapped hourly closing requires an accepted ResultRef")
+        if call.closing_refused and (
+            call.closing_refused is not True or not wrapped or call.closing_word
+        ):
+            raise ResumeExecutionError("wrapped refusal is not a completed closing receipt")
+        if (not call.call_id or call.call_id in seen or block.get("id") != call.call_id
+                or name != call.name or normalized_input != call.input):
+            raise ResumeExecutionError("tool replay call order/content differs from model output")
         seen.add(call.call_id)
         if call.state == "completed":
             if call.replayable or call.replay_basis:
                 raise ResumeExecutionError("completed tool is incorrectly marked replayable")
-            _result_ref(plan.run_id, call.result_ref)
+            _result_ref(plan.run_id, call.call_id, call.result_ref)
+            has_wrapped_refusal = has_wrapped_refusal or call.closing_refused
         elif call.state == "pending_start":
             if call.replayable or call.replay_basis or call.result_ref is not None:
                 raise ResumeExecutionError("pending tool carries replay/result evidence")
@@ -371,6 +402,10 @@ def _preflight_tool_replay(plan: ResumePlan, callbacks: ResumeExecutorCallbacks)
             needs_replay = True
         else:
             raise ResumeExecutionError(f"unknown tool state {call.state!r}")
+    if has_wrapped_refusal and not plan.hourly_closing_words:
+        raise ResumeExecutionError("wrapped refusal requires an accepted closing word in the same batch")
+    if plan.hourly_closing_words and (not hourly_run or needs_pending or needs_replay or plan.outbound):
+        raise ResumeExecutionError("hourly closing proof requires a completed batch without outbound")
     if callbacks.continue_tool_response is None:
         raise ResumeExecutionError("continue_tool_response callback is required")
     if needs_pending and callbacks.execute_pending_tool is None:
@@ -573,7 +608,7 @@ def execute_resume(
                 call_id=call.call_id,
                 name=call.name,
                 source="durable_result_ref",
-                result_ref=_result_ref(plan.run_id, call.result_ref),
+                result_ref=_result_ref(plan.run_id, call.call_id, call.result_ref),
             ))
             continue
         if call.state == "pending_start":

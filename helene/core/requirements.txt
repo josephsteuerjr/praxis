@@ -7,10 +7,9 @@ aiogram>=3.4
 # (динамический get_running_loop -> мёртвый луп из воркер-тредов, все sync-тулы таймаутили)
 telethon==1.44.0
 # Мультимодальный Telegram: локальный STT; neural female TTS + локальный Piper fallback.
-# faster-whisper 1.2.1 зовёт av.open(..., metadata_errors=...) — в PyAV 15+ аргумент убрали,
-# каждая расшифровка падает. Пин, пока апстрим не починит.
+# PyAV 18 retains metadata_errors used by faster-whisper 1.2.1.
 faster-whisper==1.2.1
-av<15
+av==18.0.0
 # JPEG-вид скринов для модели (перекодировка observe в agent.py; мягкий фолбэк без него)
 pillow>=10
 # Веб-руки v2 (webtool.py): главный контент без меню/шапок (trafilatura, тянет lxml),

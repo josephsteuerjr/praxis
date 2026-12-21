@@ -19,8 +19,6 @@ import { api, post } from "../api";
 import { startupWords } from "../session";
 import { esc, fmtTime } from "../lib";
 import { updateActive, updateCardHTML, type UpdateState } from "./update-card";
-import { mountAutonomy, type AutonomyState } from "../../autonomy";
-import { cfg } from "../api";
 import { FAST_MODE_HINT, serviceTierChoices, serviceTierReceipt } from "../../service-tier";
 import { bindBrainModelControls, brainModelProblem, tierClearedByRoute, type ModelCatalog } from "../../model-controls";
 
@@ -268,7 +266,7 @@ export function brainHTML(state: Brain | null, models: BrainModels | null): stri
 
 /** Прерывание живого хода (12.09): просьба в memory/.control, раннер снимает ход на тике. */
 export function interruptHTML(): string {
-  return uiText("ui.ui.kit.window.views.supervisor.828d859e9e");
+  return "";
 }
 
 /** Журналы: что есть, насколько свежо, и место под хвост выбранного. */
@@ -304,10 +302,7 @@ async function draw(box: HTMLElement): Promise<void> {
   const extra = boxes?.available ? containersHTML(boxes) + brainHTML(brain, models) : "";
   box.innerHTML = uiText("ui.ui.kit.window.views.supervisor.fd1bf02058", {p0: String(interruptHTML()), p1: String(supervisorHTML(state)), p2: String(extra), p3: String(logsHTML(logs))});
   bindBrainModelControls(box, models?.by_framework || {});
-  mountAutonomy(box.querySelector<HTMLElement>("[data-autonomy-box]")!, {
-    read: () => api<AutonomyState>("/api/autonomy"), write: action => post("/api/autonomy", { action }),
-    identity: () => cfg.base + "\n" + cfg.key,
-  });
+
   // Канал молчит — «в контейнере ли мы» помним с прошлого ответа: иначе посреди подмены
   // раздел обновления пропал бы целиком.
   if (state) box.dataset.inContainer = state.in_container ? "1" : "";

@@ -24,11 +24,11 @@ def function(file,name,namespace):
 
 
 class SkillNavigationLanguage(unittest.TestCase):
-    def test_four_stock_indexes_keep_all110_file_addresses_and_localized_purposes(self):
+    def test_four_stock_indexes_cover_disk_and_have_localized_triggers(self):
         read=function('capabilities.py','_skills_list',{'Path':Path,'frame_language':frame_language,
                                                      'resident_skills':resident_skills})
         expected={p.stem for p in (RESOURCES/'soul/skills').glob('*.md') if p.name!='INDEX.md'}
-        self.assertEqual(len(expected),110)
+        self.assertTrue(expected)
         with tempfile.TemporaryDirectory() as temporary:
             for language in frame_language.LANGUAGES:
                 root=Path(temporary)/language
@@ -36,9 +36,11 @@ class SkillNavigationLanguage(unittest.TestCase):
                 if language!='ru':shutil.copytree(RESOURCES/('soul.'+language)/'skills',root,dirs_exist_ok=True)
                 with frame_language.use(language):rows=read(root/'INDEX.md')
                 self.assertEqual({row['name'] for row in rows},expected)
-                self.assertEqual(len(rows),110)
                 self.assertFalse(any(row.get('orphan') for row in rows))
                 self.assertTrue(all(row['line'] and row['title']==row['name'] for row in rows))
+                prefix={'ru':'Если','en':'If','fr':'Si','zh':'如果'}[language]
+                self.assertTrue(all(row['line'].startswith(prefix) for row in rows),
+                                (language,[row for row in rows if not row['line'].startswith(prefix)][:3]))
                 if language!='ru':self.assertFalse(any(re.search('[А-Яа-яЁё]',row['line']) for row in rows))
                 gnome=next(row for row in rows if row['name']=='merge-gates-gnome-review')
                 self.assertNotIn('обязатель',gnome['line'])

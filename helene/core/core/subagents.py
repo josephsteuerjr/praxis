@@ -31,20 +31,12 @@ from pathlib import Path
 
 import frame_language
 
+from forge_outcome import WORKER_STATUS
+
 SCHEMA = "praxis.subagent-result.v1"
 STATUSES = ("succeeded", "failed", "timeout", "cancelled", "needs_input")
 
-_STATUS_MAP = {
-    "done": "succeeded",
-    "error": "failed",
-    "failed": "failed",
-    "stopped": "cancelled",
-    "timed_out": "timeout",
-    "timeout": "timeout",
-    "lost": "failed",
-    "needs_input": "needs_input",
-    "stalled": "failed",  # v1 не имеет incomplete; точная причина остаётся в forge_status
-}
+_STATUS_MAP = {**WORKER_STATUS, "timeout": "timeout", "lost": "failed", "needs_input": "needs_input"}
 
 RECAP_CHARS = 2048
 GOAL_CHARS = 200
@@ -119,7 +111,7 @@ def _tests_from(result: dict) -> dict:
 
 def normalize(task_id: str, agent_id: str, result: dict | None,
               request: dict | None = None, task: dict | None = None,
-              unit_dir: str | Path | None = None) -> dict:
+              unit_dir: str | Path | None = None, *, result_sha256: str = "") -> dict:
     """result.json (+request/task.json) → praxis.subagent-result.v1. Чистая функция."""
     result = result if isinstance(result, dict) else {}
     request = request if isinstance(request, dict) else {}
@@ -154,6 +146,10 @@ def normalize(task_id: str, agent_id: str, result: dict | None,
         "role": role,
         "status": status,
         "forge_status": raw_status,
+        **({"generation": result["generation"]} if result_sha256 and result.get("generation") else {}),
+        **({"result_sha256": result_sha256} if result_sha256 else {}),
+        **({"linked_work": True} if task.get("linked_work") and
+           (result_sha256 or result.get("status") == "lost") else {}),
         "goal": _clip(task.get("goal"), GOAL_CHARS),
         "priority": str(task.get("priority") or "normal"),
         "origin_chat": str(task.get("origin_chat") or ""),  # тред-заказчик (наррация)
@@ -219,6 +215,11 @@ def _mark(payload: dict) -> str:
 
 
 def _unit_line(payload: dict) -> str:
+    if payload.get("schema") == "praxis.forge-review-result.v1":
+        return (f"{_mark(payload)} " + frame_language.text("subagents.review")
+                + f" · {payload.get('verdict')} · SHA-256 {payload.get('subject_sha256')}\n"
+                + f"coding_review(action='status', task_id='{payload.get('task_id')}', "
+                  f"review_id='{payload.get('review_id')}')")
     status = str(payload.get("status") or "")
     role = str(payload.get("role") or "")
     # `lost` у юнита — супервизор умер, не оставив result.json. Контракт кладёт это в

@@ -239,7 +239,11 @@ class DeliveryTests(unittest.TestCase):
             for name in ('python_app.py','python_tray.py','python_migrate.py','deskapp.py','deskd/__init__.py','localharness/__init__.py','app/dist/index.html','resources/entry','shell/icons/icon.ico'):put(desk,name)
             binary=put(root,'helene-relay.exe');put(source,'Cargo.toml');put(source,'src/main.rs');put(source,'target/disposable');put(source,'.git/config')
             output=root/'application'
-            put(root,'LICENSE');put(desk,'installer/ЛИЦЕНЗИЯ.md');put(desk,'installer/THIRD-PARTY.md');put(desk,'installer/PYTHON-START-HERE.md')
+            put(root,'LICENSE');put(desk,'installer/ЛИЦЕНЗИЯ.md');put(desk,'installer/THIRD-PARTY.md');put(desk,'installer/PYTHON-START-HERE.md', (python_app_bundle.DESK/'installer/PYTHON-START-HERE.md').read_bytes())
+            put(root,'RELEASE-ORIGIN.json',json.dumps(dict(commit='a'*40,version='1.9.1')).encode())
+            put(desk,'resources/HELENE-MAP.md',b'test map')
+            for doc in ('kit.py','build.py','source_archive.py','privacy.py','ci.py','ci_worker.py','README.md','inputs.json'):
+                put(root,'release/'+doc)
             downloads=(python_app_bundle.DESK/'component-downloads.json').read_bytes()
             put(desk,'component-downloads.json',downloads)
             put(root,'helene/core/xtts_tts_worker.py',(python_app_bundle.DESK.parent/'helene/core/xtts_tts_worker.py').read_bytes())

@@ -22,7 +22,7 @@ import { workActivity, observeActivity } from './work-activity';
 import './styles/work-activity.css';
 import { bindFail, esc, failHTML, fmtDur, fmtTime, q } from "./lib";
 import { fmtK, runOriginText } from "../text";
-import { renderSteps, ACTIONS, clip, frameStripHTML, lastUsage, toolSummary, toolTraceHTML, terminalLabel, textBox, modelProgressLabel, type RunDetail } from "../steps";
+import { renderSteps, ACTIONS, clip, frameStripHTML, lastUsage, toolSummary, toolTraceHTML, terminalLabel, textBox, modelProgressLabel, modelPreviewHTML, type RunDetail } from "../steps";
 export { stepsHTML, type RunDetail } from "../steps";
 import * as scroll from "./scroll";
 import { forgePanel } from './views/forge-panel';
@@ -174,11 +174,12 @@ function stepRows(d: RunDetail, withFrame = true): StepRow[] {
     const thinking = !complete && it.status !== "failed" && !it.tools?.length && live;
     const cut = complete && it.stop === "max_tokens";
     const meta = [it.ms != null ? uiText("ui.ui.kit.window.panel.baf1ec7874", {p0: (it.ms / 1000).toLocaleString(locale(), {minimumFractionDigits: 1, maximumFractionDigits: 1})}) : "", u.in != null ? `${fmtK(total)} → ${fmtK(u.out || 0)}` : ""].filter(Boolean).join(" · ");
-    const state = it.status === "failed" ? uiText("ui.ui.kit.window.panel.286475bfb9") : cut ? uiText("ui.ui.kit.window.panel.515f508429") : thinking ? uiText("ui.ui.kit.window.panel.c3f9707361") : "";
+    const state = it.status === "failed" ? uiText("ui.ui.kit.window.panel.286475bfb9") : cut ? uiText("ui.ui.kit.window.panel.515f508429") : thinking && !it.preview?.thinking ? uiText("ui.ui.kit.window.panel.c3f9707361") : "";
     if(thinking || it.status === "failed" || cut) rows.push({ key: "it:" + key, cls: `st st-think${thinking ? " is-live" : ""}${it.status === "failed" || cut ? " is-failed" : ""}`, html:
       uiText("ui.ui.kit.window.panel.0991a54c95", {p0: String(icon(it.status === "failed" ? "fail" : "think")), p1: String(i + 1)}) +
       `<span class="st-meta">${esc(meta)}</span>${state ? `<span class="st-state">${esc(state)}</span>` : ""}</div>` +
       (thinking && modelProgressLabel(it) ? `<div class="muted" data-model-progress>${esc(modelProgressLabel(it))}</div>` : "") +
+      (thinking ? modelPreviewHTML(it, key, live) : "") +
       (it.error ? `<div class="st-err">${esc(clip(it.error, 400))}</div>` : "") });
     (it.tools || []).forEach((t, j) => {
       const tkey = "tool:" + (t.call_id || `${key}:${j}`);
@@ -350,14 +351,18 @@ function setMeta(el: HTMLElement, d: RunDetail) {
 }
 
 async function runDetail(runId: string, fresh = false): Promise<RunDetail | undefined> {
+  const publish = (detail: RunDetail) => {
+    if (detail.manifest?.status === "running") dispatchEvent(new CustomEvent("frame-run-detail", { detail }));
+    return detail;
+  };
   if (!fresh) {
     const cached = S.evCache.get(runId) as RunDetail | undefined;
-    if (cached) return cached;
+    if (cached) return publish(cached);
   }
   try {
     const d = await api<RunDetail>("/api/run/" + encodeURIComponent(runId));
     S.evCache.set(runId, d);
-    return d;
+    return publish(d);
   } catch {
     return undefined;
   }
@@ -395,8 +400,10 @@ async function openTurn(el: HTMLElement, id: string, animate: boolean) {
       create: stepEl,
       same: (a, b) => a.html === b.html && a.cls === b.cls,
       update: (node, s) => {
+        const previews = openPreviews(node);
         node.className = s.cls;
         node.innerHTML = s.html;
+        restorePreviews(node, previews);
         restoreHand(node, id, s.key);
       },
     });
@@ -450,11 +457,24 @@ function stepEl(s: StepRow): HTMLElement {
   return node;
 }
 
+function openPreviews(node: HTMLElement): Set<string> {
+  return new Set([...node.querySelectorAll<HTMLDetailsElement>(".model-preview-thinking[open]")]
+    .map(detail => detail.dataset.detail || ""));
+}
+
+function restorePreviews(node: HTMLElement, open: Set<string>): void {
+  for (const detail of node.querySelectorAll<HTMLDetailsElement>(".model-preview-thinking")) {
+    if (open.has(detail.dataset.detail || "")) detail.open = true;
+  }
+}
+
 /** The PWA uses exactly the desktop's compact action rows and trace markup. */
 export function mountActionSteps(host: HTMLElement) {
   const expanded=new Set<string>();
   function paint(node: HTMLElement,row: StepRow) {
+    const previews=openPreviews(node);
     node.className=row.cls;node.dataset.actionStep=row.key;node.innerHTML=row.html;
+    restorePreviews(node,previews);
     const toggle=node.querySelector<HTMLElement>('.st-toggle'),body=node.querySelector<HTMLElement>('.st-detail');
     if(toggle&&body){const open=expanded.has(row.key);toggle.setAttribute('aria-expanded',String(open));body.hidden=!open;}
   }

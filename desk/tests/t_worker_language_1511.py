@@ -35,10 +35,10 @@ class WorkerLanguages(unittest.TestCase):
         subject.files={'literal.txt'};subject.entries={'literal.txt':{'path':'literal.txt'}}
         return subject
 
-    def test_exact_worker_supplier_census_and_all110_captions_follow16_independent_axes(self):
+    def test_exact_worker_supplier_census_and_all_captions_follow16_independent_axes(self):
         original=suppliers();rules={row['variant']:row for rows in tool_language.worker_registry().values() for row in rows}
-        self.assertEqual(set(original),set(rules));self.assertEqual(len(rules),12)
-        self.assertEqual(sum(len(row['descriptions']) for row in rules.values()),110)
+        self.assertEqual(set(original),set(rules));self.assertEqual(len(rules),13)
+        self.assertEqual(sum(len(row['descriptions']) for row in rules.values()),122)
         for ui in frame_language.LANGUAGES:
             for language in frame_language.LANGUAGES:
                 with patch.object(frame_language,'settings',return_value={'lang':ui,'agent':{'frame_language':language}}):
@@ -61,13 +61,18 @@ class WorkerLanguages(unittest.TestCase):
         merger.input_sha256='b'*64
         for ui in frame_language.LANGUAGES:
             for language in frame_language.LANGUAGES:
-                with patch.object(frame_language,'settings',return_value={'lang':ui,'agent':{'frame_language':language}}),patch.object(self_review_worker,'validate_snapshot') as validate,patch.object(merger,'_check') as admission,patch.object(forge_worker.forge,'inspect',return_value=RAW):
-                    request={'task_id':'code-test','id':'agent-test','brief':RAW,'goal':RAW}
+                with patch.object(frame_language,'settings',return_value={'lang':ui,'agent':{'frame_language':language}}),patch.object(self_review_worker,'validate_snapshot') as validate,patch.object(merger,'_check') as admission,patch.object(forge_worker.forge,'inspect',side_effect=AssertionError('live task read')):
+                    packet={'schema':1,'sources':[],'governing':{'goal':RAW,'source':'fixture',
+                        'success_criteria':[],'verify_commands':[],'base_commit':'',
+                        'scope':'self','isolation':'','isolation_note':''}}
+                    request={'task_id':'code-test','id':'agent-test','brief':RAW,
+                        'root':RAW,'success_criteria':[RAW],'worker_context':packet}
                     for role in ('scout','reviewer','worker'):
                         result=forge_worker._system(dict(request,role=role))
                         self.assertTrue(result.startswith('audience_key=forge_'+role+'\ncache_scope='))
                         self.assertEqual(result.count(RAW),3)
                         self.assertIn(frame_language.text('worker.stance.'+role),result)
+                    self.assertIn(RAW,forge_worker._initial_message(request,packet))
                     self.assertEqual(critic.system(request),frame_language.text('worker.snapshot.system',kind=RAW,sha256='a'*64,brief=RAW))
                     self.assertEqual(merger.system(request),frame_language.text('worker.merger.system',sha256='b'*64,brief=RAW))
                     validate.assert_called_once_with(critic.root,critic.sha256)
