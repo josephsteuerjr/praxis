@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import time
+import urllib.error
 import uuid
 from .package_notice import read, write
 from .config_transaction import transaction
@@ -58,7 +59,9 @@ def _incoming_stage_owned(value,staging):
         identity=value.get('id');tree=value.get('tree');program=value.get('program')
         if not all(isinstance(item,str) and item for item in (identity,tree,program)):return False
         suffix=('recovery-' if value.get('operation')=='restore_upstream' else '')+identity
-        if staging.name not in ('Helene-update-'+suffix,'.helene-update-'+suffix):return False
+        if staging.name not in ('Helene-update-'+suffix,'.helene-update-'+suffix):
+            from .program_state import release_operation
+            if release_operation(program,staging)!=suffix:return False
         incoming=_plain(staging/'Helene');profile=_plain(tree)
         reference=read(incoming_reference(incoming))
         if not isinstance(reference,dict) or reference!={'id':identity,'path':str(path(profile).resolve()),
@@ -70,18 +73,60 @@ def _incoming_stage_owned(value,staging):
     except (OSError,ValueError,TypeError):return False
 
 
+def download_only(value):
+    """The job has not crossed into installation, even on a legacy receipt."""
+    return (value.get('phase') in ('requested', 'downloading')
+            and (value.get('kind') == 'download' or (not value.get('kind') and value.get('version')))
+            and not any(value.get(k) for k in ('operation', 'archive', 'staging', 'helper', 'result')))
+
+
+def _foreign_downloader(value):
+    # The local watcher serializes all generations of this Controller. A
+    # separate process must be observed gone before we settle or resume it.
+    from .session_host import process_state
+    previous = value.get('execution_owner')
+    # A control RPC runs concurrently with the watcher's own transfer. Even
+    # our PID is not evidence that a paused writer has stopped. Old paused
+    # records did not store their origin; don't guess about an ongoing write.
+    if value.get('state') == 'paused' and value.get('paused_from') not in ('confirmed', 'attention'):
+        if not previous:
+            return 'unknown' if value.get('phase') == 'downloading' or value.get('paused_from') == 'running' else None
+        observed = process_state(previous)
+        return None if observed in ('absent', 'changed') else observed
+    if not previous:
+        return 'unknown' if value.get('state') == 'running' else None
+    if previous == {'pid': os.getpid(), 'birth': __import__('psutil').Process().create_time()}:
+        return None
+    observed = process_state(previous)
+    return None if observed in ('absent', 'changed') else observed
+
+
+def download_actions(value):
+    if (not download_only(value) or value.get('state') not in ('attention', 'cancelled')
+            or value.get('dismissed_at') or _foreign_downloader(value)):
+        return {'can_reset': False, 'can_resume': False}
+    resume = (value['state'] == 'attention' and not value.get('cancel_requested')
+              and not cancelled(value['tree'], value['id']))
+    return {'can_reset': True, 'can_resume': resume}
+
+
 def producers_pending(value):
     """Current-job custody only; a failed observation is never terminal."""
     from .session_host import process_state
     observations={}
+    if download_only(value):
+        prior = _foreign_downloader(value)
+        if prior:
+            return True, {'downloader': prior}
     if value.get('helper'):
         observations['helper']=process_state(value['helper'])
         if observations['helper'] not in ('absent','changed'):return True,observations
     if value.get('staging'):
-        staging=Path(value['staging']).resolve();program=Path(value['program']).resolve()
+        staging=Path(value['staging']);program=Path(value['program'])
         from .program_state import staging_belongs
         incoming_owned=_incoming_stage_owned(value,staging)
-        if not incoming_owned and not staging_belongs(program,staging):
+        operation=('recovery-' if value.get('operation')=='restore_upstream' else '')+str(value.get('id') or '')
+        if not incoming_owned and not staging_belongs(program,staging,operation=operation):
             return True,{**observations,'staging':'identity-unknown'}
         if incoming_owned:observations['staging']='admitted-incoming-owner'
         record=read(staging/'Helene/code-transition-plan.json')
@@ -110,8 +155,13 @@ def producers_pending(value):
     return False,observations
 
 
+def _settling(tree, value):
+    return ((value.get('state') == 'attention' or (value.get('state') == 'paused' and download_only(value)))
+            and (value.get('cancel_requested') or cancelled(tree, value.get('id', ''))))
+
+
 def settle_cancel(tree,value):
-    if value.get('state')=='attention' and (value.get('cancel_requested') or cancelled(tree,value.get('id',''))):
+    if _settling(tree, value):
         pending,observations=producers_pending(value)
         value['cancel_observation']=observations
         if not pending:
@@ -148,6 +198,38 @@ def new_source_mode(mode=None,*,root=None):
     return 'clean'
 
 
+def session_pause(tree, root, identity, pause, *, detached=False):
+    """Suspend an admitted job, never grant admission or restart a producer."""
+    from . import owner_stop
+    from .python_updates import version
+    from .session_host import process_state
+    with transaction(path(tree)):
+        job = status(tree)
+        if (not identity or job.get('id') != identity or job.get('tree') != str(Path(tree).resolve())
+                or job.get('program') != str(Path(root).resolve())
+                or ('from_version' in job and job['from_version'] != version(root))
+                or job.get('cancel_requested') or cancelled(tree, identity)):
+            raise ValueError('No matching active job')
+        state = job.get('state')
+        prior = state if pause else job.get('paused_from')
+        if (prior not in ACTIVE - {'paused'} or (not pause and state != 'paused')
+                or (download_only(job) and not job.get('confirmed_by'))):
+            raise ValueError('No matching active job')
+        if not pause and prior == 'confirmed' and download_only(job):
+            if _foreign_downloader(job):
+                raise ValueError('No matching interrupted download')
+            _admission_recovery(root)
+        if not pause and detached and process_state(job.get('helper') or {}) != 'alive':
+            raise RuntimeError('No live mechanical producer; reopen migration/session to resume saved work')
+        owner_stop.change_pause(tree, pause, reason='owner interrupt' if pause else 'explicit owner resume',
+                                via='durable-session-control' if detached else 'session-control')
+        if pause:
+            job.update(state='paused', paused_from=prior)
+        else:
+            job['state'] = job.pop('paused_from')
+        return _save(tree, job)
+
+
 def request(tree, action, *, source_mode=None, version='latest', reason='', owner_words='',
             owner_spoke=False, root=None, by='agent', identity=''):
     from .python_updates import version as installed_version, parts
@@ -157,7 +239,10 @@ def request(tree, action, *, source_mode=None, version='latest', reason='', owne
     if source_mode is not None and source_mode not in ('preserve', 'clean'):
         raise ValueError('Expected preserve or clean source mode')
     with transaction(path(tree)):
-        previous = settle_cancel(tree,status(tree))
+        previous = status(tree)
+        if action in ('cancel', 'resume', 'reset') and (not identity or previous.get('id') != identity):
+            raise ValueError('No matching active job' if action == 'cancel' else 'No matching resumable job')
+        previous = settle_cancel(tree, previous)
         if previous.get('state')=='cancelled':_save(tree,previous)
         if action=='cancel' and previous.get('state')=='cancelled' and previous.get('id')==identity:
             return previous
@@ -193,9 +278,25 @@ def request(tree, action, *, source_mode=None, version='latest', reason='', owne
                 if source_mode is not None and new_source_mode(source_mode,root=target)!=mode:
                     raise ValueError('Source policy changed; request a new update')
                 value['source_mode'] = mode
+        elif action == 'reset' and by == 'window':
+            # Dismiss the UI attempt, not the digest-bound cache or history.
+            if (previous.get('id') != identity or previous.get('tree') != str(Path(tree).resolve())
+                    or previous.get('program') != str(target) or previous.get('from_version') != installed_version(target)
+                    or not download_actions(previous)['can_reset']):
+                raise ValueError('No matching stopped download')
+            if previous['state'] != 'cancelled':
+                write(path(tree).parent / 'desktop-update-jobs' / (identity + '.cancel.json'),
+                      {'id': identity, 'reason': 'Owner dismissed stopped download', 'at': time.time()})
+                settle_cancel(tree, previous)
+                if previous['state'] != 'cancelled':
+                    raise ValueError('Download cancellation unconfirmed')
+            value = {**previous, 'dismissed_at': time.time()}
         elif action == 'cancel':
             if previous.get('id') != identity or previous.get('state') not in ACTIVE:
                 raise ValueError('No matching active job')
+            if by == 'observer' and previous['state'] != 'attention' and (
+                    previous['state'] == 'handed_off' or previous.get('helper') or previous.get('phase') == 'handoff'):
+                raise ValueError('Update already handed off')
             write(path(tree).parent / 'desktop-update-jobs' / (identity + '.cancel.json'),
                   {'id': identity, 'reason': reason or 'Owner stopped update', 'at': time.time()})
             value = {**previous, 'cancel_requested': True}
@@ -203,13 +304,24 @@ def request(tree, action, *, source_mode=None, version='latest', reason='', owne
         elif action == 'resume':
             if previous.get('cancel_requested') or cancelled(tree,previous.get('id','')):
                 raise ValueError('Cancelled jobs cannot be revived; preserve their result and request new work')
-            if previous.get('id') != identity or previous.get('state') not in ('attention', 'paused'):
+            # Only session_pause may release an owner's pause. In particular
+            # old paused records cannot prove they were ever confirmed.
+            if previous.get('id') != identity or previous.get('state') != 'attention':
                 raise ValueError('No matching resumable job')
+            if by == 'window' or download_only(previous):
+                if (previous.get('tree') != str(Path(tree).resolve()) or previous.get('program') != str(target)
+                        or previous.get('from_version') != installed_version(target)
+                        or not download_actions(previous)['can_resume']):
+                    raise ValueError('No matching interrupted download')
+                _admission_recovery(target)
             if previous.get('helper'):
                 from .session_host import process_state
                 if process_state(previous['helper']) not in ('absent','changed'):
                     raise ValueError('The admitted mechanical producer is live or unknown; inspect it instead of replaying')
             value = {**previous, 'state': 'confirmed', 'resume_requested': time.time()}
+            if download_only(previous):
+                for field in ('error', 'error_code', 'http_status'):
+                    value.pop(field, None)
         else:
             raise ValueError('Expected status, plan, confirm, decline, cancel or resume')
         return _save(tree, value)
@@ -227,10 +339,19 @@ def checkpoint(owner, value, **changes):
             raise RuntimeError('Update job identity changed; no effects admitted')
         from .update_supersession import blocked
         if blocked(value,protocol='desktop',current_tree=tree):raise RuntimeError('Programme replaced; this update is superseded')
+        # A watcher may have selected this job just before a pause or cancel.
+        # Claim the current generation under the same lock as session_pause.
+        if 'execution_owner' in changes and current.get('state') != value.get('state'):
+            return None
         value.update(changes)
         if cancelled(tree, value['id']):
             value['cancel_requested'] = True
-        _save(tree, value)
+        if current.get('state') == 'paused' and value.get('state') == 'running':
+            # Keep the in-flight producer's local state separate. Progress is
+            # not an implicit resume; final/error checkpoints still settle it.
+            _save(tree, {**value, 'state': 'paused', 'paused_from': current.get('paused_from')})
+        else:
+            _save(tree, value)
     return value
 
 
@@ -357,9 +478,16 @@ def _run(owner, value):
     from . import owner_stop, python_updates as updater
     from .session_host import process_state
     tree = Path(value['tree'])
+    stop = owner.stop  # engine restart replaces the Controller's Event
     def stopped():
-        return (getattr(owner,'exiting',False) or owner.stop.is_set()
+        return (getattr(owner,'exiting',False) or stop.is_set()
                 or owner_stop.stopped() or cancelled(tree, value['id']))
+    if value.get('state') == 'running' and download_only(value):
+        if _foreign_downloader(value):
+            return  # do not seize the old writer or report its cancellation
+        if not stopped():
+            checkpoint(owner, value, state='attention', error_code='download_interrupted')
+            return  # explicit resume, never a second install on startup
     if stopped():
         checkpoint(owner, value, state='cancelled', cancel_requested=True)
         return
@@ -371,7 +499,8 @@ def _run(owner, value):
             raise RuntimeError('Earlier update producer is live or unknown; rejoin it before another execution')
         if value.get('phase') not in ('downloaded', 'staged', 'preparing'):
             raise RuntimeError('Interrupted effect outcome requires observation; it is not replayed automatically')
-    checkpoint(owner, value, state='running', execution_owner=current_owner)
+    if checkpoint(owner, value, state='running', execution_owner=current_owner) is None:
+        return
     owner.update_job = value
     owner.update_cancelled = stopped
     if value.get('operation')=='restore_upstream':
@@ -388,7 +517,8 @@ def _run(owner, value):
     if not value.get('archive'):
         checkpoint(owner, value, phase='downloading')
         if value.get('download_url'):
-            download_url, download_sha = value['download_url'], value.get('download_sha256')
+            download_url = value['download_url']
+            download_sha = value.get('download_sha256') or value.get('resolved_download_sha256')
         else:
             tag = value['version']
             url = updater.release_endpoint(owner, tag)
@@ -396,7 +526,11 @@ def _run(owner, value):
             if not release['newer']:
                 raise ValueError('Requested release is not newer than the installed version')
             download_url, download_sha = release['url'], release['sha256']
+            checkpoint(owner, value, download_url=download_url, download_sha256=download_sha)
+        if stopped():
+            raise InterruptedError('Owner stopped update before download')
         downloaded = updater.update_download(owner, download_url, download_sha)
+        updater._wait_pause(owner)  # a transfer can finish while the job is paused
         checkpoint(owner, value, phase='downloaded', archive=downloaded['path'], archive_sha256=downloaded['sha256'])
     with Path(value['archive']).open('rb') as stream:
         if hashlib.file_digest(stream, 'sha256').hexdigest() != value['archive_sha256']:
@@ -424,9 +558,12 @@ def consume(owner):
         if not agent.enabled or agent.conflict:
             continue
         value = status(agent.tree)
-        if value.get('state')=='attention' and (value.get('cancel_requested') or cancelled(agent.tree,value.get('id',''))):
-            prior=dict(value);settle_cancel(agent.tree,value)
-            if value!=prior:_save(agent.tree,value)
+        if _settling(agent.tree, value):
+            with transaction(path(agent.tree)):
+                value = status(agent.tree)
+                prior=dict(value);settle_cancel(agent.tree,value)
+                if value!=prior:_save(agent.tree,value)
+            continue
         if value.get('kind')=='migration' or value.get('state') not in ('confirmed', 'running'):
             continue
         if value.get('program') != str(owner.root.resolve()) or value.get('tree') != str(agent.tree.resolve()):
@@ -440,7 +577,8 @@ def consume(owner):
         except Exception as exc:
             pending,observation=producers_pending(value)
             state = 'cancelled' if cancelled(agent.tree,value['id']) and not pending else 'attention'
-            checkpoint(owner, value, state=state, error=f'{type(exc).__name__}: {exc}')
+            details = {'http_status': exc.code} if isinstance(exc, urllib.error.HTTPError) else {}
+            checkpoint(owner, value, state=state, error=f'{type(exc).__name__}: {exc}', **details)
         finally:
             owner.update_job = None
             owner.update_cancelled = None
@@ -450,6 +588,8 @@ def consume(owner):
 def watch(owner, stop):
     while not stop.wait(.5):
         try:
-            consume(owner)
+            with owner.update_watch_lock:
+                if not stop.is_set():
+                    consume(owner)
         except Exception as exc:
             owner.event('desktop-update-request-error', {'error': str(exc)})

@@ -160,7 +160,63 @@ def close_python(old):
     return stop(old)
 
 
-def quiescent(old, *, exempt=None):
+def clean_lease(host, args):
+    """Read-only observation inside the NEW supervisor's own session process."""
+    from . import agents, posix_process
+    note = read(host.root/'python-migration.json')
+    tree = args.get('tree')
+    if (host.migration_request is not None or host.descriptor.get('state') != 'running'
+            or note.get('id') != args.get('id') or str(host.root) != args.get('new')
+            or tree not in note.get('data_paths', []) or tree not in note.get('old_data_paths', [])):
+        return False
+    proof = note.get('startup_proof') or {}
+    if not isinstance(proof, dict) or proof.get('stopped'):
+        return False
+    active = host.owner.status().get('agents', {})
+    for entry in proof.get('agents', []):
+        if entry.get('tree') != tree or not entry.get('channel_pid'):
+            continue
+        agent = agents.find(host.root, entry['id'])
+        if agent is None or str(agent.tree.resolve()) != tree:
+            return False
+        pids = active.get(agent.id, {}).get('pids', {})
+        if (pids.get('channel') != entry['channel_pid'] or (entry.get('runner_pid')
+                and (entry.get('code') != str(host.root/'tree') or pids.get('runner') != entry['runner_pid']))):
+            return False
+        # Only tree_hold puts a descriptor here, after acquiring flock and
+        # before admitting jobs. An inherited guardian alone is NOT a handoff.
+        with posix_process._LEASE_LOCK:
+            fd = posix_process._LEASES.get(tree)
+            return fd is not None and os.path.samestat(os.fstat(fd), (Path(tree)/'.desktop-owner.lock').lstat())
+    return False
+
+
+def _transferred(old, tree, successor):
+    """A busy shared profile is expected only after this exact clean relocation."""
+    from . import session_host, program_state, package_notice
+    new, note = successor
+    if (str(old) != note.get('old_root') or tree not in note.get('data_paths', [])
+            or tree not in note.get('old_data_paths', [])
+            or note.get('state') not in ('new_app_started', 'retiring_old', 'retirement_incomplete')
+            or not package_notice.clean_handoff(new, note, package_notice.version(read(new/'python-app.json').get('version')))):
+        return False
+    location = read(program_state.directory(new, 'desktop-supervisor', create=False)/'session-location.json')
+    target = session_host.control_path(new)
+    descriptor = read(target)
+    if (descriptor.get('format') != session_host.FORMAT or descriptor.get('program') != str(new)
+            or descriptor.get('state') != 'running' or descriptor.get('tree') != str(target.parents[2])
+            or descriptor['tree'] not in note['data_paths']
+            or not all(location.get(k) and location[k] == descriptor.get(k) for k in ('tree','pid','birth','generation'))
+            or session_host.process_state(descriptor) != 'alive'):
+        return False
+    try:
+        ack = session_host._rpc(descriptor, 'clean_lease', {'id':note['id'], 'new':str(new), 'tree':tree}, timeout=5)
+    except (KeyError, TypeError) as exc:
+        raise RuntimeError('Прежняя Hélène ещё держит папку данных') from exc
+    return ack is True and session_host.process_state(descriptor) == 'alive'
+
+
+def quiescent(old, *, exempt=None, successor=None):
     from .session_host import process_state
     helper = exempt if exempt and process_state(exempt)=='alive' else {}
     if any((process.pid,info['create_time'])!=(helper.get('pid'),helper.get('birth'))
@@ -169,7 +225,8 @@ def quiescent(old, *, exempt=None):
     from .app_migration import discover
     if (Path(old)/'helene.json').is_file():
         for row in discover(Path(old))['agents']:
-            if row['value'].get('mode')!='remote' and not owner_lease_available(Path(row['tree'])/'.desktop-owner.lock'):
+            if (row['value'].get('mode')!='remote' and not owner_lease_available(Path(row['tree'])/'.desktop-owner.lock')
+                    and not (successor and _transferred(old, row['tree'], successor))):
                 raise RuntimeError('Прежняя Hélène ещё держит папку данных')
     return True
 

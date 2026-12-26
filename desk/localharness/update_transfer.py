@@ -52,8 +52,26 @@ def _extent(part):
         return src.seek(0, os.SEEK_END)
 
 
+def partial_size(target, expected):
+    """Observe only the same digest-bound prefix a new transfer could resume."""
+    if not isinstance(expected, str) or not re.fullmatch('[a-fA-F0-9]{64}', expected):
+        return None
+    if target.exists() or path_is_link_or_reparse(target):
+        return None
+    _, part = _paths(target, expected.lower())
+    size = _extent(part)
+    return size if 0 < size <= _LIMIT else None
+
+
+def _check_cancelled(progress):
+    check = getattr(progress, 'check_cancelled', None)
+    if check:
+        check()
+
+
 def _lock(lock, part, target, progress):
     while True:
+        _check_cancelled(progress)
         try:
             return acquire_file_lock(lock, timeout_sec=.4)
         except FileLockBusy:
@@ -131,12 +149,14 @@ def _write(part, start):
 def _receive(http, url, part, target, offset, progress):
     response, start = _response(http, url, offset)
     with response:
+        _check_cancelled(progress)
         total, end = _span(response, start)
         if total is not None and total > _LIMIT:
             raise ValueError('Update archive exceeds 8 GB')
         size, reported = start, 0.0
         with _write(part, start) as output:
             while True:
+                _check_cancelled(progress)
                 try:
                     block = response.read(_CHUNK)
                 except (OSError, http.client.HTTPException) as exc:
@@ -176,6 +196,7 @@ def download(http_factory, url, target, expected, progress):
         restarted = False
         retries = 0
         while True:
+            _check_cancelled(progress)
             offset = _extent(part)
             if offset > _LIMIT:
                 raise ValueError('Update archive exceeds 8 GB')
@@ -185,6 +206,7 @@ def download(http_factory, url, target, expected, progress):
                 break
             if http is None:
                 http = http_factory()
+            _check_cancelled(progress)
             try:
                 resumed = _receive(http, url, part, target, offset, progress)
             except _Interrupted:
@@ -202,6 +224,7 @@ def download(http_factory, url, target, expected, progress):
                 raise ValueError('Update SHA256 differs')
             restarted = True
 
+        _check_cancelled(progress)
         size = part.stat().st_size
         try:
             os.link(part, target)

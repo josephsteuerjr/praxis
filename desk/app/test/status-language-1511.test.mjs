@@ -18,10 +18,19 @@ try{
   const kind=key.slice(7),values=kind.startsWith('quota_')?{until:1710000000}:kind==='wake_wait'?{at:1710000000}:
     Object.fromEntries([...catalogs.en[key].matchAll(/\{(\w+)\}/g)].map(match=>[match[1],12345]));
   return {schema:'helene.agent-state.v1',kind,values};
- });assert.equal(recipes.length,34);
+ });assert.equal(recipes.length,35);
+ assert.deepEqual(recipes.find(recipe=>recipe.kind==='alarm.inbox')?.values,{minutes:12345});
  const before=JSON.stringify(recipes),byUI=new Map();
  for(const ui of ['ru','en','fr','zh'])for(const frame of ['ru','en','fr','zh']){
   globalThis.DESK_CONFIG_OVERRIDE={agent:{frame_language:frame}};language.setLocale(ui);
+  const inbox={schema:'helene.agent-state.v1',kind:'alarm.inbox',values:{minutes:17}};
+  assert.equal(status.stateAlarmText({text:raw,display_text:inbox}),catalogs[ui]['status.alarm.inbox'].replace('{minutes}','17'));
+  assert.equal(status.stateAlarmText({text:raw,display_text:{...inbox,values:{minutes:17,count:2}}}),raw);
+  const turn={level:'live',runner:{alive:true,busy:true,run:'current'},activity:{run_id:'current',phase:'tool'},phrase:raw};
+  assert.equal(status.headerPhrase(turn),catalogs[ui]['ui.ui.kit.window.main.33639ee7ba']);
+  assert.equal(status.headerPhrase({...turn,level:'warn'}),raw);
+  assert.equal(status.headerPhrase({...turn,activity:{run_id:'older',phase:'model'}}),raw);
+  assert.equal(status.headerPhrase({...turn,level:'off',display_phrase:recipes.find(r=>r.kind==='paused')}),catalogs[ui]['ui.ui.kit.autonomy.7c68889f13']);
   const captions=recipes.map(recipe=>status.statusWords(recipe));assert.ok(captions.every(Boolean));
   recipes.forEach((recipe,i)=>{
    const key='status.'+recipe.kind;
@@ -47,5 +56,5 @@ try{
  assert.equal(status.agentStatePhrase({phrase:raw,display_phrase:{schema:'helene.agent-state.v1',kind:'action.restart',values:{}}}),raw);
  language.setLocale('en');assert.ok(status.statusWords({schema:'helene.agent-state.v1',kind:'quota_fallback',values:{until:0}}).includes('configured'));
  assert.equal(status.agentStatePhrase({phrase:catalogs.ru['status.online']}),catalogs.ru['status.online']);
- console.log(JSON.stringify({ok:true,codes:34,pairs:16,legacyLiteral:true,configuredNotExecution:true}));
+ console.log(JSON.stringify({ok:true,codes:recipes.length,pairs:16,legacyLiteral:true,configuredNotExecution:true}));
 }finally{rmSync(temporary,{recursive:true,force:true});}

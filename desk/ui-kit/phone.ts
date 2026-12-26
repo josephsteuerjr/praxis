@@ -756,7 +756,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       const showName = !m.outgoing && !system && !windowish && name !== state?.owner;
       const foreignRow = showName && !!state?.owner;
       const own = !m.outgoing && !system && !foreignRow && (windowish || !!state?.owner);
-      const silence = system && (m.kind === "silence" || m.kind === "own_hour");
+      const silence = system && (m.kind === "silence" || m.kind === "own_hour" || m.kind === "update");
       const cls = own ? "own" : system ? "system" + (silence ? " silence" : "") : m.outgoing ? "agent" : "";
       const topic = m.topic_title && !/__topic__/.test(peer) ? ` <span class="badge">${esc(m.topic_title)}</span>` : "";
       const head = m.outgoing

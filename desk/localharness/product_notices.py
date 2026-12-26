@@ -4,6 +4,7 @@ import math
 from . import ui_language
 
 FIELDS={
+    'update':('previous','version'),
     'telegram_partial':('run','first','count','total','next'),
     'speech_failed':(), 'speech_unknown':(), 'turn_incomplete':(),
     'files_pending':('count','run'), 'paused':('run',), 'turn_failed':('run',),

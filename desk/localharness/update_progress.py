@@ -129,13 +129,14 @@ def atomic_json(path, value):
 
 class Progress:
     """Only measured counters; durations refer to observed phases, not estimates."""
-    def __init__(self, path, operation_id=None, target=None, event=None):
+    def __init__(self, path, operation_id=None, target=None, event=None, *, cancelled=None):
         self.path = Path(path).absolute()
         if target is not None:
             from .program_state import progress_belongs
             if not progress_belongs(target,self.path):raise ValueError('Invalid update receipt path')
         self.lock = threading.RLock()
         self.event = event
+        self.cancelled = cancelled
         self.last_write = 0.0
         if self.path.is_file():
             self.value = read_json(self.path)
@@ -152,6 +153,10 @@ class Progress:
                           'read_scope': 'download/extraction/update transaction streams; not OS or model I/O'}
             self.save()
         self.pin()
+
+    def check_cancelled(self):
+        if self.cancelled and self.cancelled():
+            raise InterruptedError('Owner stopped update download')
 
     def pin(self):
         target = Path(self.value['target']).resolve()

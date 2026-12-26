@@ -451,16 +451,13 @@ class Host:
             from . import desktop_update_request as jobs
             job=jobs.status(self.control_tree)
             if action=='job_status':return job
-            if action=='pause_job':
-                owner_stop.change_pause(self.control_tree,True,via='session-control')
-                return jobs.checkpoint(self.owner,job,state='paused')
+            if action=='pause_job' or (action=='resume_job' and job.get('state')=='paused'):
+                return jobs.session_pause(self.control_tree,self.root,job.get('id'),action=='pause_job')
             if action=='resume_job':
-                if job.get('cancel_requested') or jobs.cancelled(self.control_tree,job.get('id','')):
-                    raise ValueError('Cancelled work cannot be revived')
-                owner_stop.change_pause(self.control_tree,False,reason='explicit owner resume',via='session-control')
                 if self.migration_request and getattr(self,'migration_thread',None) and self.migration_thread.is_alive():
-                    return jobs.checkpoint(self.owner,job,state='running')
+                    raise ValueError('No matching resumable job')
                 result=jobs.request(self.control_tree,'resume',root=self.root,identity=job.get('id'))
+                owner_stop.change_pause(self.control_tree,False,reason='explicit owner resume',via='session-control')
                 if self.migration_request:
                     from . import migration_job
                     self.migration_thread=threading.Thread(target=migration_job.execute,args=(self,self.owner,result),
@@ -471,6 +468,9 @@ class Host:
         if action=='retirement_start':
             from .portable_retirement import start
             return start(self.root,owner=self.owner)
+        if action=='clean_lease' and os.name!='nt':
+            from .migration_posix import clean_lease
+            return clean_lease(self, args)
         if action == 'events':
             with self.lock:
                 identity = args.get('observer')
@@ -718,14 +718,8 @@ def main(argv=None):
                     'helper':process_state(job.get('helper') or {})},ensure_ascii=False));return 0
             if args.control in ('stop','exit'):
                 result=jobs.request(tree,'cancel',root=args.root,identity=job.get('id'),by='window')
-            elif args.control=='pause':
-                owner_stop.change_pause(tree,True,via='durable-session-control')
-                result=jobs.checkpoint(None,job,state='paused')
             else:
-                if job.get('cancel_requested') or jobs.cancelled(tree,job.get('id','')):raise ValueError('Cancelled job cannot resume')
-                if process_state(job.get('helper') or {})!='alive':raise RuntimeError('No live mechanical producer; reopen migration/session to resume saved work')
-                owner_stop.change_pause(tree,False,reason='explicit owner resume',via='durable-session-control')
-                result=jobs.checkpoint(None,job,state='handed_off')
+                result=jobs.session_pause(tree,args.root,job.get('id'),args.control=='pause',detached=True)
             print(json.dumps(result,ensure_ascii=False));return 0
         action={'status':'job_status','stop':'cancel_job','pause':'pause_job','resume':'resume_job','exit':'exit'}[args.control]
         print(json.dumps(_rpc(descriptor,action),ensure_ascii=False));return 0

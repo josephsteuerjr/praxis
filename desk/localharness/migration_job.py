@@ -49,7 +49,7 @@ def legacy_update(old,package,*,source_mode='preserve',admission=None,force_exte
     """Old Update invocation hands off a JOB, never a shown-window receipt."""
     old,package=Path(old).resolve(),Path(package).resolve()
     staging=package.parent
-    if package!=staging/'Helene' or not program_state.staging_belongs(old,staging):
+    if package!=staging/'Helene' or not program_state.temporary_stage(old,staging):
         raise ValueError('Legacy update package identity differs')
     result=admit(package,old,old=old,source_mode=source_mode,force_extensions=force_extensions,
                  confirmed_by='legacy-update-invocation',_ordinary_update=True)
@@ -412,7 +412,7 @@ def _execute_update(host,owner,value):
             owner.readiness(timeout=180,require_runner=True,cancelled=owner.update_cancelled)
         jobs.checkpoint(owner,value,phase='preparing')
         if not (old/'python-app.json').is_file():raise ValueError('Native legacy installations use clean migration into a separate folder')
-        if package!=package.parent/'Helene' or not program_state.staging_belongs(old,package.parent):
+        if package!=package.parent/'Helene' or not program_state.temporary_stage(old,package.parent):
             raise ValueError('Ordinary update requires its admitted staging folder')
         result=python_updates._prepare_handoff(owner,package.parent,{},progress,False,request['source_mode'])
         jobs.checkpoint(owner,value,state='handed_off',phase='handoff',result=result)

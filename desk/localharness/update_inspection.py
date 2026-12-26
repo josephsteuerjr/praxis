@@ -1,5 +1,7 @@
 """Durable agent inspection, independent of package installation or rollback."""
 from __future__ import annotations
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -11,6 +13,7 @@ import time
 NAME = "update_inspection"
 STATUSES = ("passed", "problem", "unverified")
 _REQUEST_LOCK = threading.RLock()
+_PACKAGE_TURN = ContextVar('package_inspection_turn', default=(None, ''))
 TOOL = {"name": NAME, "description": "Осмотр установленного обновления. status показывает просьбу, цели выпуска и названные баги. report сохраняет твой фактический отчёт: по каждому пункту passed/problem/unverified и проверяемый след evidence; не проверял — unverified с причиной. После report расскажи владельцу итог рукой reply. Эта рука не принимает установку и не включает откат.", "input_schema": {"type": "object", "properties": {
     "action": {"type": "string", "enum": ["status", "report"]}, "request_id": {"type": "string"},
     "summary": {"type": "string"}, "checks": {"type": "array", "items": {"type": "object", "properties": {
@@ -125,6 +128,13 @@ def _ensure(tree, receipt: dict, goals_path: Path | None = None) -> dict:
         goals = [{"id": "runtime", "title": "Работоспособность, память, доступные руки и совместимость со своими правками"}]
     else:
         notes = platform_notes(manifest, receipt.get('platform'))
+        # Older, direct upgrades still have the earlier releases to inspect.
+        # Don't reassign their full checklist on every subsequent patch.
+        import re
+        previous = str(receipt.get('from_version') or '')
+        if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', previous) and tuple(map(int, previous.split('.'))) >= (3, 4, 0):
+            current = manifest.get('current_goals') or []
+            goals = [goal for goal in goals if goal['id'] in current] or goals
     # The release writes its goals once, in Russian; `titles` carries the other context
     # languages. The request keeps only what the agent reads: each title in its own language,
     # with the note of its platform in the same language.
@@ -174,13 +184,30 @@ def attention(tree, request_id):
         return current
 
 
+@contextmanager
+def package_turn(channel, request_id):
+    """Only the exact installation turn can inspect its request as itself."""
+    token = _PACKAGE_TURN.set((channel, request_id))
+    try:
+        yield
+    finally:
+        _PACKAGE_TURN.reset(token)
+
+
 def install(agent, tree):
     impl, tools = getattr(agent, "TOOL_IMPL", None), getattr(agent, "BASE_TOOLS", None)
     if not isinstance(impl, dict) or not isinstance(tools, list): return False
     def hand(action="status", request_id="", summary="", checks=None):
         try:
             ctx = agent._TURN_CHANNEL.get()
-            if ctx is None or not getattr(ctx, "owner", False): return "Осмотр обновления доступен только в диалоге владельца."
+            if not getattr(ctx, 'owner', False):
+                channel, active = _PACKAGE_TURN.get()
+                if not (active and ctx is channel and ctx.praxis_self and ctx.owner_audience
+                        and ctx.chat_id == 'window' and (action == 'status' or request_id == active)):
+                    return "Осмотр обновления доступен только в диалоге владельца."
+                if action == 'status':
+                    saved = read(path(tree))
+                    return json.dumps(saved if saved.get('id') == active else {}, ensure_ascii=False)
             if action == "status": return json.dumps(read(path(tree)), ensure_ascii=False)
             if action != "report": return "action: status или report"
             return json.dumps(report(tree, str(request_id), summary, checks), ensure_ascii=False)

@@ -365,6 +365,8 @@ def relocate(old,new,value):
         source=path if path.exists() else data_source(value,path)
         pins[str(path)]=copy.deepcopy(update['after']) if update else _pins(source)
     intent={'format':FIRST_FORMAT,'state':'handoff','data':value['note']['data_paths'][0],
+            'clean_version':read(new/'python-app.json').get('version'),
+            'clean_directory_identity':directory_identity(new),
             'clean_handoff':relocation_binding(value),'clean_pins':pins}
     write(receipt(new),intent)
     value['_relocation_started']=True
@@ -454,7 +456,8 @@ def finish(old,new,note,*,stopped=lambda:False):
     if old.exists() and directory_identity(old)!=note.get('old_directory_identity'):
         raise ValueError('The selected former programme directory was replaced')
     from . import migration_lifecycle
-    migration_lifecycle.quiescent(old)
+    if os.name=='nt':migration_lifecycle.quiescent(old)
+    else:migration_lifecycle.quiescent(old,successor=(new,note))
     note['state']='retiring_old';write(new/'python-migration.json',note)
     note['integrations']=migration_lifecycle.cleanup_installation(old,new)
     from .login_migration import commit
@@ -472,7 +475,13 @@ def finish(old,new,note,*,stopped=lambda:False):
         if function in (os.rmdir,os.scandir,os.open) and any(Path(p)==Path(path) or Path(p).is_relative_to(path) for p in protected):return
         if isinstance(error[1],PermissionError):protected.append(path);return
         raise error[1]
-    if old.exists():shutil.rmtree(wide(old),onerror=readonly)
+    if old.exists():
+        from .program_state import release_wrapper_id
+        wrapper=release_wrapper_id(old)
+        shutil.rmtree(wide(old),onerror=readonly)
+        if wrapper and not old.exists() and old.parent.exists() and directory_identity(old.parent)==wrapper:
+            try:old.parent.rmdir()
+            except OSError:pass  # A nonempty or locked wrapper stays, never recursively delete it.
     leftovers=list(note['integrations'].get('retained') or []) if isinstance(note['integrations'],dict) else []
     if protected:
         leftovers.append(f'Не удалось без прав администратора удалить {len(protected)} элемент(ов) прежней программы в {old}. '
@@ -525,6 +534,9 @@ def run(args,value,report,stopped):
             current=read(new/'python-migration.json')
             if current.get('id')==note['id'] and current.get('startup_proof'):
                 current['cleanup_errors']=[type(exc).__name__+': '+str(exc)]
+                # Keep the cleanup retry cursor. Acknowledging startup alone
+                # cannot publish an update: the launch loop can still roll back.
+                current['cleanup_committed']=note['id']
                 write(new/'python-migration.json',current)
                 result=outcome(current)
                 report('failed',error=str(exc),**result)

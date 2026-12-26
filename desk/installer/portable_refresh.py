@@ -443,6 +443,12 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
             p.put(PREFIX + name, None)
         path_identity = None
         if platform=='windows':
+            # MinGit's local clone invokes sh -c. BusyBox dispatches by argv[0];
+            # git --version alone works even when the shell name is missing.
+            shell = PREFIX + 'runtime/git/cmd/sh.exe'
+            busybox = p.get(PREFIX + 'runtime/git/mingw64/bin/busybox.exe')
+            if busybox is not None and p.get(shell) is None:
+                p.put(shell, busybox)
             path_identity = _windows_script_paths(p, core)
             bootstrap=_windows_bootstrap(p,source,windows_bootstrap)
             from windows_archive_entry import OBSOLETE_ENTRIES,OBSOLETE_INSTRUCTIONS,INSTRUCTION_FILES,instructions

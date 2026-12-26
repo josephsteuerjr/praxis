@@ -2000,6 +2000,48 @@ def health() -> dict:
                 "restarts_20m": 0, "undelivered": 0, "skips_5m": 0}
 
 
+def _waiting_note_minutes(base: Path, now: float) -> int | None:
+    """A published window note still in the intake, not a promise about replies.
+
+    The runner moves a note to processed/ before handling it. A quiet model,
+    an old Forge event or a future wake alone says nothing about this queue.
+    Read only names and mtimes, never message contents or attachment trees.
+    """
+    import datetime as dt
+    from . import autonomy
+
+    inbox = base / 'memory/.control/desk_inbox'
+    receipt = _load_json(inbox / '.reader.json')
+    state = receipt.get('autonomy')
+    if (not 0 <= now - _num(receipt.get('at')) < READER_FRESH_S
+            or receipt.get('busy') is not False or not isinstance(state, dict)
+            or state.get('paused') is not False or state.get('stopped') is not False):
+        return None
+    try:
+        start = dt.datetime.fromisoformat(receipt['started'])
+        if start.tzinfo is None or now - start.timestamp() <= 1200:
+            return None
+    except (KeyError, ValueError, TypeError, OSError, OverflowError):
+        return None
+    # Don't count time spent paused towards the first check after resuming.
+    generation = _load_json(inbox.parent / 'autonomy-generation.json')
+    if now - _num(generation.get('at')) <= 1200 or autonomy.is_paused(base):
+        return None
+    with os.scandir(inbox) as entries:
+        for entry in entries:
+            if not re.fullmatch(r'[0-9]{8}T[0-9]{12}Z(?:__to__[^/\\]+)?\.md', entry.name):
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                age = now - entry.stat(follow_symlinks=False).st_mtime
+            except FileNotFoundError:
+                continue  # already picked up
+            if age > 1200:
+                return int(age // 60)
+    return None
+
+
 def _health_impl() -> dict:
     """Тревоги «она молчит/зациклена, хотя не должна» — мета-класс всех глухот.
 
@@ -2050,7 +2092,8 @@ def _health_impl() -> dict:
         alarms.append({"kind": "restart_loop",
                        "text": f"петля рестартов: {recent_restarts} за 20 минут", 'display_text': state_words.make('alarm.restart_loop',count=recent_restarts)})
 
-    # 2. Молчание при долге: вызовов модели давно нет, а недоставленные события есть.
+    # 2. Legacy journal estimates are diagnostic only. Some events never need
+    # a model call; even delivery receipts can be per publication, not per key.
     llm_rows = tail_jsonl(state / "llm_calls.jsonl", 5)
     last_call = max((_num(r.get("ts")) for r in llm_rows), default=0.0)
     quiet_min = (now - last_call) / 60 if last_call else None
@@ -2065,13 +2108,11 @@ def _health_impl() -> dict:
                 undelivered += 1
     except Exception:
         pass
-    if quiet_min is not None and quiet_min > 20 and undelivered > 0:
-        alarms.append({"kind": "deaf_with_debt",
-                       "text": (f"тишина {quiet_min:.0f} мин при {undelivered} "
-                                "недоставленных событиях"), 'display_text': state_words.make('alarm.debt',minutes=round(quiet_min),count=undelivered)})
-    elif quiet_min is not None and quiet_min > 90:
-        alarms.append({"kind": "long_silence",
-                       "text": f"ни одного вызова модели {quiet_min:.0f} мин", 'display_text': state_words.make('alarm.long_silence',minutes=round(quiet_min))})
+    waiting = _waiting_note_minutes(state.parents[1], now)
+    if waiting is not None:
+        alarms.append({'kind': 'inbox_stalled',
+                       'text': f'Сообщение из окна ждёт в очереди {waiting} мин.',
+                       'display_text': state_words.make('alarm.inbox', minutes=waiting)})
 
     # 3. Шторм откладываний: perception_skips растёт лавиной (defer-петля 20 Гц).
     skips = tail_jsonl(state / "perception_skips.jsonl", 400)

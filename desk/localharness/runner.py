@@ -798,7 +798,7 @@ def _read_passport(home: Path) -> str:
 
 
 def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (),
-              priority_note: str = "") -> "object | None":
+              priority_note: str = "", *, package_update: str = '') -> "object | None":
     """Один её ход с уже собранным контекстом. -> envelope или None (упал).
 
     `media_refs` — картинки из окна (0.5.0); без них вызов дерева тот же, что и
@@ -816,7 +816,11 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
     refresh = lambda: _continuation_snapshot(chat_id)
     continuation_enabled = os.getenv('PRAXIS_FRAME_CONTINUATION', 'on') == 'on'
     from localharness import group_tape
-    if group_tape.active(_agent, _life, _bot, chat_id, getattr(ctx, 'is_dm', True)):
+    if package_update:
+        # A deferred inspection is addressed by its installation receipt. Do
+        # not rebind it to FIRST or to an unrelated turn since the update.
+        history, current = [], convo
+    elif group_tape.active(_agent, _life, _bot, chat_id, getattr(ctx, 'is_dm', True)):
         group_source = getattr(ctx, 'telegram_group_source', '')
         try:
             tape, observed, media = _group_source(chat_id, bool(group_source))
@@ -902,7 +906,8 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
         if priority_note:
             turn_orient = str(priority_note) + "\n\n" + str(turn_orient or "")
         from contextlib import nullcontext
-        continuation_gap = ('media_adapter_not_qualified' if media_refs else
+        continuation_gap = ('package_update' if package_update else
+                            'media_adapter_not_qualified' if media_refs else
                             'keat_adapter' if keat_stream or tape is None and os.getenv('PRAXIS_KEAT') == 'serve' else
                             'disabled' if not continuation_enabled else
                             'canonical_source_unavailable' if not source else '')
@@ -911,6 +916,9 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
         from contextlib import ExitStack
         with ExitStack() as admission:
             admission.enter_context(source_binding)
+            if package_update:
+                import update_inspection
+                admission.enter_context(update_inspection.package_turn(ctx, package_update))
             if tape is not None:
                 admission.enter_context(_agent.frame_epoch.bind(chat_id, None, tape=tape))
             observations = getattr(_agent, 'addressed_replies', None)
@@ -1256,7 +1264,7 @@ def stopped_notice(envelope) -> str:
 
 def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
                     room: str = STREAM, origin_text: str = "",
-                    media_refs: tuple = (), trigger_kind: str = "") -> str:
+                    media_refs: tuple = (), trigger_kind: str = "", package_update: str = '') -> str:
     """Ход в комнате окна по уже записанному в память входящему.
 
     `origin_text` — точный текст повода (записка владельца, текст будильника):
@@ -1275,8 +1283,14 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
     (`_dialogue(room)`), своё имя в кадре; память жизни — общая.
     """
     desk = _room(room)
-    convo = _conversation(desk.lines(_last_n(room)), room)
-    ctx = _agent.ChannelContext(chat_id=room, is_dm=True, owner=True, known=True,
+    actor = {'owner': True}
+    if package_update:
+        # The owner is the audience, never the author of this system event.
+        actor = dict(owner=False, principal_id=_agent.PRAXIS_SELF_PRINCIPAL, _scope_override='owner')
+        convo = f'{speaker}: {origin_text}'
+    else:
+        convo = _conversation(desk.lines(_last_n(room)), room)
+    ctx = _agent.ChannelContext(chat_id=room, is_dm=True, known=True, **actor,
                                 addressed=True, title=desk.title,
                                 origin_text=str(origin_text or ""))
     # Флаг ядру ставится ЗДЕСЬ, перед каждым ходом: при разборе конфига дерево ещё не
@@ -1289,7 +1303,8 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
     _set_busy(True, chat_id=room, source_id=source_id)
     envelope = None
     try:
-        envelope = _run_turn(room, convo, speaker, ctx, media_refs=media_refs)
+        envelope = _run_turn(room, convo, speaker, ctx, media_refs=media_refs,
+                             package_update=package_update)
     finally:
         _set_busy(False, str(getattr(envelope, "run_id", "") or ""))
     if trigger_kind == "wake" and envelope is not None:
@@ -2675,9 +2690,6 @@ def _update_report_due() -> None:
     receipt = updates.pending_report(_tree)
     if receipt is None:
         return
-    review = globals().get("_self_review")
-    if review is not None:
-        review.observe_update(receipt)
     plan_id, state = str(receipt.get("id") or ""), str(receipt.get("state") or "")
     inspect = receipt.get("kind") == "package" or state == "done"
     request = None
@@ -2696,17 +2708,65 @@ def _update_report_due() -> None:
         return
     if same and time.time() < float(mark.get("retry_at") or 0.0):
         return
-    note = updates.report_note(receipt, owner=_speaker or None,agent=_agent)
-    if inspect:
-        goals = "\n".join(f"- {g['id']}: {g['title']}" for g in request["goals"])
-        note += (_frame_word('native.updates.inspection', '\nПросьба осмотра {p0}. Проверь фактическую реализацию этих целей и названных багов:\n{p1}\nРукой update_inspection(action=status) перечитай просьбу; затем report с итогом и следом по каждому пункту. Приёмка передана тебе: самостоятельно проверь пользовательский путь доступными инструментами, включая headless-проверки, и представь результат владельцу как доказательство. Не проси владельца провести проверку или снова разрешить уже порученную приёмку. Чего не смог проверить, обозначь unverified с причиной. Расскажи владельцу итог рукой reply. Завершение хода или молчание не закрывает просьбу осмотра.', p0=f"{request['id']}", p1=f'{goals}'))
+    import owner_stop
+    noted = same and mark.get('noted')
+    if noted and owner_stop.paused():
+        return
+
+    def render():
+        note = updates.report_note(receipt, owner=_speaker or None, agent=_agent)
+        if inspect:
+            goals = "\n".join(f"- {g['id']}: {g['title']}" for g in request["goals"])
+            note += (_frame_word('native.updates.inspection', '\nПросьба осмотра {p0}. Проверь фактическую реализацию этих целей и названных багов:\n{p1}\nРукой update_inspection(action=status) перечитай просьбу; затем report с итогом и следом по каждому пункту. Приёмка передана тебе: самостоятельно проверь пользовательский путь доступными инструментами, включая headless-проверки, и представь результат владельцу как доказательство. Не проси владельца провести проверку или снова разрешить уже порученную приёмку. Чего не смог проверить, обозначь unverified с причиной. Расскажи владельцу итог рукой reply. Завершение хода или молчание не закрывает просьбу осмотра.', p0=f"{request['id']}", p1=f'{goals}'))
+        return note
+
+    note = render()
     now = _now()
     source_id = f"update-{plan_id or int(now.timestamp())}-{state}"
-    if not (same and mark.get("noted")):
-        _desk.archive(note, outgoing=False, now=now, sender="Hélène")
-        _desk.life(note, direction="in", actor="Hélène", source_id=source_id, now=now)
+    installed = receipt.get('kind') == 'package' and state == 'installed'
+    saved = None
+    if installed:
+        from localharness import dialogue_continuity
+        saved = dialogue_continuity.archived_update(_tree, source_id)
+        if saved and saved['text'] != note:
+            # A language change must not rewrite the original. Only admit a
+            # local catalogue rendering, never arbitrary text from the archive.
+            language = getattr(_agent, 'frame_language', None)
+            for code in getattr(language, 'LANGUAGES', ()):
+                with language.use(code):
+                    if render() == saved['text']:
+                        note = saved['text']
+                        break
+            else:
+                raise ValueError('Installation letter does not match this inspection')
+    if not noted:
+        # Persist the identity *with* the text. A crash before mark_reported
+        # can then replay the life write without duplicating the chat row.
+        display = {}
+        if installed:
+            from localharness import product_notices
+            display = dict(system=True, kind='update', display_notice=product_notices.recipe(
+                'update', previous=receipt.get('from_version') or '?', version=receipt['to_version']))
+        if saved:
+            now = dt.datetime.fromisoformat(saved['timestamp'])
+        else:
+            _desk.archive(note, outgoing=False, now=now, sender="Hélène", source_id=source_id, **display)
+        _desk.life(note, direction="in", actor="Hélène", source_id=source_id, now=now,
+                   required=bool(display))
+        if saved and not any(row.get('source_id') == source_id and row.get('direction') == 'in'
+                             for row in _life.hot_records(STREAM)):
+            # An append-before-state crash can leave a deduplicated event
+            # without a hot row. Reproject it without reviving folded rows.
+            _life.rebuild_state(STREAM)
         log.info("обновление: %s (%s → %s) — записка в окне", state,
                  receipt.get("from_version"), receipt.get("to_version"))
+    if owner_stop.paused():
+        if not noted:
+            updates.mark_reported(_tree, receipt, done=False, tries=tries, noted=True)
+        return
+    review = globals().get("_self_review")
+    if review is not None:
+        review.observe_update(receipt)
     try:
         import llm
         brain = bool(llm.configured())
@@ -2726,7 +2786,8 @@ def _update_report_due() -> None:
                           retry_at=time.time() + retry)
     outcome = "failed"
     try:
-        outcome = _turn_in_window(source_id, speaker=updates.SYSTEM_SPEAKER, origin_text=note)
+        outcome = _turn_in_window(source_id, speaker=updates.SYSTEM_SPEAKER, origin_text=note,
+                                  package_update=plan_id if installed else '')
     except Exception:
         log.exception("обновление: ход по записке упал")
     saved_inspection = update_inspection.read(update_inspection.path(_tree)) if inspect else {}
@@ -4300,11 +4361,12 @@ def main() -> None:
             log.warning("History prefetch unavailable. Falling back to regular reads.", exc_info=True)
     threading.Thread(target=warm_local_history, name="history-prefetch", daemon=True).start()
     _start_supervisor(tree)
-    if not updates.on_server():
+    observing_package = not updates.on_server()
+    if observing_package:
         try:
             program=Path(__file__).resolve().parents[2]
             if not (program/'helene-build.json').is_file(): program=config_path.parent
-            updates.package_notice.observe(tree,program,cfg)
+            observing_package = updates.package_notice.observe(tree,program,cfg) is False
         except Exception:
             log.exception('версия пакета не записалась — проверка обновления пока не назначена')
     _warm_voice_models(cfg)
@@ -4397,9 +4459,12 @@ def main() -> None:
             except Exception:
                 log.exception("изменение контекста пока не показано владельцу")
             try:
-                _update_report_due()
+                if observing_package:
+                    observing_package = updates.package_notice.observe(tree,program,cfg) is False
+                if not observing_package:
+                    _update_report_due()
             except Exception:
-                log.exception("отчёт об обновлении не прошёл (повтор не делается)")
+                log.exception("отчёт об обновлении не прошёл, проверю на следующем тике")
         # Её сон — последним: живое слово, продолжение задач и будильники вперёд.
         if time.time() - sleep_at > _SLEEP_CHECK_SEC:
             sleep_at = time.time()

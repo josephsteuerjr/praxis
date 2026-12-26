@@ -1,5 +1,5 @@
 import { t as uiText, UiError } from "../../lang/lang";
-import {agentStatePhrase,stateActionLabel,stateAlarmText} from '../status';
+import {headerPhrase,stateActionLabel,stateAlarmText} from '../status';
 // Окно как таковое: полка слева (разделы и чаты), переписка в центре, ход агента
 // справа; состояние агента одной фразой в шапке; настройки экраном, а не файлом.
 // Большой надписи с именем продукта нет — только подпись внизу полки (слово
@@ -134,6 +134,14 @@ export function start(opts: WindowOptions): void {
   const refreshReviewActivity = reviewActivity(workBadge,
     () => api("/api/self-review?activity=1"), () => cfg.base + "\n" + cfg.key + "\n" + cfg.agent);
   const stateAction = q<HTMLButtonElement>("#state-action");
+  statePill.dataset.level = "off";
+  stateText.setAttribute("role", "status");
+  if (opts.claudeLayout) {
+    // Keep the compact shell's controls in their existing places. Only the
+    // state line moves out of the generic window's hidden control strip.
+    statePill.after(stateAction);
+    headTitle.after(statePill);
+  }
   const pulseBox = q<HTMLElement>("#pulse");
   const alarmBox = q<HTMLElement>("#alarm");
   const composer = q<HTMLElement>("#composer");
@@ -192,6 +200,11 @@ export function start(opts: WindowOptions): void {
   let engineFailure = "";
   let unconfirmedOperation: EngineOperation | null = null;
   let channelAvailable = false;
+  let awaitingFirstState = true;
+  let awaitingOwner = inTauri && LOCAL_AGENT;
+  let awaitingReadyRead = false;
+  let stateNotice: talk.StateNotice | null = null;
+  let usingReader = false;
   let stateReadStarted = 0;
   let ownerReading = false;
   powerButton.addEventListener("click", () => void controlEngine(ownerState?.stopped ? "resume" : "stop"));
@@ -219,10 +232,20 @@ export function start(opts: WindowOptions): void {
     const base = cfg.base, key = cfg.key;
     try {
       const state = await shell<OwnerState>("owner_state");
-      if (cfg.base === base && cfg.key === key) ownerState = state;
+      if (cfg.base === base && cfg.key === key) {
+        const previous = ownerState;
+        ownerState = state;
+        if (LOCAL_AGENT && state?.startup?.state === 'ready' &&
+            (previous?.startup?.state !== 'ready' || previous.pid !== state.pid || previous.agent_id !== state.agent_id)) {
+          // Even a pending /state may describe the previous process or predate
+          // the first heartbeat. Don't wait for it or publish it after ready.
+          awaitingReadyRead = true;
+          void refreshState(true);
+        }
+      }
     }
     catch { if (cfg.base === base && cfg.key === key) ownerState = null; } // Older/remote shells do not expose a seed stop.
-    finally { ownerReading = false; }
+    finally { ownerReading = false; awaitingOwner = false; }
     reconcileEngine();
     renderState(S.agentState, channelAvailable);
     paintActivity();
@@ -230,7 +253,7 @@ export function start(opts: WindowOptions): void {
 
   function reconcileEngine() {
     const op = engineOperation || unconfirmedOperation;
-    if (op && engineOperationObserved(op, ownerState, channelAvailable,
+    if (op && engineOperationObserved(op, ownerState, channelAvailable && !awaitingReadyRead,
         !!S.agentState?.runner?.alive, S.agentState?.runner?.pid || ownerState?.pid || 0, stateReadStarted)) {
       engineOperation = null;
       unconfirmedOperation = null;
@@ -296,14 +319,14 @@ export function start(opts: WindowOptions): void {
   }
 
   function paintActivity() {
-    const blocked = !!ownerState?.stopped || !!engineOperation || !channelAvailable;
-    const target = talk.currentTurn();
+    const blocked = !!ownerState?.stopped || !!engineOperation || !channelAvailable || !usingReader;
+    const target = blocked ? null : talk.currentTurn();
     send.hidden = opts.claudeLayout === true && !!target && !say.value.trim();
     if (!opts.claudeLayout) {
       activityLabel.textContent = blocked ? "" : activityWords(S.agentState?.activity);
       activityLabel.title = !blocked && S.agentState?.activity?.tool ? S.agentState.activity.tool : "";
     }
-    talk.onStateChange(blocked, opts.claudeLayout === true && !!say.value.trim());
+    talk.onStateChange(blocked, opts.claudeLayout === true && !!say.value.trim(), stateNotice);
     readQueued.hidden = blocked || !target || !(say.value.trim() || attachments.length
       || S.pending.some(p => p.room === S.room && p.state === "queued"));
     syncComposerNote();
@@ -1464,7 +1487,7 @@ export function start(opts: WindowOptions): void {
   previous.className = "chip";
   previous.hidden = true;
   previous.textContent = uiText("room.previous");
-  previous.title = uiText("room.previousHint");
+  previous.title = uiText("room.previous_hint");
   document.querySelector("#head .head-copy")?.after(previous);
   previous.onclick = async () => {
     const identity=JSON.stringify([cfg.base,cfg.key,cfg.agent]);
@@ -1476,74 +1499,102 @@ export function start(opts: WindowOptions): void {
     } catch { toast(uiText("room.unavailable")); }
     finally { previous.disabled=false; void refreshState(); }
   };
+  function paintStatus(level: string, phrase: string, detail = "", action: AgentState['action'] = null) {
+    statePill.dataset.level = level;
+    if (stateText.textContent !== phrase) stateText.textContent = phrase;
+    statePill.title = detail && detail !== phrase ? `${phrase}\n${detail}` : phrase;
+    stateNotice = level === 'warn' || level === 'error' ? {level, phrase, action, detail} : null;
+    stateAction.hidden = !action;
+    stateAction.onclick = null;
+    if (action) {
+      stateAction.textContent = stateActionLabel(action);
+      stateAction.onclick = () => {
+        if (action.target === "settings") void show("settings");
+        else if (action.target === "restart") void restartHarness();
+      };
+    }
+  }
   function renderState(s: AgentState | null, connected: boolean) {
-    previous.hidden = !(connected && LOCAL_AGENT && !foreignHarness() && s?.autonomy?.previous &&
-      s.autonomy.paused && s.autonomy.available && s.autonomy.stopped===false);
+    // A late failure loading the room list cannot revoke a successful state read.
+    if (!s && !connected && channelAvailable) return;
+    previous.hidden = true;
+    usingReader = false;
     paintPulse(connected);
+    const alarms = connected ? s?.alarms || [] : [];
+    const readerErrors = alarms.filter(a => a.kind === 'reader_failed');
+    // Reading the health log can itself fail while the process is starting.
+    // This diagnostic is independent of whether we trust a runner heartbeat.
+    paintAlarms(readerErrors);
     const words = engineWords(ownerState, engineOperation);
     if (words) {
-      statePill.dataset.level = engineOperation || ownerState?.runner_alive ? "live" : "off";
-      stateText.textContent = words;
-      statePill.title = ownerState?.note || words;
-      stateAction.hidden = true;
-      alarmBox.hidden = true;
+      const level = ownerState?.startup?.state === 'unconfirmed' ? 'warn'
+        : engineOperation || ownerState?.runner_alive ? 'live' : 'off';
+      const restart = level === 'warn' && connected && !engineOperation && !ownerState?.stopped && s?.action?.target === 'restart';
+      paintStatus(level, words, ownerState?.note, restart ? s.action : null);
+      return;
+    }
+    const owner = LOCAL_AGENT && ownerState?.supported ? ownerState : null;
+    if (owner?.runner_alive === false && owner.startup?.state === 'stopped') {
+      paintStatus('error', uiText('status.not_running'), owner.note,
+        connected && s?.action?.target === 'restart' ? s.action : null);
+      return;
+    }
+    // Native status may itself be unavailable. No startup observation is not
+    // proof of a dead process; preserve its diagnostic without offering restart.
+    if (owner?.runner_alive === false && !owner.startup && owner.note) {
+      paintStatus('warn', uiText('status.reader_failed'), owner.note);
       return;
     }
     if (engineFailure) {
-      statePill.dataset.level = "warn";
-      stateText.textContent = engineFailure;
-      statePill.title = engineFailure;
-      stateAction.hidden = true;
+      paintStatus('warn', engineFailure);
+      return;
+    }
+    if (awaitingOwner || awaitingReadyRead) {
+      paintStatus('off', uiText('shell.connecting'));
       return;
     }
     if (!connected) {
-      statePill.dataset.level = "off";
-      stateText.textContent = uiText("ui.ui.kit.window.main.ed91894ac4");
-      stateAction.hidden = true;
+      paintStatus('off', awaitingFirstState ? uiText('shell.connecting') : uiText('ui.ui.kit.window.main.ed91894ac4'));
       return;
     }
     if (!s) return;
-    if (foreignHarness()) {
-      const f = foreignState(s);
-      statePill.dataset.level = f.level;
-      stateText.textContent = f.phrase;
-      statePill.title = uiText("ui.ui.kit.window.main.50aad3b112");
-      stateAction.hidden = true;
-      alarmBox.hidden = true;
+    if (owner?.startup?.state === 'ready' && (!s.runner?.alive || (owner.pid && s.runner.pid !== owner.pid))) {
+      if (readerErrors.length) paintStatus('error', uiText('status.reader_failed'));
+      else paintStatus('warn', uiText('ui.ui.kit.window.main.9fae3d4ae8'), owner.note);
       return;
     }
-    statePill.dataset.level = s.level;
-    stateText.textContent = s.level === "live" && s.activity
-      ? s.activity.phase==='model' ? uiText("ui.ui.kit.window.main.e497673800") : s.activity.phase==='tool' ? uiText("ui.ui.kit.window.main.33639ee7ba") : uiText("ui.ui.kit.window.main.0232a30541")
-      : agentStatePhrase(s);
-    statePill.title = agentStatePhrase(s);
-    if (s.action) {
-      stateAction.hidden = false;
-      stateAction.textContent = stateActionLabel(s.action);
-      stateAction.onclick = () => {
-        if (s.action?.target === "settings") void show("settings");
-        else if (s.action?.target === "restart") void restartHarness();
-      };
-    } else {
-      stateAction.hidden = true;
+    if (foreignHarness() && !readerErrors.length) {
+      const f = foreignState(s);
+      paintStatus(f.level, f.phrase, uiText('ui.ui.kit.window.main.50aad3b112'));
+      stateNotice = null; // Remote activity is an estimate, not an engine fault.
+      return;
     }
-    // «Долгое молчание» без долга — сигнал разработчику, не тревога для человека.
-    const alarms = (s.alarms || []).filter((a) => a.kind !== "long_silence");
+    usingReader = true;
+    previous.hidden = !(LOCAL_AGENT && !foreignHarness() && s.autonomy?.previous &&
+      s.autonomy.paused && s.autonomy.available && s.autonomy.stopped===false);
+    paintStatus(s.level, headerPhrase(s), '', s.action);
+    if (stateNotice) stateNotice.fromReader = true;
+    // Legacy silence heuristics aren't evidence that the inbox is stalled.
+    paintAlarms(alarms.filter(a => a.kind !== 'long_silence' && a.kind !== 'deaf_with_debt'));
+  }
+  function paintAlarms(alarms: AgentState['alarms']) {
     alarmBox.hidden = !alarms.length;
     alarmBox.innerHTML = alarms.map((a) => `<span>⚠ ${esc(stateAlarmText(a))}</span>`).join(" · ");
   }
 
-  let stateReading = false;
+  let stateReading: object | null = null;
   let lastStateAttempt = 0;
-  async function refreshState() {
-    if (stateReading) return;
-    stateReading = true;
+  async function refreshState(afterReady = false) {
+    if (stateReading && !afterReady) return;
+    const read = stateReading = {};
     lastStateAttempt = Date.now();
     const started = lastStateAttempt;
     const identity = cfg.base + "\n" + cfg.key;
     try {
       const s = await api<AgentState>("/api/state");
-      if (identity !== cfg.base + "\n" + cfg.key) return;
+      if (stateReading !== read || identity !== cfg.base + "\n" + cfg.key) return;
+      awaitingReadyRead = false;
+      awaitingFirstState = false;
       const wasBusy = !!S.agentState?.runner?.busy;
       S.agentState = s;
       stateReadStarted = started;
@@ -1583,12 +1634,14 @@ export function start(opts: WindowOptions): void {
       if (wasBusy && !busy) talk.onRunEvent("");
       now.tick();
     } catch {
-      if (identity !== cfg.base + "\n" + cfg.key) return;
+      if (stateReading !== read || identity !== cfg.base + "\n" + cfg.key) return;
+      awaitingReadyRead = false;
+      awaitingFirstState = false;
       channelAvailable = false;
       renderState(S.agentState, false);
       paintActivity();
     } finally {
-      stateReading = false;
+      if (stateReading === read) stateReading = null;
     }
   }
 
@@ -1907,6 +1960,7 @@ export function start(opts: WindowOptions): void {
   // ---------------------------------------------------------------- старт
 
   S.agent = (cfg.agent || "").trim() || uiText("ui.ui.kit.window.main.d5fd08be28");
+  if (S.room === WINDOW_ROOM) S.roomName = S.agent;
   // Подпись внизу полки и заголовок вкладки — имя продукта хостинга: у издания к
   // серверу это «Praxis» (config.js), у Hélène — Hélène (слово владельца 07.09).
   const product = (cfg.product || "").trim() || PRODUCT_NAME;

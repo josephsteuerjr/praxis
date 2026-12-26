@@ -43,7 +43,7 @@ import { selfReviewCard } from "./self-review-card";
 import { workActivity, observeActivity, type WorkActivity, type UpdateActivity } from '../work-activity';
 import '../styles/work-activity.css';
 import { SERVER_TRANSFER_NOTICE } from '../feature-availability';
-import { updateOperationControls } from '../update-operation-controls';
+import { updateFailure, updateOperationControls, updateProgressMessage, type UpdateProgress } from '../update-operation-controls';
 import { sourceModeCards } from '../source-mode-cards';
 import '../styles/source-mode-cards.css';
 import { t, saveLocale, localePreference, type Lang } from '../../../lang/lang';
@@ -498,6 +498,18 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
         : uiText("ui.ui.kit.window.views.settings.frame.804128629a");
     });
   const updOut = el("span", "receipt");
+  updOut.setAttribute('role', 'status');
+  const feedOut = el('span', 'receipt');
+  feedOut.setAttribute('role', 'status');
+  const detail = el('details', 'receipt');
+  const reason = el('div');
+  detail.append(el('summary', '', uiText('work.ref')), reason);
+  detail.hidden = true;
+  const showDetail = (text: string) => {
+    if (reason.textContent !== text) detail.open = false;
+    detail.hidden = !text;
+    reason.textContent = text;
+  };
   // Кнопка создаётся один раз и переключается. Раньше её добавляли внутрь
   // обработчика: три нажатия «Проверить обновления» — три кнопки «Скачать» в
   // ряд, и она оставалась висеть даже рядом с «Это последняя версия».
@@ -538,33 +550,44 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
       await shell('update_agent_confirm', {id: agentProposalId});
       updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.b45f90e702");
       confirmAgentUpdate.hidden = true;
-      setTimeout(restoreUpdateProgress, 600);
-    } catch (error) { confirmAgentUpdate.disabled = false; toast(humanError(error).text); }
+      scheduleProgress(600);
+    } catch (error) {
+      confirmAgentUpdate.disabled = false;
+      toast(updateFailure(error).text);
+      void restoreUpdateProgress();
+    }
   });
   confirmAgentUpdate.hidden = true;
   sourceChoices.append(confirmAgentUpdate);
   about.append(sourceChoices);
+  let modeRead = 0;
   const loadSourceModes = async () => {
+    const sequence = ++modeRead;
     const row = await shell<{id?: string; state?: string; source_mode?: string; proposal_current?: boolean;
       source_modes?: string[]; default_source_mode?: 'preserve' | 'clean' | null; source_mode_error?: string}>('update_agent_request');
+    if (sequence !== modeRead || activityScope() !== settingsScope) return;
     const modes = (row.source_modes || []).filter(v => v === 'clean' || v === 'preserve');
     // A default, including clean-only legacy admission, is not an owner click.
     // Re-reading availability must also retain an explicit choice already made.
     if (sourceMode && !modes.includes(sourceMode)) sourceMode = undefined;
-    const bound = !!row.id && !!row.proposal_current && ['awaiting', 'confirmed', 'running', 'handed_off', 'attention', 'paused'].includes(row.state || '');
+    // An unavailable proposal (e.g. preserve lost its baseline) cannot be
+    // confirmed. It must not lock out a fresh manual choice either.
+    const proposed = row.state === 'awaiting' && (row.source_mode === 'clean' || row.source_mode === 'preserve')
+      && modes.includes(row.source_mode);
+    const bound = !!row.id && !!row.proposal_current && (proposed || ['confirmed', 'running', 'handed_off', 'attention', 'paused'].includes(row.state || ''));
     if (bound && (row.source_mode === 'clean' || row.source_mode === 'preserve')) sourceMode = row.source_mode;
     modeChoice.configure(modes, sourceMode, bound); showMode();
-    if (row.state !== 'awaiting' || !row.id || !row.proposal_current || !sourceChoices.isConnected) return;
-    if (row.source_mode !== 'clean' && row.source_mode !== 'preserve') return;
-    if (!modes.includes(row.source_mode)) return;
-    sourceMode = row.source_mode;
+    agentProposalId = '';
+    confirmAgentUpdate.hidden = true;
+    if (!proposed || !bound || !row.id || !sourceChoices.isConnected) return;
     agentProposalId = row.id;
+    confirmAgentUpdate.disabled = false;
     confirmAgentUpdate.hidden = false;
   };
   about.addEventListener('helene:select-preserve', () => {
     void loadSourceModes().then(() => {
       about.querySelector<HTMLInputElement>('[data-source-mode="preserve"] input')?.click();
-    }).catch(error => toast(humanError(error).text));
+    }).catch(error => toast(updateFailure(error).text));
   });
   if (pythonUpdate) about.append(toggle(uiText('update.auto.prepare'), draft.update.auto_prepare !== false,
     enabled => { draft.update!.auto_prepare = enabled; }));
@@ -573,41 +596,98 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
   // progress counter. Poll only while that operation is nonterminal; leaving
   // Settings ends the observer without retaining the removed view.
   let observedUpdateId = '';
+  let visibleUpdate: UpdateProgress | null = null;
+  let checkingFeed = false;
+  let progressTimer: ReturnType<typeof setTimeout> | undefined;
   let updateObservationGeneration = 0, issuedProgressRead = 0, appliedProgressRead = 0;
+  const currentView = () => updOut.isConnected && activityScope() === settingsScope;
+  const scheduleProgress = (delay: number) => {
+    clearTimeout(progressTimer);
+    progressTimer = setTimeout(restoreUpdateProgress, delay);
+  };
+  const hideRecovery = () => {
+    cancelUpdate.hidden = resumeUpdate.hidden = resetUpdate.hidden = refreshUpdate.hidden = true;
+  };
   const beginUpdateObservation = () => {
+    clearTimeout(progressTimer);
+    hideRecovery();
+    showDetail('');
+    feedOut.textContent = '';
+    checkingFeed = false;
+    dlBtn.hidden = true;
+    dlBtn.disabled = restoreUpstream.disabled = checkUpdate.disabled = true;
+    visibleUpdate = null;
     observedUpdateId = '';
     updateObservationGeneration++;
   };
+  const unlockSourceModes = () => {
+    // A policy shown for a rejoined job is not consent to use it again.
+    sourceMode = undefined;
+    modeChoice.configure([]); showMode();
+    void loadSourceModes().catch(() => { sourceHint.textContent = uiText('ui.ui.kit.window.views.settings.frame.427c3fa715'); });
+  };
   const restoreUpdateProgress = async () => {
-    if (!pythonUpdate) return;
+    if (!pythonUpdate || !currentView()) return;
     const scope=activityScope();
-    const generation=updateObservationGeneration, sequence=++issuedProgressRead;
+    const generation=updateObservationGeneration, sequence=++issuedProgressRead, atRead=observedUpdateId;
     try {
-      const row = await shell<{ id?: string; stage: string; label?: string; error?: string; bytes?: number; source_update?: UpdateActivity } | null>('update_progress');
+      const row = await shell<(UpdateProgress & { source_update?: UpdateActivity }) | null>('update_progress');
       if (!updOut.isConnected || scope!==activityScope() || scope!==settingsScope
           || generation!==updateObservationGeneration || sequence<appliedProgressRead) return;
       appliedProgressRead=sequence;
-      if (!row) return;
-      // An older in-flight overview reply may arrive after a new admission.
-      // Never display or finish that prior operation as the accepted job.
-      if (observedUpdateId && row.id !== observedUpdateId) {
-        setTimeout(restoreUpdateProgress, 600);
+      // A read started before admission cannot finish the accepted job. A
+      // fresh read *after* admission is authoritative: another window can
+      // dismiss this attempt or start a different one for the same profile.
+      if (observedUpdateId && atRead !== observedUpdateId && row?.id !== observedUpdateId) {
+        scheduleProgress(600);
         return;
       }
-      updOut.textContent = [row.label || row.stage, row.error || ''].filter(Boolean).join(' · ');
-      progressUpdate=row.source_update;renderSettingsWork();
-      const controls=updateOperationControls(row.stage);
-      cancelUpdate.hidden = !controls.cancellable;
+      const wasBusy = dlBtn.disabled;
+      const previousId = observedUpdateId || visibleUpdate?.id;
+      const changed = !!previousId && previousId !== row?.id;
+      const leftProposal = visibleUpdate?.job_state === 'awaiting' && row?.job_state !== 'awaiting';
+      visibleUpdate = row;
+      const refreshing = !refreshUpdate.hidden;
+      refreshUpdate.hidden = true;
+      progressUpdate=row?.source_update;renderSettingsWork();
+      if (!row) {
+        observedUpdateId = '';
+        hideRecovery();
+        if (refreshing || changed) {
+          updOut.textContent = '';
+          showDetail('');
+        }
+        if (wasBusy || changed) {
+          dlBtn.disabled = restoreUpstream.disabled = false;
+          checkUpdate.disabled = checkingFeed;
+          unlockSourceModes();
+        }
+        return;
+      }
+      const message = updateProgressMessage(row);
+      if (updOut.textContent !== message.text) updOut.textContent = message.text;
+      updOut.className = 'receipt';
+      showDetail(message.detail);
+      const controls=updateOperationControls(row.stage, row);
+      cancelUpdate.hidden = !row.id || !controls.cancellable;
       cancelUpdate.textContent = controls.cancelLabel;
+      resumeUpdate.hidden = !row.id || !row.can_resume || !!row.cancel_requested;
+      resetUpdate.hidden = !row.id || !row.can_reset;
       const active = controls.active;
-      dlBtn.disabled = active;
-      restoreUpstream.disabled = active;
-      if (active) setTimeout(restoreUpdateProgress, 600);
+      dlBtn.disabled = restoreUpstream.disabled = active;
+      checkUpdate.disabled = checkingFeed || active;
+      observedUpdateId = active ? row.id || '' : '';
+      if (changed || leftProposal || (wasBusy && !active)) unlockSourceModes();
+      if (active || row.job_state === 'awaiting') scheduleProgress(600);
     } catch (error) {
       if (updOut.isConnected && scope===activityScope() && scope===settingsScope
           && generation===updateObservationGeneration && sequence>=appliedProgressRead) {
         appliedProgressRead=sequence;
-        updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.4a25df072c", {p0: String(humanError(error).text)});
+        hideRecovery();
+        refreshUpdate.hidden = false;
+        const failure = updateFailure(error);
+        updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.4a25df072c", {p0: failure.text});
+        showDetail(failure.detail);
       }
     }
   };
@@ -620,17 +700,29 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
     const reviewers=(activity.reviewers || []).filter(row=>!update || !!update.review_id && row.review_id===update.review_id);
     renderUpdateWork({...activity,update,reviewers});
   };
-  if (pythonUpdate) setTimeout(restoreUpdateProgress, 0);
+  if (pythonUpdate) scheduleProgress(0);
   const legacyLinux = linux && !pythonUpdate;
   let updateHandedOff = false;
-  const cancelUpdate = button(uiText("ui.ui.kit.window.views.settings.frame.326245a16e"), 'quiet', async () => {
+  const recoverUpdate = async (command: 'update_cancel' | 'update_resume' | 'update_reset') => {
+    const id = visibleUpdate?.id;
+    if (!id || !currentView()) return;
+    beginUpdateObservation();
+    updOut.textContent = uiText('update.action.checking');
     try {
-      await shell('update_cancel');
-      cancelUpdate.hidden = true;
-      updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.147cf6093c");
-    } catch (error) { toast(humanError(error).text); }
-  });
-  cancelUpdate.hidden = true;
+      await shell(command, {id});
+    } catch (error) {
+      if (currentView()) toast(updateFailure(error).text);
+    }
+    // Even a successful cancel call only records the request. Re-read the
+    // owner after every action, including a lost reply; never replay a click.
+    await restoreUpdateProgress();
+    if (currentView() && !visibleUpdate && refreshUpdate.hidden) updOut.textContent = '';
+  };
+  const resumeUpdate = button(uiText('update.download.resume'), 'primary', () => recoverUpdate('update_resume'));
+  const cancelUpdate = button(uiText('ui.ui.kit.window.views.settings.frame.326245a16e'), 'quiet', () => recoverUpdate('update_cancel'));
+  const resetUpdate = button(uiText('update.download.dismiss'), 'quiet', () => recoverUpdate('update_reset'));
+  const refreshUpdate = button(uiText('update.action.refresh'), 'quiet', () => restoreUpdateProgress());
+  hideRecovery();
   const manualUpdate = button(uiText("ui.ui.kit.window.views.settings.frame.d72d1a2146"), 'quiet', async () => {
     await shell('open_path', { path: 'https://github.com/josephsteuerjr/praxis/releases/latest' });
   });
@@ -638,8 +730,13 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
   const dlBtn = button(legacyLinux ? uiText("ui.ui.kit.window.views.settings.frame.1ec432d1c1") : pythonUpdate ? uiText("ui.ui.kit.window.views.settings.frame.0381fb1a3b") : uiText("ui.ui.kit.window.views.settings.frame.be83518bd3"), "primary", async () => {
     if (!updUrl) return;
     if (pythonUpdate) {
-      if (!sourceMode) { try { await loadSourceModes(); } catch { /* admission has not been sent */ } }
-      if (!sourceMode) { toast(uiText("ui.ui.kit.window.views.settings.frame.c9ffe1b454")); return; }
+      if (!currentView() || dlBtn.disabled || dlBtn.hidden) return;
+      if (!sourceMode || modeChoice.el.disabled) {
+        toast(uiText("ui.ui.kit.window.views.settings.frame.c9ffe1b454"));
+        if (!sourceMode) void loadSourceModes().catch(() => { sourceHint.textContent = uiText('ui.ui.kit.window.views.settings.frame.427c3fa715'); });
+        return;
+      }
+      modeRead++;
       dlBtn.disabled = true;
       modeChoice.lock();
       updOut.className = 'receipt'; updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.30136bb0db");
@@ -649,13 +746,13 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
         observedUpdateId = admitted.job.id;
         updateHandedOff = true;
         updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.c2537ad91a");
-        setTimeout(restoreUpdateProgress, 600);
+        scheduleProgress(600);
       } catch (error) {
         // A lost reply is not permission to submit another job or silently
         // fall back to the old window-owned download/installer path.
         updOut.className = 'receipt err';
-        updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.cc872491ac", {p0: String(humanError(error).text)});
-        setTimeout(restoreUpdateProgress, 600);
+        updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.cc872491ac", {p0: updateFailure(error).text});
+        scheduleProgress(600);
       }
       return;
     }
@@ -738,36 +835,40 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
         updOut.textContent = admitted?.state === 'admitted'
           ? uiText("ui.ui.kit.window.views.settings.frame.80090a6eb8")
           : uiText("ui.ui.kit.window.views.settings.frame.15bf2e1c22");
-        setTimeout(restoreUpdateProgress, 600);
+        scheduleProgress(600);
         modal.dialog.close();
       } catch (error) {
         apply.disabled = false; toast(humanError(error).text);
         // A lost admission reply is observed through the existing durable job;
         // it never launches another window-owned recovery worker.
-        setTimeout(restoreUpdateProgress, 600);
+        scheduleProgress(600);
       }
     });
     modal.footer.append(button(uiText("ui.ui.kit.window.views.settings.frame.8fbe9b75cb"), 'quiet', () => modal.dialog.close()), apply);
   });
   restoreUpstream.hidden = !pythonUpdate;
   about.append(manualUpdate);
-  aboutRow.append(
-    ver,
-    button(uiText("ui.ui.kit.window.views.settings.frame.93b08f7b14"), "quiet", async () => {
-      updOut.className = "receipt";
-      updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.25cd3cf450");
+  const checkUpdate = button(uiText("ui.ui.kit.window.views.settings.frame.93b08f7b14"), "quiet", async () => {
+      const generation = updateObservationGeneration;
+      checkingFeed = true;
+      checkUpdate.disabled = true;
+      dlBtn.hidden = true;
+      showDetail('');
+      feedOut.className = 'receipt';
+      feedOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.25cd3cf450");
       try {
         const r = await shell<{ current: string; latest: string; newer: boolean; url: string; notes: string; sha256?: string }>("update_check", {
           url: String(draft.update?.url || "").trim() || UPDATE_URL_DEFAULT,
         });
+        if (!currentView() || generation !== updateObservationGeneration) return;
         if (r.newer) {
-          updOut.className = "receipt ok";
-          updOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.0e1eac53ff", {p0: String(r.latest), p1: String(r.notes || "")}).trim();
+          feedOut.className = 'receipt ok';
+          feedOut.textContent = uiText("ui.ui.kit.window.views.settings.frame.0e1eac53ff", {p0: String(r.latest), p1: String(r.notes || "")}).trim();
           updUrl = r.url || "";
           updSha = r.sha256 || "";
           dlBtn.hidden = !updUrl;
         } else {
-          updOut.textContent = r.latest === r.current
+          feedOut.textContent = r.latest === r.current
             ? uiText("ui.ui.kit.window.views.settings.frame.270a544544", {p0: String(r.current)})
             : uiText("ui.ui.kit.window.views.settings.frame.34e3f72dc4", {p0: String(r.current), p1: String(r.latest)});
           updUrl = "";
@@ -775,17 +876,24 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
           dlBtn.hidden = true;
         }
       } catch (e) {
-        updOut.className = "receipt err";
-        updOut.textContent = humanError(e).text;
+        if (!currentView() || generation !== updateObservationGeneration) return;
+        const failure = updateFailure(e, true);
+        feedOut.className = 'receipt err';
+        feedOut.textContent = failure.text;
+        showDetail(failure.detail);
         updUrl = "";
+        updSha = "";
         dlBtn.hidden = true;
+      } finally {
+        if (generation === updateObservationGeneration) {
+          checkingFeed = false;
+          checkUpdate.disabled = pythonUpdate && dlBtn.disabled;
+        }
       }
-    }),
-    dlBtn,
-    restoreUpstream,
-    cancelUpdate,
-    updOut,
-  );
+  });
+  const progressRow = el('div', 'actions update-progress-row');
+  progressRow.append(updOut, resumeUpdate, cancelUpdate, resetUpdate, refreshUpdate);
+  aboutRow.append(ver, checkUpdate, dlBtn, restoreUpstream, feedOut);
   const logsRow = el("div", "actions");
   logsRow.append(
     button(uiText("ui.ui.kit.window.views.settings.frame.6580927797"), "quiet", async () => {
@@ -819,7 +927,9 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
   void drawTrial();
   about.append(
     trialBox,
+    progressRow,
     aboutRow,
+    detail,
     field(uiText("ui.ui.kit.window.views.settings.frame.1b821df2a9"), String(draft.update?.url || ""), (v) => (draft.update!.url = v), {
       mono: true,
       placeholder: uiText("ui.ui.kit.window.views.settings.frame.b6d8935862"),

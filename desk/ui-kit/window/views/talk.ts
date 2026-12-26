@@ -1,5 +1,5 @@
 import { t as uiText } from "../../../lang/lang";
-import {agentStatePhrase,stateActionLabel} from '../../status';
+import {stateActionLabel} from '../../status';
 import { VoiceArrivals } from "../voice-arrivals";
 import { voicePreferences } from "../voice-preferences";
 const voiceArrivals = new VoiceArrivals();
@@ -27,7 +27,7 @@ import * as turnActivity from "../turn-activity";
 import { confirmedByFeed } from "../pending";
 import { sameRoom } from "../session";
 import * as scroll from "../scroll";
-import { LEGACY_WINDOW_KEY, PRODUCT_NAME, S, WINDOW_ROOM, foreignHarness, isWindowRoom, type Pending, type Run } from "../state";
+import { LEGACY_WINDOW_KEY, PRODUCT_NAME, S, WINDOW_ROOM, foreignHarness, isWindowRoom, type AgentState, type Pending, type Run } from "../state";
 
 interface Msg {
   source_id?: string;
@@ -150,21 +150,22 @@ function brainErrorIsCurrent(): boolean {
   return !!(s && s.brain && s.brain.last_error && s.phrase.includes(s.brain.last_error));
 }
 
+// Archive reads can finish between two owner polls. Reuse the window's decision
+// about the current process and its actions, not the last raw reader heartbeat.
+export interface StateNotice {
+  level: 'error' | 'warn'; phrase: string; action?: AgentState['action']; detail?: string; fromReader?: boolean;
+}
+let stateNotice: StateNotice | null = null;
 function brainNotice(): string {
-  const s = S.agentState;
-  // Чужой харнесс (Praxis): «Не запущен» — про сердцебиение Hélène,
-  // которого там нет по построению; состояние — в шапке, по вызовам модели.
-  if (!s || foreignHarness()) return "";
-  if (s.level === "error" || s.level === "warn") {
-    const raw = brainErrorIsCurrent() ? s.brain.last_error_raw : null;
-    return `<div class="notice ${s.level === "error" ? "err" : ""}">
-      <span class="dot ${s.level === "error" ? "failed" : ""}"></span>
-      <span>${esc(agentStatePhrase(s))}</span>
-      ${s.action ? `<button class="notice-action" data-act="${esc(s.action.target)}" type="button">${esc(stateActionLabel(s.action))}</button>` : ""}
-      ${raw ? uiText("ui.ui.kit.window.views.talk.06e379d3ed", {p0: String(esc(raw))}) : ""}
-    </div>`;
-  }
-  return "";
+  const s = stateNotice;
+  if (!s) return "";
+  const detail = s.fromReader && brainErrorIsCurrent() ? S.agentState!.brain.last_error_raw : s.detail;
+  return `<div class="notice ${s.level === "error" ? "err" : ""}">
+    <span class="dot ${s.level === "error" ? "failed" : ""}"></span>
+    <span>${esc(s.phrase)}</span>
+    ${s.action ? `<button class="notice-action" data-act="${esc(s.action.target)}" type="button">${esc(stateActionLabel(s.action))}</button>` : ""}
+    ${detail ? uiText("ui.ui.kit.window.views.talk.06e379d3ed", {p0: String(esc(detail))}) : ""}
+  </div>`;
 }
 
 /**
@@ -205,7 +206,8 @@ export function mountTurnControls(container: HTMLElement) {
   container.querySelector("button")!.addEventListener("click", () => void stopCurrentTurn());
 }
 
-export function onStateChange(blocked = false, stopSuppressed = false) {
+export function onStateChange(blocked = false, stopSuppressed = false, notice = stateNotice) {
+  stateNotice = notice;
   controlsBlocked = blocked;
   controlsStopSuppressed = stopSuppressed;
   const target = currentTurn();
@@ -298,7 +300,7 @@ function buildRows(rows: Msg[], peer: string): Row[] {
     const own = !m.outgoing && !system && !foreign;
     // `kind: "silence"` — серая плашка (КОНТРАКТ A→B §3): молчание по
     // решению или ход без реплики; не слово агента и не тревога.
-    const silence = system && (m.kind === "silence" || m.kind === "own_hour");
+    const silence = system && (m.kind === "silence" || m.kind === "own_hour" || m.kind === "update");
     // Записка первого запуска (1.2.3): агенту она нужна целиком, человеку — нет. Серой
     // плашкой одной строкой, полный текст — по щелчку. Старые установки клали её без
     // `kind`: узнаём по началу текста.

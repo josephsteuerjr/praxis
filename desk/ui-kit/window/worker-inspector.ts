@@ -107,12 +107,7 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
   error.hidden = group.hidden = true;
   error.setAttribute("role", "status");
   group.append(title, choices, detail);
-  const history = element("details", "activity-json-note worker-archive");
-  const caption = element("summary"), explanation = element("p"), paths = element("div");
-  history.append(caption, explanation, paths);
-  history.hidden = true;
-  explanation.textContent = t("turn_activity.archive_explain");
-  host.prepend(group, error, history);
+  host.prepend(group, error);
   let selected = "", reading: ReturnType<typeof calls> | undefined;
   let generation = 0, timer = 0, expiry = 0, watching = "";
   const buttons = new Map<string, HTMLButtonElement>();
@@ -126,7 +121,6 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
     void reading?.();
   }
   function paint(workers: Worker[], failed: boolean) {
-    history.hidden = true;
     error.hidden = !failed;
     if (failed) error.textContent = workers.length ? t("turn_activity.incomplete") : t("turn_activity.unverified");
     const keys = new Set(workers.map(workerKey));
@@ -164,18 +158,12 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
     const valid = () => ticket === generation && watching === channel();
     const started = performance.now();
     try {
-      const data = await api<{workers:Worker[]; history?:string[][]; incomplete?:boolean; valid_ms?:number}>("/api/forge/live");
+      const data = await api<{workers:Worker[]; workers_incomplete?:boolean; incomplete?:boolean; valid_ms?:number}>("/api/forge/live");
       if (!valid()) return;
       const ttl = Math.min(6000, data.valid_ms ?? 6000) - (performance.now() - started);
       if (!Array.isArray(data.workers) || !(ttl > 0)) throw Error();
       clearTimeout(expiry);
-      paint(data.workers, !!data.incomplete);
-      if (data.history?.length) {
-        caption.textContent = t("turn_activity.archive_count", {count: data.history.length});
-        const names = data.history.map(pair => pair.join(" / ")).join("\n");
-        if (paths.textContent !== names) paths.textContent = names;
-        history.hidden = false;
-      }
+      paint(data.workers, data.workers_incomplete ?? !!data.incomplete);
       void reading?.();
       if (data.workers.length) expiry = window.setTimeout(() => paint([], true), ttl);
     } catch { if (valid()) paint([], true); }
@@ -184,7 +172,6 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
   function watch(on: boolean) {
     const next = on ? channel() : "";
     if (watching === next) return;
-    history.open = false;
     watching = next;
     clearTimeout(timer);
     clearTimeout(expiry);

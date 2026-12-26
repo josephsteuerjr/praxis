@@ -26,8 +26,8 @@ def main(argv=None):
         return restore(args.root,operation=args.operation)
     if args.old and args.target and Path(args.old).resolve()==Path(args.target).resolve():
         old=Path(args.old).resolve();root=args.root.resolve()
-        from localharness.program_state import staging_belongs
-        if root==root.parent/'Helene' and staging_belongs(old,root.parent):
+        from localharness.program_state import temporary_stage
+        if root==root.parent/'Helene' and temporary_stage(old,root.parent):
             from localharness.migration_job import legacy_update
             legacy_update(old,root,source_mode=args.source_mode or 'clean',admission=args.admission,
                           force_extensions=args.force_extensions)

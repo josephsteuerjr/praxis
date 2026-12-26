@@ -143,9 +143,10 @@ def retire_preimages(old,recovery,identity):
 
 
 def prepared_install_path(new):
+    from localharness.program_state import helper_directory
     new = Path(new).resolve()
     identity = hashlib.sha256(str(new).encode()).hexdigest()[:16]
-    return new.parent / ('prepared-install-' + identity + '.json')
+    return helper_directory(new) / ('prepared-install-' + identity + '.json')
 
 
 def prepare_install(old, new, *, verified=None, progress=None, attached_data=None, folder_switch=False):
@@ -440,10 +441,22 @@ def main():
 
 
 def validate_staging(args):
-    old,new,staging=args.old.resolve(),args.new.resolve(),args.staging.resolve()
-    from localharness.program_state import staging_belongs
-    if new!=staging/'Helene' or not staging_belongs(old,staging):
+    from localharness.program_state import _plain,temporary_stage,release_operation
+    old,new,staging=map(_plain,(args.old,args.new,args.staging))
+    if new!=staging/'Helene':
         raise ValueError('Unexpected update staging directory')
+    if not temporary_stage(old,staging):
+        from localharness.package_notice import read
+        from localharness import clean_update
+        operation=release_operation(old,staging)
+        if not operation or getattr(args,'cleanup',False):raise ValueError('Unexpected update staging directory')
+        clean_update.identity(old,new,read(_plain(prepared_install_path(new))))
+        if getattr(args,'job',None):
+            job=read(args.job)
+            expected=('recovery-' if job.get('operation')=='restore_upstream' else '')+args.job_id
+            if (job.get('id')!=args.job_id or expected!=operation or job.get('source_mode')!='clean'
+                    or job.get('program')!=str(old) or job.get('staging')!=str(staging)):
+                raise ValueError('Durable update staging identity differs')
     from localharness.program_state import directory
     if any(p.resolve().parent not in (old.parent,directory(old,'downloads',create=False)) for p in args.archive):
         raise ValueError('Disposable update input leaves the download cache')
@@ -575,7 +588,8 @@ os.execv(entry,command)
             raise TimeoutError('Update progress window did not become ready; previous application remains open')
         admission_name=getattr(args,'admission_name','updater-admitted.json')
         if Path(admission_name).name!=admission_name:raise ValueError('Updater admission name leaves staging')
-        admitted=staging/admission_name
+        from localharness.program_state import helper_directory
+        admitted=helper_directory(new)/admission_name
         part=admitted.with_suffix('.tmp')
         import psutil
         admission={'pid':os.getpid(),'birth':psutil.Process().create_time(),'target':str(old),

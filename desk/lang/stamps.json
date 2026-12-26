@@ -1990,9 +1990,9 @@
     "zh": "a9759116"
   },
   "ui.ui.kit.window.views.settings.frame.e7957b9cdb": {
-    "en": "e7957b9c",
-    "fr": "e7957b9c",
-    "zh": "e7957b9c"
+    "en": "6e029a27",
+    "fr": "6e029a27",
+    "zh": "6e029a27"
   },
   "ui.ui.kit.window.views.settings.frame.5f50c277bd": {
     "en": "5f50c277",
@@ -2000,9 +2000,9 @@
     "zh": "5f50c277"
   },
   "ui.ui.kit.window.views.settings.frame.80090a6eb8": {
-    "en": "80090a6e",
-    "fr": "80090a6e",
-    "zh": "80090a6e"
+    "en": "23e8377b",
+    "fr": "23e8377b",
+    "zh": "23e8377b"
   },
   "ui.ui.kit.window.views.settings.frame.15bf2e1c22": {
     "en": "15bf2e1c",
@@ -18385,9 +18385,9 @@
     "zh": "fe0ff113"
   },
   "ui.ui.kit.window.source.mode.cards.30e397385e": {
-    "en": "30e39738",
-    "fr": "30e39738",
-    "zh": "30e39738"
+    "en": "0b676e00",
+    "fr": "0b676e00",
+    "zh": "0b676e00"
   },
   "ui.ui.kit.window.source.mode.cards.e045908c0c": {
     "en": "e045908c",
@@ -22459,7 +22459,7 @@
     "fr": "5c4e7021",
     "zh": "5c4e7021"
   },
-  "room.previousHint": {
+  "room.previous_hint": {
     "en": "d65781c5",
     "fr": "d65781c5",
     "zh": "d65781c5"
@@ -23343,5 +23343,100 @@
     "en": "cc8747c6",
     "fr": "cc8747c6",
     "zh": "cc8747c6"
+  },
+  "update.download.cancel": {
+    "en": "808ad068",
+    "fr": "808ad068",
+    "zh": "808ad068"
+  },
+  "update.download.resume": {
+    "en": "54c7000a",
+    "fr": "54c7000a",
+    "zh": "54c7000a"
+  },
+  "update.download.dismiss": {
+    "en": "e6e4fa93",
+    "fr": "e6e4fa93",
+    "zh": "e6e4fa93"
+  },
+  "update.download.interrupted": {
+    "en": "fc06ff5f",
+    "fr": "fc06ff5f",
+    "zh": "fc06ff5f"
+  },
+  "update.download.cancelled": {
+    "en": "565a5e9a",
+    "fr": "565a5e9a",
+    "zh": "565a5e9a"
+  },
+  "update.download.running": {
+    "en": "fc17d982",
+    "fr": "fc17d982",
+    "zh": "fc17d982"
+  },
+  "update.download.transferred": {
+    "en": "49eafded",
+    "fr": "49eafded",
+    "zh": "49eafded"
+  },
+  "update.download.progress": {
+    "en": "7fa2df3c",
+    "fr": "7fa2df3c",
+    "zh": "7fa2df3c"
+  },
+  "update.action.cancelling": {
+    "en": "0e854918",
+    "fr": "0e854918",
+    "zh": "0e854918"
+  },
+  "update.action.checking": {
+    "en": "c1fa4f3b",
+    "fr": "c1fa4f3b",
+    "zh": "c1fa4f3b"
+  },
+  "update.action.refresh": {
+    "en": "ba1e29b6",
+    "fr": "ba1e29b6",
+    "zh": "ba1e29b6"
+  },
+  "update.http.denied": {
+    "en": "fed4a402",
+    "fr": "fed4a402",
+    "zh": "fed4a402"
+  },
+  "update.check.failed": {
+    "en": "61463e0e",
+    "fr": "61463e0e",
+    "zh": "61463e0e"
+  },
+  "status.alarm.inbox": {
+    "en": "2fc1094d",
+    "fr": "2fc1094d",
+    "zh": "2fc1094d"
+  },
+  "forge.liveness.archived": {
+    "en": "f3e9d196",
+    "fr": "f3e9d196",
+    "zh": "f3e9d196"
+  },
+  "notice.update": {
+    "en": "7ba8506d",
+    "fr": "7ba8506d",
+    "zh": "7ba8506d"
+  },
+  "update.changes.3.7.1": {
+    "en": "3bd23c77",
+    "fr": "3bd23c77",
+    "zh": "3bd23c77"
+  },
+  "update.proposal.awaiting": {
+    "en": "0ee6dfbc",
+    "fr": "0ee6dfbc",
+    "zh": "0ee6dfbc"
+  },
+  "update.proposal.declined": {
+    "en": "054ea937",
+    "fr": "054ea937",
+    "zh": "054ea937"
   }
 }

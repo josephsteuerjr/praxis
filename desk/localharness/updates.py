@@ -388,6 +388,15 @@ def report_note(receipt: dict, *, owner: str | None = None, agent=None) -> str:
     if owner is None:owner=_words(agent,'native.updates.owner','владелец')
     state = str(receipt.get("state") or "")
     if receipt.get('kind')=='package':
+        # Only the installed release's reviewed local text is an update letter.
+        # A channel description, release body or receipt summary is not a prompt.
+        target = package_notice.version(receipt.get('to_version'))
+        language = _language(agent)
+        if target and state == 'installed' and language:
+            key = 'native.updates.changes.' + target
+            if key in language.catalog(language.language()):
+                return language.text(key, previous=package_notice.version(receipt.get('from_version')) or '?',
+                                     version=target)
         version=(_words(agent, 'native.updates.581c62b42f98', 'Hélène обновлена с {p0} до {p1}', p0=f"{receipt['from_version']}", p1=f"{receipt.get('to_version') or '?'}") if receipt.get('from_version')
                  else _words(agent, 'native.updates.778da321ac7b', 'В этой установке работает Hélène {p0}; прежняя версия здесь не записана', p0=f"{receipt.get('to_version') or '?'}"))
         return (_words(agent, 'native.updates.036179868fd3', 'Системное сообщение: {p0}. Осмотри новую версию: проверь доступные руки, память и совместимость со своими правками. Коротко расскажи владельцу, что проверил и какие проблемы нашёл. Это обновление системного пакета: автоматического испытания и отката здесь нет, решение об изменении пакета принимает владелец.', p0=f'{version}'))

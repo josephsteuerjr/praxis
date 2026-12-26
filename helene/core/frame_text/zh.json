@@ -3907,5 +3907,6 @@
   "work.local.error.desk_closed": "卡片已收起。可以用 show 查看。",
   "sleep.handover.choice": "夜间工作的两个阶段之间，你可以先处理一轮等待中的对话。对话内容和紧急程度未知。只回答 TAKE 或 STAY。TAKE 表示现在处理，随后继续工作；STAY 表示留在常规队列中。",
   "sleep.handover.wait": "已完成阶段：{stage}。已等待秒数：{seconds}。来源：{kind}（window 表示所有者窗口，owner_dm 表示所有者私聊，dm 表示其他私聊，group 表示群内有人直接发来消息）。",
-  "work.desk.window": "你回到了自己的笔记。用 work(action=show) 阅读，决定下一步并用 work 记录决定。没有人等着接收报告。用 task_control(done) 附上依据并结束本轮。"
+  "work.desk.window": "你回到了自己的笔记。用 work(action=show) 阅读，决定下一步并用 work 记录决定。没有人等着接收报告。用 task_control(done) 附上依据并结束本轮。",
+  "native.updates.changes.3.7.1": "Hélène 系统消息 · {previous} → {version}\n3.7.0 · 任务和承诺的回复集中在工作视图中。聊天中新增唤醒历史。智能体可以在个人桌面上记下想法，自行决定何时回顾。\n3.7.1 · 从启动开始，顶部会显示智能体状态。可在设置中继续中断的下载或移除已取消的更新记录。使用全新代码更新时，新文件夹名称会包含版本号。\n用户的聊天中也会显示这份摘要。它不授予任何新权限。检查时只读取本地数据，不要进行更改、调用外部服务或重新安装。"
 }
