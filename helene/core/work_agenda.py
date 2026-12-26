@@ -28,7 +28,10 @@ _ORDER = ('reconciliation', 'decision', 'continue', 'waiting', 'paused', 'closed
 
 def _encode(value):
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
-    return encoded.encode('utf-8', 'backslashreplace').decode().replace('<', r'\u003c')
+    # Keep authored labels inside the same physical JSON line in the frame.
+    for char in '\x85\u2028\u2029<>':
+        encoded = encoded.replace(char, '\\u%04x' % ord(char))
+    return encoded.encode('utf-8', 'backslashreplace').decode()
 
 
 def _excerpt(value):
@@ -316,6 +319,13 @@ def _read(base, ctx, *, view, root=None, cursor=None, limit=None, group=None, ru
     limit = 12 if limit is None else limit
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError('invalid_limit')
+    if view in ('day', 'shelf'):
+        import work_desk
+        if not work_desk.private(ctx) or Path(base) != Path(work_store.BASE):
+            raise ValueError('unavailable')
+        if any(field is not None for field in (root, group, run_prefix)):
+            raise ValueError('invalid_view')
+        return work_desk.page(ctx, view, cursor=cursor, limit=limit)
     import work_hand
     private = work_hand.private_agenda(ctx)
     if group is not None and (view != 'unified' or group not in work_hand.AGENDA_GROUPS):

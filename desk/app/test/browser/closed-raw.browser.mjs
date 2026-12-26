@@ -12,8 +12,9 @@ const {chromium}=await import(process.env.PLAYWRIGHT_MODULE
 const output=resolve(process.argv[2]||'window-retention-evidence');
 await mkdir(output,{recursive:true});
 const url=await ready;
-let n=0,phase='silent',reads=0;
+let n=0,reads=0,firstReads=0;
 const id=i=>'run-20261210T120000Z-'+i.toString(16).padStart(8,'0');
+const firstResult=`/api/run/${id(1)}/result/result-0001`;
 const chat=Array.from({length:60},(_,j)=>[
  {timestamp:new Date(1700000000000+j*10000).toISOString(),outgoing:false,source_id:'note:'+j,sender_name:'Owner',text:'Question '+j},
  {timestamp:new Date(1700000000000+j*10000+5000).toISOString(),outgoing:true,sender_name:'Hélène',text:'Reply '+id(j+1),delivery_key:'telegram-outbox:'+id(j+1)+':tool:reply'}]).flat();
@@ -31,7 +32,11 @@ extendFixture(undefined,undefined,async path=>{
  if(p==='/api/phone/activity')return {reviewers:[],recent_reviewers:[]};
  if(p.startsWith('/api/run/')){
    const key=p.split('/')[3];
-   if(p.includes('/result/')){fullReads.add(p);return {run_id:key,result_id:p.split('/').at(-1),text:payload+p.split('/').at(-1),complete:true};}
+   if(p.includes('/result/')){
+     fullReads.add(p);
+     const suffix=p===firstResult && ++firstReads===2?' (new result)':'';
+     return {run_id:key,result_id:p.split('/').at(-1),text:payload+p.split('/').at(-1)+suffix,complete:true};
+   }
    seen.add(key);reads++;
    return {id:key,manifest:{id:key,status:'done',event_seq:25,chat_id:'window'},iterations:Array.from({length:60},(_,i)=>({seq:i+1,model:'fixture',status:'completed',text:model(key,i),tools:[{tool:'read',args:{path:'fixture.txt'},result:{head:payload.slice(0,2000),truncated:true,result_id:'result-'+String(i+1).padStart(4,'0')}}]}))};
  }
@@ -52,14 +57,15 @@ try{
  await page.goto(url); await page.locator('.turn-activity').nth(59).waitFor();
  await page.locator('.turn-activity[data-run="'+id(1)+'"] > summary').click();
  const steps=page.locator('#panel .activity-steps-raw:not(.worker-calls) > details');await steps.nth(119).waitFor();
- async function check(i){const el=steps.nth(i*2-1);await el.locator('summary').click();
+ async function check(i,suffix=''){const el=steps.nth(i*2-1);await el.locator('summary').click();
  const evidence=el.locator('pre').filter({hasText:'row 3999 synthetic evidence stays available'});
- await evidence.waitFor();assert.equal(JSON.parse(await evidence.textContent()).result.full,payload+'result-'+String(i).padStart(4,'0'));
+ await evidence.waitFor();assert.equal(JSON.parse(await evidence.textContent()).result.full,payload+'result-'+String(i).padStart(4,'0')+suffix);
  await el.locator('summary').click();await evidence.waitFor({state:'hidden'});await el.locator('pre:empty').waitFor({state:'attached'});}
  await sample();for(n=1;n<=60;++n){await check(n);if(n%10===0)await sample();}
- n=60;await page.waitForTimeout(27000);await sample();await check(1);
+ n=60;await page.waitForTimeout(27000);await sample();
+ assert.equal(firstReads,1);await check(1,' (new result)');assert.equal(firstReads,2);
  assert.deepEqual(errors,[]);assert.equal(seen.size,1);assert.equal(fullReads.size,60);
- console.log('Reopened complete first history after 60.');
+ console.log('Reopened first raw result after 60.',{firstResult,firstReads});
  await page.screenshot({path:resolve(output,'raw.png')});
  const late=samples.filter(s=>s.n>=30);assert.ok(late.at(-1).nodes<8000);assert.ok(Math.max(...late.map(s=>s.heapMiB))-Math.min(...late.map(s=>s.heapMiB))<3,'heap keeps growing after 30 even with constant history');
  await writeFile(resolve(output,'PASS.json'),JSON.stringify(samples));

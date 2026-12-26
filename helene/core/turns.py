@@ -316,9 +316,22 @@ def begin(kind: str = "chat", chat_id=None, scope: str = "owner",
     }
 
 
+def desk_trace(line: str) -> bool:
+    """A private observation marked by the runtime, not by its result text."""
+    return str(line).partition('(')[2].startswith('@desk ')
+
+
 def _clip(turn: dict) -> dict:
     """Урезанная копия для записи. Потолки на каждое поле — обязательны на записи."""
-    tools = [str(l)[:TOOL_LINE_CHARS] for l in (turn.get("tools") or [])[:TOOLS_MAX]]
+    tools = []
+    desk_seen = False
+    for line in (turn.get('tools') or [])[:TOOLS_MAX]:
+        name = str(line).partition('(')[0]
+        marked = desk_trace(line)
+        desk_seen |= marked
+        if marked or (desk_seen and name in ('task_control', 'end_turn')):
+            line = f'{name} [desk]'
+        tools.append(str(line)[:TOOL_LINE_CHARS])
     total = 0
     kept = []
     for l in tools:

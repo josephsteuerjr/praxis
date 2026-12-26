@@ -13,7 +13,7 @@ from statistics import median
 import subprocess
 import sys
 import tempfile
-from time import perf_counter
+from time import perf_counter, process_time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -85,12 +85,13 @@ def sample(base, count, repeats):
 
     def provider(role, *, system, messages, tools, **kwargs):
         now = perf_counter()
+        cpu_ms = (process_time() - cpu_start) * 1000
         current = agent.run_context.current_run(required=True)
         if cache is not None:
             info = cache.cache_info()
             calls.update(mirror_batch_hits=info.hits - baseline.hits, mirror_batch_misses=info.misses - baseline.misses)
         observed.append((now, current, role, system, json.dumps(messages, ensure_ascii=False),
-                         [t['name'] for t in tools], dict(calls), dict(elapsed)))
+                         [t['name'] for t in tools], dict(calls), dict(elapsed), cpu_ms))
         return agent.llm.LLMResponse(stop_reason='tool_use', blocks=[call('end_turn', 'end', outcome='done')])
 
     def client(method, **params):
@@ -126,6 +127,7 @@ def sample(base, count, repeats):
     with ExitStack() as stack:
         for module, name in [(group_tape, 'prepare'), (life, 'iter_events'), (life, '_botapi_ids'),
                              (provenance, 'claim_evidence_index'), (provenance, '_event_file_index'),
+                             (provenance, '_current_event_ids_incremental'),
                              (edition_archive, 'verified_ids')]:
             observe(stack, module, name, calls, elapsed)
         for index, phase in enumerate(['first'] + ['repeat'] * repeats + ['edit'] + ['repeat_edited'] * repeats):
@@ -144,10 +146,11 @@ def sample(base, count, repeats):
             calls.clear()
             elapsed.clear()
             baseline = cache.cache_info() if cache is not None else None
+            cpu_start = process_time()
             started = perf_counter()
             runner.handle_bot(ROOM)
             assert not unexpected and not bot.inputs.items, (phase, unexpected)
-            (now, current, role, system, messages, tools, hits, spans), = observed
+            (now, current, role, system, messages, tools, hits, spans, cpu_ms), = observed
             assert role == 'voice' and current.kind == 'chat_turn'
             assert {'end_turn', 'compact_prepare', 'compact_write'} <= set(tools)
             expected, stale = (NEW, OLD) if edited else (OLD, NEW)
@@ -160,6 +163,7 @@ def sample(base, count, repeats):
             assert timing['preparation_observed'] and 'model_input_artifact' in timing['stages_ms']
             rows.append(dict(phase=phase, edit_ms=edit_ms, ingress_ms=round((started - queued) * 1000, 3),
                              to_chat_ms=round((now - started) * 1000, 3), calls=hits,
+                             to_chat_process_cpu_ms=round(cpu_ms, 3),
                              inclusive_ms={k: round(v, 3) for k, v in spans.items()},
                              stages_ms=timing['stages_ms'], message_chars=len(messages)))
     # Reject a fast empty trial (e.g. the wire format changed, or background IDs collided).

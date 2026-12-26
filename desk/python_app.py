@@ -477,8 +477,13 @@ window.addEventListener('helene:ui-ready',async()=>{
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # A navigation can retire the view after invoke completed.
+                    # No recipient remains; don't log a command failure or reply twice.
+                    self.close_connection = True
 
             def authorized(self):
                 return (self.headers.get("Host") == urlsplit(app.origin).netloc

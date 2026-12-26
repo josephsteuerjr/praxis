@@ -830,11 +830,11 @@ def is_case_return(context: RunContext | None) -> bool:
     Continuity verifies the actual reservation/decision and local owner on resume.
     These windows share the hourly batch proof, never pulse or alarm state.
     """
-    import work_store
+    import work_cases
     return (context is not None and context.kind == 'task_window' and context.scope == 'owner'
             and _run_has_no_addressee_context(context) and not context.hourly_pulse_id
             and not context.forge_task_id and not context.work_alarm_id
-            and work_store.is_case_id(context.work_id) and context.goal == 'case:' + context.work_id)
+            and work_cases.private_return(context.work_id) and context.goal == 'case:' + context.work_id)
 
 
 _HOURLY_CLOSING_TOOLS = frozenset({"end_turn", "task_control"})

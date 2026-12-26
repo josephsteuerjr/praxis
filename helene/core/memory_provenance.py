@@ -355,7 +355,7 @@ _CURRENT_PREFIX_CACHE: dict[
     str,
     tuple[tuple[tuple[str, Any], ...], frozenset[str],
           dict[tuple[str, int], tuple[tuple[int, float, int, int, float], str]],
-          frozenset[str]],
+          frozenset[str], str | None],
 ] = {}
 
 _REVISION_PRIORITY = {"original": 0, "edit": 1, "delete": 2}
@@ -475,13 +475,13 @@ def _fold_revisions(rows: Iterable[Any],
 def _current_event_ids_incremental(
         cache_key: str,
         per_file: list[tuple[str, Any, dict[str, dict[str, Any]]]],
-        duplicates: set[str]) -> frozenset[str]:
+        duplicates: set[str], *, changed=()) -> frozenset[str]:
     """`current_conversation_event_ids(events.values())` без пересчёта прошлых дней.
 
     `per_file` — вклад файлов в индекс в ТОМ ЖЕ порядке, в каком `_event_index` собирает
     `events`: (путь, отпечаток, кандидаты файла). События индекса — это кандидаты всех
     файлов подряд без дублей, поэтому их порядок = порядок файлов, затем порядок строк.
-    Значит отбор по линии раскладывается на префикс (все файлы, кроме последнего) и
+    Значит отбор по линии раскладывается на префикс (целые неизменные дни) и
     хвост: победитель линии — хвостовой, если его ранг >= префиксного, иначе
     префиксный. Префикс кэшируется по путям+отпечаткам своих файлов и множеству дублей
     (новый дубль меняет состав событий префикса); любое расхождение — полный пересчёт.
@@ -490,10 +490,21 @@ def _current_event_ids_incremental(
     не-Telegram id ∪ id победителей линий, как у полного пути.
     """
     dup = frozenset(duplicates)
-    head, tail = per_file[:-1], per_file[-1:]
+    # A delayed Telegram message and today's run receipt may append to two
+    # different days on every turn. Start the tail at the first rewritten day
+    # instead of rebuilding the entire prefix forever. Reparsed files only
+    # choose a split; reuse still requires the exact prefix AND duplicate set.
+    cached = _CURRENT_PREFIX_CACHE.get(cache_key)
+    # One turn can have two reads: after the message days B+C changed, then
+    # after only the run day C changed. Include the preceding write's first
+    # day as well, or we would rebuild A on both reads. Do not keep a single
+    # old-day rewrite in the tail forever; retain only the latest write hint.
+    first = next((path for path, _, _ in per_file if path in changed), None)
+    prior = cached[4] if cached is not None else None
+    split = next((i for i, (path, _, _) in enumerate(per_file) if path in (first, prior)), -1)
+    head, tail = per_file[:split], per_file[split:]
     head_key = tuple((path, signature) for path, signature, _candidates in head)
     cacheable = all(signature is not None for _path, signature in head_key)
-    cached = _CURRENT_PREFIX_CACHE.get(cache_key)
     if cacheable and cached is not None and cached[0] == head_key and cached[1] == dup:
         head_selected, head_ids = cached[2], cached[3]
     else:
@@ -504,10 +515,10 @@ def _current_event_ids_incremental(
                             head_selected, head_plain)
         head_ids = frozenset(head_plain.union(
             event_id for _rank, event_id in head_selected.values() if event_id))
-        if cacheable:
-            _CURRENT_PREFIX_CACHE[cache_key] = (head_key, dup, head_selected, head_ids)
-        else:
-            _CURRENT_PREFIX_CACHE.pop(cache_key, None)
+    if cacheable:
+        _CURRENT_PREFIX_CACHE[cache_key] = (head_key, dup, head_selected, head_ids, first or prior)
+    else:
+        _CURRENT_PREFIX_CACHE.pop(cache_key, None)
     tail_selected: dict[tuple[str, int], tuple[tuple[int, float, int, int, float], str]] = {}
     added: set[str] = set()
     for _path, _signature, candidates in tail:
@@ -943,6 +954,7 @@ def _event_file_index(path: Path, *, previous=None, strict_io=False
 
 
 def _event_index(memory_dir: Path, *, file_cache=None, signatures=None, per_file=None, retry=None,
+                 changed=None,
                  ) -> tuple[dict[str, dict[str, Any]], set[str]]:
     candidates: dict[str, dict[str, Any]] = {}
     counts: dict[str, int] = {}
@@ -961,6 +973,8 @@ def _event_index(memory_dir: Path, *, file_cache=None, signatures=None, per_file
                 retry.add(key)
             continue
         file_counts, file_candidates = parsed
+        if changed is not None and cached is not None and parsed is not cached[1]:
+            changed.add(key)
         for event_id, count in file_counts.items():
             counts[event_id] = counts.get(event_id, 0) + count
         candidates.update(file_candidates)
@@ -1120,11 +1134,15 @@ def claim_evidence_index(memory_dir: str | Path) -> dict[str, Any]:
         file_cache = _EVIDENCE_FILE_CACHE.setdefault(key, {})
         per_file: list[tuple[str, Any, dict[str, dict[str, Any]]]] = []
         retry = set()
+        changed = set()
         events, duplicate_events = _event_index(
-            root, file_cache=file_cache, signatures=signatures, per_file=per_file, retry=retry)
-        current_event_ids = _current_event_ids_incremental(key, per_file, duplicate_events)
+            root, file_cache=file_cache, signatures=signatures, per_file=per_file, retry=retry,
+            changed=changed)
+        current_event_ids = _current_event_ids_incremental(
+            key, per_file, duplicate_events, changed=changed)
         from edition_archive import verified_ids
-        current_event_ids = verified_ids(root, events, current_event_ids)
+        botapi_by_peer = {}
+        current_event_ids = verified_ids(root, events, current_event_ids, by_peer=botapi_by_peer)
         compacts, duplicate_compacts = _compact_index(
             root, file_cache=file_cache, signatures=signatures)
         for stale in set(file_cache) - set(signatures):
@@ -1133,6 +1151,7 @@ def claim_evidence_index(memory_dir: str | Path) -> dict[str, Any]:
             "memory_dir": root,
             "events": events,
             "current_event_ids": current_event_ids,
+            "_botapi_by_peer": botapi_by_peer,
             "compacts": compacts,
             "duplicate_events": duplicate_events,
             "duplicate_compacts": duplicate_compacts,
@@ -2505,6 +2524,11 @@ def claim_projection(meta: dict[str, Any]) -> tuple[str, str, bool]:
     return prefix + subject + " - " + statement, kind, automatic
 
 
+def is_desk_source(path: Any) -> bool:
+    """Private operational state is never a memory document, even in an old cache."""
+    return normalize_ref(path).startswith('memory/.desk/')
+
+
 def automatic_recall_allowed(*, source_type: Any = "", path: Any = "", text: Any = "",
                              memory_dir: str | Path | None = None) -> bool:
     """Classify canonical chunks for automatic ranking without letting SQL choose.
@@ -2521,7 +2545,7 @@ def automatic_recall_allowed(*, source_type: Any = "", path: Any = "", text: Any
     kind = normalize_ref(source_type)
     rel = _safe_relative_path(str(path or "").split("#", 1)[0])
     material = str(text or "")
-    if not rel or not kind or not material.strip():
+    if not rel or not kind or not material.strip() or is_desk_source(rel):
         return False
     if kind in {UNTRUSTED_EPISODIC_KIND, UNTRUSTED_REFLECTION_KIND, ARCHIVED_SELF_KIND}:
         return False

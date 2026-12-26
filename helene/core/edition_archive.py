@@ -1,7 +1,6 @@
 """Edition flat Telegram archives constrain current life evidence, including old indexes."""
 import json
 import re
-from collections import defaultdict
 from functools import lru_cache
 
 
@@ -37,13 +36,41 @@ def _mirror_rows(stream):
             yield from _decode(lines)
 
 
-def verified_ids(root, events, current):
+def verified_ids(root, events, current, *, by_peer=None):
+    """Check all mirrors once; keep an optional per-peer shortlist for the scoped join.
+
+    Build it from *this* evidence, not the last election's potentially mutable
+    rows. Neither a missing mirror nor membership in this shortlist grants
+    permission to show an event. The scoped reader checks the current set,
+    audience, author, topic, revision and bytes again under the archive guard.
+    """
     import memory_provenance as provenance
-    candidates = defaultdict(list)
-    for eid in current:
-        event = events.get(eid) or {}
-        if event.get("source") == "botapi" and (key := provenance.telegram_message_key(event)):
-            candidates[key].append((eid,event))
+    candidates = {}
+    if by_peer is None:
+        by_peer = {}
+    else:
+        by_peer.clear()
+    # Scan in journal order. A revision election normally leaves just one
+    # candidate per key; don't allocate a list and pair for every message.
+    for eid, event in events.items():
+        if eid not in current or event.get("source") != "botapi":
+            continue
+        key = provenance.telegram_message_key(event)
+        if key is None:
+            continue
+        scope, native = key
+        if scope not in candidates:
+            candidates[scope] = {}
+            by_peer[scope] = []
+        group = candidates[scope]
+        by_peer[scope].append(eid)
+        prior = group.get(native)
+        if prior is None:
+            group[native] = eid
+        elif isinstance(prior, list):
+            prior.append(eid)
+        else:
+            group[native] = [prior, eid]
     if not candidates:
         return current
     blocked = set()
@@ -56,7 +83,13 @@ def verified_ids(root, events, current):
                 raise ValueError()
             with path.open(encoding="utf-8") as rows:
                 for account, native, body, sender, outgoing, deleted in _mirror_rows(rows):
-                    for eid, event in candidates.get((f"botapi:{account}:{peer}", native), ()):
+                    scope = f"botapi:{account}:{peer}"
+                    group = candidates.get(scope)
+                    items = group.get(native) if group else None
+                    if items is None:
+                        continue
+                    for eid in items if isinstance(items, list) else (items,):
+                        event = events[eid]
                         text = body
                         if not outgoing and not (event.get("meta") or {}).get("is_dm"):
                             text = f"{sender}: {body}"
@@ -65,7 +98,7 @@ def verified_ids(root, events, current):
                         if deleted or text != event.get("text"):
                             blocked.add(eid)
         except (ValueError, OSError):
-            for (key,_), items in candidates.items():
-                if key.endswith(":"+peer):
-                    blocked.update(eid for eid,event in items)
-    return current.difference(blocked)
+            for scope, items in by_peer.items():
+                if scope.endswith(":"+peer):
+                    blocked.update(items)
+    return current.difference(blocked) if blocked else current

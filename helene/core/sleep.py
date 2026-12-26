@@ -609,10 +609,22 @@ def run(depth: str | None = None, *, handover=None) -> str:
     повторный прогон того же дня пропускает завершённые шаги (нулевые дубли).
     """
     lent = False
+    resumed_at = time.monotonic()
     def checkpoint(stage):
-        nonlocal lent
-        if handover is not None and handover(stage):
-            lent = True
+        nonlocal lent, resumed_at
+        if handover is None:
+            return False
+        boundary = time.monotonic()
+        reserved = False
+        try:
+            reserved = handover(stage)
+            lent |= bool(reserved)
+            return reserved
+        finally:
+            now = time.monotonic()
+            log.info('night_stage stage=%s work_ms=%.2f offer_ms=%.2f reserved=%s',
+                     stage, (boundary-resumed_at)*1000, (now-boundary)*1000, bool(reserved))
+            resumed_at = now
 
     if depth is None:
         try:
@@ -649,6 +661,10 @@ def run(depth: str | None = None, *, handover=None) -> str:
                 day_steps[name] = "ok"
                 night_memory.receipt(run_id, day, name, "ok")
                 return out
+            except NightInterrupted as exc:
+                day_steps[name] = "cancelled"
+                night_memory.receipt(run_id, day, name, "cancelled", reason=str(exc))
+                raise
             except Exception as e:
                 day_steps[name] = "failed"
                 night_memory.receipt(run_id, day, name, "failed",
@@ -662,8 +678,18 @@ def run(depth: str | None = None, *, handover=None) -> str:
         checkpoint('fold_offers')
         gnome_out = {}
         def _gnomes():
-            gnome_out["compacts"] = night_memory.gnome_compact_audit(day)
-            gnome_out["contradictions"] = night_memory.gnome_contradiction_audit(day)
+            # Both auditors already signal after each persisted verdict. Bind
+            # just these loops, and disarm the thread-local during borrowed chat.
+            import service_turns
+            def audited(stage):
+                with service_turns.bind(None, None):
+                    reserved = checkpoint(stage)
+                    audited.lent = lent
+                    return reserved
+            audited.lent = lent
+            with service_turns.bind('night', audited):
+                gnome_out["compacts"] = night_memory.gnome_compact_audit(day)
+                gnome_out["contradictions"] = night_memory.gnome_contradiction_audit(day)
             gnome_out["freshness"] = night_memory.freshness_candidates(day)
             return gnome_out
         _step("gnomes", _gnomes)

@@ -4697,13 +4697,21 @@ def _botapi_ids(wake, account, revisions, evidence, includes):
                 line = row['text'] if row['outgoing'] else f"{sender}: {row['text']}".strip()
                 sid = f'{native}:edit:{rev}' if rev else native
                 archive[native] = (path.stem, sid, sender, 'out' if row['outgoing'] else 'in', line)
+    # Only the ordinary evidence reader has a per-peer shortlist. Publication
+    # and explicit proofs use the full election. Neither list authorizes display.
+    current = evidence['current_event_ids']
+    by_peer = evidence.get('_botapi_by_peer')
+    scope = f'botapi:{account}:{peer}'
+    candidates = current if by_peer is None else by_peer.get(scope, ())
     allowed = set()
-    for eid in evidence['current_event_ids']:
+    for eid in candidates:
+        if eid not in current:
+            continue
         event = evidence['events'][eid]
         if event.get('source') != 'botapi' or (event.get('meta') or {}).get('is_dm') is not False:
             continue
         key = memory_provenance.telegram_message_key(event)
-        if key and key[0] == f'botapi:{account}:{peer}' and archive.get(str(key[1])) == (
+        if key and key[0] == scope and archive.get(str(key[1])) == (
                 event['chat_id'], event['source_id'], event['actor'], event['direction'], event['text']):
             allowed.add(eid)
     return frozenset(allowed)

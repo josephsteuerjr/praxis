@@ -116,6 +116,8 @@ import hourly_continuity
 import social_pulse
 import work_store
 import work_cases
+import work_desk
+DESK_PROTOCOL = 1
 import work_hand
 LOCAL_CASE_PROTOCOL = work_cases.PROTOCOL
 import promises
@@ -2778,6 +2780,9 @@ def _home_command(command: str, cwd: str = "", timeout: int = 0, *,
     denied = stewardship.check(command=command)
     if denied:
         return denied
+    # Before a script starts, its literal arguments can already contain a
+    # private hand request. The run keeps the exact intent for recovery.
+    private_script = work_desk.private(run_context.current_run())
     # 3.6: правка своего кода — лёгкая проверка (git-рельсы всё равно подстрахуют; fail-open)
     if _core_edit_check_on() and _edits_core(command):
         try:
@@ -2787,7 +2792,10 @@ def _home_command(command: str, cwd: str = "", timeout: int = 0, *,
         if verdict == "danger":
             # Second opinion is evidence, not a hidden veto. Snapshot/commit/bootguard provide the
             # recovery path; Praxis still owns the decision and the actual shell capability.
-            log.warning("SHELL core-edit danger advice: %s | %s", reason, command)
+            if private_script:
+                log.warning('SHELL core-edit danger advice [desk]')
+            else:
+                log.warning("SHELL core-edit danger advice: %s | %s", reason, command)
             tool_journal(f"правлю свой код вопреки сильному предупреждению: {reason or 'риск'}",
                          salience=3)
         if verdict == "warn":
@@ -2817,7 +2825,8 @@ def _home_command(command: str, cwd: str = "", timeout: int = 0, *,
             return (frame_language.text('helper.agent._home_command.2623') + reason + command_execution.argv_facts(
                 executor="home", cwd=place or cwd, argv=program_argv, program=None,
                 stdin_text=stdin_text, started=False))
-    log.info("%s $ %s", "SHELL" if program_argv is None else "RUN_COMMAND", command)
+    log.info("%s $ %s", "SHELL" if program_argv is None else "RUN_COMMAND",
+             '[desk]' if private_script else command)
     # PASS 30 Этап 1: точка отката — ВНЕ ветки (refs/praxis-snapshots), master больше
     # не получает «snapshot before shell»; её реальные правки коммитит осмысленно
     # _autocommit_self_edit ниже. Восстановление: selfgit.list_safety_points().
@@ -2905,7 +2914,10 @@ def _home_command(command: str, cwd: str = "", timeout: int = 0, *,
                     run_kind=current.kind if current is not None else "")
         except Exception:
             log.debug("фоновый процесс не записался в реестр", exc_info=True)
-    log.info("SHELL -> %s", out[:500].replace("\n", " ⏎ "))
+    if private_script or (_TOOL_EXECUTION.get() or {}).get('projection') == 'desk':
+        log.info('SHELL -> [desk] %s', process_status)
+    else:
+        log.info("SHELL -> %s", out[:500].replace("\n", " ⏎ "))
     if _hardbot_read:
         # Прочитанное из хардбота запоминается не чтобы запретить читать, а чтобы потом
         # не дать процитировать чужих клиентов наружу дословно (вопрос владельца 26.07).
@@ -6746,8 +6758,17 @@ def tool_read_run_result(result: str, run_id: str = "", byte_offset: int = 0,
         kwargs = {"byte_offset": byte_offset, "byte_limit": byte_limit}
         if line_start:
             kwargs = {"line_start": line_start, "line_count": line_count}
-        return json.dumps(_runs().read_result(target, result, **kwargs), ensure_ascii=False,
-                          indent=2)
+        page = _runs().read_result(target, result, include_projection=True, **kwargs)
+        if page.pop('projection', None) == 'desk':
+            # A focused return can only reopen its own receipts. A full
+            # personal hour may revisit another hour's desk observations.
+            if not work_desk.private(current) or (current.work_id and target != current.run_id):
+                tool_report.note(outcome='refused')
+                return json.dumps({'ok': False, 'error': 'private_desk'})
+            execution = _TOOL_EXECUTION.get()
+            if execution is not None:
+                execution['projection'] = 'desk'
+        return json.dumps(page, ensure_ascii=False, indent=2)
     except Exception as exc:
         return f"read_run_result: {type(exc).__name__}: {exc}"
 
@@ -9359,11 +9380,16 @@ def tool_task_control(action: str, summary: str = "", evidence: str = "",
     row = None
     try:
         bound_work_id = getattr(current, "work_id", "")
-        row = work_store.card(bound_work_id) if bound_work_id else (
-            work_store.for_run(run_id) if run_id else None)
-        if work_cases.is_case_id(bound_work_id):
+        if work_desk.is_desk(bound_work_id):
+            row = work_desk.card(bound_work_id)
+        else:
+            row = work_store.card(bound_work_id) if bound_work_id else (
+                work_store.for_run(run_id) if run_id else None)
+        if work_cases.private_return(bound_work_id):
             work_cases.boundary(current)
-            if (name != 'done' or not row or row['continuity'].get('decided_by') != run_id):
+            decided = (work_desk.decided(bound_work_id, run_id) if work_desk.is_desk(bound_work_id)
+                       else row and row['continuity'].get('decided_by') == run_id)
+            if name != 'done' or not decided:
                 return _noted('refused', frame_language.text('work.case.decide'))
         elif bound_work_id and (not row or row.get("status") in work_store.TERMINAL):
             return _noted("refused", "[task_control] bound work was closed or is unavailable.")
@@ -9384,7 +9410,11 @@ def tool_task_control(action: str, summary: str = "", evidence: str = "",
         return _noted("refused", f"[task_control] {exc}")
     name = record["action"]
     tool_report.note(outcome="ok", target=name)
-    card_line = '' if work_cases.is_case_id(bound_work_id) else _work_card_after_word(record, current, row)
+    execution = _TOOL_EXECUTION.get()
+    private_word = (execution.get('projection') == 'desk' if execution is not None
+                    else _desk_closing(current))
+    card_line = ('' if work_cases.private_return(bound_work_id) or private_word
+                 else _work_card_after_word(record, current, row))
     if name == "done" and not record.get("evidence"):
         return (frame_language.text('run.result.task_no_evidence', card=card_line))
     tail = record.get("evidence") or record.get("blocker") or record.get("wake_on") or ""
@@ -9752,7 +9782,7 @@ def _hand_purpose(tool: dict) -> str:
         if name == 'my_agenda' and os.getenv('PRAXIS_LINKED_WORK') == 'pilot-v2':
             variant['description'] += ' ' + frame_language.text('work.agenda')
         if tool == variant:
-            localized = tool_language.purpose(stock)
+            localized = work_hand.desk_purpose(name) or tool_language.purpose(stock)
     if localized:
         return localized
     known = HAND_PURPOSE.get(name)
@@ -9790,9 +9820,12 @@ def _hands_contract_text(ctx: 'ChannelContext | None' = None) -> str:
                              'compact_prepare, compact_write' if group and n == 'memory_compact' else n
                              for n in names) + "."
                          for label, names in HAND_GROUPS)
-    if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2":
+    if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2" and not work_desk.is_desk(
+            getattr(run_context.current_run(), 'work_id', None)):
         families += "\n" + frame_language.text("work.schema") + " " + frame_language.text("work.wait")
-    if work_cases.available(run_context.current_run()):
+    if desk_hint := work_hand.desk_hint():
+        families += '\n' + desk_hint
+    elif work_cases.available(run_context.current_run()):
         families += '\n' + work_hand.hint()
     return (frame_language.text('owned.agent.d0abb0ef2e02') + families + frame_language.text('owned.agent.a70451c5d2a9', v0=workshop.SEARCH_SECONDS, v1=workshop.SEARCH_CAP, v2=workshop.SEARCH_SCAN_CAP))
 
@@ -12829,8 +12862,46 @@ _TRACE_BUDGET = 3500        # бюджет следа рук в guard-input кв
                             # (судьи, которому он шёл, нет с 10.11); не main-loop budget
 
 
+def _desk_event(row):
+    metadata = row.get('metadata')
+    return (row.get('projection') == 'desk' or
+            isinstance(metadata, dict) and metadata.get('projection') == 'desk')
+
+
+def _desk_history(run_id):
+    # The durable observation, not a turn-local trace, also covers resumed
+    # hours, read-only shows, and calls made inside another script.
+    try:
+        return any(_desk_event(row) for row in _runs().iter_events(run_id, reverse=True, strict=True))
+    except (OSError, ValueError, run_manager.RunError):
+        log.warning('Desk observation history unavailable; omitting shared projection')
+        return True
+
+
+def _desk_closing(current):
+    return work_desk.private(current) and (bool(current.work_id) or _desk_history(current.run_id))
+
+
+def _desk_request(name, args):
+    if name in ('task_control', 'end_turn', 'python', 'shell', 'run_command', 'coding_run'):
+        # A later script may echo a previous observation, including an IPC
+        # result from task_control. Inherit the audience before dispatch.
+        return _desk_closing(run_context.current_run())
+    if name == 'my_agenda':
+        return args.get('view') in ('day', 'shelf')
+    if name != 'work':
+        return False
+    return (work_desk.private(run_context.current_run())
+            or args.get('action') == 'leave' or args.get('places') is not None
+            or args.get('label') is not None or work_desk.is_desk(str(args.get('work_id')).strip()))
+
+
+def _desk_in_trace(trace):
+    return any(turns.desk_trace(line) for line in trace)
+
+
 @frame_language.pinned
-def _tool_trace_line(name: str, call_input: dict, out) -> str:
+def _tool_trace_line(name: str, call_input: dict, out, *, execution=None) -> str:
     """Строка сводки одного тул-колла ТЕКУЩЕГО хода — что голос реально вызвала и увидела.
     Она нужна для точной причинности и outbound data-authority; основной контекст хода не режет."""
     if name in _GROUP_COMPACT_NAMES:
@@ -12848,7 +12919,10 @@ def _tool_trace_line(name: str, call_input: dict, out) -> str:
     safe_input = _durable_tool_input(name, call_input)
     args = ", ".join(f"{k}={str(v)[:40]}" for k, v in safe_input.items())[:120]
     res = _durable_tool_output(name, call_input, out)[:_TRACE_RESULT_CHARS].strip() or frame_language.text('helper.agent._tool_trace_line.11998')
-    return f"{name}({args}) → {res}"
+    # Guard evidence stays intact; only the rolling history drops the text.
+    desk = (execution.get('projection') == 'desk' if execution is not None
+            else _desk_request(name, call_input))
+    return f"{name}({'@desk ' if desk else ''}{args}) → {res}"
 
 
 def _clip_tool_trace(lines: list[str], budget: int = _TRACE_BUDGET) -> str:
@@ -14249,8 +14323,11 @@ def _run_recap_markdown(run_id: str, *, outcome: str, final_text: str = "",
     advisor_row: dict | None = None
     delivery_rows: list[dict] = []
     delivery_skipped: dict | None = None
+    desk_seen = False
     for row in manager.iter_events(run_id, strict=True):
         kind = str(row.get("kind") or "")
+        if _desk_event(row):
+            desk_seen = True
         if kind == "tool_result":
             tool_calls += 1
             if row.get("name") in {"telegram-text", "telegram-media", "telegram-delivery"}:
@@ -14354,7 +14431,12 @@ def _run_recap_markdown(run_id: str, *, outcome: str, final_text: str = "",
     # недоставленный черновик за доставленный.
     recovered_from = ""
     held_note = ""
-    if not final:
+    if desk_seen:
+        # RECAP.md is searchable; the owner's original words and closure
+        # receipts belong to the bound run, not its public memory projection.
+        final = detail = ''
+        held_note = '`projection=desk` · `events.jsonl`'
+    elif not final:
         # Ход, который судья ПРИДЕРЖАЛ, — единственный случай, когда текст сюда не
         # проецируется: полезная нагрузка расписки в рекапе запрещена контрактом
         # (test_run_integration). Но и «No visible authored output» здесь было бы ложью —
@@ -16055,6 +16137,8 @@ def _tool_result_metadata(before: tuple[dict, ...], execution: dict | None = Non
         metadata['pending_hand'] = list(execution['_pending_hand'])
     if (execution or {}).get('nested_images'):
         metadata['nested_images'] = copy.deepcopy(execution['nested_images'])
+    if (execution or {}).get('projection') == 'desk':
+        metadata['projection'] = 'desk'
     return metadata
 
 
@@ -16603,7 +16687,7 @@ class _AgentResumeRuntime:
             if execution.get('_pending_hand'):
                 _run_status_gate(phase='after resumed script receipt')
             images = tuple(dict(image) for image in getattr(output, 'images', ()))
-            self.tool_trace.append(_tool_trace_line(name, call_input, output))
+            self.tool_trace.append(_tool_trace_line(name, call_input, output, execution=execution))
             model_text = _result_for_model(result_ref)
             _tool_trace_event('tool_model_response', context=execution, manager=self.manager,
                               text=model_text, image_count=len(images))
@@ -17027,7 +17111,11 @@ class _AgentResumeRuntime:
             self._validate_current_authority()
             if self.outbound:
                 raise DurableExecutionError('case_closing_with_outbound')
-            if control:
+            if work_desk.is_desk(self.plan.context.work_id):
+                if control and (control.get('action') != 'done' or not work_desk.decided(
+                        self.plan.context.work_id, self.plan.run_id)):
+                    raise DurableExecutionError('desk_invalid_control')
+            elif control:
                 row = work_store.card(self.plan.context.work_id, include_body=False)
                 if (control.get('action') != 'done' or not row
                         or row['continuity'].get('decided_by') != self.plan.run_id):
@@ -18155,6 +18243,9 @@ def latest_continuable_failed_run(*, chat_id=None) -> str:
         try:
             manifest = manager.manifest(candidate)
             context = manifest.get("context") or {}
+            if (work_cases.private_return(context.get('work_id'))
+                    or (context.get('hourly_pulse_id') and _desk_history(candidate))):
+                continue  # These can only resume under their original reservation.
             delivery = context.get("delivery_chat_id")
             if room and delivery is not None and str(delivery) != room:
                 continue
@@ -18197,7 +18288,7 @@ def continue_failed_run(run_id: str, *, actor: str) -> dict:
         raise ValueError("exact continuation is unavailable after signed-thinking redaction")
 
     old = manager.context(old_id)
-    if work_cases.is_case_id(old.work_id):
+    if work_cases.private_return(old.work_id) or (old.hourly_pulse_id and _desk_history(old_id)):
         raise ValueError('case_requires_original_run')
     if old.work_alarm_id and hasattr(manager, 'focus_presented'):
         # /continue creates a clone, unlike a resume of the exact run. The
@@ -18549,6 +18640,10 @@ def resume_durable_runs(*, limit: int = 20, exclude_run_ids=(), transport_receip
                 import work_return
                 if work_return.parked(context["goal"]):
                     continue  # Disabled time must not accrue failed resume attempts.
+            if work_desk.is_desk(context.get('work_id')):
+                ready = getattr(globals().get('_helene_continuity'), 'desk_ready', None)
+                if not ready or not ready():
+                    continue  # Time with reflection disabled is not an idle retry.
             # A deliberate blocked outcome is terminal for automatic scheduling.  It can
             # become executable only through the existing explicit authorization /
             # reconciliation paths, which first move it back to a resumable status.
@@ -18826,6 +18921,8 @@ def _tool_trace_event(kind: str, *, context=None, manager=None, **data) -> None:
     execution = context if context is not None else _TOOL_EXECUTION.get()
     if not execution or not execution.get('run_id') or not execution.get('call_id'):
         return
+    if execution.get('projection') == 'desk':
+        data['projection'] = 'desk'
     # Do not attribute the harness's own journal/board projection to the
     # hand it is about to invoke. The body of the hand remains fully audited.
     trace_token = tool_report.attach(tool_report.new())
@@ -18932,9 +19029,12 @@ class _AgentHandRuntime(_AgentResumeRuntime):
         work_loop.note_hand(name)
         result = self._execute_tool(call_id=call_id, name=name, call_input=args)
         # The hand's own outcome as the journal recorded it, so a script branches on a field.
-        outcome = next((str((row.get('metadata') or {}).get('outcome') or 'unknown')
-                        for row in reversed(self.manager.events(self.current.run_id))
-                        if row.get('kind') == 'tool_result' and row.get('call_id') == call_id), 'unknown')
+        metadata = next((row.get('metadata') or {} for row in reversed(self.manager.events(self.current.run_id))
+                         if row.get('kind') == 'tool_result' and row.get('call_id') == call_id), {})
+        outcome = str(metadata.get('outcome') or 'unknown')
+        if metadata.get('projection') == 'desk':
+            # An IPC caller may print or transform any part of this result.
+            self.outer['projection'] = 'desk'
         images = []
         for index, image in enumerate(result.get('images') or ()):
             path = Path(image['path'])
@@ -19137,6 +19237,9 @@ def _tool_request_projection(block: dict, tools: list, name: str, call_input: di
 def _call_tool_with_ceiling(name: str, impl, call_input: dict):
     import process_scope
     current = run_context.current_run()
+    execution = _TOOL_EXECUTION.get()
+    if execution is not None and _desk_request(name, call_input):
+        execution['projection'] = 'desk'
     if current and process_scope.wants_read(current.run_id):
         return "[не выполнено] Владелец прервал шаг для чтения накопленных сообщений. Этот вызов не запускался; субагенты продолжают работу."
     with process_scope.step():
@@ -19610,7 +19713,7 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     if _ordinary_telegram_group(ctx):
         tools = [t for t in tools if t.get('name') != 'memory_compact']
         tools.extend(_GROUP_COMPACT_TOOLS)
-    case_access = work_cases.available(run_context.current_run())
+    case_access = work_cases.available(run_context.current_run()) or work_hand.desk_access(run_context.current_run())
     if case_access or work_hand.private_agenda(run_context.current_run()):
         tools = [work_hand.AGENDA if t is MY_AGENDA_TOOL else t for t in tools]
     if case_access:
@@ -19681,7 +19784,7 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     if include_profile and _profile_authorized(ctx):
         tools.extend([DESCRIBE_TOOL, CALL_TOOL,
                       dict(TOOL_PROFILE_TOOL, description=frame_language.text("schema.profile.help"))])
-    if work_cases.is_case_id(getattr(run_context.current_run(), 'work_id', None)):
+    if work_cases.private_return(getattr(run_context.current_run(), 'work_id', None)):
         tools = [t for t in tools if t.get('name') not in work_cases.DIRECT_OUTPUT
                  and t.get('name') not in owner_telegram_tools.NAMES]
     rank = {name: i for i, name in enumerate(name for _, names in HAND_GROUPS for name in names)}
@@ -19713,7 +19816,7 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     if pilot:
         import work_bridge
         work_bridge.describe_pilot(translated, by_name.get("remind_self"), by_name.get("my_agenda"))
-    if 'task_control' in by_name and work_cases.is_case_id(getattr(run_context.current_run(), 'work_id', None)):
+    if 'task_control' in by_name and work_cases.private_return(getattr(run_context.current_run(), 'work_id', None)):
         close = copy.deepcopy(by_name['task_control'])
         close['description'] = frame_language.text('work.case.decide')
         schema = close['input_schema']
@@ -19885,7 +19988,7 @@ def _work_loop_continue(reply: str, resp, messages: list[dict],
     try:
         current = run_context.current_run()
         row = work_store.for_run(str(getattr(current, "run_id", "") or ""))
-        if row:
+        if row and not _desk_closing(current):
             work_store.note(row["id"], reply)
     except Exception:
         log.warning("заметка в карточку работы не легла", exc_info=True)
@@ -20159,7 +20262,9 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 out = _call_tool_with_ceiling(b["name"], impl, call_input)
                 log.info("turn iteration=%d tool_return_ms=%.2f", iteration, (time.monotonic()-dispatch_at)*1000)
             except Exception as exc:
-                if (b["name"] == "telegram_account"
+                if execution.get('projection') == 'desk':
+                    log.warning('tool %s failed [desk]: %s', b['name'], type(exc).__name__)
+                elif (b["name"] == "telegram_account"
                         and _critical_telegram_tool_input(call_input)):
                     log.warning("account-critical telegram tool failed; details redacted")
                 else:
@@ -20262,7 +20367,7 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                               image_count=len(getattr(out, 'images', ())))
             tool_results.extend(dict(image) for image in getattr(out, 'images', ()))
             if tool_trace is not None:
-                tool_trace.append(_tool_trace_line(b["name"], call_input, out))
+                tool_trace.append(_tool_trace_line(b["name"], call_input, out, execution=execution))
 
             signature = hashlib.sha256((
                 b["name"] + "\0" + json.dumps(call_input, ensure_ascii=False, sort_keys=True,
@@ -22561,7 +22666,15 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
     # A bound work alarm resumes her own card. Its prose cannot turn it
     # into an owner coding order or override the runner's observed transport.
     coding_order = not work_id and _is_coding_goal(goal)
-    if work_cases.is_case_id(work_id):
+    desk_return = work_desk.is_desk(work_id)
+    if desk_return:
+        if (not work_cases.enabled() or work_alarm_id or not assigned_run_id or goal != 'case:' + work_id
+                or not work_desk.authorized(work_id, assigned_run_id)
+                or work_desk.decided(work_id, assigned_run_id)):
+            raise ValueError('desk_requires_claim')
+        seed = 'work_id=' + work_id
+        frame = '\n\n' + frame_language.text('work.desk.window')
+    elif work_cases.is_case_id(work_id):
         seed = 'work_id=' + work_id
         frame = '\n\n' + frame_language.text('work.case.window', budget=work_loop.budget(), transport=status)
     elif coding_order:
@@ -22603,14 +22716,19 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
         raise ValueError("a focused work run is not an independent hour or retreat")
     continuity = hourly_continuity.context(_runs(), hourly) if hourly is not None else ""
     if hourly is not None and continuity:
-        ctx = replace(ctx, prior_hour_id=social_pulse.prior_window(hourly).get("window_run_id", ""))
+        prior_id = social_pulse.prior_window(hourly).get('window_run_id', '')
+        if _desk_history(prior_id):
+            # The prior word also goes to the next searchable context.md.
+            continuity = ''
+        else:
+            ctx = replace(ctx, prior_hour_id=prior_id)
     focus_receipt = None
     if hourly is not None:
         import hour_focus
         focus, focus_receipt = hour_focus.context(hourly.run_id)
         if focus:
             continuity = "\n\n".join(filter(None, (continuity, focus)))
-    if work_id:
+    if work_id and not desk_return:
         import work_focus
         row = work_store.card(work_id)
         if row is None or row.get("id") != work_id or row.get("status") in work_store.TERMINAL:
@@ -22639,7 +22757,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
            {"run_id": assigned_run_id, "work_id": work_id,
             "work_alarm_id": work_alarm_id} if work_id else {}),
     )
-    if work_id:
+    if work_id and not desk_return:
         work_store.attach_run(work_id, durable.run_id)
     if hourly is not None and not hourly_continuity.matches(durable, hourly):
         raise DurableExecutionError("hourly window did not receive its assigned durable run")
@@ -22702,15 +22820,23 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                 details={"blind_identity_load": blind_snapshot} if blind_load else None,
                 respect_controls=bool(work_id),
             )
-        turn["tools"], turn["held"] = trace, "error"
+        turn["tools"] = [] if desk_return or _desk_in_trace(trace) else trace
+        turn["held"] = "error"
         turns.record(turn)
         if hourly is not None:
             raise
         return ""
-    turn["tools"], turn["out"] = trace, out
+    private_record = desk_return or _desk_in_trace(trace)
+    if hourly is not None and not private_record:
+        try:
+            private_record = work_desk.explicit(hourly.run_id)
+        except (OSError, ValueError):
+            log.warning('Personal desk unavailable; not projecting a possible private decision')
+            private_record = True
+    turn["tools"], turn["out"] = ([], '') if private_record else (trace, out)
     turns.record(turn)
     # Промежуточный пасс A: объявленное себе следующее действие из окна — тоже не воздух.
-    if not work_cases.is_case_id(work_id) and _self_intent_eligible(goal):
+    if not private_record and not work_cases.is_case_id(work_id) and _self_intent_eligible(goal):
         promises.note_self_intent("task_window", out, tools=trace)
     return out
 

@@ -930,6 +930,10 @@ class BotTransport:
         return ("Твой Telegram-аккаунт (подтверждён транспортом): "
                 + "; ".join(parts) + ".") if parts else ""
 
+    def has_pending_turn(self) -> bool:
+        with self._queue_lock:
+            return bool(self._pending)
+
     def pop_pending(self) -> str | None:
         with self._queue_lock:
             if not self._pending:
@@ -939,7 +943,13 @@ class BotTransport:
             getattr(self, '_arrival', {}).pop(chat_id, None)
             return chat_id
 
-    def take_slice(self, *, night=None):
+    def night_candidate(self, considered):
+        """Peek only. No model work, I/O or changes of rank under the lock."""
+        with self._queue_lock:
+            return next(((k, t) for k, t in getattr(self, '_arrival', {}).items()
+                         if (k, t) not in considered), None)
+
+    def take_slice(self, *, night=None, nomination=None):
         """Reserve one DM, one priority head and the oldest room, without repeats.
 
         The lock only covers selection. New arrivals during an expensive turn
@@ -954,6 +964,9 @@ class BotTransport:
             if night is None:
                 selected = [owner] if owner in self._pending_set else []
                 selected.extend([self._pending[0], next(iter(arrival), self._pending[0])])
+            elif night == 'ask' and nomination is not None:
+                key, since = nomination
+                selected = [key] if key in arrival and arrival[key] == since else []
             elif night in ('owner', 'dm', 'addressed'):
                 # One loan only. Priority promotions change deque order but
                 # not arrival order; a fresh urgent wake cannot overtake the

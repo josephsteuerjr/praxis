@@ -4666,5 +4666,6 @@
   "work.profile.help": "Vérifier les tâches après un déplacement",
   "work.profile.stop": "Arrête la copie déplacée. Conserve les deux dossiers jusqu’à la fin de la vérification.",
   "work.profile.restore": "Ouvre le profil d’origine à son ancien emplacement avec les paramètres du propriétaire d’origine. S’il est indisponible, ne remplace pas ses paramètres.",
-  "work.profile.review": "Compare les réponses promises avec les archives de la conversation d’origine. Le nouveau profil n’hérite pas du droit de poursuivre ces tâches."
+  "work.profile.review": "Compare les réponses promises avec les archives de la conversation d’origine. Le nouveau profil n’hérite pas du droit de poursuivre ces tâches.",
+  "turn_activity.run_unavailable": "Les détails de cette exécution sont indisponibles. Repliez la ligne dans la conversation et ouvrez-la à nouveau pour réessayer."
 }

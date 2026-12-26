@@ -4666,5 +4666,6 @@
   "work.profile.help": "迁移后如何核对任务",
   "work.profile.stop": "请先停止迁移后的副本。在核对完成前保留两个文件夹。",
   "work.profile.restore": "请使用原所有者的设置，从原路径打开原配置。若无法打开，请勿替换其设置。",
-  "work.profile.review": "请在原聊天记录中核对承诺的回复。新配置不会继承继续这些任务的权限。"
+  "work.profile.review": "请在原聊天记录中核对承诺的回复。新配置不会继承继续这些任务的权限。",
+  "turn_activity.run_unavailable": "暂时无法查看本次运行的详情。请收起聊天中的这条记录，再重新展开以重试。"
 }

@@ -325,6 +325,7 @@ class Host:
         self.owner = controller_factory(self.root, self.event)
         self.owner.session_host = True
         self.owner.shutdown_session = self.request_exit
+        self.owner.session_resuming = self._resuming
         class Server(ThreadingHTTPServer):
             daemon_threads = True
             def server_bind(server):
@@ -347,6 +348,14 @@ class Host:
             write(self.path, self.descriptor)
             if os.name != 'nt':
                 self.path.chmod(0o600)
+
+    def _resuming(self):
+        # The new channel can answer the attached window before the runner
+        # reports readiness. Do not leave its exact origin fenced by stale Stop.
+        with self.lock:
+            if (self.descriptor['state'] == 'owner-stopped' and not self.stop.is_set()
+                    and not owner_stop.stopped()):
+                self.publish('starting')
 
     def event(self, name, data):
         with self.lock:

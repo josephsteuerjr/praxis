@@ -159,6 +159,7 @@ interface Receipt {
   source?: string;
   status?: string;
   reading?: object;
+  readError?: string;
 }
 
 let side: ReturnType<typeof mountSteps> | undefined;
@@ -187,11 +188,12 @@ export function mountSide(host: HTMLElement): void {
 
 function paintSide(): void {
   const id = selected || active;
-  const rows = receipts.get(id)?.rows || [];
+  const value = receipts.get(id);
+  const rows = value?.rows || [];
   side?.(id, rows);
   if (sideEmpty) {
     sideEmpty.hidden = rows.length > 0 || !!workers?.selected();
-    sideEmpty.textContent = t(id ? "turn_activity.waiting_steps" : "turn_activity.no_steps");
+    sideEmpty.textContent = value?.readError || t(id ? "turn_activity.waiting_steps" : "turn_activity.no_steps");
   }
 }
 
@@ -267,7 +269,9 @@ function receipt(id: string): Receipt {
 // The message can outlive hundreds of large tool results. Keep its status and
 // freshness cursor, then re-read the exact run when the owner expands it.
 function releaseClosed(id: string, value: Receipt) {
-  if (!value.detail || id === active || id === selected || value.node.open) return;
+  if (id === active || id === selected || value.node.open) return;
+  value.readError = undefined;
+  if (!value.detail) return;
   value.detail = undefined;
   value.rows = [];
   value.paint(id, value.rows);
@@ -426,6 +430,7 @@ async function refresh(run: string): Promise<void> {
     if (terminal(value.status) && !terminal(detail.manifest?.status)) return;
     value.status = detail.manifest?.status;
     if (terminal(value.status)) clocks.get(scope)?.closed.add(run);
+    value.readError = undefined;
     value.detail = detail;
     value.eventSeq = detail.manifest?.event_seq ?? value.eventSeq;
     value.rows = steps(detail);
@@ -435,8 +440,11 @@ async function refresh(run: string): Promise<void> {
     paintSide();
     if (live && run === active && detail.manifest?.status === "running") dispatchEvent(new CustomEvent("frame-run-detail", { detail }));
   } catch (error) {
-    if (scope === ticket.scope && value.reading === ticket && sideEmpty && run === (selected || active) && !value.detail) {
-      sideEmpty.textContent = humanError(error).text;
+    if (scope === ticket.scope && receipts.get(run) === value && value.reading === ticket && !value.detail
+        && (value.node.open || run === active)) {
+      value.readError = (error as { status?: number } | null)?.status === 404
+        ? t("turn_activity.run_unavailable") : humanError(error).text;
+      paintSide();
     }
   } finally {
     if (value.reading === ticket) value.reading = undefined;

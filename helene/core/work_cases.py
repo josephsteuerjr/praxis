@@ -391,9 +391,24 @@ def _key(rid, call, request):
     return _digest([rid, call or request])
 
 
+def private_return(wid):
+    import work_desk
+    return is_case_id(wid) or work_desk.is_desk(wid)
+
+
 def boundary(ctx, operation=None):
     """After a decision allow only closing, showing this case and exact replay."""
     wid = getattr(ctx, 'work_id', '')
+    import work_desk
+    if work_desk.is_desk(wid):
+        _check(enabled() and work_desk.private(ctx) and work_desk.authorized(wid, ctx.run_id), 'stale')
+        if operation is not None:
+            import owner_telegram_tools
+            name, args, _ = operation
+            _check(name not in DIRECT_OUTPUT and name not in owner_telegram_tools.NAMES, 'case_private_return')
+            if work_desk.decided(wid, ctx.run_id):
+                _check(name in ('end_turn', 'task_control', 'work', 'my_agenda'), 'decided')
+        return
     if not is_case_id(wid):
         return
     row = store.card(wid, include_body=False)

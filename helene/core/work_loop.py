@@ -352,8 +352,8 @@ def nudge(spent: int, total: int) -> str:
         frame_language.text('helper.work_loop.nudge.355', p0=f'{total}')
     )
     import run_context
-    import work_store
-    if work_store.is_case_id(getattr(run_context.current_run(), 'work_id', '')):
+    import work_cases
+    if work_cases.private_return(getattr(run_context.current_run(), 'work_id', '')):
         return frame_language.text('work.case.decide') + '\n' + tail
     return frame_language.text('helper.work_loop.nudge.358') + tail
 

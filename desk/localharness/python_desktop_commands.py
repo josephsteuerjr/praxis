@@ -141,6 +141,9 @@ def invoke(owner, command, args):
                     from . import server_return
                     server_return.release_pending(agent.config, owner.root)
                 deadline=time.monotonic()+600
+                resuming = getattr(owner, 'session_resuming', None)
+                if resuming is not None:
+                    resuming()
                 owner.start()
                 proof=owner.readiness(timeout=600,require_runner=True,
                     cancelled=lambda:getattr(owner,'exiting',False) or owner_stop.stopped())

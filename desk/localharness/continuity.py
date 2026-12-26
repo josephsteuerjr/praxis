@@ -31,6 +31,10 @@ def is_case_id(agent, wid):
     return isinstance(wid, str) and bool(re.fullmatch('case-[0-9a-f]{32}', wid))
 
 
+def is_desk_id(wid):
+    return isinstance(wid, str) and bool(re.fullmatch('case-desk-[0-9a-f]{32}', wid))
+
+
 def inbox_target(stem):
     target = stem.partition('__to__')[2].strip()
     return transport.ROOM_DEFAULT if target in ('', transport.ROOM_LEGACY) else target
@@ -130,7 +134,7 @@ class Continuity:
         finally:
             self._ingress.reset(token)
 
-    def pending_input(self, room):
+    def pending_input(self, room=None):
         """Check both sides of the atomic rename before admitting a return or report."""
         inbox = self.desks.tree / 'memory/.control/desk_inbox'
         for folder in (inbox, inbox / 'processed'):
@@ -143,7 +147,7 @@ class Continuity:
                     continue
                 if folder != inbox and name + '.done' in names:
                     continue
-                if inbox_target(name[:-3]) == room:
+                if room is None or inbox_target(name[:-3]) == room:
                     return True
         return False
 
@@ -247,6 +251,11 @@ class Continuity:
                         "lease_acquired": False, "effects_started": False}
             owner_stop.require_admission()
             context = agent._runs().context(run_id)
+            if is_desk_id(getattr(context, 'work_id', '')) and (
+                    getattr(agent, 'DESK_PROTOCOL', None) != 1 or not self.desk_ready()):
+                return {'run_id': run_id, 'status': 'not_resumable', 'reason': 'desk_hold',
+                        agent.run_resume.WAIT_NOT_DUE: True,
+                        'lease_acquired': False, 'effects_started': False}
             self.activity(run_id, str(context.delivery_chat_id or ""))
             return original_resume(run_id)
 
@@ -256,7 +265,12 @@ class Continuity:
             if context.principal_id == getattr(agent, "PRAXIS_SELF_PRINCIPAL", "praxis:self"):
                 # Self-owned work has no Telegram sender. Core also checks
                 # linked-work evidence on this path before acquiring a lease.
-                if getattr(context, 'work_alarm_id', ''):
+                if is_desk_id(getattr(context, 'work_id', '')):
+                    if getattr(agent, 'DESK_PROTOCOL', None) != 1 or not boot.local_case_protocol(agent):
+                        raise agent.DurableExecutionError('desk_return_unavailable')
+                    from localharness import desk_dispatch
+                    desk_dispatch.verify_resume(self, context)
+                elif getattr(context, 'work_alarm_id', ''):
                     self.alarm_clock.prepare_focus_resume(context)
                 elif is_case_id(agent, getattr(context, 'work_id', '')):
                     if not boot.local_case_protocol(agent) or not agent.work_cases.enabled():

@@ -641,7 +641,7 @@ def _cases_enabled():
 def _drain_owner_inputs(current, messages):
     """Room inputs plus the owner's direct window/DM inputs enter at a safe boundary."""
     work_id = getattr(current, 'work_id', '')
-    if work_id and continuity.is_case_id(_agent, work_id):
+    if work_id and (continuity.is_case_id(_agent, work_id) or continuity.is_desk_id(work_id)):
         # The private return has no reply route. Leave the owner's note in
         # its own room; it also defers delivery until that ingress is handled.
         return [], lambda: None
@@ -2348,7 +2348,7 @@ def _sleep_cycle_on() -> bool:
         "0", "off", "false", "no"}
 
 
-def _window_once(inbox, processed, *, before_admit=None):
+def _window_once(inbox, processed, *, before_admit=None, nominate=None):
     """One admitted note. A pending voice or seal must not block a ready note."""
     for path in sorted(inbox.glob('*.md')):
         if path.name.startswith('.tmp-'):
@@ -2363,25 +2363,40 @@ def _window_once(inbox, processed, *, before_admit=None):
         if verdict is False:
             _reject_note(path, why)
             continue
+        message = _message_text(blob)
+        if nominate is not None:
+            if not message:
+                continue
+            try:
+                vote = nominate(path, blob)
+            except OSError:
+                return False
+            if vote is None:
+                continue
+            if not vote:
+                return False
         try:
-            message = _message_text(blob)
             if not _prepare_note_voice(path, message, processed):
+                if nominate is not None:
+                    return False
                 continue
             if before_admit is not None:
                 before_admit()  # the owner could have paused during voice admission
             os.replace(path, processed / path.name)
         except OSError:
+            if nominate is not None:
+                return False
             continue
         _handle_note(processed / path.name, message, processed)
         return True
     return False
 
 
-def _telegram_slice(*, night=None):
+def _telegram_slice(*, night=None, nomination=None):
     if _bot is None or owner_stop.paused():
         return False
     reserved = False
-    for chat_id, since in _bot.take_slice(night=night):
+    for chat_id, since in _bot.take_slice(night=night, nomination=nomination):
         if owner_stop.paused() or _restart_wanted[0]:
             break  # the durable input remains outstanding
         try:
@@ -2401,7 +2416,7 @@ def _telegram_slice(*, night=None):
 _night_telegram_next = False  # single consumer; reset at the start of each night
 
 
-def _night_handover(stage):
+def _night_handover(stage, *, choices=None):
     """Park this exact synchronous stack. No sleep credentials enter the chat."""
     import contextvars
     import sleep as tree_sleep
@@ -2411,9 +2426,11 @@ def _night_handover(stage):
     def take():
         global _night_telegram_next
         policy = os.getenv('PRAXIS_NIGHT_HANDOVER', 'off').strip().lower()
-        if policy not in ('owner', 'dm', 'addressed') or _tree is None:
+        if policy not in ('owner', 'dm', 'addressed', 'ask') or _tree is None:
             return False
         inbox = Path(_tree) / 'memory/.control/desk_inbox'
+        if policy == 'ask':
+            return choices is not None and choices.offer(sys.modules[__name__], inbox, check, stage)
         # At most one loan per stage. Alternate on contention, not on time:
         # a perpetually busy window cannot consume every Telegram opportunity.
         if _night_telegram_next and _telegram_slice(night=policy):
@@ -2456,7 +2473,7 @@ def _sleep_due() -> None:
     середину разговора, и агент немел на время сна, пока владелец за компьютером.
     """
     global _night_telegram_next
-    if owner_stop.paused() or _agent is None or not _brain_ready() or not _sleep_cycle_on():
+    if _restart_wanted[0] or owner_stop.paused() or _agent is None or not _brain_ready() or not _sleep_cycle_on():
         return
     import sleep as tree_sleep
     if not tree_sleep.due(None, _STARTED_AT):
@@ -2470,8 +2487,12 @@ def _sleep_due() -> None:
     _night_telegram_next = False
     _set_busy(True, "sleep")
     try:
-        summary = (tree_sleep.run_scheduled(handover=_night_handover)
-                   if hasattr(tree_sleep, 'NightInterrupted') else tree_sleep.run_scheduled())
+        if hasattr(tree_sleep, 'NightInterrupted'):
+            from localharness.night_choice import Choices
+            choices = Choices()
+            summary = tree_sleep.run_scheduled(handover=lambda stage: _night_handover(stage, choices=choices))
+        else:
+            summary = tree_sleep.run_scheduled()
     finally:
         _set_busy(False)
     log.info("сон: %s", str(summary or "")[:1200])
@@ -3103,6 +3124,20 @@ def _start_forge_maintenance(tree, forge, review, *, interval=0.5):
     return stop, thread
 
 
+def _desk_ready():
+    if (_reflection is None or not _reflection.state()['enabled'] or _restart_wanted[0]
+            or _tree is None or not _cases_enabled() or owner_stop.paused() or owner_stop.stopped()):
+        return False
+    import appetite
+    import heartbeat
+    if appetite.background_hold() or heartbeat.hour_in(
+            heartbeat.local_now().hour, heartbeat.parse_hours(os.getenv('PRAXIS_SLEEP_WINDOW', '4-6'))):
+        return False
+    if _bot is not None and _bot.has_pending_turn():
+        return False
+    return not _continuity.pending_input()
+
+
 def _cases_due() -> None:
     if (not _cases_enabled() or _continuity is None
             or owner_stop.paused() or owner_stop.stopped() or _restart_wanted[0]):
@@ -3115,6 +3150,10 @@ def _cases_due() -> None:
         case_delivery.tick(_continuity)
         if _brain_ready() and case_dispatch.tick(_continuity):
             case_delivery.tick(_continuity)
+        elif (getattr(_agent, 'DESK_PROTOCOL', None) == 1 and not _busy.get('busy')
+              and _brain_ready()):
+            from localharness import desk_dispatch
+            desk_dispatch.tick(_continuity)
     finally:
         _set_busy(False)
 
@@ -4020,6 +4059,7 @@ def main() -> None:
         agent, _desks, config_path,
         lambda run, chat: _set_busy(True, run, chat_id=chat),
         media_sender=deliver_one_media,telegram=lambda:_bot)
+    _continuity.desk_ready = _desk_ready
     _continuity.install()
     import turn_inbox
     agent.OWNER_INPUT_DRAIN = _drain_owner_inputs

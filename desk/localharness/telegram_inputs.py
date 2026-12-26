@@ -30,6 +30,7 @@ RECORD_LIMIT = 256 * 1024
 ROOM = re.compile(r"-?\d+(?:__topic__\d+)?\Z")
 PRINCIPAL = re.compile(r"[1-9]\d*\Z")
 NIGHT_POLICY = ContextVar('telegram_night_policy', default=None)
+NIGHT_NOMINEE = ContextVar('telegram_night_nominee', default=None)
 
 
 def identity(record):
@@ -412,7 +413,18 @@ def select(runner, room):
     """Choose ready IDs, not whichever sender/row most recently changed RAM."""
     owner_stop.require_admission()
     ready, principal = [], None
-    for record in runner._bot.inputs.batch(room=room, rotate=True):
+    store = runner._bot.inputs
+    if NIGHT_POLICY.get() == 'ask':
+        # Only the exact nominated original can start this turn. Normal late
+        # inputs still use collect() and its durable checkpoint/ACK boundary.
+        nominee = NIGHT_NOMINEE.get()
+        if (not nominee or nominee['room'] != room or store.get(identity(nominee)) != nominee
+                or store._retire_frozen(nominee)):
+            return []
+        records = (nominee,)
+    else:
+        records = store.batch(room=room, rotate=True)
+    for record in records:
         if record["run_id"] or not record["published"] or not permitted(runner._bot, record):
             continue
         if principal is not None and record["sender_id"] != principal:

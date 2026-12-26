@@ -1,7 +1,7 @@
 """The model's local work card and the optional case views of my_agenda.
 
-Offer these stock variants only in a run with work_cases.available(ctx).
-The card service checks authority again on execution, including after resume.
+The private desk replaces the conversation schema only in a personal hour or
+its reserved return. Both stores check authority again on execution.
 """
 from __future__ import annotations
 
@@ -77,11 +77,72 @@ def private_agenda(ctx):
             and ctx.origin_chat_id is None and ctx.delivery_chat_id is None and not ctx.origin_message_ids)
 
 
+def desk_access(ctx) -> bool:
+    """Do not advertise the hand on a stale reservation or while disabled."""
+    import work_cases
+    import work_desk
+    return (work_cases.enabled() and work_desk.private(ctx)
+            and (not ctx.work_id or work_desk.authorized(ctx.work_id, ctx.run_id)))
+
+
+@frame_language.pinned
+def desk_hint() -> str:
+    ctx = run_context.current_run()
+    if not desk_access(ctx):
+        return ''
+    if ctx.work_id:
+        return frame_language.text('work.desk.return', wid=ctx.work_id)
+    return frame_language.text('work.desk.hint')
+
+
+@frame_language.pinned
+def desk_purpose(name: str) -> str:
+    """Called for the exact per-turn variant, including deferred tools."""
+    import work_desk
+    if not work_desk.private(run_context.current_run()):
+        return ''
+    return frame_language.text('work.desk.purpose' if name == 'work' else 'work.desk.agenda_purpose')
+
+
+def _desk_offer(tool, focused):
+    # Start from an allowlist. Newly added conversation options must not turn
+    # into promises of delivery (or a way to start workers) on a personal desk.
+    text = frame_language.text
+    tool['description'] = text('work.desk.description')
+    schema = tool['input_schema']
+    original = schema['properties']
+    props = {
+        'action': dict(original['action'], enum=['show', 'revise', 'defer', 'cancel', 'finish']),
+        'work_id': _field('string', text('work.desk.focus_id' if focused else 'work.desk.work_id')),
+        'revision': original['revision'],
+        'label': _field('string', text('work.desk.label'), maxLength=240),
+    }
+    if focused:
+        schema['required'] = ['action', 'work_id']
+    else:
+        tool['description'] += ' ' + text('work.desk.leave')
+        props['action']['enum'].insert(0, 'leave')
+        place = {key: {'type': 'string'} for key in ('source', 'text', 'author', 'note_id')}
+        place.update(start={'type': 'integer'}, end={'type': 'integer'})
+        props['places'] = _field('array', text('work.desk.places'), items={
+            'type': 'object', 'additionalProperties': False, 'properties': place})
+        props['slot'] = _field('string', text('work.desk.slot'))
+    props.update(wait_for=_field('string', text('work.desk.wait_for'), enum=['manual', 'time', 'ready']),
+                 when=_field('string', text('work.desk.when')),
+                 reason=_field('string', text('work.desk.reason')), evidence=original['evidence'])
+    schema['properties'] = props
+
+
 @frame_language.pinned
 def extend_offer(by_name):
     """Only change the translated, per-turn copies, not the stock registry."""
+    import work_desk
+    ctx = run_context.current_run()
+    desk = work_desk.private(ctx)
     props = by_name.get('work', {}).get('input_schema', {}).get('properties', {})
-    if 'wait_for' in props:
+    if desk and 'work' in by_name:
+        _desk_offer(by_name['work'], bool(ctx.work_id))
+    elif 'wait_for' in props:
         props['wait_for']['enum'].extend(('forge', 'all'))
         fields = {'forge_task': {'type': 'string'}, 'forge_agent': {'type': 'string'}}
         props.update(fields, workers={'type': 'array', 'minItems': 2,
@@ -90,11 +151,20 @@ def extend_offer(by_name):
                                'properties': fields, 'required': list(fields)}})
     agenda = by_name.get('my_agenda', {}).get('input_schema', {}).get('properties', {})
     if 'view' in agenda:
+        if desk and ctx.work_id:
+            # The return is scoped to one item; it is not a personal hour.
+            agenda.pop('root')
+            agenda['view'] = _field('string', frame_language.text('work.desk.focus_views'), enum=['day', 'shelf'])
+            by_name['my_agenda']['description'] = frame_language.text('work.desk.agenda_purpose')
+            return
         agenda['view']['enum'].extend(('unified', 'reconciliation'))
         agenda['group'] = _field('string', frame_language.text('work.agenda.group'), enum=list(AGENDA_GROUPS))
-        if private_agenda(run_context.current_run()):
+        if private_agenda(ctx):
             agenda['view']['enum'].remove('runs')
             agenda['view']['description'] = frame_language.text('work.agenda.private')
+            if desk:
+                agenda['view']['enum'].extend(('day', 'shelf'))
+                agenda['view']['description'] += ' ' + frame_language.text('work.desk.views')
             agenda['root']['description'] = 'kind:id / id'
             agenda['run_prefix'] = _field('string', frame_language.text('work.agenda.run_prefix'))
         else:
@@ -119,14 +189,25 @@ def tool_work(**kwargs) -> str:
 def invoke(call_id: str, /, **kwargs) -> str:
     """Use only the bound run and the dispatcher's call ID, never model overrides."""
     import work_cases
+    import work_desk
 
     ctx = run_context.current_run()
+    desk = work_desk.private(ctx)
     props = TOOL["input_schema"]["properties"]
     try:
         if not work_cases.enabled():
             raise ValueError("disabled")
         if ctx is None:
             raise ValueError("unavailable")
+        if desk:
+            # Never fall through to work_cases, even for an old resumed call.
+            if kwargs.keys() & {'ctx', 'call_id', '_call_id'}:
+                raise ValueError('fields')
+            action = kwargs.pop('action', None)
+            row = work_desk.invoke(ctx, action, _call_id=call_id, **kwargs)
+            value = work_desk.line(row)
+            tool_report.note(outcome='ok')  # no private identifier in the journal
+            return value
         if kwargs.keys() - props.keys() - {'forge_task', 'forge_agent', 'workers'}:
             raise ValueError("fields")
         action = kwargs.pop("action", None)
@@ -139,6 +220,11 @@ def invoke(call_id: str, /, **kwargs) -> str:
     except (ValueError, work_store.WorkConflict) as exc:
         code = str(exc)
         hint_code = "unavailable" if code in ("case_not_owner_chat", "case_source_unavailable") else code
+        if desk:
+            # Only protocol codes, never paths or payloads from a parser error.
+            if not code.isidentifier() or not code.isascii():
+                code = 'unavailable'
+            hint_code = {'action': 'fields', 'closed': 'desk_closed'}.get(code, code)
         key = "work.local.error." + hint_code
         if key not in frame_language.catalog(frame_language.language()):
             key = "work.local.error.check"

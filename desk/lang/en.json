@@ -4666,5 +4666,6 @@
   "work.profile.help": "How to check tasks after a move",
   "work.profile.stop": "Stop the relocated copy. Keep both folders until you finish checking.",
   "work.profile.restore": "Open the original profile at its original path with the original owner settings. If it is unavailable, do not substitute new settings.",
-  "work.profile.review": "Check promised replies against the original chat archive. The new profile does not inherit permission to resume these tasks."
+  "work.profile.review": "Check promised replies against the original chat archive. The new profile does not inherit permission to resume these tasks.",
+  "turn_activity.run_unavailable": "Run details are unavailable. Collapse the entry in the chat and reopen it to try again."
 }
