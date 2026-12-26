@@ -72,16 +72,51 @@ def execution_request(execution, current, name, args):
     return request
 
 
-def owner(base, row, claim, ctx, manager):
+def report_tail(row, revision, keys, *, archived=None, withdraw=False):
+    """No new decision or fact may authorize a stale dispatch. Withdrawal never sends."""
+    import work_lifecycle as work
+    for event in row["history"][revision:]:
+        action = event["action"]
+        if action == "report":
+            continue
+        if archived and action in ("run_done", "run_ended_after_response") and event.get("claim") == archived:
+            continue
+        key = event.get("result")
+        item = row["results"].get(key)
+        if action == "republication" and key in keys and event["publication"] in item["publications"]:
+            continue
+        if action == "poll" and key in keys and event.get("inline") in item.get("polls", []):
+            continue
+        if action == "wait" and work._authored(row, event, "remind_self"):
+            # A previously recorded repeat wait for an already decided fact
+            # did not add a timer or change any evidence. Never credit another target.
+            receipt = row["calls"][event["origin"]["call_key"]]["receipt"]
+            found = event.get("already_received")
+            if (found and len(found) == 1 and found == receipt.get("already_received")
+                    and receipt.get("timer_created") is False and found[0] in keys
+                    and row["results"][found[0]].get("decision")
+                    and row["results"][found[0]]["fact"]["target"] == event["target"]):
+                continue
+        if withdraw and action in ("result", "quiet", "republication", "poll", "poll_shown", "poll_input") and item:
+            continue
+        return False
+    return True
+
+
+def owner(base, row, claim, ctx, manager, *, archived=False, withdraw=False):
     import work_lifecycle as work
     import work_return
     last = work.last_decision(row) or {}
     action = last.get("action")
     revision = last.get("revision")
     work._check(action in ("block", "defer", "drop", "finish")
-                and type(revision) is int and revision == row["revision"]
+                and type(revision) is int and (revision == row["revision"] or (
+                    (row.get("report") or {}).get("decision_revision") == revision
+                    and report_tail(row, revision, work.claim_keys(claim),
+                                    archived=claim if archived else None, withdraw=withdraw)))
                 and type(claim.get("version")) is int and revision > claim["version"]
-                and row["author_phase"] == row["phase"] == work.CHOICES[action]
+                and row["author_phase"] == work.CHOICES[action]
+                and row["phase"] in (row["author_phase"], "reporting")
                 and not row.get("reconciliation") and not claim.get("run_unverified")
                 and claim.get("created") is True and claim.get("proof")
                 and claim.get("presented") == claim["keys"] and claim["keys"]
@@ -89,35 +124,43 @@ def owner(base, row, claim, ctx, manager):
                 and linked(ctx) and ctx.scope == "owner" and ctx.principal_id == "praxis:self"
                 and not ctx.origin_chat_id and not ctx.delivery_chat_id,
                 "linked return paused")
-    entry = row["history"][-1]
+    entry = row["history"][revision - 1]
     origin = entry["origin"]
     work._check(origin["run_id"] == ctx.run_id == claim["run_id"]
                 and entry["author_phase"] == row["author_phase"]
-                and entry["phase"] == row["phase"]
+                and entry["phase"] == ("reporting" if entry.get("report_required") else row["author_phase"])
                 and claim.get("close_only") == seal(
                     claim, row["start_seal"], origin, action, revision),
                 "linked closing decision changed")
+    def still_held(item):
+        return (not any(item.get(flag) for flag in ("muted", "quiet", "superseded"))
+                and (item.get("settled") == claim["run_id"] if archived else not item.get("settled")))
+
     bundle = json.loads(claim["bundle"])
     work._check(bundle["revision_at_claim"] == claim["version"]
                 and bundle["root"] == row["root_id"] and bundle["work_id"] == row["id"]
                 and bundle["run_id"] == ctx.run_id and bundle["keys"] == claim["keys"]
                 and all(row["results"][key].get("shown") == claim["proof"]
-                        and not any(row["results"][key].get(flag)
-                                    for flag in ("muted", "quiet", "superseded", "settled"))
+                        and still_held(row["results"][key])
                         for key in claim["keys"]), "linked presentation changed")
     receipt = row["calls"][origin["call_key"]]["receipt"]
     # A result that joined this run later keeps the proof of its own supplement
     # call, never the first bundle's, and a quiet or muted one revokes the close.
     supplemented = {key: s for s in work_return._supplements(claim) for key in s["keys"]}
     work._check(all(receipt.get(k) == entry.get(k) for k in
-                    ("results", "checks", "personal_proofs", "resume_on"))
+                    ("results", "checks", "personal_proofs", "resume_on", "resume_barrier"))
                 and all(row["results"][k].get("decision") == origin["call_key"]
                         and not row["results"][k].get("superseded")
                         and work_return.presentation_valid(manager, row, k)
-                        and (k not in supplemented or not any(
-                            row["results"][k].get(flag) for flag in ("muted", "quiet", "settled")))
+                        and (k not in supplemented or still_held(row["results"][k]))
                         for k in entry["results"]), "linked decision evidence changed")
-    if action == 'finish' and row.get('requirements'):
+    check_criteria(base, row, manager, entry)
+    return entry
+
+
+def check_criteria(base, row, manager, entry):
+    import work_lifecycle as work
+    if entry["action"] == "finish" and row.get("requirements"):
         import work_observations
         rules, _ = work_observations.policy(base, row)
         work_observations.typed_checks(row, rules, entry['checks'])
@@ -125,7 +168,6 @@ def owner(base, row, claim, ctx, manager):
         import work_observations
         work._check(work_observations.recheck(base, row, manager, entry),
                     "personal observation changed")
-    return entry
 
 
 def _events(journal, kind, cid):
@@ -160,6 +202,11 @@ def _decision_result(manager, row, entry, journal):
                 and starts[0]["seq"] < results[0]["seq"],
                 "decision tool has no unique completed invocation")
     start, result = starts[0], results[0]
+    if entry.get("report_required") and entry["action"] in {"finish", "drop", "block"}:
+        import work_reporting
+        work._check(start.get("idempotency_key") == work_reporting.decision_key(rid, cid)
+                    and start.get("side_effect") is True and start.get("idempotent") is True,
+                    "decision start no longer bound to its receipt")
     output = next((e for e in reversed(journal)
                    if e["kind"] == "model_output" and e["seq"] < start["seq"]), None)
     work._check(output, "decision lacks original model output")
@@ -236,12 +283,14 @@ def examine(manager, row, claim, journal, *, entry=None, closing=None,
             work._check(accepted and not metadata.get("pending_hand"),
                         "linked control lacks a matching acceptance")
         return {"task_control": accepted} if accepted else None
-    if entry is not None and (plan is not None or answer["stop_reason"] == "tool_use"):
+    if entry is not None and (plan is not None or answer["stop_reason"] == "tool_use" or row.get("report")):
         decision_output, result = _decision_result(manager, row, entry, journal)
         if output["seq"] == decision_output["seq"]:
             work._check(plan is not None and not closing and not landing
                         and all(call.state == "completed" or (
-                            call.state == "pending_start" and call.name == "coding_session"
+                            (call.state == "pending_start" or (entry.get("report_required")
+                             and call.state == "outstanding" and not pending))
+                            and call.name == "coding_session"
                             and call.call_id == entry["origin"]["call_id"]
                             and work.digest(call.input) == work.digest(
                                 _events(journal, "tool_started", call.call_id)[0]["args"]))
@@ -251,6 +300,15 @@ def examine(manager, row, claim, journal, *, entry=None, closing=None,
         original_input = _events(journal, "model_input", output["call_id"])
         work._check(len(original_input) == 1 and result["seq"] < original_input[0]["seq"],
                     "end_turn is not a later response to this decision")
+    if entry and entry["action"] != "defer":
+        import work_reporting
+        if (plan is not None and plan.kind == "continue_checkpoint" and plan.model_output
+                and not plan.tool_calls and not landing and not closing and entry.get("report_required")):
+            recovery = work_reporting.recover_correction(row["report"], model_input, answer, journal)
+            work._check(recovery, "unconfirmed premature close")
+            return recovery
+        work._check(not work_reporting.pending(row), "report acceptance required before closing")
+        work_reporting.confirm_closed(manager, row, journal, entry)
     try:
         native = native_request(answer["blocks"], model_input["tools"])
     except ValueError as exc:

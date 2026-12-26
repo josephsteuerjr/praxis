@@ -235,6 +235,28 @@ class CompactionMigrationTests(unittest.TestCase):
                 migration._append(self.base, {"migration": "foreign"})
         self.assertEqual(self.rows(), [{"migration": "foreign"}])
 
+    def test_group_release_has_its_own_one_time_receipt(self):
+        import agent
+        self.apply()
+        migration.context_once(self.base)
+        before = self.profile.read_bytes()
+        for _ in range(2):
+            migration.record_group_release(self.base, 'b' * 40, SHA)
+        with patch.object(agent, 'BASE', self.base):
+            def build():
+                return agent.build_state_evidence_block(include_deployment_notice=True, include_fold_offers=False)
+            with patch.object(agent, 'build_runner_counters', return_value=object()):
+                with self.assertRaises(TypeError):
+                    build()
+            text = build()
+            for phrase in ('deploy:' + 'b' * 40, 'compact_prepare', 'compact_write', SHA):
+                self.assertIn(phrase, text)
+            self.assertNotIn('PR10', text)
+            self.assertNotIn('compaction_deployment_change', build())
+        self.assertEqual(self.profile.read_bytes(), before)
+        self.assertEqual([r['kind'] for r in self.rows() if r['migration'] == migration.GROUP_TOOLS],
+                         ['applied', 'context_shown'])
+
     def test_real_builder_once_restart_and_no_probe_consumption(self):
         import agent
         self.apply()
@@ -263,6 +285,8 @@ class CompactionMigrationTests(unittest.TestCase):
                                                   include_deployment_notice=True)
         self.assertIn("compaction_deployment_change", evidence)
         self.assertIn("helper compaction removed globally", evidence)
+        self.assertIn("Историческая квитанция PR10", evidence)
+        self.assertIn("compact_prepare и compact_write", evidence)
         self.assertEqual(self.rows()[-1]["kind"], "context_shown")
 
     def test_real_builder_serialization_failure_does_not_consume_receipt(self):

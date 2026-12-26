@@ -1,4 +1,4 @@
-"""Grouped admission, peer-wide revision proof and preemptive compaction."""
+"""Grouped admission, peer-wide revision proof and emergency compaction."""
 import os
 from unittest import mock
 
@@ -9,7 +9,7 @@ import memory_life as ml
 import memory_provenance as mp
 import telegram_routes as tr
 from test_coverage_vs_current import Base, ROOM, OTHER
-from test_epoch_repair_2710 import selection
+from test_epoch_repair_2710 import selection, trigger
 
 TOPIC = ROOM + "__topic__37"
 
@@ -52,7 +52,7 @@ class PeerRevision(Base):
         selected = dict(complete=True, rows=[], capacity=dict(within=False))
         req = dict(chat=ROOM, id="retained")
         with mock.patch.object(er, "_selection", return_value=selected), \
-                mock.patch.object(er, "_recap", side_effect=EarlyCompaction.recap), \
+                mock.patch.object(er, "_recap", side_effect=EmergencyCompaction.recap), \
                 mock.patch.object(mp, "publication_drift", side_effect=append):
             result = er.repair_step(req)
         self.assertEqual(result["state"], "retry")
@@ -99,76 +99,68 @@ class PeerRevision(Base):
         self.assertFalse(list(ml.COMPACTS_DIR.glob("*/*.md")))
 
 
-class EarlyCompaction(Base):
+class EmergencyCompaction(Base):
     def setUp(self):
         super().setUp()
         self.enterContext(mock.patch.object(fe, "STORE", self.tmp / "epochs"))
         self.enterContext(mock.patch.object(gc, "GROUPS_DIR", self.tmp / "groups"))
         self.enterContext(mock.patch.object(er, "BASE", self.tmp))
-        self.enterContext(mock.patch.object(er, "_HINTS", {}))
-        self.enterContext(mock.patch.object(er, "_COOLDOWN", {}))
-        self.enterContext(mock.patch.dict(os.environ, {er.LEVER:"1"}))
-        os.environ.pop(er._EARLY, None)
+        self.enterContext(mock.patch.object(er.addressed_replies, "BASE", self.tmp))
+        self.enterContext(mock.patch.dict(os.environ, {er.LEVER: "1", fe.MAX_CHARS_ENV: "0"}))
         self.enterContext(mock.patch.object(fe, "room_enabled", return_value=True))
-        self.scope = self.enterContext(mock.patch.object(
+        self.enterContext(mock.patch.object(
             tr, "read_scope", return_value=tr.ReadScope(True, None, None, ROOM)))
-        self.req = dict(chat=ROOM, selection=selection(), id="ordinary")
+        self.addCleanup(fe.reset)
         for mid in range(1, 30):
             self._msg(mid, "row %d " % mid + "x"*600)
-        chars = er._selection(self.req)["capacity"]["chars"]
-        os.environ[fe.MAX_CHARS_ENV] = str(chars * 11 // 10)
-        self.selected = er._selection(self.req)
-        fe.require_servable(self.selected)
+        probe = dict(chat=ROOM, selection=selection())
+        chars = er._selection(probe)["capacity"]["chars"]
+        os.environ[fe.MAX_CHARS_ENV] = str(chars - 200)
+        self.selected = er._selection(probe)
+        with self.assertRaises(fe.EpochUnavailable) as refusal:
+            fe.require_servable(self.selected)
+        er.park(ROOM, trigger(29), refusal.exception.selection, str(refusal.exception))
+        self.req, = er.pending()
 
     @staticmethod
     def recap(*args):
         return dict(text="A short attributed summary.", model="aux",
                     prompt_sha256="a"*64, output_sha256="b"*64)
 
-    def test_one_idle_job_before_overflow_has_no_voice_or_synthetic_wake(self):
+    def test_emergency_hot_fold_preserves_originals_and_latest_source(self):
         frozen = [r["line"] for r in self.selected["rows"]]
+        raw = {p: p.read_bytes() for p in ml.EVENTS_DIR.glob("*.jsonl")}
         with mock.patch.object(er, "_recap", side_effect=self.recap) as recap:
-            for _ in range(4):
-                er.offer_archive_check(ROOM, self.selected)
-            recap.assert_not_called()
-            hint = er.next_archive_check()
-            self.assertIsNotNone(hint)
-            self.assertIsNone(er.next_archive_check())
-            self.assertEqual(er.check_archive(hint)["state"], "progress")
+            self.assertEqual(er.repair_step(self.req)["state"], "progress")
+            self.assertEqual(er.repair_step(self.req)["state"], "ready")
             recap.assert_called_once()
         after = er._selection(self.req)
-        self.assertTrue(after["complete"])
+        fe.require_servable(after)
         self.assertLess(after["capacity"]["chars"], self.selected["capacity"]["chars"])
         self.assertIn("row 29 ", after["rows"][-1]["line"])
         self.assertEqual([r["line"] for r in self.selected["rows"]], frozen)
-        self.assertEqual(er.pending(), [])
+        for path, data in raw.items():
+            self.assertTrue(path.read_bytes().startswith(data))
+        self.assertEqual([r["id"] for r in er.pending()], [self.req["id"]])
+        self.assertEqual([(row["event"], row["id"]) for row in er._rows()],
+                         [("parked", self.req["id"]), ("batch", self.req["id"])])
 
-    def test_threshold_ignores_small_incomplete_or_already_parked_tapes(self):
-        for size, complete in ((79, True), (80, False), (101, True)):
-            sel = dict(self.selected, complete=complete,
-                       capacity=dict(cap=100, chars=size, within=size <= 100))
-            with mock.patch.object(er, "enabled", side_effect=AssertionError):
-                er.offer_archive_check(ROOM, sel)
-            self.assertIsNone(er.next_archive_check())
-        sel = dict(self.selected, capacity=dict(cap=100, chars=80, within=True))
-        with mock.patch.dict(os.environ, {er.LEVER: "0"}):
-            er.offer_archive_check(ROOM, sel)
-            self.assertIsNone(er.next_archive_check())
-        er.offer_archive_check(ROOM, sel)
-        self.assertIsNotNone(er.next_archive_check())
+    def test_unlimited_or_incomplete_tape_does_not_call_helper(self):
+        with mock.patch.object(er, "_recap", side_effect=AssertionError("no helper")) as recap:
+            with mock.patch.dict(os.environ, {fe.MAX_CHARS_ENV: "0"}):
+                self.assertEqual(er.repair_step(self.req)["state"], "ready")
+            with mock.patch.object(er, "_selection", return_value=dict(self.selected, complete=False)):
+                result = er.repair_step(self.req)
+            self.assertEqual((result["state"], result["reason"]), ("blocked", "incomplete_source"))
+            recap.assert_not_called()
 
-    def test_revocation_or_scope_change_discards_hot_plan(self):
-        with mock.patch.dict(os.environ, {er._EARLY: "0"}):
-            er.offer_archive_check(ROOM, self.selected)
-            self.assertIsNone(er.next_archive_check())
-        er.offer_archive_check(ROOM, self.selected)
-        hint = er.next_archive_check()
-        self.assertIsNotNone(hint)
-        def revoke(*args):
-            self.scope.return_value = tr.ReadScope(False, None, None, ROOM)
+    def test_edit_during_recap_cannot_publish_stale_hot_plan(self):
+        def revise(*args):
+            self._edit(1, "Revised during the helper call")
             return self.recap()
-        with mock.patch.object(er, "_recap", side_effect=revoke) as call:
-            self.assertIsNone(er.check_archive(hint))
+
+        with mock.patch.object(er, "_recap", side_effect=revise) as call:
+            self.assertEqual(er.repair_step(self.req)["reason"], "state_changed")
             call.assert_called_once()
         self.assertFalse(list(ml.COMPACTS_DIR.glob("*/*.md")))
-        self.assertFalse(er.pending())
+        self.assertEqual([r["id"] for r in er.pending()], [self.req["id"]])

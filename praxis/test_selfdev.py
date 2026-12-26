@@ -39,6 +39,23 @@ def _mock_supervisor():
             # Only tests with a stub launch can build the snapshot as their own user.
             stack.enter_context(mock.patch.object(selfdev, "_candidate_identity",
                                                   return_value=(os.geteuid(), os.getegid())))
+            stage = selfdev._stage_candidate_snapshot
+
+            @contextlib.contextmanager
+            def unprivileged_stage(directory, wt, observed):
+                with stage(directory, wt, observed) as staged:
+                    try:
+                        yield staged
+                    finally:
+                        # The real supervisor is root and can unlink files in the
+                        # sealed 0555 harness. No candidate runs in this fixture.
+                        # Restore owner write for cleanup even on a publication
+                        # fault, before the real staging context handles it.
+                        harness = staged[0] / "harness"
+                        if harness.is_dir():
+                            harness.chmod(stat.S_IMODE(harness.stat().st_mode) | stat.S_IWUSR)
+
+            stack.enter_context(mock.patch.object(selfdev, "_stage_candidate_snapshot", unprivileged_stage))
         yield stack.enter_context(mock.patch.object(selfdev, "_spawn_test_supervisor"))
 
 
@@ -636,6 +653,103 @@ class GnomeGate(SelfdevFlow):
 
 
 class ReceiptGate(SelfdevFlow):
+    def test_finish_recovers_exact_published_checkout_before_proposal_sweep(self):
+        import forge
+        pid = self._begin_and_edit('core.py', 'VALUE = 2\n')
+        with _frozen_review(self, pid) as review, \
+                mock.patch.object(forge, 'STATE_DIR', self.repo.parent / ('state-' + pid)), \
+                mock.patch.object(forge, 'TASKS_DIR', self.repo.parent / ('tasks-' + pid)), \
+                mock.patch.object(forge, '_finish_survey', return_value={}):
+            tid = review['review_task_id']
+            forge._save_task(dict(id=tid, root=str(selfdev.worktree_path(pid)), status='active',
+                                  goal='update', proposal_id=pid, max_active_workers=None))
+            args = dict(action='finish', task_id=tid, title='НЕ смёржено', review=RV,
+                        reviewer=GN, review_id=review['review_id'], skip_tests=True)
+            execution = dict(run_id='run-restart', call_id='hand-inner-1', tool='coding_session', args=args)
+            with mock.patch.object(selfdev, '_finish_merge', side_effect=OSError('crash after checkout')):
+                with self.assertRaisesRegex(OSError, 'after checkout'):
+                    forge.finish(_execution=execution, **{k: v for k, v in args.items() if k != 'action'})
+            intent = selfdev.get(pid)['merge_intent']
+            self.assertTrue(forge.get(tid)['finish_pending'])
+            with mock.patch.object(selfdev, 'apply', side_effect=AssertionError('merge replay')), \
+                    mock.patch.object(selfdev, 'submit', side_effect=AssertionError('submit replay')), \
+                    mock.patch.object(selfdev, '_cleanup', side_effect=AssertionError('WAL cleanup')), \
+                    mock.patch.object(selfdev, '_publish_merge_restart', side_effect=AssertionError('WAL restart')):
+                self.assertIsNone(forge.operation_receipt(**dict(execution, call_id='outer')))
+                self.assertEqual(selfdev.get(pid)['status'], 'proposed')
+                with selfdev._file_lock(selfdev.LEDGER.parent / '.state' / 'proposals.lock'):
+                    self.assertIsNone(forge.operation_receipt(**execution))
+                    self.assertEqual(selfdev.get(pid)['merge_intent'], intent)
+                verdict, proof = forge.operation_receipt(**execution)
+                self.assertEqual(verdict, 'completed')
+                self.assertEqual((proof['state'], proof['merge_sha']), ('merged', intent['commit']))
+                self.assertEqual(proof['review_id'], review['review_id'])
+                self.assertEqual(proof['test_status'], 'skipped')
+                self.assertTrue(selfdev.worktree_path(pid).exists())
+                self.assertFalse(selfdev.restart_requested())
+                self.assertTrue(selfdev.get(pid)['merge_restart_pending'])
+                self.assertEqual(forge.get(tid)['status'], 'done')
+                self.assertEqual(forge.operation_receipt(**execution)[1], proof)
+                self.assertEqual(forge.reconcile_submitted_tasks(), 0)
+            selfdev.reconcile()
+            restart = selfdev.restart_requested()
+            self.assertIn(f'proposal {pid} merged', restart)
+            self.assertTrue(selfdev.clear_restart_request(restart))
+            selfdev.reconcile()
+            self.assertFalse(selfdev.restart_requested())
+            selfdev.run_tests.assert_not_called()
+
+    def test_submit_receipt_survives_interrupted_cleanup(self):
+        import forge
+        pid = self._begin_and_edit('core.py', 'VALUE = 2\n')
+        with _frozen_review(self, pid) as review:
+            args = dict(id=pid, action='submit', title='update', review=RV, reviewer=GN,
+                        review_task_id=review['review_task_id'], review_id=review['review_id'], skip_tests=True)
+            execution = dict(run_id='submit', call_id='cleanup', tool='proposal', args=args)
+            with mock.patch.object(selfdev, '_cleanup', side_effect=OSError('cleanup interrupted')):
+                with self.assertRaisesRegex(OSError, 'cleanup interrupted'):
+                    selfdev.submit(pid, _execution=execution,
+                                   **{k: v for k, v in args.items() if k not in ('action', 'id')})
+            row = selfdev.get(pid)
+            self.assertEqual(row['status'], 'merged')
+            self.assertIsNone(row['merge_intent'])
+            self.assertEqual(forge.operation_receipt(**execution)[1]['merge_sha'], row['merge_commit'])
+            self.assertTrue(selfdev.worktree_path(pid).exists())
+            self.assertFalse(selfdev.restart_requested())
+
+    def test_direct_submit_replay_retains_running_gate_and_refuses_other_input(self):
+        import forge
+        pid = self._begin_and_edit('core.py', 'VALUE = 2\n')
+        with _frozen_review(self, pid) as review:
+            args = dict(action='submit', id=pid, title='поднять VALUE', review=RV, reviewer=GN,
+                        review_task_id=review['review_task_id'], review_id=review['review_id'])
+            execution = dict(run_id='run-1', call_id='call-1', tool='proposal', args=args)
+            def running(subject):
+                observed = selfdev._test_tree(subject)
+                return dict(status='running', verification_id='verification-test', **observed)
+            with mock.patch.object(selfdev, 'run_tests', side_effect=running) as tests:
+                first = self._submit(pid, review, _execution=execution)
+                repeated = self._submit(pid, review, _execution=execution)
+                tests.assert_called_once()
+            self.assertEqual(json.loads(first), json.loads(repeated))
+            self.assertEqual(forge.operation_receipt(**execution)[1]['state'], 'running')
+            changed = dict(execution, args=dict(args, skip_tests=True))
+            self.assertIsNone(forge.operation_receipt(**changed))
+            with self.assertRaises(ValueError):
+                self._submit(pid, review, skip_tests=True, _execution=changed)
+            self.assertEqual(selfdev.get(pid)['status'], 'proposed')
+
+    def test_submit_blocked_before_test_has_an_exact_failure_not_a_merge(self):
+        import forge
+        pid = self._begin_and_edit('core.py', 'VALUE = 2\n')
+        args = dict(id=pid, action='submit', title='смёржено', review='')
+        execution = dict(run_id='run-1', call_id='call-1', tool='proposal', args=args)
+        first = selfdev.submit(pid, args['title'], _execution=execution)
+        self.assertEqual(first.receipt['state'], 'blocked')
+        self.assertEqual(forge.operation_receipt(**execution)[0], 'failed')
+        self.assertIsNone(forge.operation_receipt(**dict(execution, run_id='run-2')))
+        selfdev.run_tests.assert_not_called()
+
     def _submit(self, pid, receipt, **extra):
         return selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN,
                               review_task_id=receipt["review_task_id"],
@@ -3368,7 +3482,12 @@ class Smoke(unittest.TestCase):
         current = selfdev._read_receipt(directory / "request.json")
         self.addCleanup(shutil.rmtree, Path(current["runtime"]), True)
         self.assertNotEqual(current["attempt"], old_attempt)
-        self.assertFalse(Path(published["runtime"]).exists())
+        self.assertNotEqual(current["attempt"], published["attempt"])
+        for retired in (old_request, published):
+            runtime = Path(retired["runtime"])
+            self.assertFalse(runtime.exists())
+            intent = selfdev._read_receipt(directory / retired["attempt"] / "runtime-cleanup.json")
+            self.assertFalse((runtime.parent / intent["staging_name"]).exists())
         self.assertEqual(os.readlink(directory / "checkout"), current["root"])
         state = selfdev._read_receipt(directory / "state.json")
         self.assertFalse(state and state.get("attempt") != current["attempt"])
@@ -3777,7 +3896,7 @@ class Smoke(unittest.TestCase):
         row = selfdev.get(pid)
         self.assertEqual(row["status"], "proposed")
         self.assertEqual(row["merge_intent"]["commit"], first)
-        self.assertFalse(selfdev.worktree_path(pid).exists())
+        self.assertTrue(selfdev.worktree_path(pid).exists(), 'no cleanup before the merged receipt')
         self.assertTrue(selfdev.apply(pid)["ok"])
         self.assertTrue(selfdev.apply(pid)["ok"])
         self.assertEqual(selfdev.get(pid)["status"], "merged")

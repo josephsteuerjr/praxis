@@ -1148,7 +1148,7 @@ class PublicationEvidenceChanged(ValueError):
     """The canonical file set changed while assembling a publication proof."""
 
 
-def publication_evidence_index(memory_dir: str | Path) -> tuple[dict[str, Any], tuple]:
+def publication_evidence_index(memory_dir: str | Path, *, place=None, belongs=None) -> tuple[dict[str, Any], tuple]:
     """Fresh complete read for publication only; never seed the tolerant read cache."""
     root = Path(memory_dir).resolve()
     stamp = publication_evidence_stamp(root)
@@ -1159,8 +1159,14 @@ def publication_evidence_index(memory_dir: str | Path) -> tuple[dict[str, Any], 
     # перед публикацией отличала дописанную строку от переписанного файла (`publication_drift`).
     read_events: dict[str, tuple[int, str]] = {}
     read_compacts: dict[str, str] = {}
-    for path, *_ in stamp:
+    for path, _, _, size, *_ in stamp:
         raw = path.read_bytes()
+        # Charge even a concurrent append *before* read_bytes to the tail check.
+        # Non-event files and the unscoped index still require a stable stamp.
+        if place is not None and path.suffix == '.jsonl':
+            if len(raw) < size:
+                raise PublicationEvidenceChanged('journal shortened during proof')
+            raw = raw[:size]
         text = raw.decode("utf-8", errors="strict")
         if path.suffix == ".jsonl":
             data = raw
@@ -1197,8 +1203,12 @@ def publication_evidence_index(memory_dir: str | Path) -> tuple[dict[str, Any], 
                 not isinstance(value, str) for value in places.values()
             ):
                 raise ValueError(f"invalid canonical place bindings: {path}")
-    if publication_evidence_stamp(root) != stamp:
-        raise PublicationEvidenceChanged("canonical evidence changed during publication proof")
+    now = publication_evidence_stamp(root)
+    if now != stamp:
+        def fixed(files):
+            return [entry for entry in files if entry[0].suffix != '.jsonl']
+        if place is None or fixed(now) != fixed(stamp):
+            raise PublicationEvidenceChanged("canonical evidence changed during publication proof")
     duplicate_events = {eid for eid, count in event_counts.items() if count != 1}
     duplicate_compacts = {cid for cid, count in compact_counts.items() if count != 1}
     events = {eid: row for eid, row in events.items() if eid not in duplicate_events}
@@ -1206,11 +1216,14 @@ def publication_evidence_index(memory_dir: str | Path) -> tuple[dict[str, Any], 
     current_revisions = {id(row) for row in current_conversation_events(revision_rows)}
     current = frozenset(eid for eid, row in events.items()
                         if telegram_message_key(row) is None or id(row) in current_revisions)
-    return {"memory_dir": root, "events": events, "current_event_ids": current,
+    proof = {"memory_dir": root, "events": events, "current_event_ids": current,
             "compacts": {cid: row for cid, row in compacts.items() if cid not in duplicate_compacts},
             "duplicate_events": duplicate_events, "duplicate_compacts": duplicate_compacts,
             "places": places, _PUBLICATION_READ_EVENTS: read_events,
-            _PUBLICATION_READ_COMPACTS: read_compacts}, stamp
+            _PUBLICATION_READ_COMPACTS: read_compacts}
+    if now != stamp:
+        publication_drift(root, proof, stamp, place=place, belongs=belongs)
+    return proof, stamp  # the final check must examine the entire tail again
 
 
 class _PublicationTorn(RuntimeError):

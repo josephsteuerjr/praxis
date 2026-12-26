@@ -32,10 +32,13 @@ class FreshMatrixReceipt(unittest.IsolatedAsyncioTestCase):
                 mgr.transition(rid, "running", expected="pending")
                 kw["on_run"](rid)
                 for cid in ("one", "two"):
-                    mgr.start_tool(rid, cid, "reply", {"text": "ordinary"}, side_effect=True)
+                    # The Matrix hand verifies the journaled intent before PUT.
+                    args = {"text": "ordinary", "reply_to": "$in-1"}
+                    key = agent._tool_idempotency_key(context, cid, "reply", args)
+                    mgr.start_tool(rid, cid, "reply", args, side_effect=True, idempotency_key=key)
                     with patch.object(agent, "current_tool_execution",
                                       return_value={"run_id": rid, "call_id": cid}):
-                        val = service.reply_sync(chat, "ordinary", "$in-1")
+                        val = service.reply_sync(chat, **args)
                     if situation != "missing" or cid == "one":
                         mgr.store_result(rid, str(val), call_id=cid, name="reply")
                 if situation == "no_ref":
@@ -84,7 +87,9 @@ class FreshMatrixReceipt(unittest.IsolatedAsyncioTestCase):
                     agent.recover_durable_state(run_ids=[rid])
                 else:
                     await service._process(event())
-                self.assertEqual(len(api.sent), 2)
+                self.assertEqual(len(api.sent), 2, service.store.inbound("$in-1").get("error"))
+                self.assertEqual([row["reply_to"] for row in api.sent], ["$in-1", "$in-1"])
+                self.assertNotEqual(api.sent[0]["txn_id"], api.sent[1]["txn_id"])
                 self.assertEqual(calls, [CHAT])
                 status = mgr.manifest(rid)["status"]
                 self.assertEqual(status, "done" if situation in ("ok", "recap") else

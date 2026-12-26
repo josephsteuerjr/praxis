@@ -157,6 +157,19 @@ class Work(unittest.TestCase):
         self.assertNotIn("linked_work", work.task(self.base, ROOT))
         self.assertIsNone(self.row())
 
+    def test_start_receipt_distinguishes_return_from_promised_report(self):
+        self.ctx = self.manager.create(self.ctx, 'durable')
+        self.manager.transition(self.ctx.run_id, 'running')
+        for promise in (False, True):
+            args = dict(self.start_args, work=dict(self.start_args['work'], report_required=promise))
+            # Each independent acceptance needs its own native call and root.
+            tid = 'code-1234567' + str(int(promise))
+            with patch.object(forge, '_id', return_value=tid), bound(self.ctx, 'coding_session', args, 'start-'+tid):
+                result = agent.tool_coding_session(**args)
+                receipt = json.loads(result.splitlines()[-1])
+                self.assertIs(receipt['work']['report_required'], promise)
+                self.assertIs(bool(work.read(self.base, tid).get('report')), promise)
+
     def test_origin_and_receipt_survive_group_and_later_private_decision(self):
         self.start()
         r = self.row()

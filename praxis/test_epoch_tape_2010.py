@@ -793,7 +793,7 @@ class OutgoingEpochReceipts(unittest.TestCase):
                                return_value=media.TurnEnvelope(text=reply)) as voice:
             asyncio.run(run())
         self.assertEqual(voice.call_count, 1)
-        self.assertEqual(compact.call_count, 1, 'chunk count multiplied reminder scheduling')
+        compact.assert_not_called()  # No saved group offer, even on partial sends.
         self.assertEqual(list(runner._buf[ROOM]), ['Praxis: ' + ''.join(accepted)] if accepted else [])
         self.assertEqual(self.capture.call_count, len(accepted) if native else 0)
         return accepted, during_send

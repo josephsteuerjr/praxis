@@ -1,6 +1,5 @@
 """Offline canary boundary regressions; no provider calls or live data."""
 import copy
-from contextlib import nullcontext
 import json
 import os
 import unittest
@@ -247,7 +246,7 @@ class CanaryBoundary(unittest.TestCase):
                          'messages': tape, 'tools': self.tools},
             model_output={'stop_reason': 'tool_use', 'blocks': [use]},
             resolutions=[object()], checkpoint={'iteration': 2})
-        with patch.object(runtime, 'bind', return_value=nullcontext()), \
+        with patch.object(runtime, 'bind', return_value=agent.run_context.bind_run(request.context)), \
              patch.object(runtime, '_resolution_blocks', return_value=[result]), \
              patch.object(runtime, '_land_addressee_free_work_control', return_value=None), \
              patch.object(runtime, '_prepare_authored_delivery', return_value='delivered'), \
@@ -255,6 +254,7 @@ class CanaryBoundary(unittest.TestCase):
              patch.object(agent, '_terminal_tool_loop', return_value='reply') as loop:
             self.assertEqual(runtime.continue_tool_response(request), 'delivered')
         self.assertEqual(loop.call_args.kwargs['system'], self.system)
+        self.assertIs(checkpoint.call_args.kwargs['current'], request.context)
         self.assertEqual(checkpoint.call_args.kwargs['system'], self.system)
         self.assertEqual(loop.call_args.kwargs['messages'], tape + [
             {'role': 'assistant', 'content': [use]}, {'role': 'user', 'content': [result]}])

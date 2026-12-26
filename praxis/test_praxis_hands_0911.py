@@ -98,6 +98,20 @@ except h.Refused as exc:
 
 
 class TheWiring(unittest.TestCase):
+    def test_clean_agent_import_sets_child_path_without_the_runner(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, PRAXIS_BASE=home, PRAXIS_TEST_BASE=home, PRAXIS_TEST='1')
+            env.pop('PYTHONPATH', None)
+            code = '''import agent, os, subprocess, sys
+assert str(agent._PYHANDS_DIR) in os.environ['PYTHONPATH'].split(os.pathsep)
+subprocess.run([sys.executable, '-B', '-c', 'import praxis_hands; print(praxis_hands.__file__)'],
+               cwd=os.environ['PRAXIS_BASE'], check=True)
+'''
+            result = subprocess.run([sys.executable, '-B', '-c', code], cwd=REPO, env=env,
+                                    capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+            self.assertIn(str(REPO / 'pyhands/praxis_hands.py'), result.stdout.splitlines())
+
     def test_children_see_the_module(self):
         self.assertIn(str(agent._PYHANDS_DIR), os.environ["PYTHONPATH"].split(os.pathsep))
 

@@ -814,8 +814,12 @@ def system_text(system) -> str:
     if isinstance(system, str):
         return system
     if isinstance(system, list):
-        return "\n\n".join(str(b.get("text", "")) for b in system if isinstance(b, dict))
+        return "\n\n".join(_system_block_texts(system))
     return str(system or "")
+
+
+def _system_block_texts(system: list) -> list[str]:
+    return [str(block.get("text", "")) for block in system if isinstance(block, dict)]
 
 
 def _openai_strict_schema(schema: dict | None) -> dict:
@@ -836,7 +840,12 @@ def _openai_strict_schema(schema: dict | None) -> dict:
         for k, v in props.items():
             fixed = _openai_strict_schema(v) if isinstance(v, dict) else v
             if k not in orig_required and isinstance(fixed, dict):
-                fixed = {"anyOf": [fixed, {"type": "null"}]}
+                variants = [fixed]
+                if k == "work" and "report_required" in fixed.get("properties", {}):
+                    # Preserve the original ten-field wire format for the pilot.
+                    import work_bridge
+                    variants = work_bridge.strict_work_variants(fixed)
+                fixed = {"anyOf": [*variants, {"type": "null"}]}
             new_props[k] = fixed
         s = dict(s, properties=new_props, required=list(new_props.keys()),
                 **{"additionalProperties": False})
@@ -2155,21 +2164,69 @@ class SpeedRouteUnavailable(SpeedRequestRejected):
     status_code = 404
 
 
+OPENAI_CACHE_SPLIT = "split-v1"
+
+
+def openai_cache_layout() -> str:
+    """Only a deliberate operator opt-in changes the Chat Completions wire."""
+    return OPENAI_CACHE_SPLIT if os.getenv("PRAXIS_OPENAI_CACHE_LAYOUT") == OPENAI_CACHE_SPLIT else "legacy"
+
+
+def openai_request_body(model: str, *, system, messages, tools, layout: str) -> tuple[dict, list[dict]]:
+    """Shared request core for SDK dispatch and the Forge wire budget/replay."""
+    texts = (_system_block_texts(system) if layout == OPENAI_CACHE_SPLIT and isinstance(system, list)
+             else [system_text(system)])
+    prefix = [{"role": "system", "content": text} for text in texts if text]
+    body = {"model": model, "messages": prefix + messages_to_openai(messages), "stream": True,
+            "stream_options": {"include_usage": True}}
+    if schemas := tools_to_openai(tools):
+        body["tools"] = schemas
+    return body, prefix
+
+
+def _cache_digest(value) -> str:
+    # Keep object/array order, including nested tool schemas. Hash the SDK input
+    # projection, not a reconstruction of SDK framing or of upstream tokens.
+    digest = hashlib.sha256()
+    for piece in json.JSONEncoder(separators=(",", ":")).iterencode(value):
+        digest.update(piece.encode("ascii"))
+    return digest.hexdigest()
+
+
+def _openai_cache_probe(kw: dict, prefix: list[dict], system, endpoint, layout: str) -> dict:
+    blocks = _system_block_texts(system) if isinstance(system, list) else [system_text(system)]
+    tools = kw.get("tools", [])
+    key = kw.get("extra_body", {}).get("prompt_cache_key")
+    return {
+        "schema": 1, "layout": layout, "system_messages": len(prefix),
+        "source_blocks": sum(bool(text) for text in blocks),
+        "stable_system_sha256": (_cache_digest({"role": "system", "content": blocks[0]})
+                                 if blocks and blocks[0] else None),
+        "system_message_sha256": [_cache_digest(message) for message in prefix],
+        "prefix_sha256": _cache_digest([tools, prefix[:1]]),
+        "tools_sha256": _cache_digest(tools),
+        "request_sha256": _cache_digest(kw),
+        "endpoint_sha256": hashlib.sha256(str(endpoint or "").encode()).hexdigest(),
+        "affinity_sha256": _cache_digest(key) if key else None,
+    }
+
+
+def _cache_probe_usage(probe: dict, usage: dict) -> dict:
+    fresh, cached = usage.get("in"), usage.get("cache_read")
+    return dict(probe, cached_tokens=cached, output_tokens=usage.get("out"),
+                prompt_tokens=None if fresh is None else fresh + (cached or 0))
+
+
 def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinking,
                  reasoning_effort: str | None = None,
                  service_tier: str | None = None,
                  service_tier_binding: list[str] | None = None,
-                 service_tier_relay: bool = False) -> LLMResponse:
-    msgs = messages_to_openai(messages)
-    sys_text = system_text(system)
-    if sys_text:
-        msgs = [{"role": "system", "content": sys_text}] + msgs
-    # PASS: локальный relay (codex/ChatGPT-прокси на host.docker.internal:5011) ВСЕГДА отдаёт SSE —
-    # не-стриминговый create() возвращал пусто. Просим stream и агрегируем; реальный OpenAI тоже
-    # умеет stream, так что путь общий. Фейки/не-стриминговые сервера отдают единый объект (ветка ниже).
-    kw: dict = {"model": model, "messages": msgs, "stream": True,
-                "stream_options": {"include_usage": True}}
-    address = _tool_cache_address(model, sys_text, tools)
+                 service_tier_relay: bool = False,
+                 _cache_layout: str | None = None) -> LLMResponse:
+    layout = _cache_layout or openai_cache_layout()
+    kw, prefix = openai_request_body(model, system=system, messages=messages, tools=tools, layout=layout)
+    # Keep affinity byte-identical across arms; it is not evidence of equal prefix bytes.
+    address = _tool_cache_address(model, system_text(system), tools)
     if address:
         kw["extra_body"] = {"prompt_cache_key": address}
     if service_tier is not None:
@@ -2208,40 +2265,48 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
     # теперь выбирает адресат — по хосту `base_url` клиента (`_max_tokens_field`), путь
     # через реле не задет.
     kw[_max_tokens_field(cli)] = max_tokens
-    ot = tools_to_openai(tools)
-    if ot:
-        kw["tools"] = ot
     sent_tier = kw.get("extra_body", {}).get("service_tier")
     speed_route = service_tier_relay and sent_tier in ("fast", "ultrafast")
     try:
-        review_guard = getattr(_PROVIDER_ADMISSION.get(), 'review_wire', None)
-        if review_guard is not None:
-            review_guard(cli, kw)
+        probe = _openai_cache_probe(kw, prefix, system, getattr(cli, "base_url", ""), layout)
+    except (TypeError, ValueError):
+        # Diagnostics must not become an extra condition for provider admission.
+        probe = None
+    review_guard = getattr(_PROVIDER_ADMISSION.get(), 'review_wire', None)
+    if review_guard is not None:
+        review_guard(cli, kw)
+    result = None
+    resp = None
+    try:
         wire_start = _time.monotonic()
         resp = cli.chat.completions.create(**kw)
+        choices = getattr(resp, "choices", None)
+        if choices and getattr(choices[0], "message", None) is not None:
+            result = _openai_from_completion(resp, model)
+        else:
+            marks = [wire_start, None, None]
+            result = _openai_from_stream(resp, model, speed_route=speed_route, marks=marks)
+            # Keep local timing out of provider observations, payloads and receipts.
+            result._stream_ms = [round((t-wire_start)*1000, 3) if t is not None else None
+                                 for t in marks[1:]]
+        if probe is not None:
+            result.provider_observation["request_cache"] = _cache_probe_usage(probe, result.usage)
+        if sent_tier:
+            log.info("llm: %s service tier requested=%s observed=%s", model, sent_tier,
+                     result.provider_observation.get("service_tier", "unknown"))
+            result.provider_observation["service_tier_sent"] = True
+        return _guard_answer(result)
     except Exception as exc:
-        if speed_route and getattr(exc, "status_code", None) == 404:
-            raise SpeedRouteUnavailable("The advertised Praxis speed route returned 404") from exc
+        if probe is not None:
+            seen = result or getattr(exc, "partial", None)
+            usage = seen.usage if seen is not None else getattr(exc, "_openai_request_usage", {})
+            exc.request_cache = _cache_probe_usage(probe, usage)
+        if resp is None and speed_route and getattr(exc, "status_code", None) == 404:
+            rejected = SpeedRouteUnavailable("The advertised Praxis speed route returned 404")
+            if probe is not None:
+                rejected.request_cache = exc.request_cache
+            raise rejected from exc
         raise
-    # единый объект с .choices[0].message — не-стрим (фейк-клиент/обычный сервер): прежний разбор
-    choices = getattr(resp, "choices", None)
-    if choices and getattr(choices[0], "message", None) is not None:
-        # ⚠ Этот return уходил ДО сторожа: openai-совместимый сервер, отдавший единый объект
-        # с пустым message, возвращался успешным 'end_turn'. Теперь сторож один на оба разбора.
-        result = _openai_from_completion(resp, model)
-    else:
-        marks = [wire_start, None, None]
-        result = _openai_from_stream(resp, model, speed_route=speed_route, marks=marks)
-        # Keep local timing out of provider observations, payloads and receipts.
-        result._stream_ms = [round((t-wire_start)*1000, 3) if t is not None else None
-                             for t in marks[1:]]
-    if sent_tier:
-        log.info("llm: %s service tier requested=%s observed=%s", model, sent_tier,
-                 result.provider_observation.get("service_tier", "unknown"))
-        # Факт провода (ревью a5a6942c F1): binding мог смениться после выбора тира —
-        # тогда тир НЕ ушёл на провод, и след не имеет права называть его «запрошенным».
-        result.provider_observation["service_tier_sent"] = True
-    return _guard_answer(result)
 
 
 def _note_truncation(out: "LLMResponse", role: str) -> None:
@@ -2317,7 +2382,6 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
     finish = str(getattr(choice, "finish_reason", None) or "error")
     blocks = blocks_from_openai(msg) if msg is not None else []
     usage = getattr(resp, "usage", None)
-    cached = _openai_cached_tokens(usage)
     observation = _speed_observation(resp)
     observed_model = getattr(resp, "model", None)
     observation["served_model"] = observed_model if isinstance(observed_model, str) else ""
@@ -2326,10 +2390,7 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
     return LLMResponse(
         text="\n".join(b["text"] for b in blocks if b["type"] == "text").strip(),
         blocks=blocks, stop_reason=_openai_stop_reason(finish, blocks),
-        usage={"schema": USAGE_SCHEMA,
-               "in": _openai_fresh_in(usage, cached),
-               "out": int(getattr(usage, "completion_tokens", 0) or 0),
-               **({"cache_read": cached} if cached else {})},
+        usage=_openai_usage(_openai_usage_values(usage)),
         framework="openai", model=model,
         provider_observation=observation)
 
@@ -2360,29 +2421,36 @@ def _openai_fresh_in(usage, cached: int) -> int:
     return max(0, total - max(0, int(cached or 0)))
 
 
-def _openai_cached_tokens(usage) -> int:
-    """Кэшированный префикс из openai-совместимого usage, или 0.
+def _usage_field(packet, name: str):
+    return packet.get(name) if isinstance(packet, dict) else getattr(packet, name, None)
 
-    02.08.2026. Кэш на этом пути АВТОМАТИЧЕСКИЙ — провайдер сам кэширует совпадающий
-    префикс, включить его нельзя, его зарабатывают стабильностью байтов. Отчитывается он
-    единственным полем `usage.prompt_tokens_details.cached_tokens`, а мы читали только
-    антропиковские имена (`cache_read`/`cache_creation`) — поэтому в учёте по всем ходам
-    через gpt стояли нули, и это читалось как «кэш не работает». Означало же оно
-    «не сообщено»: отличить одно от другого было нечем, и на этом я построил неверный
-    вывод для Егора. Реле деталь тоже теряло — исправлено тем же заходом.
-    """
-    details = getattr(usage, "prompt_tokens_details", None)
-    if details is None and isinstance(usage, dict):
-        details = usage.get("prompt_tokens_details")
-    if details is None:
-        return 0
-    value = getattr(details, "cached_tokens", None)
-    if value is None and isinstance(details, dict):
-        value = details.get("cached_tokens")
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
+
+def _openai_cached_tokens(usage) -> int | None:
+    """Only an explicit nonnegative integer is a provider cache observation."""
+    value = _usage_field(_usage_field(usage, "prompt_tokens_details"), "cached_tokens")
+    return value if type(value) is int and value >= 0 else None
+
+
+def _openai_usage_values(usage) -> dict:
+    values = {name: _usage_field(usage, name) for name in ("prompt_tokens", "completion_tokens")}
+    values["cache_read"] = _openai_cached_tokens(usage)
+    # SSE snapshots may report a field independently. Missing does not erase it
+    # and a later explicit zero does replace an earlier positive observation.
+    return {name: tokens for name, tokens in values.items() if type(tokens) is int and tokens >= 0}
+
+
+def _openai_usage(values: dict) -> dict:
+    usage = {"schema": USAGE_SCHEMA}
+    total, cached = values.get("prompt_tokens"), values.get("cache_read")
+    if total is not None:
+        if cached is not None and cached > total:
+            cached = None  # impossible subset; no valid cache observation
+        usage["in"] = _openai_fresh_in(values, cached)
+    if cached is not None:
+        usage["cache_read"] = cached
+    if "completion_tokens" in values:
+        usage["out"] = values["completion_tokens"]
+    return usage
 
 
 def _stream_transport_error(exc: Exception) -> bool:
@@ -2420,18 +2488,26 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
     parts: list[str] = []
     tools_acc: dict[int, dict] = {}
     finish = None
-    u_in = u_out = u_cached = 0
+    usage_values = {}
     observations = provider_observation.Collector()
     stream_observation = {"served_model": ""}
     served_models: set[str] = set()
     changed_tool_identity = False
 
     def reject_speed():
-        if not (parts or tools_acc or u_out or stream_observation.get("hidden_output_received")):
-            raise SpeedRequestRejected("Upstream rejected the Praxis speed request")
-        partial = _openai_stream_result(parts, tools_acc, "error", u_in, u_out, u_cached, model,
-                                        observation={**observations.receipt(), **stream_observation})
+        if not (parts or tools_acc or usage_values.get("completion_tokens")
+                or stream_observation.get("hidden_output_received")):
+            refusal = SpeedRequestRejected("Upstream rejected the Praxis speed request")
+            refusal._openai_request_usage = _openai_usage(usage_values)
+            raise refusal
+        partial = stream_result("error")
         raise SpeedStreamRejected("The Praxis speed stream failed after output began", partial=partial)
+
+    def stream_result(reason):
+        return _openai_stream_result(
+            parts, tools_acc, reason, usage_values.get("prompt_tokens"),
+            usage_values.get("completion_tokens"), usage_values.get("cache_read"), model,
+            observation={**observations.receipt(), **stream_observation})
 
     try:
         for chunk in stream:
@@ -2464,16 +2540,24 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
                     reject_speed()
                 typed = _terminal_error(term)
                 if typed is not None:
-                    if parts or tools_acc or u_out or stream_observation.get("hidden_output_received"):
-                        typed.partial = _openai_stream_result(
-                            parts, tools_acc, "error", u_in, u_out, u_cached, model,
-                            observation={**observations.receipt(), **stream_observation})
+                    if (parts or tools_acc or usage_values.get("completion_tokens")
+                            or stream_observation.get("hidden_output_received")):
+                        typed.partial = stream_result("error")
+                    else:
+                        typed._openai_request_usage = _openai_usage(usage_values)
                     raise typed
-            u = getattr(chunk, "usage", None)
-            if u is not None:
-                u_in = int(getattr(u, "prompt_tokens", 0) or 0) or u_in
-                u_out = int(getattr(u, "completion_tokens", 0) or 0) or u_out
-                u_cached = _openai_cached_tokens(u) or u_cached
+            measured = _openai_usage_values(getattr(chunk, "usage", None))
+            raw_output = _usage_field(getattr(chunk, "usage", None), "completion_tokens")
+            if isinstance(raw_output, str) and re.fullmatch(r"[0-9]{1,20}", raw_output) and int(raw_output) > 0:
+                # Compatibility endpoints may stringify counters. This is
+                # sufficient to avoid retry, not a counted token observation.
+                stream_observation["hidden_output_received"] = True
+            for name, value in measured.items():
+                # Preserve the old positive prompt/completion evidence when a
+                # trailer carries placeholder zeros. In particular a cache
+                # telemetry change must not reopen an already-started response.
+                if name == "cache_read" or value or name not in usage_values:
+                    usage_values[name] = value
             chs = getattr(chunk, "choices", None) or []
             if not chs:
                 continue
@@ -2520,20 +2604,19 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
         # ЕДИНСТВЕННОМУ семантическому сторожу. Он сам различит: до первого содержимого
         # это EmptyResponseError (same-channel retry допустим), после текста/фрагмента руки
         # — TornStreamError с partial (повтор поверх уже начатого ответа запрещён).
-        partial = _openai_stream_result(parts, tools_acc, "error", u_in, u_out, u_cached, model,
-                                        observation={**observations.receipt(), **stream_observation})
+        partial = stream_result("error")
         try:
             return _guard_answer(partial)
         except BrokenChannelError as broken:
+            broken._openai_request_usage = partial.usage
             raise broken from exc
     if changed_tool_identity and _PROVIDER_ADMISSION.get():
         finish = "error"
-    return _openai_stream_result(parts, tools_acc, finish or "error", u_in, u_out, u_cached, model,
-                                 observation={**observations.receipt(), **stream_observation})
+    return stream_result(finish or "error")
 
 
 def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: str,
-                           u_in: int, u_out: int, u_cached: int, model: str,
+                           u_in: int | None, u_out: int | None, u_cached: int | None, model: str,
                            observation: dict | None = None) -> LLMResponse:
     text = "".join(parts).strip()
     blocks: list[dict] = [{"type": "text", "text": text}] if text else []
@@ -2564,10 +2647,9 @@ def _openai_stream_result(parts: list[str], tools_acc: dict[int, dict], finish: 
     # та подмена, ради которой писан весь этот участок, только на другом пути.
     # Budget exhaustion likewise dominates even syntactically complete tool calls.
     stop = _openai_stop_reason(finish, blocks, legacy_stream=True)
+    values = {"prompt_tokens": u_in, "completion_tokens": u_out, "cache_read": u_cached}
     return LLMResponse(text=text, blocks=blocks, stop_reason=stop,
-                       usage={"schema": USAGE_SCHEMA,
-                              "in": max(0, u_in - u_cached), "out": u_out,
-                              **({"cache_read": u_cached} if u_cached else {})},
+                       usage=_openai_usage({k: v for k, v in values.items() if v is not None}),
                        framework="openai", model=model,
                        provider_observation=observation or {})
 
@@ -2811,6 +2893,10 @@ def _call(framework: str, model: str, *, _resolved: bool = False, **kw) -> LLMRe
         import model_step
         if not _resolved:
             model = _resolve_model(framework, model)
+        if framework == "openai":
+            # A warm worker inherited its environment at process start. Carry
+            # the selected per-attempt recipe across IPC, never into extra_body.
+            kw.setdefault("_cache_layout", openai_cache_layout())
         return model_step.call(framework, model, kw, _config(),
                                single_attempt=_SINGLE_PROVIDER_ATTEMPT.get())
     cli = _client_for(framework)
@@ -2914,9 +3000,9 @@ def _resolve_requested_model(role: str, requested: str) -> tuple[str, str]:
 
     A bare model name is addressable when it appears either in a provider's live
     catalogue or in the configured main/fallback slots.  If both frameworks expose
-    the same name, the role's configured framework wins.  Returning the resolved
-    slug keeps the ordinary provider-rotation compatibility while callers can retain
-    the original request separately as provenance.
+    the same name, the role's configured framework wins for ordinary calls. The
+    frozen review wire covers only OpenAI, independent of the voice framework.
+    Returning the resolved slug keeps ordinary provider-rotation compatibility.
     """
     requested = str(requested or "").strip()
     if not requested:
@@ -2939,17 +3025,22 @@ def _resolve_requested_model(role: str, requested: str) -> tuple[str, str]:
                 names.add(str(role_cfg["fallback_model"]))
         if requested in names:
             matches.append(framework)
-    if _PROVIDER_ADMISSION.get() and live_matches:
+    admit = _PROVIDER_ADMISSION.get()
+    if admit and live_matches:
         matches = live_matches
+    if getattr(admit, "review_wire", None) is not None:
+        # Match only at the certified protocol. The admission callback and
+        # final wire probe still check the exact model and actual SDK endpoint.
+        matches = [framework for framework in matches if framework == "openai"]
     if not matches:
         raise RequestedModelUnavailable(f"llm: модель {requested!r} отсутствует в доступном каталоге")
     framework = str(rc.get("framework") or "")
     if framework not in matches:
         framework = matches[0]
-    if _PROVIDER_ADMISSION.get() and framework in live_matches:
+    if admit and framework in live_matches:
         return framework, requested
     resolved = _resolve_model(framework, requested)
-    if _PROVIDER_ADMISSION.get() and resolved != requested:
+    if admit and resolved != requested:
         raise RequestedModelUnavailable(f"llm: explicitly requested model {requested!r} is unavailable")
     return framework, resolved
 
@@ -3106,7 +3197,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                     cc=(int(_u["cache_creation"]) if "cache_creation" in _u else -1),
                     tier_requested=(str(tier.get("service_tier") or "")
                                     if (resp.provider_observation or {}).get("service_tier_sent") else ""),
-                    tier_actual=str((resp.provider_observation or {}).get("service_tier") or ""))
+                    tier_actual=str((resp.provider_observation or {}).get("service_tier") or ""),
+                    **_cache_trace_args(resp))
         return resp
     except Exception as e:
         if _IN_VISION_PREPASS.get():
@@ -3134,7 +3226,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                         # отверг тир, который реально получил (запрос или стрим).
                         # Обрыв канала факт провода не доказывает.
                         tier_requested=(str(tier.get("service_tier") or "")
-                                        if isinstance(e, (SpeedRequestRejected, SpeedStreamRejected)) else ""))
+                                        if isinstance(e, (SpeedRequestRejected, SpeedStreamRejected)) else ""),
+                        **_cache_trace_args(e))
             return LLMResponse(text="", blocks=[], stop_reason="end_turn",
                                usage={}, framework=fw, model=model, vision=vision_used)
         err = f"{type(e).__name__}: {str(e)[:120]}"
@@ -3147,15 +3240,16 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                         empty=isinstance(e, BrokenChannelError))
         # Исход и доля кэша ложатся В ОДНУ строку: только так вопрос «связан ли промах
         # кэша с обрывом» закрывается цифрой, а не сдвигом медианы на восьми случаях.
-        # У упавшего вызова usage чаще всего нет — тогда `cached`/`in` останутся нулями,
-        # и это честный ноль «не знаем», а не «кэша не было».
+        # Legacy numeric fields keep their old semantics. The cache probe
+        # distinguishes missing provider accounting from a known zero.
         if not _synthetic:
             # Синтетический отказ по удержанию — ноль походов в сеть: строка следа с
             # ok=False считалась бы окном как ошибка модели (A1 F6). Не пишем ничего.
             _call_trace(role, model, ok=False, cached=0, prompt=0, out_tokens=0,
                         latency_ms=(_time.time() - t0) * 1000, error=err, gap_sec=_gap,
                         tools_digest=_tools, vision=vision_used,
-                        key=_key, sys_sha8=_sys_sha, sys_len=_sys_len)
+                        key=_key, sys_sha8=_sys_sha, sys_len=_sys_len,
+                        **_cache_trace_args(e))
         if isinstance(e, TornStreamError):
             # Потеря названа вслух. Оборванный стрим — единственный случай, где мы выбрасываем
             # уже сказанное: снаружи это неотличимо от «модель ответила иначе», и без записи
@@ -3220,7 +3314,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                         fallback=True, tools_digest=_tools, vision=fallback_vision_used,
                         key=(_tool_cache_address(resolved_fb_model, _sys_text, tools)
                              if other == "openai" else ""),
-                        sys_sha8=_sys_sha, sys_len=_sys_len)
+                        sys_sha8=_sys_sha, sys_len=_sys_len,
+                        **_cache_trace_args(e2))
             raise
         _note_truncation(resp, role)   # фолбэк-модель обрывается ровно так же
         if not st["on_fallback"]:  # событие — один раз на уход, не на каждый вызов
@@ -3246,7 +3341,8 @@ def chat(role: str, *, system=None, messages: list, tools: list | None = None,
                     key=(_tool_cache_address(resolved_fb_model, _sys_text, tools)
                          if other == "openai" else ""),
                     sys_sha8=_sys_sha, sys_len=_sys_len,
-                    cc=(int(_fu["cache_creation"]) if "cache_creation" in _fu else -1))
+                    cc=(int(_fu["cache_creation"]) if "cache_creation" in _fu else -1),
+                    **_cache_trace_args(resp))
         return resp
 
 
@@ -3272,13 +3368,20 @@ _CALL_TRACE = USAGE_PATH.parent / "llm_calls.jsonl"
 _CALL_TRACE_ROTATE_BYTES = 8_000_000  # ~35 тыс. строк по ~230 байт
 
 
+def _cache_trace_args(response_or_error) -> dict:
+    probe = getattr(response_or_error, "request_cache", None)
+    if isinstance(response_or_error, LLMResponse):
+        probe = response_or_error.provider_observation.get("request_cache")
+    return {"request_cache": probe} if isinstance(probe, dict) else {}
+
+
 def _call_trace(role: str, model: str, *, ok: bool, cached: int, prompt: int,
                 out_tokens: int, latency_ms: float, error: str = "",
                 retries: int = 0, gap_sec: float = -1.0,
                 tools_digest: str = "", vision: bool = False,
                 fallback: bool = False, key: str = "", sys_sha8: str = "",
                 sys_len: int = 0, cc: int = -1,
-                tier_requested: str = "", tier_actual: str = "") -> None:
+                tier_requested: str = "", tier_actual: str = "", request_cache: dict | None = None) -> None:
     """Одна строка на вызов: доля кэша рядом с исходом. Никогда не роняет вызов.
 
     22.11: `service_tier_requested` / `service_tier_actual` — скоростная линия
@@ -3301,6 +3404,8 @@ def _call_trace(role: str, model: str, *, ok: bool, cached: int, prompt: int,
                "ok": bool(ok), "cached": int(cached or 0), "in": int(prompt or 0),
                "out": int(out_tokens or 0), "ms": int(latency_ms),
                "retries": int(retries or 0), "iter": int(_CALL_ITER.get() or 0)}
+        if request_cache is not None:
+            row["request_cache"] = request_cache
         if fallback:
             row["fallback"] = True
         if tier_requested:

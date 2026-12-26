@@ -1179,7 +1179,21 @@ class MatrixServiceTests(unittest.IsolatedAsyncioTestCase):
                             if phase == "typing":
                                 await release.wait()
 
-                with patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01):
+                # The sync deadline spans multiple nested typing deadlines. A
+                # descheduled loop can otherwise expire the outer timer before
+                # the child gets to start its next phase. Advance this isolated
+                # loop by one millisecond per turn; keep real waits and cancels.
+                loop = asyncio.get_running_loop()
+                now = loop.time()
+
+                def tick():
+                    nonlocal now, ticker
+                    now += 0.001
+                    ticker = loop.call_soon(tick)
+
+                with (patch.object(matrix_adapter, "_TYPING_CLEAR_TIMEOUT_SECONDS", 0.01),
+                      patch.object(loop, "time", lambda: now)):
+                    ticker = loop.call_soon(tick)
                     stopper = None
                     try:
                         if phase != "close":
@@ -1187,16 +1201,21 @@ class MatrixServiceTests(unittest.IsolatedAsyncioTestCase):
                             await asyncio.wait_for(entered.wait(), timeout=1)
                         stopper = asyncio.create_task(service.stop())
                         await asyncio.wait_for(entered.wait(), timeout=1)
-                        with self.assertRaisesRegex(TimeoutError, f"praxis-matrix-{phase}"):
+                        with self.assertRaisesRegex(matrix_adapter._CleanupTimeout,
+                                                    rf"praxis-matrix-{phase}(?![\w-])"):
                             await asyncio.wait_for(asyncio.shield(stopper), timeout=1)
                         self.assertEqual(close_calls, [True] if phase == "close" else [])
                         self.assertEqual(len(resistant_tasks), 1)
                         self.assertFalse(resistant_tasks[0].done())
+                        self.assertEqual(resistant_tasks[0].cancelling(), 2)
                     finally:
                         release.set()
                         tasks = set(resistant_tasks)
                         tasks.update(task for task in (service.task, stopper) if task is not None)
-                        await asyncio.gather(*tasks, return_exceptions=True)
+                        try:
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                        finally:
+                            ticker.cancel()
 
     async def test_stop_preserves_external_cancellation_with_close_timeout(self):
         with tempfile.TemporaryDirectory() as root:

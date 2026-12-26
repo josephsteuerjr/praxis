@@ -110,6 +110,55 @@ class SubmittedLearnsItsFate(unittest.TestCase):
             forge.reconcile_submitted_tasks()
         self.assertNotIn("coding: задач 1", forge.state_line())
 
+    def test_direct_submit_settles_only_owning_active_task_and_retains_prior_receipts(self):
+        pid = 'de64316c'
+        root = str((self.tmp / '.proposals' / pid).resolve())
+        self._submitted(status='active', cleanup='selfdev', branch='proposal/' + pid,
+                        root=root, worktree_root=root)
+        self._submitted(task_id='unrelated', status='active')
+        task = self._read()
+        for state in ('running', 'blocked'):
+            operation = forge.forge_finish.identity('coding_session', None)
+            forge._record_finish(task, operation, state, state, verification_id='check')
+        self.assertEqual(task['status'], 'active')
+        proposal = dict(id=pid, status='merged', branch='proposal/' + pid, merge_commit='b' * 40)
+        with (mock.patch.object(forge, 'STATE_DIR', self.tmp / 'state'),
+              mock.patch.object(forge.selfdev, 'REPO', self.tmp),
+              mock.patch.object(forge.selfdev, 'get', return_value=proposal)):
+            self.assertEqual(forge.reconcile_submitted_tasks(), 1)
+            self.assertEqual(forge.reconcile_submitted_tasks(), 0)
+        result = self._read()
+        self.assertEqual(result['status'], 'done')
+        self.assertEqual(result['proposal_fate']['merge_sha'], 'b' * 40)
+        self.assertEqual(result['finish_operations'], task['finish_operations'])
+        self.assertIn('historical finish:', '\n'.join(forge._finish_status(result)))
+        self.assertEqual(self._read('unrelated')['status'], 'active')
+
+    def test_terminal_proposal_does_not_clear_another_calls_pending_receipt(self):
+        pid, tid = 'de64316c', 'code-32d32e70'
+        root = str((self.tmp / '.proposals' / pid).resolve())
+        self._submitted(status='active', cleanup='selfdev', branch='proposal/' + pid,
+                        root=root, worktree_root=root)
+        task = self._read()
+        call = dict(run_id='run-old', call_id='finish-old', tool='coding_session',
+                    args=dict(action='finish', task_id=tid))
+        operation = forge.forge_finish.identity('coding_session', call)
+        prior = forge._record_finish(task, operation, 'submitting', 'Outcome unknown')
+        terminal = dict(id=pid, status='merged', branch='proposal/' + pid, merge_commit='b' * 40)
+        with (mock.patch.object(forge, 'STATE_DIR', self.tmp / 'state'),
+              mock.patch.object(forge.selfdev, 'REPO', self.tmp),
+              mock.patch.object(forge.selfdev, 'get', return_value=terminal)):
+            self.assertEqual(forge.reconcile_submitted_tasks(), 1)
+            self.assertEqual(forge.reconcile_submitted_tasks(), 0)
+            self.assertIsNone(forge.operation_receipt(**call))
+        row = self._read()
+        self.assertEqual(row['status'], 'done')
+        self.assertEqual(row['finish_pending'], operation)
+        self.assertEqual(forge.forge_finish.lookup(row, 'finish_operations', operation), prior)
+        self.assertEqual(row['proposal_fate']['merge_sha'], 'b' * 40)
+        forge._record_finish(row, operation, 'blocked', 'Original refusal recovered late')
+        self.assertEqual(self._read()['submission_status'], 'merged')
+
 
 class LostSaysWhatWasAlreadyDone(unittest.TestCase):
     def setUp(self):

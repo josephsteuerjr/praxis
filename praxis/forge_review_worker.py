@@ -16,7 +16,7 @@ import forge_wire
 
 
 class ReviewAdapter:
-    tools = windows.TOOLS
+    tools = windows.tools_for(windows.PACKED)
 
     def prepare(self, llm, request):
         self.root = Path(request['root']).resolve()
@@ -26,7 +26,7 @@ class ReviewAdapter:
         self.policy = forge_wire.policy(llm, request)
         # Journal.start verifies the exact checkpoint, assignment and replay before resuming.
         checkpoint = self.unit / 'checkpoint.json'
-        self.protocol = windows.PROTOCOL
+        self.protocol = windows.PACKED
         if checkpoint.exists():
             self.protocol = windows.critic_object(checkpoint.read_bytes())['review_book']['protocol']
         self.tools = windows.tools_for(self.protocol)
@@ -43,7 +43,7 @@ class ReviewAdapter:
         if name != 'review_source':
             raise ValueError('review_source only; notes belong to an answered window')
         source = windows.Source(self.root, self.subject, self.expected)
-        return windows.dump(source.page(args, 8000))
+        return windows.dump(source.page(args, windows.MAX_PAGE, protocol=self.protocol))
 
     def run_windows(self, journal, request_path, request):
         self.state = journal.state

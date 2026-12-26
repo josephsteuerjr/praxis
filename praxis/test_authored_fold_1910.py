@@ -757,7 +757,7 @@ class AuthoredFold(Base):
         self.assertNotIn('fold_offers_unreadable', agent.build_state_evidence_block())
         ml._note_fold_offer(ROOM, {'count': 9, 'tokens': 1, 'fold': 2})
         self.assertEqual(sorted(ml.fold_offers()), [ROOM])
-        self.assertIn(ROOM, agent.build_state_evidence_block())
+        self.assertNotIn('"label":"fold_offers"', agent.build_state_evidence_block())
         self.assertTrue(ml.clear_fold_offer(ROOM))
         self.assertEqual(ml.fold_offers(), {})
 

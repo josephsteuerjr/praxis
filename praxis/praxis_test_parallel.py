@@ -36,6 +36,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -45,8 +46,8 @@ RUNNER = REPO / "praxis_test.py"
 
 # «Ran 2822 tests in 370.123s» и хвост «FAILED (failures=1, skipped=1)» / «OK».
 _RAN = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s", re.M)
-_OUTCOME = re.compile(r"^(OK|FAILED)(?:\s+\((.*)\))?\s*$", re.M)
-_FAILNAME = re.compile(r"^(?:FAIL|ERROR): (\S+)", re.M)
+_OUTCOME = re.compile(r"^(OK|FAILED)(?: +\((.*)\))? *$", re.M)
+_SHARD_RESULT = "#shard-result "
 
 
 def discover_modules() -> list[str]:
@@ -96,43 +97,8 @@ def run_shard_here(names: list[str]) -> int:
     import praxis_test  # noqa: F401 — импорт активирует песочницу ДО импорта тестов
     import unittest
 
-    class _PerModuleResult(unittest.TextTestResult):
-        """Накопитель времени каждого модуля.
-
-        Граница намеренно стоит вокруг suite модуля, а не вокруг отдельных
-        `startTest`/`stopTest`: unittest вызывает `setUpClass` до первого и
-        `tearDownClass` после последнего такого хука. Для балансировки важна вся
-        реальная работа модуля, включая эти общие фикстуры.
-        """
-
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.module_seconds: dict[str, float] = {}
-
-    class _MeasuredModuleSuite(unittest.TestSuite):
-        """Одна named suite с честной границей class fixtures вокруг неё."""
-
-        def __init__(self, name: str, tests):
-            super().__init__(tests)
-            self._module_name = name
-
-        def run(self, result, debug=False):
-            started = time.perf_counter()
-            try:
-                return super().run(result, debug)
-            finally:
-                # The outer aggregate suite would normally close the last test class
-                # only after this wrapper returns.  Close at the module boundary so
-                # `tearDownClass` belongs to the module that opened it — and so the
-                # measured interval is the work the shard actually spends on it.
-                self._tearDownPreviousClass(None, result)
-                result.module_seconds[self._module_name] = (
-                    result.module_seconds.get(self._module_name, 0.0)
-                    + time.perf_counter() - started
-                )
-
     loader = unittest.TestLoader()
-    suite = unittest.TestSuite()
+    suites = []
     for name in names:
         try:
             tests = loader.loadTestsFromName(name)
@@ -146,25 +112,71 @@ def run_shard_here(names: list[str]) -> int:
                 self.fail(f"модуль {_name} не импортировался: {_msg}")
 
             setattr(_ImportFailure, f"test_import_{name}", _fail)
-            # ⚑ И `__module__` тоже: по нему счётчик относит время, и без него
-            # непроимпортировавшийся модуль записался бы в счёт самого гейта.
             _ImportFailure.__qualname__ = _ImportFailure.__name__ = name
             _ImportFailure.__module__ = name
-            # ⚠ Именно СПИСКОМ: `_MeasuredModuleSuite.__init__` отдаёт аргумент
-            # в `TestSuite.__init__` → `addTests`, а тот по нему итерируется. Голый
-            # TestCase не итерируем: шард падал TypeError'ом ДО первого теста
-            # и объявлял весь прогон недействительным — ровно та немота,
-            # которую эта ветвь и заводилась предотвращать.
-            tests = [_ImportFailure(f"test_import_{name}")]
-        suite.addTest(_MeasuredModuleSuite(name, tests))
-    result = unittest.TextTestRunner(verbosity=1, resultclass=_PerModuleResult).run(suite)
-    # Родитель разбирает вывод регулярками — отдаём ему числа тем же способом.
-    for name, seconds in sorted(getattr(result, "module_seconds", {}).items()):
-        print(f"#module-seconds {name} {seconds:.3f}")
-    return 0 if result.wasSuccessful() else 1
+            tests = unittest.TestSuite([_ImportFailure(f"test_import_{name}")])
+        suites.append((name, tests))
+
+    module_seconds: dict[str, float] = {}
+
+    def run_modules(result):
+        for name, suite in suites:
+            if result.shouldStop:
+                break
+            started = time.perf_counter()
+            # Each suite runs at unittest's top level: its own class and module
+            # fixtures close once, inside the timed interval. unittest leaves
+            # the previous class cursor set even after that teardown.
+            suite(result)
+            result._previousTestClass = None
+            if result.shouldStop:
+                # Even the last suite can stop before it runs all its tests.
+                break
+            module_seconds[name] = module_seconds.get(name, 0.0) + (
+                time.perf_counter() - started
+            )
+
+    result = unittest.TextTestRunner(verbosity=1).run(run_modules)
+    ok = result.wasSuccessful()
+    # TestResult retains full identities for subtests, import/fixture errors and
+    # unexpected successes. Human-readable FAIL/ERROR headings are not a protocol.
+    failures = [test.id() for test, _ in result.failures + result.errors]
+    failures.extend(test.id() for test in result.unexpectedSuccesses)
+    lines = [f"#module-seconds {name} {seconds:.3f}"
+             for name, seconds in sorted(module_seconds.items())]
+    lines.append(_SHARD_RESULT + json.dumps({
+        "tests": result.testsRun, "ok": ok, "failures": sorted(set(failures)),
+        "skipped": [case.id() for case, _ in result.skipped],
+    }))
+    # A test may have printed a fragment without a terminating newline.
+    print("\n" + "\n".join(lines), flush=True)
+    return 0 if ok else 1
 
 
-_MODSECS = re.compile(r"^#module-seconds (\S+) ([0-9.]+)$", re.M)
+_MODSECS = re.compile(r"^#module-seconds (\S+) (\d+(?:\.\d+)?)$", re.M)
+
+
+def _read_shard_result(stdout: str) -> tuple[dict, list[tuple[str, str]]]:
+    lines = stdout.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].startswith(_SHARD_RESULT):
+            break
+    else:
+        return {}, []
+    try:
+        result = json.loads(lines[i][len(_SHARD_RESULT):])
+    except ValueError:
+        return {}, []
+    if not (isinstance(result, dict) and type(result.get("tests")) is int
+            and type(result.get("ok")) is bool and isinstance(result.get("failures"), list)
+            and isinstance(result.get('skipped'), list)
+            and all(isinstance(name, str) and name for name in result["failures"] + result['skipped'])):
+        return {}, []
+    measured = []
+    while i and (match := _MODSECS.fullmatch(lines[i - 1])):
+        measured.append(match.groups())
+        i -= 1
+    return result, measured
 
 
 def run_shard(names: list[str], index: int) -> dict:
@@ -176,26 +188,44 @@ def run_shard(names: list[str], index: int) -> dict:
     env.pop("PRAXIS_BASE", None)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
-    proc = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), "--run-shard", ",".join(names)],
-        cwd=str(REPO), env=env, capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
-    )
-    blob = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    ran = _RAN.search(blob)
-    outcome = _OUTCOME.search(blob)
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--run-shard", ",".join(names)],
+            cwd=str(REPO), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
+        stdout, stderr, returncode = proc.stdout or "", proc.stderr or "", proc.returncode
+    except OSError as exc:
+        stdout, stderr, returncode = "", str(exc), None
+    report, measurements = _read_shard_result(stdout)
+    tests = report.get("tests", 0)
+    failures = report.get("failures", [])
+    timings = {name: float(value) for name, value in measurements}
+    outcome = _OUTCOME.findall(stderr)
+    problem = ""
+    if not report:
+        problem = "нет итоговой записи шарда"
+    elif returncode != (0 if report["ok"] else 1):
+        problem = "код процесса не соответствует результату unittest"
+    elif tests <= 0:
+        problem = "не выполнено ни одного теста"
+    elif set(timings) != set(names) or len(timings) != len(measurements):
+        problem = "нет ровно одного измерения на каждый модуль шарда"
+    elif report["ok"] == bool(failures):
+        problem = "вердикт unittest не соответствует списку падений"
     return {
         "index": index,
         "modules": names,
-        "tests": int(ran.group(1)) if ran else 0,
+        "tests": tests,
         "seconds": round(time.monotonic() - started, 1),
-        "ok": bool(outcome and outcome.group(1) == "OK"),
-        "detail": outcome.group(2) if (outcome and outcome.group(2)) else "",
-        "failures": sorted(set(_FAILNAME.findall(blob))),
-        "module_seconds": {name: float(value)
-                           for name, value in _MODSECS.findall(blob)},
-        "returncode": proc.returncode,
-        "blob": blob,
+        "ok": not problem and report["ok"],
+        "complete": not problem,
+        "detail": problem or (outcome[-1][1] if outcome else ""),
+        "failures": failures,
+        "skipped": report.get('skipped', []),
+        "module_seconds": timings,
+        "returncode": returncode,
+        "blob": stdout + "\n" + stderr,
     }
 
 
@@ -204,35 +234,23 @@ def run_serial(names: list[str]) -> dict:
 
 
 def _save_durations(results: list[dict]) -> None:
-    """Пишем измеренное время каждого модуля; деление поровну осталось запасным путём.
-
-    ⚠ ПОЧЕМУ ЭТО НЕ МЕЛОЧЬ. Прежняя запись делила время шарда поровну между его
-    модулями, и комментарий обещал, что «сходится за пару прогонов». Не сходилось:
-    каждый прогон заново размазывал среднее по тем же модулям, и в файле оказалось
-    141 модуль из 143 всего с ТРЕМЯ различными значениями — тремя средними по шардам.
-    Жадная упаковка честно паковала по этим числам, то есть по вымыслу; на проде это
-    давало 173 с в одном шарде против 51 в другом.
-
-    Запасной путь нужен: `run_serial` и старые записи чисел по модулям не дают, и
-    отсутствие измерения не должно стирать то, что уже известно.
-    """
+    """Обновляем историю по полным измерениям, без вымышленных средних по шарду."""
     known = _load_durations()
     for row in results:
-        if not row["modules"]:
-            continue
-        measured = row.get("module_seconds") or {}
-        if measured:
-            for name, seconds in measured.items():
-                known[name] = round((known.get(name, seconds) + seconds) / 2, 2)
-            continue
-        share = row["seconds"] / len(row["modules"])
-        for name in row["modules"]:
-            known[name] = round((known.get(name, share) + share) / 2, 2)
+        for name, seconds in row["module_seconds"].items():
+            known[name] = round((known.get(name, seconds) + seconds) / 2, 2)
     try:
         DURATIONS.write_text(json.dumps(known, ensure_ascii=False, indent=1, sort_keys=True),
                              encoding="utf-8")
     except Exception:
         pass
+
+
+def _show_incomplete(rows: list[dict]) -> None:
+    for row in rows:
+        print(f"\n⚠ ШАРД {row['index']} НЕПОЛОН (код {row['returncode']}): "
+              f"{row['detail']}\n{row['blob'][-1200:]}", file=sys.stderr)
+    print("ПРОГОН НЕДЕЙСТВИТЕЛЕН: выполнение набора не подтверждено", file=sys.stderr)
 
 
 def main() -> int:
@@ -251,50 +269,47 @@ def main() -> int:
     buckets = shard(modules, jobs)
 
     print(f"модулей {len(modules)}, процессов {len(buckets)}", file=sys.stderr)
+    if not buckets:
+        print("ПРОГОН НЕДЕЙСТВИТЕЛЕН: нет модулей для запуска", file=sys.stderr)
+        return 2
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
         results = list(pool.map(lambda pair: run_shard(*pair),
                                 [(names, i) for i, names in enumerate(buckets)]))
     wall = time.monotonic() - started
-    _save_durations(results)
 
     total = sum(r["tests"] for r in results)
     failures = sorted({f for r in results for f in r["failures"]})
     print()
     for r in sorted(results, key=lambda x: -x["seconds"]):
         mark = "OK " if r["ok"] else "КРАСНЫЙ"
-        print(f"  шард {r['index']}: {r['tests']:>4} тестов за {r['seconds']:>6.1f}с  {mark}"
+        print(f"  шард {r['index']}: {r['tests']:>4} учтено, пропусков {len(r['skipped'])} за {r['seconds']:>6.1f}с  {mark}"
               f"  ({len(r['modules'])} модулей, дольше всех: {r['modules'][0] if r['modules'] else '—'})")
-    print(f"\nВСЕГО {total} тестов за {wall:.1f}с стены")
+    print(f"\nВСЕГО {total} тестов за {wall:.1f}с стены; пропусков {sum(len(r['skipped']) for r in results)}")
     if failures:
         print(f"ПАДЕНИЙ {len(failures)}:")
         for name in failures:
             print("  ", name)
-    else:
-        print("падений нет")
 
     # Сумма по шардам обязана сойтись с числом модулей: молчаливо потерянный шард
     # выглядел бы как «стало меньше падений».
-    covered = sum(len(r["modules"]) for r in results)
-    if covered != len(modules):
-        print(f"⚠ ПОКРЫТО {covered} модулей из {len(modules)} — раскладка потеряла часть",
+    covered = Counter(name for r in results for name in r["modules"])
+    if covered != Counter(modules):
+        print("ПРОГОН НЕДЕЙСТВИТЕЛЕН: состав шардов не совпал с запрошенными модулями",
               file=sys.stderr)
         return 2
-    mute = [r for r in results if not r["tests"] and r["modules"]]
-    if mute:
-        # ⚠ Немой шард ОПАСНЕЕ красного: его тесты не выполнились, а итог выглядит
-        # как «меньше падений». Именно так 28.07 потерялись 750 тестов и вылезло
-        # мнимое «множества разошлись». Это отказ прогона, а не заметка в логе.
-        for r in mute:
-            print(f"\n⚠ ШАРД {r['index']} НЕ ВЫПОЛНИЛ НИ ОДНОГО ТЕСТА "
-                  f"({len(r['modules'])} модулей, код {r['returncode']}):", file=sys.stderr)
-            print(r["blob"][-1200:], file=sys.stderr)
-        print("ПРОГОН НЕДЕЙСТВИТЕЛЕН: часть набора не выполнялась", file=sys.stderr)
+    incomplete = [r for r in results if not r["complete"]]
+    if incomplete:
+        _show_incomplete(incomplete)
         return 2
+    _save_durations(results)
 
     if args.verify:
         print("\n— контрольный последовательный прогон —", file=sys.stderr)
         ser = run_serial(modules)
+        if not ser["complete"]:
+            _show_incomplete([ser])
+            return 2
         same = set(ser["failures"]) == set(failures)
         print(f"последовательно: {ser['tests']} тестов за {ser['seconds']}с, "
               f"падений {len(ser['failures'])}")
@@ -314,7 +329,10 @@ def main() -> int:
         print(f"сошлось: то же число тестов и те же падения; "
               f"ускорение {ser['seconds'] / max(wall, 0.1):.1f}×")
 
-    return 1 if failures else 0
+    if all(r["ok"] for r in results):
+        print("падений нет")
+        return 0
+    return 1
 
 
 if __name__ == "__main__":

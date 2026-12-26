@@ -82,6 +82,78 @@ class LiveHands(unittest.TestCase):
         self.assertEqual(rows[0]['args'],{'value':'hello'})
         self.assertTrue(any(x.get('kind')=='tool_result' and x.get('call_id')==rows[0]['call_id'] for x in self.manager.events(self.current.run_id)))
 
+    def test_pilot_nested_hands_settle_without_claiming_native_model_provenance(self):
+        names = ('coding_session', 'remind_self', 'coding_agent', 'coding_review', 'coding_verify')
+        def capture(action, task_id=None):
+            self.calls.append(dict(agent._TOOL_EXECUTION.get()))
+            return 'fixture-receipt:' + action
+        self.catalog.update({name: {'name': name} for name in names})
+        with patch.dict(os.environ, PRAXIS_LINKED_WORK='pilot-v2'), \
+             patch.dict(agent.TOOL_IMPL, dict.fromkeys(names, capture)):
+            result = self.call(f"for name in {names!r}:\n"
+                " args = dict(task_id='code-12345678',action='status') if name=='coding_review' else dict(action='list')\n"
+                " print(h.hand(name,**args)['content'])")
+        nested = self.nested()
+        rid = self.current.run_id
+        self.manager.store_result(rid, str(result), name='python', call_id=self.last_execution['call_id'])
+        self.assertFalse(self.manager.outstanding_tools(rid), str(result))
+        self.assertEqual([x['tool'] for x in self.calls], list(names))
+        self.assertTrue(all('model_request' not in x for x in self.calls))
+        self.assertEqual([x['tool'] for x in nested], list(names))
+        self.assertEqual(str(result).count('fixture-receipt:'), len(names))
+        self.assertTrue(agent._finish_durable_run(rid, 'done', strict=True))
+
+    def test_setup_failure_caught_by_script_does_not_strand_the_chat(self):
+        rid = self.current.run_id
+        real = agent.tool_report.attach
+        def attach(slot):
+            if (agent._TOOL_EXECUTION.get() or {}).get('tool') == 'fixture':
+                raise RuntimeError('private setup error')
+            return real(slot)
+        with patch.object(agent.tool_report, 'attach', attach):
+            result = self.call("try:h.hand('fixture')\nexcept (h.InDoubt,h.Refused):pass")
+        self.assertFalse(self.calls)
+        self.assertFalse(self.nested())
+        self.assertIn('not started', str(result))
+        self.assertNotIn('private setup error', str(result))
+        self.manager.store_result(rid, str(result), name='python', call_id=self.last_execution['call_id'])
+        self.assertTrue(agent._finish_durable_run(rid, 'done', strict=True))
+
+    def test_lost_nested_receipt_stops_parent_even_when_script_catches_error(self):
+        rid = self.current.run_id
+        store = self.manager.store_result
+        def lose(*args, **kw):
+            if kw.get('name') == 'fixture':
+                raise OSError('fixture cannot persist')
+            return store(*args, **kw)
+        with patch.object(self.manager, 'store_result', lose), self.assertRaises(agent.RunStopped):
+            self.call("for key in ('one','one','two'):\n try:h.hand('fixture',value=key,_request_id=key)\n except (h.InDoubt,h.Refused):pass")
+        self.assertEqual(self.calls, ['one'])
+        self.assertEqual(self.manager.manifest(rid)['status'], 'in_doubt')
+        self.assertIn(self.nested()[0]['call_id'], self.manager.outstanding_tools(rid))
+
+    def test_nested_linked_choice_cannot_start_a_decision(self):
+        self.catalog['coding_session'] = {'name':'coding_session'}
+        with patch.dict(os.environ, PRAXIS_LINKED_WORK='pilot-v2'):
+            result = self.call("try:h.hand('coding_session', action='work', work={'action':'finish'})\n"
+                               "except h.Refused:print('direct-only')")
+        self.assertIn('direct-only', str(result))
+        self.assertFalse(self.nested())
+
+    def test_real_nested_forge_list_allows_chat_to_close(self):
+        self.catalog['coding_session'] = {'name':'coding_session'}
+        with patch.dict(os.environ, PRAXIS_LINKED_WORK='pilot-v2'), \
+             patch.object(forge, 'list_tasks', return_value='list-fixture') as listing:
+            result = self.call("print(h.hand('coding_session',action='list')['content'])")
+        self.assertIn('list-fixture', str(result))
+        listing.assert_called_once_with()
+        child, = self.nested()
+        rid = self.current.run_id
+        self.manager.store_result(rid, str(result), name='python', call_id=self.last_execution['call_id'])
+        events = [e['kind'] for e in self.manager.events(rid) if e.get('call_id') == child['call_id']]
+        self.assertEqual((events.count('tool_dispatch'), events.count('tool_result')), (1, 1))
+        self.assertTrue(agent._finish_durable_run(rid, 'done', strict=True))
+
     def test_same_request_id_different_intent_refuses_before_second_effect(self):
         out=self.call("h.hand('fixture',value='first',_request_id='same')\ntry:h.hand('fixture',value='second',_request_id='same')\nexcept h.Refused:print('CONFLICT')")
         self.assertIn('CONFLICT',str(out));self.assertEqual(self.calls,['first'])

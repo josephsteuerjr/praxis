@@ -580,10 +580,10 @@ class Transport(unittest.TestCase):
     def test_run_owned_adapter_gets_timeout_without_changing_shared_configuration(self):
         import llm, model_step, run_context
         with patch.object(run_context,"current_run",return_value=SimpleNamespace(run_id="r")), \
-             patch.dict(os.environ,PRAXIS_TEST=""),patch.object(llm,"_TEST_CLIENTS",{}), \
+             patch.dict(os.environ,PRAXIS_TEST="",PRAXIS_OPENAI_CACHE_LAYOUT=""),patch.object(llm,"_TEST_CLIENTS",{}), \
              patch.object(llm,"_config",return_value={}),patch.object(model_step,"call") as call:
             with llm.single_provider_attempt(io_timeout=12.0):
                 llm._call("openai","sample",_resolved=True,system="test")
-            call.assert_called_once_with("openai","sample",dict(system="test",_io_timeout=12.0),
+            call.assert_called_once_with("openai","sample",dict(system="test",_io_timeout=12.0,_cache_layout="legacy"),
                                          {},single_attempt=True)
             self.assertIsNone(llm._ATTEMPT_TIMEOUT.get())

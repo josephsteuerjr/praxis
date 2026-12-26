@@ -773,6 +773,14 @@ def read_scope(peer_id, topic_id=None) -> ReadScope:
     return ReadScope(False, frozenset(members), word, place)
 
 
+@contextlib.contextmanager
+def locked_read_scope(conversation_id):
+    """Keep the election stable across a compact's final compare and link only."""
+    peer = room_of(conversation_id)
+    with _LOCK, _process_lock(peer):
+        yield read_scope(peer, topic_of(conversation_id))
+
+
 def orientation_line(peer_id, topic_id, selector: str, forum_status: str) -> str:
     """Как назвать ей эту ветку — по свидетельству, а не по умолчанию.
 

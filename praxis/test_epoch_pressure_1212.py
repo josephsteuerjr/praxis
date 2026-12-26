@@ -1,4 +1,5 @@
 """Admission under archive growth, revision churn and retained triggers."""
+import asyncio
 import os
 import unittest
 from unittest import mock
@@ -23,106 +24,149 @@ class Pressure(unittest.TestCase):
     prepare = archive.ArchiveRepair.prepare
 
     def full(self):
-        self.enterContext(mock.patch.dict(os.environ, {er.LEVER: "1", er._EARLY: "1"}))
-        self.enterContext(mock.patch.object(er, "_HINTS", {}))
-        self.enterContext(mock.patch.object(er, "_COOLDOWN", {}))
+        self.enterContext(mock.patch.dict(os.environ, {er.LEVER: "1"}))
+        self.enterContext(mock.patch.object(er.addressed_replies, "BASE", self.f.base))
         self.scope = self.enterContext(mock.patch.object(
             routes, "read_scope", return_value=routes.ReadScope(True, None, None, fixture.ROOM)))
-        original = self.sources((10, 20) * 55)
-        os.environ[fe.MAX_CHARS_ENV] = str(original["capacity"]["chars"] * 11 // 10)
-        return self.prepare()
+        return self.sources((10, 20) * 55)
+
+    def park_overflow(self, selected):
+        os.environ[fe.MAX_CHARS_ENV] = str(selected["capacity"]["chars"] - 200)
+        with self.assertRaises(fe.EpochUnavailable) as refusal:
+            fe.require_servable(self.prepare())
+        rid = er.park(fixture.ROOM, queue.trigger(110), refusal.exception.selection,
+                      str(refusal.exception))
+        request, = er.pending()
+        self.assertEqual(request["id"], rid)
+        return request
+
+    async def worker_tick(self):
+        with mock.patch.object(runner, "_EPOCH_REPAIR_TASK", None), \
+             mock.patch.object(runner, "_passing", set()), \
+             mock.patch.object(runner, "_group_wakes", {}), \
+             mock.patch.object(runner, "_group_wakes_waiting", {}):
+            await runner._epoch_repair_once()
+            task = runner._EPOCH_REPAIR_TASK
+            if task is not None:
+                await task
+            return task
 
     @staticmethod
     def reply(*args, **kwargs):
         return llm.LLMResponse(text="Small factual technical recap", model="test-helper")
 
-    def test_many_wakes_only_one_hint_and_no_early_voice_or_source_loss(self):
+    def test_admitted_tape_does_not_start_idle_helper_or_change_archive(self):
         original = self.full()
+        cap = original["capacity"]["chars"] * 11 // 10
+        os.environ[fe.MAX_CHARS_ENV] = str(cap)
         raw = gc.archive_path(fixture.ROOM).read_bytes()
-        with mock.patch.object(llm, "chat", side_effect=self.reply) as call:
-            for _ in range(500):
-                er.offer_archive_check(fixture.ROOM, original)
+        route = mock.Mock(peer_id=fixture.ROOM, topic_id=None)
+        with mock.patch.object(runner, "_route_from_state", return_value=route), \
+             mock.patch.object(runner.agent, "_summary_context_budget", return_value=7000), \
+             mock.patch.object(llm, "chat", side_effect=self.reply) as call:
+            self.assertTrue(er.enabled())
+            for _ in range(2):
+                frozen = {}
+                text, _ = runner._group_context_frozen(fixture.ROOM, {}, epoch_sink=frozen)
+                self.assertIn("exact source 1 ", text)
+                self.assertIn("exact source 110 ", text)
+                self.assertTrue(frozen["capacity"]["within"])
+                self.assertGreater(5 * frozen["capacity"]["chars"], 4 * cap)
+            self.assertIsNone(asyncio.run(self.worker_tick()))
             call.assert_not_called()
-            hint = er.next_archive_check()
-            self.assertIsNone(er.next_archive_check())
-            self.assertEqual(er.check_archive(hint)["state"], "progress")
-            self.assertIsNone(er.check_archive(hint))
-            call.assert_called_once()
-        after = self.prepare()
         self.assertEqual(gc.archive_path(fixture.ROOM).read_bytes(), raw)
-        self.assertIn("exact source 110", self.f.text(after))
-        self.assertLess(after["capacity"]["chars"], original["capacity"]["chars"])
-        self.assertEqual(len(after["residuals"]), 110)
-        self.assertTrue(after["complete"])
+        self.assertEqual(ar.receipts(fixture.ROOM), [])
         self.assertEqual(er.pending(), [])
 
-    def test_provider_error_cooled_without_replaying_hint(self):
-        original = self.full()
-        er.offer_archive_check(fixture.ROOM, original)
-        hint = er.next_archive_check()
-        er.offer_archive_check(fixture.ROOM, original)
-        with mock.patch.object(llm, "chat", side_effect=RuntimeError("busy")):
-            with self.assertRaisesRegex(RuntimeError, "busy"):
-                er.check_archive(hint)
-        er.offer_archive_check(fixture.ROOM, original)
-        self.assertIsNone(er.next_archive_check())
-        self.assertEqual(er.pending(), [])
+    def test_provider_error_defers_retained_request_without_idle_retry(self):
+        request = self.park_overflow(self.full())
+        with mock.patch.object(llm, "chat", side_effect=RuntimeError("busy")) as call:
+            self.assertIsNotNone(asyncio.run(self.worker_tick()))
+            row = er._rows()[-1]
+            self.assertEqual((row["event"], row["id"], row["consecutive_errors"]),
+                             ("retry", request["id"], 1))
+            self.assertIsNone(asyncio.run(self.worker_tick()))
+            call.assert_called_once()
+        self.assertEqual([r["id"] for r in er.pending(now=row["retry_at"])], [request["id"]])
+        self.assertEqual(ar.receipts(fixture.ROOM), [])
 
     def test_flood_during_recap_has_no_gap_and_latest_bytes_are_preserved(self):
-        original = self.full()
-        er.offer_archive_check(fixture.ROOM, original)
+        request = self.park_overflow(self.full())
+        raw = gc.archive_path(fixture.ROOM).read_bytes()
 
-        hint = er.next_archive_check()
-        self.assertIsNotNone(er._saved_archive(hint))
         def grow(*args, **kwargs):
             for i in range(111, 151):
                 self.f.add(i, "fresh #"+str(i), topic=10, reply=99)
             updated = self.prepare()
-            self.assertIsNotNone(er._saved_archive(hint), (updated["n"], updated["capacity"], hint))
+            self.assertEqual(updated["n"], request["selection"]["n"])
+            self.assertFalse(updated["capacity"]["within"])
             return self.reply()
-        with mock.patch.object(llm, "chat", side_effect=grow):
-            self.assertEqual(er.check_archive(hint)["state"], "progress")
+
+        with mock.patch.object(llm, "chat", side_effect=grow) as call:
+            self.assertEqual(er.repair_step(request)["state"], "progress")
+            call.assert_called_once()
         after = self.prepare()
         self.assertTrue(after["complete"])
+        fe.require_servable(after)
         self.assertEqual(len(after["residuals"]), 150)
+        self.assertTrue(gc.archive_path(fixture.ROOM).read_bytes().startswith(raw))
         for i in range(111, 151):
             self.assertEqual(self.f.text(after).count("fresh #" + str(i)), 1)
 
-    def test_disabled_no_pressure_changed_scope_incomplete_and_unlimited(self):
-        selected = self.full()
-        for cap in (0, selected["capacity"]["chars"] * 2):
-            er.offer_archive_check(fixture.ROOM, dict(selected, capacity=dict(selected["capacity"], cap=cap)))
-        er.offer_archive_check(fixture.ROOM, dict(selected, complete=False))
-        with mock.patch.dict(os.environ, {er._EARLY: "0"}):
-            er.offer_archive_check(fixture.ROOM, selected)
-        self.assertIsNone(er.next_archive_check())
-        er.offer_archive_check(fixture.ROOM, selected)
-        hint = er.next_archive_check()
-        with mock.patch.object(llm, "chat", side_effect=AssertionError("not allowed")):
+    def test_disabled_and_changed_scope_do_not_call_helper(self):
+        request = self.park_overflow(self.full())
+        with mock.patch.object(llm, "chat", side_effect=AssertionError("not allowed")) as call:
             with mock.patch.dict(os.environ, {er.LEVER: "0"}):
-                self.assertIsNone(er.check_archive(hint))
+                self.assertIsNone(asyncio.run(self.worker_tick()))
             self.scope.return_value = routes.ReadScope(False, None, None, fixture.ROOM)
-            self.assertIsNone(er.check_archive(hint))
+            result = er.repair_step(request)
+            self.assertEqual(result["state"], "retry")
+            self.assertEqual(result["reason"], "archive_scope_or_state_changed")
+            call.assert_not_called()
+        self.assertEqual(ar.receipts(fixture.ROOM), [])
 
     def test_privilege_revocation_during_call_discards_recap(self):
-        original = self.full()
-        er.offer_archive_check(fixture.ROOM, original)
+        request = self.park_overflow(self.full())
+
         def revoke(*args, **kwargs):
             os.environ[er.LEVER] = "0"
             return self.reply()
-        with mock.patch.object(llm, "chat", side_effect=revoke):
-            self.assertIsNone(er.check_archive(er.next_archive_check()))
+
+        with mock.patch.object(llm, "chat", side_effect=revoke) as call:
+            self.assertEqual(er.repair_step(request)["reason"], "archive_changed")
+            call.assert_called_once()
+        self.assertEqual(er._rows()[-1]["event"], "proof_retry")
+        self.assertEqual(ar.receipts(fixture.ROOM), [])
+
+    def test_new_capacity_admits_tape_during_recap_without_publishing_it(self):
+        original = self.full()
+        request = self.park_overflow(original)
+
+        def raise_cap(*args, **kwargs):
+            size = original["capacity"]["chars"]
+            os.environ[fe.MAX_CHARS_ENV] = str(size * 11 // 10)
+            return self.reply()
+
+        with mock.patch.object(llm, "chat", side_effect=raise_cap) as call:
+            self.assertEqual(er.repair_step(request)["reason"], "archive_changed")
+            self.assertEqual(er.repair_step(request)["state"], "ready")
+            call.assert_called_once()
         self.assertEqual(ar.receipts(fixture.ROOM), [])
 
     def test_overflow_prefers_exact_archive_without_blocking_hot_writer(self):
-        selected = self.full()
-        os.environ[fe.MAX_CHARS_ENV] = str(selected["capacity"]["chars"] - 200)
-        request = dict(id="r", chat=fixture.ROOM, selection=dict(scope=selected["scope"]))
+        request = self.park_overflow(self.full())
+        raw = gc.archive_path(fixture.ROOM).read_bytes()
         with mock.patch.object(ml, "prepare_repair_fold", side_effect=AssertionError("place lock")), \
-                mock.patch.object(llm, "chat", side_effect=self.reply):
+                mock.patch.object(llm, "chat", side_effect=self.reply) as call:
             self.assertEqual(er.repair_step(request)["state"], "progress")
             self.assertEqual(er.repair_step(request)["state"], "ready")
-        self.assertIn("exact source 110", self.f.text(self.prepare()))
+            call.assert_called_once()
+        after = self.prepare()
+        self.assertEqual(gc.archive_path(fixture.ROOM).read_bytes(), raw)
+        self.assertIn("exact source 110", self.f.text(after))
+        self.assertEqual(len(after["residuals"]), 110)
+        self.assertTrue(after["complete"])
+        self.assertEqual([r["id"] for r in er.pending()], [request["id"]])
 
 
 class Churn(unittest.TestCase):

@@ -356,8 +356,13 @@ def _git(*args: str, cwd: Path | None = None):
     if cwd is not None:
         raise RuntimeError("привилегированный Git в worktree предложения не используется")
     repository = _live_repository()
+    # Worktree/branch cleanup must not run past the lifetime of ledger custody.
+    handle = getattr(_LEDGER_OWNER, 'handle', None)
+    inherit = (handle.fileno(),) if (os.name == 'posix' and handle is not None
+                                     and args and args[0] in {'worktree', 'branch'}) else ()
     return subprocess.run(repository.argv(*args), env=_proposal_git_env(), capture_output=True,
-                          text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
+                          text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT,
+                          pass_fds=inherit)
 
 
 def _main_branch() -> str:
@@ -652,14 +657,17 @@ def _file_lock(path: Path, *, blocking: bool = True):
 _LEDGER_OWNER = threading.local()
 
 
-def _serialized(fn):
+def _serialized(fn=None, *, blocking=True):
+    if fn is None:
+        return lambda wrapped: _serialized(wrapped, blocking=blocking)
+
     @wraps(fn)
     def call(*args, **kwargs):
         lock = LEDGER.parent / ".state" / "proposals.lock"
         owner = (os.getpid(), lock)
         if getattr(_LEDGER_OWNER, "value", None) == owner:
             return fn(*args, **kwargs)
-        with _file_lock(lock) as lock_handle:
+        with _file_lock(lock, blocking=blocking) as lock_handle:
             prior = getattr(_LEDGER_OWNER, "value", None)
             prior_handle = getattr(_LEDGER_OWNER, "handle", None)
             _LEDGER_OWNER.value, _LEDGER_OWNER.handle = owner, lock_handle
@@ -2986,10 +2994,91 @@ def reviewer_gate(reviewer: str, review_task_id: str = "", review_id: str = "",
             "reviewer_subject_sha256": record["subject_sha256"]}
 
 
+def _submit_record(proposal, operation, state, message):
+    import forge_finish
+    facts = dict(proposal_id=proposal["id"], proposal_status=proposal["status"], message=message)
+    if proposal.get("submit_operation") == operation or state in {"merged", "already_merged"}:
+        tests = proposal.get("tests") or {}
+        facts.update(reviewed_commit=proposal.get("reviewed_commit"),
+                     target_ref=proposal.get("target_ref"), target_old=proposal.get("target_old"),
+                     tree_sha=tests.get("tree_sha"), review_id=proposal.get("review_id"),
+                     review_task_id=proposal.get("review_task_id"), test_status=test_status(tests),
+                     verification_id=proposal.get("verification_id"))
+    if state in {"merged", "already_merged"}:
+        facts["merge_sha"] = proposal.get("merge_commit")
+    return forge_finish.seal(operation, state, **facts)
+
+
+def submission_receipt(pid, operation):
+    """Lookup only. A later manual apply is not evidence that an earlier call merged."""
+    import forge_finish
+    proposal = get(pid) or {}
+    row = forge_finish.lookup(proposal, "submit_operations", operation)
+    if row and row.get("proposal_id") != pid:
+        raise ValueError("proposal receipt belongs to a different subject")
+    return row
+
+
+def recover_submission(pid, operation):
+    """Boot may reach the tool WAL before the normal proposal sweep."""
+    import forge_finish
+    row = submission_receipt(pid, operation)
+    if row and row['state'] in {'pending', 'unknown'}:
+        intent = (get(pid) or {}).get('merge_intent')
+        if isinstance(intent, dict) and intent.get('submit_operation') == operation:
+            try:
+                row = _settle_submitted_merge(pid, operation)
+            except BlockingIOError:
+                return None  # The submitter (or its Git child) still owns publication.
+    if row and forge_finish.proof(row):
+        return row
+    return None
+
+
+@_serialized(blocking=False)
+def _settle_submitted_merge(pid, operation):
+    current = get(pid) or {}
+    intent = current.get('merge_intent')
+    if isinstance(intent, dict) and intent.get('submit_operation') == operation:
+        _recover_merge(current, observe_only=True)
+    return submission_receipt(pid, operation)
+
+
 @_serialized
 def submit(pid: str, title: str, why: str = "", review: str = "", checked: str = "",
            override_reason: str = "", reviewer: str = "", review_task_id: str = "",
-           review_id: str = "", skip_tests: bool = False) -> str:
+           review_id: str = "", skip_tests: bool = False, *, _execution=None, _operation=None) -> str:
+    """A new tool call may poll/advance a proposal. A replay only reads its own result."""
+    import forge_finish
+    operation = _operation or forge_finish.identity("proposal", _execution)
+    key = operation["operation_id"]
+    proposal = get(pid)
+    if not proposal:
+        return forge_finish.Reply(f"Не вижу предложения {pid} — начни с proposal(action=start).",
+                                  forge_finish.seal(operation, "blocked", proposal_id=pid))
+    prior = submission_receipt(pid, operation)
+    if prior:
+        prior = recover_submission(pid, operation) or prior
+        return forge_finish.Reply(prior["message"], prior)
+    pending = _submit_record(proposal, operation, "pending", "Submit outcome unknown; inspect the proposal ledger.")
+    _update(pid, submit_operations={**proposal.get("submit_operations", {}), key: pending})
+    state, message = _submit_once(pid, title, why, review, checked, override_reason, reviewer,
+                                  review_task_id, review_id, skip_tests, operation=operation)
+    proposal = get(pid)
+    # The merge receipt is already committed with the merge SHA, before restart.
+    if state in {"merged", "running"}:
+        receipt = submission_receipt(pid, operation)
+        if receipt["state"] != state:
+            raise RuntimeError("no matching durable submission receipt")
+    else:
+        receipt = _submit_record(proposal, operation, state, message)
+        _update(pid, submit_operations={**proposal["submit_operations"], key: receipt})
+    return forge_finish.Reply(message, receipt)
+
+
+def _submit_once(pid: str, title: str, why: str = "", review: str = "", checked: str = "",
+           override_reason: str = "", reviewer: str = "", review_task_id: str = "",
+           review_id: str = "", skip_tests: bool = False, *, operation) -> tuple[str, str]:
     """Commit, verify, classify and enact Praxis's reviewed decision.
 
     review is her own verdict on the diff. Integration also requires a current
@@ -2998,29 +3087,30 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
     """
     t = get(pid)
     if not t:
-        return f"Не вижу предложения {pid} — начни с proposal(action=start)."
+        return "blocked", f"Не вижу предложения {pid} — начни с proposal(action=start)."
     if type(skip_tests) is not bool:
-        return "Не отправляю: skip_tests должен быть boolean."
+        return "blocked", "Не отправляю: skip_tests должен быть boolean."
     settled = _recover_merge(t)
     if settled and not settled["ok"]:
-        return "Не отправляю: " + settled["msg"]
+        return "unknown", "Не отправляю: " + settled["msg"]
     if settled or t["status"] not in ("building", "proposed"):
-        return f"Предложение {pid} уже {'merged' if settled else t['status']} — оно закрыто."
+        state = "already_merged" if settled or t["status"] == "merged" else "rejected" if t["status"] == "rejected" else "blocked"
+        return state, f"Предложение {pid} уже {'merged' if settled else t['status']} — оно закрыто."
     wt = worktree_path(pid)
     if not wt.exists():
-        return f"Рабочая копия предложения {pid} пропала — начни заново."
+        return "blocked", f"Рабочая копия предложения {pid} пропала — начни заново."
     problem = _review_problem(review, title, why)
     if problem:
         _deny("proposal_review", "submit", f"{pid}: ревью {problem}")
-        return (f"Не отправляю: ревью {problem}. Прочитай свой дифф глазами — "
+        return "blocked", (f"Не отправляю: ревью {problem}. Прочитай свой дифф глазами — "
                 f"proposal(action=\"diff\", id=\"{pid}\") — и передай review=: что меняется, чем рискует, "
                 "почему это правильно. Твой код ревьюишь ты сама, никто за тебя.")
     try:
         destination = _integration_head(t["branch"])
     except RuntimeError as failure:
-        return f"Не отправляю: {failure}"
+        return "blocked", f"Не отправляю: {failure}"
     if destination is None:
-        return "Не отправляю: HEAD не указывает на пригодную целевую ветку."
+        return "blocked", "Не отправляю: HEAD не указывает на пригодную целевую ветку."
     target_ref, target_old = destination
     branch_ref = f"refs/heads/{t['branch']}"
     try:
@@ -3028,52 +3118,52 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
         # a verified commit crosses into the live repository, objects before ref.
         with _proposal_stage(pid) as stage:
             if (stage.observed["target_ref"], stage.observed["target_old"]) != destination:
-                return ("Не отправляю: целевая ветка изменилась во время чтения предложения — "
+                return "blocked", ("Не отправляю: целевая ветка изменилась во время чтения предложения — "
                         "повтори submit.")
             reviewed_commit, pack = stage.publishable(
                 f"proposal {pid}: {title.strip() or 'без названия'}")
             if pack:
                 if _integration_git("unpack-objects", "-q", data=pack).returncode:
-                    return "Не отправляю: не удалось перенести объекты предложения в репозиторий."
+                    return "blocked", "Не отправляю: не удалось перенести объекты предложения в репозиторий."
                 published = _integration_git(
                     "update-ref", "-m", f"proposal {pid}: submit", branch_ref, reviewed_commit,
                     stage.observed["commit"])
                 if published.returncode:
-                    return "Не отправляю: ветка предложения изменилась — повтори submit."
+                    return "blocked", "Не отправляю: ветка предложения изменилась — повтори submit."
                 try:
                     stage.sync_index(stage.observed["proposal_tree_sha"])
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     log.warning("proposal %s: индекс worktree не синхронизирован", pid, exc_info=True)
             tip = _git("rev-parse", "--verify", branch_ref)
             if tip.returncode or tip.stdout.strip() != reviewed_commit:
-                return "Не отправляю: HEAD рабочей копии не совпадает с веткой предложения."
+                return "blocked", "Не отправляю: HEAD рабочей копии не совпадает с веткой предложения."
             revspec = f"{target_old}...{reviewed_commit}"
             names = stage.diff("--name-only", revspec)
             if names.returncode:
-                return "Не отправляю: не удалось прочитать предмет ревью."
+                return "blocked", "Не отправляю: не удалось прочитать предмет ревью."
             files = [l for l in names.stdout.splitlines() if l]
             if not files:
-                return ("В предложении нет изменений — нечего отправлять. Правь файлы в его копии "
+                return "blocked", ("В предложении нет изменений — нечего отправлять. Правь файлы в его копии "
                         "или закрой его (reject).")
             # Review authority is the frozen Forge receipt, not caller-supplied prose.
             rg = reviewer_gate(reviewer, review_task_id, review_id, stage=stage)
             if rg["status"] != "ok":
                 _deny("proposal_reviewer", "submit", f"{pid}: независимое ревью {rg['note']}")
-                return ("Не отправляю: независимое ревью " + rg["note"] + ". Нужен завершённый "
+                return "blocked", ("Не отправляю: независимое ревью " + rg["note"] + ". Нужен завершённый "
                         "актуальный CLEAR по полному снимку или всем файлам target_old → proposal diff: "
                         "coding_review(action=prepare), затем start; передай review_task_id и review_id. "
                         "override_reason и skip_tests не заменяют эту квитанцию.")
             # 16.4: кап идентичных диффов — анти-жвачка, не цензура. Изменившийся дифф = новый отпечаток.
             reviewed = stage.diff("--binary", revspec)
             if reviewed.returncode:
-                return "Не отправляю: не удалось прочитать полный предмет ревью."
+                return "blocked", "Не отправляю: не удалось прочитать полный предмет ревью."
             fp = _fingerprint(reviewed.stdout)
             stat = stage.diff("--stat", revspec)
             if stat.returncode:
-                return "Не отправляю: не удалось прочитать предмет ревью."
+                return "blocked", "Не отправляю: не удалось прочитать предмет ревью."
             lines = stat.stdout.strip().splitlines()
     except RuntimeError as failure:
-        return f"Не отправляю: {failure}"
+        return "blocked", f"Не отправляю: {failure}"
     override_reason = str(override_reason or "").strip()
     same_rejected = [x for x in _load()
                      if x.get("id") != pid and x.get("status") == "rejected"
@@ -3081,7 +3171,7 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
     if len(same_rejected) >= SAME_DIFF_REJECT_CAP and not override_reason:
         _update(pid, fingerprint=fp)
         _deny("proposal_review", "submit", f"{pid}: кап идентичных диффов ×{len(same_rejected)}")
-        return (f"Стоп: байт-в-байт такой же дифф уже отклонялся {len(same_rejected)} раза. "
+        return "blocked", (f"Стоп: байт-в-байт такой же дифф уже отклонялся {len(same_rejected)} раза. "
                 "Повторная подача того же — жвачка. Измени подход (другой дифф обнуляет счёт) "
                 "или передай осознанный override_reason, почему именно этот вариант всё же нужен.")
     diffstat = lines[-1].strip() if lines else ""
@@ -3099,11 +3189,11 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
     else:
         tests = run_tests(pid)
     if tests.get("verification_id") and tests.get("commit") != reviewed_commit:
-        return "Не отправляю: проверка не для текущего reviewed_commit; повтори submit."
+        return "blocked", "Не отправляю: проверка не для текущего reviewed_commit; повтори submit."
     zone = zone_for(files)
     # Review provenance stays beside her own review and the test/skip receipt.
     reviewer_note = (f"[{rg['status']}] {rg.get('verdict') or '—'}: {rg['note']}"[:400])
-    _update(pid, title=title.strip(), why=(why or t.get("why") or "").strip(),
+    fields = dict(title=title.strip(), why=(why or t.get("why") or "").strip(),
             review=review.strip(), checked=(checked or "").strip(), fingerprint=fp,
             override_reason=override_reason,
             files=files, diffstat=diffstat, tests=tests, zone=zone,
@@ -3114,8 +3204,21 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
             review_id=rg.get("review_id") or review_id,
             reviewer_tree=rg.get("reviewer_tree") or stage.observed["proposal_tree_sha"],
             reviewer_subject_sha256=rg.get("reviewer_subject_sha256") or "",
-            skip_tests=skip_tests,
+            skip_tests=skip_tests, submit_operation=operation,
             status="proposed", notified=False)
+    if test_status(tests) == 'running':
+        # Committing the report of acceptance cannot wait for journal/voice I/O.
+        running = json.dumps({"ok": True, "status": "running", "running": True,
+                              "proposal_id": pid, "proposal_status": "proposed",
+                              "verification_id": tests.get("verification_id", ""),
+                              "tree_sha": tests.get("tree_sha", ""),
+                              "commit": tests.get("commit", ""),
+                              "message": "Опрос: proposal(action=test, id=...) не мержит; "
+                                         "для применения повтори submit с этим id после проверки."},
+                             ensure_ascii=False)
+        submitted = _submit_record({**t, **fields}, operation, 'running', running)
+        fields['submit_operations'] = {**t['submit_operations'], operation['operation_id']: submitted}
+    _update(pid, **fields)
     _journal(f"моё ревью «{title.strip() or pid}» ({pid}): {review.strip()[:300]}"
              + (f" | проверено: {checked.strip()[:120]}" if (checked or "").strip() else ""))
     log.info("proposal %s submitted: zone=%s tests_status=%s files=%d",
@@ -3124,20 +3227,14 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
     if test_status(tests) == "running":
         # The voice boundary gets a durable reference immediately. A retry for the
         # same commit/tree/inputs never starts a second full test process.
-        return json.dumps({"ok": True, "status": "running", "running": True,
-                           "proposal_id": pid, "proposal_status": "proposed",
-                           "verification_id": tests.get("verification_id", ""),
-                           "tree_sha": tests.get("tree_sha", ""),
-                           "commit": tests.get("commit", ""),
-                           "message": "Опрос: proposal(action=test, id=...) не мержит; "
-                                      "для применения повтори submit с этим id после проверки."}, ensure_ascii=False)
+        return "running", running
 
     if test_status(tests) == "timed_out":
         # 24.09: таймаут — не «пропущено», а «не проверено». Предложение остаётся
         # proposed; повторный submit читает тот же durable receipt и не запускает дубль.
         _journal(f"«{title.strip() or pid}» ({pid}): гейт не уложился в {TEST_TIMEOUT} с — "
                  "мёрж отложен; результат и срок сохранены в durable verification.")
-        return (f"Предложение {pid} «{title.strip()}» НЕ смёржено: тесты не уложились в "
+        return "blocked", (f"Предложение {pid} «{title.strip()}» НЕ смёржено: тесты не уложились в "
                 f"{TEST_TIMEOUT} с, проверки нет. verification_id={tests.get('verification_id', '')}. "
                 "Таймаут нельзя обойти через override_reason. Повторный submit вернёт существующий "
                 "результат и не запустит второй одинаковый gate.")
@@ -3153,13 +3250,13 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
             _journal(f"[иммунитет] мёрж «{title.strip() or pid}» ({pid}) заблокирован: "
                      "тесты красные, override_reason не дан. Стоит в proposed — "
                      "исправь тесты или дай осознанный override_reason.")
-            return (f"Предложение {pid} «{title.strip()}» НЕ смёржено (зона {zone}): "
+            return "blocked", (f"Предложение {pid} «{title.strip()}» НЕ смёржено (зона {zone}): "
                     f"гейт красный ({state0}). Иммунитет по слову Егора от 26.09: "
                     "красные тесты блокируют автомёрж. Исправь тесты/код или передай "
                     "override_reason с объяснением, почему красное в этом диффе не относится к нему.")
-        res = apply(pid, by="auto", override_reason=override_reason)
+        res = apply(pid, by="auto", override_reason=override_reason, _operation=operation)
         how = f"self-authority, зона {zone}"
-        if res["ok"]:
+        if res["ok"] is True:
             state = test_status(tests)
             if state == "passed":
                 proof = "успешно по отчёту unittest, независимое Forge CLEAR"
@@ -3169,10 +3266,11 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
                 proof = f"красные тесты; объяснение: {override_reason}"
             else:
                 proof = "тесты красные; Егору уйдёт предупреждение постфактум"
-            return (f"Предложение {pid} «{title.strip()}» ({how}), {proof} — смёржила сама. "
+            return "merged", (f"Предложение {pid} «{title.strip()}» ({how}), {proof} — смёржила сама. "
                     f"{res['msg']}")
-        return f"Предложение {pid} ({how}), но технически не смёржилось: {res['msg']}."
-    return (f"Предложение {pid} «{title.strip()}» не получило известную risk-зону {zone!r}; "
+        state = "unknown" if (get(pid) or {}).get("merge_intent") else "blocked"
+        return state, f"Предложение {pid} ({how}), но технически не смёржилось: {res['msg']}."
+    return "blocked", (f"Предложение {pid} «{title.strip()}» не получило известную risk-зону {zone!r}; "
             "это неисправность классификатора, а не запрос Егору на мёрж.")
 
 
@@ -3583,20 +3681,44 @@ def _publish_merge_restart(pid: str) -> dict | None:
         return _update(pid, merge_restart_pending=False, merge_notice_restart=True)
 
 
-def _finish_merge(t: dict, intent: dict) -> dict:
+def _record_merge(t: dict, intent: dict) -> dict:
+    """One durable replacement for intent, exact result and ordinary restart outbox."""
     pid, by = t["id"], intent["by"]
     override = intent["override_reason"]
-    # Keep the intent until the ledger says merged. After a crash during cleanup
-    # even a missing worktree/branch is recoverable from the immutable merge SHA.
-    # Do not discard unexpected user changes to an already integrated branch.
-    branch = _git("rev-parse", "--verify", f"refs/heads/{t['branch']}")
-    if branch.stdout.strip() == intent["source"]:
-        _cleanup(pid, drop_branch=True, spare_live_work=True)
     checkout_changed = intent["commit"] != intent["old"]
-    merged = _update(pid, status="merged", decided_by=by, notified=(by != "auto"),
+    fields = {}
+    operation = intent.get("submit_operation")
+    if operation is not None:
+        # t can predate a later observer's submit. Preserve all operation rows.
+        current = get(pid)
+        prior = submission_receipt(pid, operation)
+        if (not prior or prior["state"] not in {"pending", "unknown"}
+                or current.get("submit_operation") != operation
+                or current.get('merge_intent') != intent
+                or current.get('reviewed_commit') != intent['source']
+                or (current.get('tests') or {}).get('tree_sha') != intent['tree_sha']):
+            raise RuntimeError("merge intent lost its submission binding")
+        receipt = _submit_record({**current, "status": "merged", "merge_commit": intent["commit"]},
+                                 operation, "merged", f"Merged {pid}: {intent['commit']}")
+        fields["submit_operations"] = {**current["submit_operations"], operation["operation_id"]: receipt}
+    merged = _update(pid, **fields, status="merged", decided_by=by, notified=(by != "auto"),
                      override_reason=override, merge_commit=intent["commit"],
                      merge_ref=intent["ref"], merge_old=intent["old"], merge_intent=None,
                      merge_restart_pending=checkout_changed, merge_notice_restart=None)
+    if merged is None:
+        raise RuntimeError('proposal disappeared before merge receipt')
+    return merged
+
+
+def _finish_merge(t: dict, intent: dict) -> dict:
+    pid, by = t['id'], intent['by']
+    override = intent['override_reason']
+    checkout_changed = intent['commit'] != intent['old']
+    merged = _record_merge(t, intent)
+    # Only the ordinary integration path cleans up, after the durable result.
+    branch = _git("rev-parse", "--verify", f"refs/heads/{t['branch']}")
+    if not branch.returncode and branch.stdout.strip() == intent["source"]:
+        _cleanup(pid, drop_branch=True, spare_live_work=True)
     merge_sha = intent["commit"]
     if not checkout_changed:
         _journal(f"«{t.get('title') or pid}» ({pid}) уже входит в текущий HEAD {merge_sha}.")
@@ -3666,13 +3788,17 @@ def _integration_paths_clear(old: str, new: str) -> bool:
     # fixture. Explicitly protect new tracked paths, including ignored names.
     paths = _live_bytes("diff-tree", "--no-ext-diff", "--no-textconv", "-r", "--no-commit-id",
                         "--name-only", "-z", "--no-renames", "--diff-filter=A", old, new)
+    return _added_paths_clear(REPO, paths)
+
+
+def _added_paths_clear(root: Path, paths: bytes) -> bool:
     for raw in paths.split(b"\0"):
         if not raw:
             continue
         parts = os.fsdecode(raw).split("/")
         if any(part in {"", ".", ".."} for part in parts):
             return False
-        path = REPO
+        path = root
         for i, part in enumerate(parts):
             path /= part
             try:
@@ -3777,7 +3903,7 @@ def _destination_intact(tree: str, new: str, witness: str) -> bool:
         return False
 
 
-def _recover_merge(t: dict) -> dict | None:
+def _recover_merge(t: dict, *, observe_only: bool = False) -> dict | None:
     intent = t.get("merge_intent")
     if t.get("status") != "proposed" or not intent:
         return None
@@ -3808,6 +3934,12 @@ def _recover_merge(t: dict) -> dict | None:
             return unknown
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return unknown
+    if observe_only:
+        # WAL recovery may prove publication. It may not remove a checkout,
+        # emit a deployment notice or publish a restart. The ordinary proposal
+        # sweep already drains merge_restart_pending under the ledger lock.
+        _record_merge(t, intent)
+        return {"ok": True, "merge_sha": intent['commit'], "restart_requested": False}
     return _finish_merge(t, intent)
 
 
@@ -3836,7 +3968,7 @@ def _merge_stage(pid: str, t: dict, tests: dict):
 
 
 @_serialized
-def apply(pid: str, by: str = "egor", override_reason: str = "") -> dict:
+def apply(pid: str, by: str = "egor", override_reason: str = "", *, _operation=None) -> dict:
     """Integrate only a reviewed commit whose exact final tree was verified."""
     t = get(pid)
     if not t:
@@ -3985,6 +4117,8 @@ def apply(pid: str, by: str = "egor", override_reason: str = "") -> dict:
               "review_id": t.get("review_id") or "",
               "reviewer_subject_sha256": final_review.get("reviewer_subject_sha256") or "",
               "reviewer_tree": final_review["reviewer_tree"]}
+    if _operation is not None:
+        intent["submit_operation"] = _operation
     _update(pid, merge_intent=intent)
     if prepared != live:
         # Git protects the exact ref/old OID, not the index and working tree as

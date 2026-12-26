@@ -22,10 +22,11 @@ REAL_VOICE = helpers.agent._voice
 
 
 @pytest.mark.parametrize("kind", ["review", "verify"])
-def test_review_and_verify_join_active_run(pump, monkeypatch, kind):
+def test_review_and_verify_join_active_run(pump, monkeypatch, kind, request):
     case = helpers.Work("test_actual_worker_event_and_repair_return_once")
+    # This manually constructed TestCase has no unittest runner to restore its patches.
+    request.addfinalizer(case.doCleanups)
     case.setUp()
-    case.addCleanup(case.doCleanups)
     case.root = case.tasks / fixtures.ROOT
     case.child = case.tasks / fixtures.CHILD
     case.review = case.root / "reviews" / fixtures.RID

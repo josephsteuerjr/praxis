@@ -301,7 +301,14 @@ class ServerWave2(unittest.TestCase):
         self.assertIsNone(forge.get(self.tid)['max_active_workers'])
         self.assertIn(old,[p.read_bytes() for p in (directory/'migrations').glob('*.preimage')])
         for i in range(10):self.unit(uid=f'agent-{i:08x}',role='scout')
-        self.assertEqual(forge._agent_capacity(self.tid,{'id':'agent-ffffffff','role':'scout'}),'')
+        # These ten synthetic reservations have no PID or RSS. Control memory
+        # independently of the test container; keep the real admission calculation.
+        import forge_capacity as cap
+        probe = {'id':'agent-ffffffff','role':'scout'}
+        with mock.patch.object(cap, 'room_bytes', return_value=11 * cap.START_BYTES) as room:
+            self.assertEqual(forge._agent_capacity(self.tid, probe),'')
+            room.return_value -= 1
+            self.assertIn(cap.PRESSURE, forge._agent_capacity(self.tid, probe))
 
     def test_route_change_refuses_before_any_provider_reuse(self):
         directory,request=self.unit(role='scout',status='starting',max_iters=2)

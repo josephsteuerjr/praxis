@@ -31,7 +31,9 @@ class StrictWork(unittest.TestCase):
         raw = dict.fromkeys(schema["required"])
         raw.update(copy.deepcopy(values))
         if isinstance(raw.get("work"), dict):
-            fields = schema["properties"]["work"]["anyOf"][0]["required"]
+            options = schema["properties"]["work"]["anyOf"]
+            fields = next(opt["required"] for opt in options if opt.get("properties") and
+                          raw["work"]["action"] in opt["properties"]["action"]["enum"])
             raw["work"] = dict.fromkeys(fields) | raw["work"]
         return raw
 
@@ -62,9 +64,10 @@ class StrictWork(unittest.TestCase):
 
     def test_strict_starts_preserve_independent_wire_and_replay(self):
         raw = self.start_wire()
-        self.assertEqual((18, 10), (len(raw), len(raw["work"])))
+        self.assertEqual(18, len(raw))
+        self.assertIn("report_required", raw["work"])
         self.assertIsNone(raw["work"]["requirements"])
-        self.assertIsNone(raw["work"]["observation"])
+        self.assertNotIn("observation", raw["work"])
         out = self.invoke(self.h.ctx, "coding_session", raw, "start")
         self.assertIn(fx.ROOT, out)
         proof = work.task(self.h.base, fx.ROOT)["linked_work"]["origin"]

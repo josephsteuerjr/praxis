@@ -20,7 +20,7 @@ import forge_swarm
 
 class Coordination(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="forge-core-fixture-", dir=Path(__file__).parent)
+        self.tmp = tempfile.TemporaryDirectory(prefix="forge-core-fixture-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.tid = "code-12345678"
@@ -581,7 +581,7 @@ class Coordination(unittest.TestCase):
         self.assertEqual(forge._worker_slots(65),65)  # Preserve Praxis's positive, owner-selected policy.
         with self.assertRaises(ValueError): forge._worker_slots(0)
         plan = forge_swarm.create(self.directory, [{"brief": "read", "role": "scout"}], max_parallel=100)
-        self.assertEqual(plan["max_parallel"], 8)
+        self.assertEqual(plan["max_parallel"], 100)
 
     def test_resume_creates_new_bound_unit_and_preserves_prior_result(self):
         d = self.unit(result={"status": "stopped", "result": "partial"})

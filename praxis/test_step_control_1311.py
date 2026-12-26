@@ -26,6 +26,219 @@ from command_process import CommandProcess
 import forge_remote_run
 
 
+# Several test scopes can overlap and leave in either order. Install a
+# single forwarding hook and dispatch only on the submitting test thread.
+_hook_lock = threading.Lock()
+_observers = {}
+_exchange_patch = None
+
+
+@contextlib.contextmanager
+def _observe_exchange(observer):
+    global _exchange_patch
+    thread = threading.current_thread()
+    with _hook_lock:
+        if not _observers:
+            original = model_step.Worker.exchange
+
+            def dispatch(worker, request):
+                with _hook_lock:
+                    callback = _observers.get(threading.current_thread())
+                if callback is None:
+                    return original(worker, request)
+                return callback(original, worker, request)
+
+            _exchange_patch = patch.object(model_step.Worker, "exchange", dispatch)
+            _exchange_patch.start()
+        _observers[thread] = observer
+    try:
+        yield
+    finally:
+        with _hook_lock:
+            del _observers[thread]
+            if not _observers:
+                _exchange_patch.stop()
+                _exchange_patch = None
+
+
+def _check_clients(workers, peers):
+    """Match the held loopback connections to Linux adapter children, without changing either request."""
+    # Worker.pid belongs to command_child, not to the Python SDK process.
+    sockets = set()
+    for line in Path('/proc/net/tcp').read_text().splitlines()[1:]:
+        row = line.split()
+        if row[3] == '01' and (row[1], row[2]) in peers:  # ESTABLISHED, client side
+            sockets.add('socket:[' + row[9] + ']')
+    owners = []
+    for worker in workers:
+        pid = worker.pid
+        children = Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
+        owned = set()
+        for child in children:
+            for fd in Path('/proc', child, 'fd').iterdir():
+                with contextlib.suppress(FileNotFoundError):
+                    owned.add(os.readlink(fd))
+        owners.append(owned & sockets)
+    if (len(sockets) != len(workers) or any(len(group) != 1 for group in owners)
+            or set().union(*owners) != sockets):
+        raise AssertionError("expected one live connection per worker")
+
+
+class ProviderArrivals(threading.Event):
+    """Observe actual leases and loopback requests without holding up either worker."""
+
+    def __init__(self, release):
+        super().__init__()
+        self.release = release
+        self.lock = threading.Lock()
+        self.leases = {}
+        self.attempts = set()
+        self.tokens = set()
+        self.workers = {}
+        self.posts = []
+        self.peers = []
+        self.finished = []
+        self.cancel_requests = []
+        self.received = None
+        self.expected = None
+        self.expired = False
+
+    def set(self):
+        with self.lock:
+            self.posts.append(time.monotonic())
+        super().set()
+
+    def hold_response(self):
+        if not self.release.wait(8):
+            with self.lock:
+                self.expired = True
+
+    def ready(self, count, started, timeout, now):
+        # The SDK imports in the worker after admission. Bound that shared cold
+        # start separately. No extra time for the second lease or second POST.
+        leases = sorted(self.leases.values())
+        if len(leases) > count or len(self.posts) > count:
+            raise AssertionError("extra provider attempt")
+        if (leases[-1] if len(leases) == count else now) - started > timeout:
+            raise AssertionError(f"provider admission timeout: {len(leases)}/{count} workers")
+        if len(self.posts) > len(leases) or any(p < t for p, t in zip(self.posts, leases)):
+            raise AssertionError("POST before provider admission")
+        if len(leases) < count:
+            return False
+        first = self.posts[0] if self.posts else now
+        if first - leases[0] > 30:
+            raise AssertionError("cold provider startup timeout before first POST")
+        if self.expired or (self.posts[-1] if len(self.posts) == count else now) - first > timeout:
+            raise AssertionError(f"provider overlap timeout: {len(self.posts)}/{count} requests")
+        if now - first >= 8:
+            raise AssertionError("provider hold expired")
+        return len(self.posts) == count
+
+    def cancelled(self, case, calls, started, seconds):
+        deadline = started + seconds
+        case.assertLessEqual(time.monotonic(), deadline, "cancellation deadline")
+        for call in calls:
+            with case.assertRaises(step_control.StepCancelled):
+                call.result(max(0, deadline - time.monotonic()))
+        case.assertEqual(len(self.finished), len(calls))
+        case.assertGreaterEqual(min(self.finished), started, "provider exited before cancellation")
+        case.assertLessEqual(max(self.finished), deadline, "cancellation deadline")
+        case.assertEqual(self.cancel_requests, ["fixture-request"] * len(calls),
+                         "missing cancellation request when provider exited")
+
+    @contextlib.contextmanager
+    def pending(self, case, *invocations, timeout, hold_result=False):
+        self.expected = len(invocations)
+
+        def observe(original, worker, request):
+            if (worker.pool.run_id != case.ctx.run_id or worker.pool.base != case.base.resolve()
+                    or worker.pool.task_id):
+                return original(worker, request)
+            thread = threading.current_thread()
+            with self.lock:
+                if (thread in self.workers or worker.generation in self.leases
+                        or request["attempt"] in self.attempts or request["lease"] in self.tokens):
+                    raise AssertionError("provider identity reused during overlapping calls")
+                if (request["generation"] != worker.generation or request["attempt"] != worker.attempt
+                        or request["run_id"] != worker.pool.run_id or worker.state != "busy"):
+                    raise AssertionError("provider lease mismatch")
+                self.workers[thread] = worker
+                self.leases[worker.generation] = time.monotonic()
+                self.attempts.add(request["attempt"])
+                self.tokens.add(request["lease"])
+            result = original(worker, request)
+            if hold_result:
+                answer = result.get("response", {})
+                if answer.get("text") != "answer" or answer.get("stop_reason") != "end_turn":
+                    raise AssertionError("expected complete provider answer")
+                with self.lock:
+                    self.received = time.monotonic()
+                self.hold_response()
+            return result
+
+        def invoke(fn):
+            with _observe_exchange(observe):
+                try:
+                    return fn()
+                except step_control.StepCancelled:
+                    # A marker that appears after the calls failed is not evidence of cancellation.
+                    if hasattr(case, "ctx"):
+                        request = step_control.requested(case.ctx.run_id, case.base)
+                        with self.lock:
+                            self.cancel_requests.append(request and request.get("id"))
+                    raise
+                finally:
+                    with self.lock:
+                        self.finished.append(time.monotonic())
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.expected) as executor:
+            started = time.monotonic()
+            calls = []
+            try:
+                for fn in invocations:
+                    calls.append(executor.submit(invoke, fn))
+                while True:
+                    with self.lock:
+                        # Expiry can release a result between polls. Check the same
+                        # snapshot before classifying a completion as premature.
+                        now = time.monotonic()
+                        ready = self.ready(len(calls), started, timeout, now)
+                        for call in calls:
+                            if call.done():
+                                call.result()  # Surface a startup failure without waiting for a POST.
+                                raise AssertionError("provider returned before cancellation")
+                        if ready:
+                            if not hold_result:
+                                break
+                            if (self.received or now) - self.posts[0] > timeout:
+                                raise AssertionError("provider result timeout")
+                            if self.received is not None:
+                                if self.received < self.posts[0]:
+                                    raise AssertionError("provider result before POST")
+                                break
+                    time.sleep(.01)
+                if not hold_result:
+                    _check_clients(list(self.workers.values()), list(self.peers))
+                with self.lock:
+                    self.ready(len(calls), started, timeout, time.monotonic())
+                    if self.finished:
+                        raise AssertionError("provider returned before cancellation")
+                yield calls
+                with self.lock:
+                    if self.expired or time.monotonic() - (self.received or self.posts[0]) >= 8:
+                        raise AssertionError("provider hold expired")
+                    if len(self.posts) != len(calls):
+                        raise AssertionError("provider request repeated")
+            finally:
+                self.release.set()
+                if any(not call.done() for call in calls) and hasattr(case, "ctx"):
+                    # close_run would also kill unrelated Forge tasks on the same origin run.
+                    with model_step._lock:
+                        pool = model_step._pools.get((str(case.base.resolve()), case.ctx.run_id))
+                    if pool is not None:
+                        pool.close()
+
+
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux custody integration')
 class ForceControl(unittest.TestCase):
     def setUp(self):
@@ -34,7 +247,15 @@ class ForceControl(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.manager = RunManager(self.base)
         self.registry = step_control.start(self.base)
-        self.addCleanup(self.registry.close)
+
+        def close_registry():
+            self.registry.close()
+            with step_control._lock:
+                key = str(self.base.resolve())
+                if step_control._registries.get(key) is self.registry:
+                    del step_control._registries[key]
+
+        self.addCleanup(close_registry)
         self.ctx = RunContext.create(kind='chat_turn', goal='fixture', principal_id='owner', scope='owner')
         self.manager.create(self.ctx, 'fixture')
         self.manager.transition(self.ctx.run_id, 'running')
@@ -127,12 +348,27 @@ class ForceControl(unittest.TestCase):
 
     @contextlib.contextmanager
     def provider(self, *, hang=False, streaming=False):
-        captured, arrived, release = [], threading.Event(), threading.Event()
+        captured, release = [], threading.Event()
+        arrived = ProviderArrivals(release)
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def setup(self):
+                self.request.settimeout(8)
+                super().setup()
+
             def do_POST(self):
-                captured.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+
+                def endpoint(port):
+                    # /proc/net/tcp uses host byte order for IPv4 addresses.
+                    addr = int.from_bytes(bytes((127, 0, 0, 1)), sys.byteorder)
+                    return f'{addr:08X}:{port:04X}'
+
+                with arrived.lock:
+                    captured.append(body)
+                    arrived.peers.append((endpoint(self.client_address[1]), endpoint(self.server.server_port)))
                 if streaming:
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream')
@@ -140,11 +376,12 @@ class ForceControl(unittest.TestCase):
                     part={'id':'fixture','object':'chat.completion.chunk','model':'fixture',
                         'choices':[{'index':0,'delta':{'content':'partial'},'finish_reason':None}]}
                     self.wfile.write(('data: '+json.dumps(part)+'\n\n').encode());self.wfile.flush()
-                    arrived.set();release.wait(8)
+                    arrived.set()
+                    arrived.hold_response()
                     return
                 arrived.set()
                 if hang:
-                    release.wait(8)
+                    arrived.hold_response()
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
@@ -156,7 +393,7 @@ class ForceControl(unittest.TestCase):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
         server = ThreadingHTTPServer(('127.0.0.1',0), Handler)
-        server.daemon_threads = True
+        server.daemon_threads = False  # server_close joins the handlers after release.
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         config = {'frameworks': {'openai': {'api_key':'fixture-not-a-secret',
@@ -167,6 +404,11 @@ class ForceControl(unittest.TestCase):
             release.set()
             server.shutdown()
             server.server_close()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        if arrived.expected is not None:
+            self.assertEqual(len(captured), arrived.expected, "provider request repeated")
+            self.assertFalse(arrived.expired, "provider hold expired")
 
     def kwargs(self):
         return {'system':[{'type':'text','text':'unchanged system'}],
@@ -189,24 +431,16 @@ class ForceControl(unittest.TestCase):
         self.assertEqual(dataclasses.asdict(direct),dataclasses.asdict(isolated))
 
     def test_reset_kills_provider_before_first_response(self):
-        result = []
         with self.provider(hang=True) as (config, bodies, arrived), patch.dict(os.environ, {'PRAXIS_TEST':''}):
             def invoke():
-                try:
-                    model_step.call('openai','fixture',self.kwargs(),config,
-                                    run_id=self.ctx.run_id,base=self.base)
-                except Exception as error:
-                    result.append(error)
-            thread = threading.Thread(target=invoke, daemon=True)
-            thread.start()
-            self.assertTrue(arrived.wait(5))
-            started = time.monotonic()
-            self.cancel()
-            thread.join(2)
-            self.assertFalse(thread.is_alive())
-            self.assertLess(time.monotonic()-started,1.5)
-            self.assertEqual(len(bodies),1)
-            self.assertIsInstance(result[0],step_control.StepCancelled)
+                return model_step.call('openai','fixture',self.kwargs(),config,
+                                       run_id=self.ctx.run_id,base=self.base)
+            with arrived.pending(self, invoke, timeout=5) as (call,):
+                started = time.monotonic()
+                self.cancel()
+                arrived.cancelled(self, [call], started, 1.5)
+                self.assertLess(time.monotonic() - started, 1.5)
+                self.assertEqual(len(bodies),1)
 
     def test_provider_errors_preserve_retry_and_terminal_contract(self):
         for error in (llm.EmptyResponseError('empty'), llm.TornStreamError('torn',llm.LLMResponse(text='partial')),

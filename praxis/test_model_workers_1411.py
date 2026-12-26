@@ -60,14 +60,20 @@ class WarmWorkers(unittest.TestCase):
 
     def test_parallel_same_run_not_serialized_and_both_cancel(self):
         with self.provider(hang=True) as (config, bodies, arrived), patch.dict(os.environ, {'PRAXIS_TEST':''}):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                calls = [executor.submit(self.invoke, config) for _ in range(2)]
-                self.wait_for(lambda: len(bodies) == 2, 8)
+            def invoke():
+                return self.invoke(config)
+            with arrived.pending(self, invoke, invoke, timeout=8) as calls:
+                self.assertEqual(len(bodies), 2)
+                self.assertEqual(bodies[0], bodies[1])
                 self.assertEqual(len(self.pool().workers), 2)
                 self.assertEqual(len({w.generation for w in self.pool().workers}), 2)
+                self.assertTrue(all(w.state == 'busy' for w in self.pool().workers))
+                self.assertFalse(any(c.done() for c in calls))
+                self.assertEqual(set(self.pool().workers), set(arrived.workers.values()))
+                started = time.monotonic()
                 self.cancel()
-                for call in calls:
-                    with self.assertRaises(step_control.StepCancelled):call.result(2)
+                arrived.cancelled(self, calls, started, 2)
+                self.assertEqual(len(bodies), 2)
 
     def test_cancel_idle_closes_admission_and_preserves_other_run(self):
         with self.provider() as (config, bodies, _), patch.dict(os.environ, {'PRAXIS_TEST':''}):
@@ -105,9 +111,7 @@ class WarmWorkers(unittest.TestCase):
 
     def test_worker_death_has_unknown_outcome_and_never_replays(self):
         with self.provider(hang=True) as (config, bodies, arrived), patch.dict(os.environ, {'PRAXIS_TEST':''}):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                call = executor.submit(self.invoke, config)
-                self.assertTrue(arrived.wait(6))
+            with arrived.pending(self, lambda: self.invoke(config), timeout=6) as (call,):
                 self.pool().workers[0].process.request_stop()
                 with self.assertRaises(model_step.ProviderOutcomeUnknown):call.result(3)
                 time.sleep(.1)
@@ -178,28 +182,21 @@ class WarmWorkers(unittest.TestCase):
 
     def test_reset_during_stream_does_not_return_partial_as_success(self):
         with self.provider(streaming=True) as (config, bodies, arrived), patch.dict(os.environ, {'PRAXIS_TEST':''}):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                call=executor.submit(self.invoke,config)
-                self.assertTrue(arrived.wait(6))
-                start=time.monotonic();self.cancel()
-                with self.assertRaises(step_control.StepCancelled):call.result(1.5)
-                self.assertLess(time.monotonic()-start,.5)
+            with arrived.pending(self, lambda: self.invoke(config), timeout=6) as (call,):
+                start = time.monotonic()
+                self.cancel()
+                arrived.cancelled(self, [call], start, .5)
+                self.assertLess(time.monotonic() - start, .5)
                 self.assertEqual(len(bodies),1)
 
     def test_reset_after_response_before_parent_admission_rejects_late_result(self):
-        received, release=threading.Event(),threading.Event()
-        original=model_step.Worker.exchange
-        def hold(worker,request):
-            result=original(worker,request)
-            received.set();release.wait(8)
-            return result
-        self.addCleanup(release.set)
-        with self.provider() as (config, bodies, _), patch.dict(os.environ, {'PRAXIS_TEST':''}), patch.object(model_step.Worker,'exchange',hold):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                call=executor.submit(self.invoke,config)
-                self.assertTrue(received.wait(6));self.cancel();release.set()
-                with self.assertRaises(step_control.StepCancelled):call.result(2)
-                self.assertEqual(len(bodies),1)
+        with self.provider() as (config, bodies, arrived), patch.dict(os.environ, {'PRAXIS_TEST':''}):
+            with arrived.pending(self, lambda: self.invoke(config), timeout=6, hold_result=True) as calls:
+                started = time.monotonic()
+                self.cancel()
+                arrived.release.set()
+                arrived.cancelled(self, calls, started, 2)
+                self.assertEqual(len(bodies), 1)
 
     def test_explicit_background_forge_context_outlives_origin_turn(self):
         import run_context
@@ -293,6 +290,92 @@ finally:process.stop_tree();owner.close()
         (self.base/'foreign-release').write_text('release')
         self.assertEqual(foreign.wait(5),0)
         self.wait_for(lambda:json.loads(receipt.read_text())['ok'])
+
+
+class ProviderTiming(unittest.TestCase):
+    def setUp(self):
+        self.probe = fixture.ProviderArrivals(threading.Event())
+        self.probe.leases.update(one=.2, two=.3)
+
+    def test_both_busy_during_cold_import_then_overlapping_posts(self):
+        self.assertFalse(self.probe.ready(2, 0, 8, 14))
+        self.probe.posts.extend([14.1, 14.2])
+        self.assertTrue(self.probe.ready(2, 0, 8, 14.3))
+
+    def test_missing_or_late_second_admission_fails(self):
+        del self.probe.leases["two"]
+        with self.assertRaisesRegex(AssertionError, "admission timeout"):
+            self.probe.ready(2, 0, 8, 8.1)
+        self.probe.leases["two"] = 8.1
+        self.probe.posts.extend([9, 9.1])
+        with self.assertRaisesRegex(AssertionError, "admission timeout"):
+            self.probe.ready(2, 0, 8, 9.2)
+
+    def test_startup_has_a_deadline_even_when_both_workers_exist(self):
+        with self.assertRaisesRegex(AssertionError, "startup timeout"):
+            self.probe.ready(2, 0, 8, 31)
+
+    def test_sequential_or_duplicate_requests_fail(self):
+        self.probe.posts.append(10)
+        with self.assertRaisesRegex(AssertionError, "overlap timeout"):
+            self.probe.ready(2, 0, 8, 18.1)
+        self.probe.posts.append(18.1)
+        with self.assertRaisesRegex(AssertionError, "overlap timeout"):
+            self.probe.ready(2, 0, 8, 18.2)
+        self.probe.posts[:] = [10, 10.1, 10.2]
+        with self.assertRaisesRegex(AssertionError, "extra provider attempt"):
+            self.probe.ready(2, 0, 8, 10.3)
+
+    def test_post_cannot_precede_its_admission(self):
+        for posts in ([.1, .4], [.2, .25]):
+            with self.subTest(posts=posts):
+                self.probe.posts[:] = posts
+                with self.assertRaisesRegex(AssertionError, "POST before"):
+                    self.probe.ready(2, 0, 8, .5)
+
+    def test_expired_hold_is_detected_before_http_thread_sets_flag(self):
+        self.probe.posts.extend([10, 17.99])
+        self.assertTrue(self.probe.ready(2, 0, 8, 17.999))
+        with self.assertRaisesRegex(AssertionError, "hold expired"):
+            self.probe.ready(2, 0, 8, 18)
+        self.probe.expired = True
+        with self.assertRaisesRegex(AssertionError, "timeout|expired"):
+            self.probe.ready(2, 0, 8, 17.999)
+
+    def test_expired_response_beats_completed_future_in_same_poll(self):
+        # The HTTP thread can finish and unblock the exchange between polls.
+        now = time.monotonic()
+        self.probe.leases.update(one=now - 10, two=now - 9)
+        self.probe.posts.append(now - 8.01)
+        self.probe.expired = True
+        done, waiting = concurrent.futures.Future(), concurrent.futures.Future()
+        done.set_result("already released")
+        with patch.object(concurrent.futures.ThreadPoolExecutor, "submit", side_effect=[done, waiting]):
+            with self.assertRaisesRegex(AssertionError, "provider overlap timeout"):
+                with self.probe.pending(self, lambda: None, lambda: None, timeout=8):
+                    self.fail("expired response accepted")
+
+    def test_startup_boundary_uses_first_lease_not_second(self):
+        self.probe.leases["two"] = 8
+        self.probe.posts[:] = [30.2, 30.3]
+        self.assertTrue(self.probe.ready(2, 0, 8, 30.4))
+        self.probe.posts[0] += .001
+        with self.assertRaisesRegex(AssertionError, "startup timeout"):
+            self.probe.ready(2, 0, 8, 30.4)
+
+    def test_early_result_releases_other_invocation(self):
+        probe = fixture.ProviderArrivals(threading.Event())
+        with self.assertRaisesRegex(AssertionError, "returned before cancellation"):
+            with probe.pending(self, lambda: 42, lambda: probe.release.wait(3), timeout=1):
+                self.fail("no worker started")
+        self.assertTrue(probe.release.is_set())
+
+    def test_early_failure_has_its_own_exception(self):
+        def fail():
+            raise LookupError("injected startup error")
+        with self.assertRaisesRegex(LookupError, "injected startup error"):
+            with fixture.ProviderArrivals(threading.Event()).pending(self, fail, timeout=1):
+                self.fail("no worker started")
 
 
 class Framing(unittest.TestCase):

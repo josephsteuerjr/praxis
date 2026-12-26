@@ -79,7 +79,7 @@ class Plan:
 
 
 def prepare(*, ctx, selection, history, user_msg, messages, system, tools,
-            kind, model_key, prefix_messages, capture_state=None):
+            kind, model_key, prefix_messages, capture_state=None, authored_group=False):
     """Return a projection or None; an optimization failure cannot stop a turn."""
     try:
         if (os.getenv('PRAXIS_FRAME_CONTINUATION') != 'on' or kind != 'chat_turn'
@@ -98,6 +98,10 @@ def prepare(*, ctx, selection, history, user_msg, messages, system, tools,
         if not rows or any(row.get('service') for row in rows):
             return None
         expected_history, expected_current = dialogue_projection.epoch_dialogue(rows)
+        if authored_group:
+            import group_compaction
+            expected_history, expected_current, _ = group_compaction.project(
+                selection, expected_history, expected_current)
         if not expected_history or history != expected_history or user_msg != expected_current:
             return None
         if (not prefix_messages or
@@ -114,7 +118,9 @@ def prepare(*, ctx, selection, history, user_msg, messages, system, tools,
         hashes = _row_hashes(rows)
         projected = copy.deepcopy(messages)
         reused = 0
-        canonical = context_policy.read()['continuation_mode'] == 'canonical'
+        # A saved first input includes the old range, urgency and moving end
+        # marker. Only count the common prefix; never paste that input back.
+        canonical = authored_group or context_policy.read()['continuation_mode'] == 'canonical'
         schema = CANONICAL_SCHEMA if canonical else SCHEMA
         path = _path(ctx.chat_id)
         with frame_epoch.tape_store_guard(ctx.chat_id):

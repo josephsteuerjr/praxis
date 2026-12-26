@@ -120,7 +120,8 @@ def _memory_life():
 def open_offers() -> dict:
     """Открытые предложения свёртки (место → offer-запись memory_life)."""
     try:
-        return dict(_memory_life().fold_offers())
+        life = _memory_life()
+        return {k: v for k, v in life.fold_offers().items() if not life.is_group_place(k)}
     except Exception:
         log.warning("night: fold_offers не прочитались", exc_info=True)
         return {}
@@ -173,15 +174,6 @@ def last_activity_ts(place: str) -> float | None:
     if not hot:
         return None
     return max(ml._epoch(x.get("ts")) for x in hot)
-
-
-FOLD_RESOLVE_SYS = (
-    "Ты — Praxis, рассуждаешь перед сном о своих свёртках памяти. Ниже места, где "
-    "горячее окно переросло порог свёртки. Прими по каждому решение. STRICT JSON, "
-    "без объяснений: {\"decisions\":[{\"place\":\"<id>\",\"accept\":true|false,"
-    "\"reason\":\"2-8 слов по-русски\"}]}. accept=false — окно ещё живо или свёртка "
-    "сейчас исказила бы разговор."
-)
 
 
 def resolve_fold_offers(offers: dict | None = None) -> dict:

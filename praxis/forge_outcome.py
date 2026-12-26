@@ -226,14 +226,15 @@ def critic_report(uid, execution, sha, result, subject_sha, expected, read_evide
                     or not result.get("review_chain_sha256")):
                 raise ValueError("clear requires an exact complete staged review report")
             book = read_evidence()
-            if book.get("protocol") not in ("forge-review-windows-v1", "forge-review-windows-v2"):
+            if book.get("protocol") not in ("forge-review-windows-v1", "forge-review-windows-v2",
+                                            "forge-review-windows-v3", "forge-review-windows-v4"):
                 raise ValueError("legacy dispatch receipts do not prove review")
             if book["findings"]:
                 row.update(report=report, verdict="findings", retained_findings=book["findings"],
                            error="clear contradicts retained findings")
                 return row
             if (book["questions"] or book["awaiting_note"] or book.get("protocol_error")
-                    or book["protocol"] == "forge-review-windows-v2" and book.get("verdict_due") is not True):
+                    or book["protocol"] != "forge-review-windows-v1" and book.get("verdict_due") is not True):
                 raise ValueError("clear has unanswered questions or an unassessed window")
             reads = book["reads"]
             if (set(reads) != expected or any(

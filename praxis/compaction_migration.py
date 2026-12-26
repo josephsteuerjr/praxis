@@ -18,6 +18,7 @@ from typing import Callable
 from self_model import FileLock, _atomic_write
 
 MIGRATION = "pr10-authored-only-v1"
+GROUP_TOOLS = "telegram-group-author-v1"
 POLICY = "authored-only"
 _LOCK = threading.RLock()
 
@@ -55,7 +56,7 @@ def _record(line: bytes) -> dict:
     return row
 
 
-def _rows(base: Path) -> list[dict]:
+def _rows(base: Path, migration=MIGRATION) -> list[dict]:
     """Read/recover under _LOCK and _lock; never discard complete history.
 
     A malformed newline-terminated record is corruption, even at EOF. Only an
@@ -96,7 +97,7 @@ def _rows(base: Path) -> list[dict]:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-    return [row for row in rows if row.get("migration") == MIGRATION]
+    return [row for row in rows if row.get("migration") == migration]
 
 
 def _append(base: Path, row: dict) -> None:
@@ -184,6 +185,29 @@ def apply(base: Path, *, sha: str, reason: str) -> dict:
         return receipt
 
 
+def record_group_release(base: Path, sha: str, previous: str) -> dict:
+    """Installer receipt. No change to authored-only policy, profiles or soul."""
+    if not all(re.fullmatch('[0-9a-f]{40}', rev) for rev in (sha, previous)):
+        raise ValueError('full revisions required')
+    with _LOCK, _lock(base):
+        for row in _rows(base, GROUP_TOOLS):
+            if row['kind'] == 'applied':
+                if row['actor'] != 'deploy:' + sha or row['previous'] != previous:
+                    raise ValueError('group release already recorded for another revision')
+                return row
+        reason = 'Егор попросил дать тебе возможность сворачивать длинные разговоры прямо в групповом ходе.'
+        receipt = dict(kind='applied', migration=GROUP_TOOLS, actor='deploy:' + sha,
+                       previous=previous, reason=reason, at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                       explanation=reason + ' В группах Telegram вместо очереди предложений — метки от 400, '
+                       'усиленная рекомендация от 500, можно и раньше. После ответа до end_turn перечитай '
+                       'выбранный отрезок через compact_prepare(from_id, to_id), напиши воспоминание через '
+                       'compact_write(snapshot, text). Раннее автоматическое сжатие при 80% снято; '
+                       'ремонт при переполнении остался. Для возврата попроси оператора отменить этот '
+                       'коммит после проверки открытых ходов, не откатывая память. Предыдущий код: ' + previous)
+        _append(base, receipt)
+        return receipt
+
+
 def context_once(base: Path, *, render: Callable[[str], str] | None = None) -> str:
     """Construct a context, then durably acknowledge its one-time insertion.
 
@@ -195,19 +219,21 @@ def context_once(base: Path, *, render: Callable[[str], str] | None = None) -> s
     base = Path(base)
     render = render or (lambda text: text)
     with _LOCK, _lock(base):
-        rows = _rows(base)
-        if any(r["kind"] == "context_shown" for r in rows):
-            return render("")
-        receipt = next((r for r in rows if r["kind"] == "applied"), None)
-        if receipt is None:
-            return render("")
-        text = f"[{receipt['actor']}; {MIGRATION}] {receipt['explanation']}"
-        context = render(text)
-        _append(base, dict(kind="context_shown", migration=MIGRATION,
-                           acknowledgement="context_constructed_not_delivered",
-                           actor=receipt["actor"],
-                           at=dt.datetime.now(dt.timezone.utc).isoformat()))
-        return context
+        for migration in (GROUP_TOOLS, MIGRATION):
+            rows = _rows(base, migration)
+            if any(r["kind"] == "context_shown" for r in rows):
+                continue
+            receipt = next((r for r in rows if r["kind"] == "applied"), None)
+            if receipt is None:
+                continue
+            text = f"[{receipt['actor']}; {migration}] {receipt['explanation']}"
+            context = render(text)
+            _append(base, dict(kind="context_shown", migration=migration,
+                               acknowledgement="context_constructed_not_delivered",
+                               actor=receipt["actor"],
+                               at=dt.datetime.now(dt.timezone.utc).isoformat()))
+            return context
+        return render("")
 
 
 def main() -> None:

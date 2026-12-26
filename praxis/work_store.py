@@ -101,7 +101,8 @@ def _parse(text: str) -> tuple[dict, str]:
     if not match:
         return {}, str(text or "")
     card: dict = {}
-    for line in match.group(1).splitlines():
+    # U+0085, U+2028 and U+2029 are legal inside JSON strings, not record boundaries.
+    for line in match.group(1).split('\n'):
         if not line.strip() or ":" not in line:
             continue
         key, _, raw = line.partition(":")
@@ -131,7 +132,7 @@ def events(task_id: str) -> list[dict]:
     if not path.is_file():
         return []
     rows = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").split('\n'):
         line = line.strip()
         if not line:
             continue

@@ -58,6 +58,24 @@ class RebootRecovery(unittest.TestCase):
         forge._save_task({'id':'code-new','root':str(self.root/'child'),'status':'active'})
         self.assertEqual(forge_roots.foreign_writer_reason(forge,'code-new'),'')
 
+    def test_focus_reads_original_failure_only_after_recovery(self):
+        tid, aid = 'code-12345678', 'agent-12345678'
+        task = dict(id=tid, root=str(self.root), scope='self', status='active', goal='fixture',
+                    run_context=dict(forge_task_id=tid, scope='owner', run_id='first'))
+        forge._save_task(task)
+        self.tid, self.uid = tid, aid
+        self.directory = forge._unit_dir(tid, 'agents', aid)
+        self.directory.mkdir(parents=True)
+        self.put('request.json', dict(self.request, id=aid, task_id=tid))
+        self.put('stop.json', {'state':'unresolved'})
+        self.put('result.json', {'status':'failed','finished':self.request['created']})
+        (self.directory.parents[1]/'events.jsonl').write_text(json.dumps(dict(self.event, agent_id=aid))+'\n')
+        work = {'run_ids':['first']}
+        self.assertEqual(forge.observe_focus_child(work, tid, aid), {})
+        self.recover()
+        for strict in (False, True):
+            self.assertEqual(forge.observe_focus_child(work, tid, aid, strict=strict)['status'], 'failed')
+
     def test_failed_host_verification_stays_failed_after_release(self):
         old_dir=self.directory;self.kind='verifications';self.uid='verify-old'
         self.directory=forge._unit_dir(self.tid,self.kind,self.uid);self.directory.mkdir(parents=True)

@@ -19,7 +19,7 @@ evaluator 10000) не доезжал никуда — **год**. Обнаруж
     2. что шлём впустую            → список закрыт и назван поимённо, с причиной
     3. что он ждёт, а мы не шлём   → тоже назван, чтобы это было решением, а не забвением
 
-⚠ ДВА СВИДЕТЕЛЯ, И ЭТО НАМЕРЕННО. Реле живёт в ДРУГОМ дереве (`/opt/relay/Code`), поэтому
+⚠ ДВА СВИДЕТЕЛЯ, И ЭТО НАМЕРЕННО. Реле живёт в другом дереве (путь задаёт PRAXIS_RELAY_SRC), поэтому
 читать только его — значит пропускать пин ровно там, где он нужен: на проде. Поэтому здесь
 записан список полей с провенансом (откуда и когда снят), и он бьёт всегда. А когда
 исходник реле дотягивается — отдельный тест сверяет запись с ним и краснеет на расхождении.
@@ -43,7 +43,7 @@ RELAY_SOURCES = (
     Path(__file__).resolve().parent / "relay" / "src" / "core" / "models.rs",
 )
 
-#: Поля `ChatRequest`, снятые с `relay/src/core/models.rs` 13.08.2026, реле `99cb8cc`.
+#: Поля обычного ChatRequest по src/core/models.rs реле Праксис c386c7a, сверены 21.12.2026.
 #: Провенанс обязателен: без него это просто чьё-то мнение о чужом коде.
 RELAY_DECLARED = frozenset({
     "model", "messages", "stream", "temperature",
@@ -160,7 +160,12 @@ class TheRecordStillMatchesTheRelay(unittest.TestCase):
         start = text.index("pub struct ChatRequest {")
         body = text[start:text.index("}", start)]
         live = set(re.findall(r"^\s*pub (\w+):", body, re.M))
-        self.assertEqual(live, set(RELAY_DECLARED),
+        # В обычном /v1/chat/completions это внутренний член структуры.
+        # Задать его снаружи позволяет только отдельный SpeedChatRequest.
+        skipped = set(re.findall(r"#\[serde\(skip\)\]\s+pub (\w+):", body))
+        self.assertEqual(skipped, {"service_tier"})
+        self.assertRegex(body, r'#\[serde\(default, alias = "max_completion_tokens"\)\]\s+pub max_tokens:')
+        self.assertEqual(live - skipped, set(RELAY_DECLARED),
                          f"ChatRequest в {source} разъехался с записью здесь — "
                          f"перечитать и обновить провенанс")
 

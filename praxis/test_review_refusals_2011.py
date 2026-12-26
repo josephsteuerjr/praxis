@@ -517,8 +517,10 @@ class ReviewDispatcherLedgerTests(_RunHarness):
         self.assertNotIn('tool_result', rows)
 
     def test_exception_after_critic_reservation_leaves_mutation_unknown(self):
+        from test_forge_critic_crash import POLICY
         made = forge_review.prepare(self.fixture.tid, paths=['code.py'])
-        with mock.patch.object(forge_review.forge, 'agent', side_effect=forge_review._InvalidReviewInput('invalid review id')) as spawn:
+        with mock.patch.dict('os.environ', PRAXIS_REVIEW_BOUND_V1=json.dumps(POLICY)), \
+             mock.patch.object(forge_review.forge, 'agent', side_effect=forge_review._InvalidReviewInput('invalid review id')) as spawn:
             run_id, rows = self._dispatch('lost-spawn', {
                 'task_id': self.fixture.tid, 'action': 'start', 'review_id': made['id']})
         spawn.assert_called_once()

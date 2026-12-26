@@ -88,16 +88,14 @@ beyond that frozen desktop code.
 
 ## Current cloud Praxis mirror
 
-`praxis/` mirrors 920 selected source files from the running Praxis core at
-`a3f4f69030502e5796e6deb1ac77146a3f595bbf` on 20 December 2026 UTC.
-[CORE-SOURCE.json](CORE-SOURCE.json) records live and mirror hashes, executable
-modes, line endings, anonymized comments and retained local additions.
-The sync includes the Forge review checkpoint repair. It verified the running
-mount against Git and read the live service without modifying it.
-Private state, runtime gitlinks and the separate desk and relay projects are outside this capture.
-
-The previous Hélène release remains bound to tag `v3.5.1` at
-`bad985814924361633c6aa629e5c2cb4dd922474` and its package inventories.
+`praxis/` mirrors 979 selected files from the running server mount at
+`d53d66d8fa1699a4e5b36121af28b707ae332eaf` on 26 December 2026 UTC.
+[CORE-SOURCE.json](CORE-SOURCE.json) records both lists of hashes, executable
+modes, line endings, anonymized comments and the retained mirror additions.
+This snapshot includes the Forge ensemble, agent-authored group summaries and
+Continuity 4.5. It excludes private state, runtime gitlinks and unpublished
+proposals. Synchronizing these files did not change or restart the server.
+Use `v3.7.0` for Hélène, which includes its own personal desk implementation.
 
 ## Historical desk and desktop bindings from 30 November 2026
 

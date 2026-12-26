@@ -1591,6 +1591,15 @@ def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: d
                 or (name == "call" and not recorded_refusal)):
             raise ResumeEvidenceError(f"tool {call_id} intent differs from model block")
         if call_id in outstanding:
+            key = str(started.get("idempotency_key") or "")
+            if key.startswith(("linked-report-call:", "linked-decision-call:")):
+                import work_reporting
+                is_report = work_reporting.request(name, call_input, call_id)
+                expected = (work_reporting.replay_key(run_id, call_id) if is_report else
+                            work_reporting.decision_key(run_id, call_id))
+                if (key != expected or wrapped or len(raw_calls) != 1 or not started.get("side_effect")
+                        or not (is_report or work_reporting.final_action(name, call_input))):
+                    raise ResumeEvidenceError("invalid linked reporting replay")
             if name == "coding_review":
                 from forge_review import validate_call
                 try:
@@ -2207,6 +2216,26 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
         output_seq = int(latest_output["seq"])
         checkpoint_seq = int(latest_checkpoint["seq"]) if latest_checkpoint else 0
         stop_reason = str(model_output.get("stop_reason") or "")
+
+        if (checkpoint and checkpoint_seq < output_seq and not outstanding
+                and getattr(context, "kind", None) == "task_window" and hasattr(manager, "base")):
+            import work_reporting
+            report = None
+            if work_closing.linked(context):
+                report = work_reporting.boundary(manager.base, context)
+            elif work_reporting.private(context):
+                report = work_reporting.private_boundary(manager.base, context, manager)
+            if report and work_reporting.recover_correction(report, model_input, model_output, events):
+                outbound = restore_outbound_descriptors(
+                    checkpoint, run_id=run_id, allowed_roots=outbound_roots, budget=budget)
+                if outbound or _checkpoint_control(checkpoint):
+                    raise ResumeEvidenceError("report correction cannot carry another effect")
+                return _base_plan(
+                    run_id, "continue_checkpoint", status,
+                    "resume exact linked checkpoint with its rejected premature close",
+                    manifest=manifest, context=context, auto_resume=True, checkpoint=checkpoint,
+                    model_input=model_input, model_output=model_output,
+                )
 
         if stop_reason != "tool_use":
             if checkpoint_seq > output_seq:

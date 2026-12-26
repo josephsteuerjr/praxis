@@ -268,6 +268,11 @@ class ExplicitStreamTermination(unittest.TestCase):
             _call_oai([_chunk(content="already received", tool_calls=[tool]), terminal])
         self.assertEqual(stopped.exception.partial.text, "already received")
         self.assertEqual(stopped.exception.partial.blocks[-1]["id"], "call_1")
+        import model_step
+        with self.assertRaises(llm.QuotaExhaustedError) as restored:
+            model_step._raise(model_step._error(stopped.exception))
+        self.assertEqual(restored.exception.partial.text, "already received")
+        self.assertEqual(restored.exception.partial.blocks, stopped.exception.partial.blocks)
 
     def test_openai_admits_a_complete_tool_turn_and_preserves_a_filter_stop(self):
         tool = _tool_call("inspect", '{"target":"source"}')

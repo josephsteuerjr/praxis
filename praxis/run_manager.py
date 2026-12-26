@@ -34,7 +34,7 @@ import stat
 import threading
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -79,7 +79,8 @@ _TRANSITIONS = {
     # An uncertain effect may only become paused through ``resolve_in_doubt``.
     # A provably clean legacy trap may become failed through the separately
     # audited ``recover_clean_in_doubt`` control operation. Generic transition()
-    # rejects every attempt to leave in_doubt.
+    # rejects every attempt to leave in_doubt. The offline linked-read control
+    # commits one compound WAL record, never a resumable intermediate state.
     "in_doubt": frozenset({"paused", "failed"}),
     "done": frozenset(),
     "cancelled": frozenset(),
@@ -265,12 +266,28 @@ def _append_jsonl(path: Path, row: dict) -> None:
     _chmod(path, 0o600)
 
 
-def _read_json(path: Path) -> dict:
+@dataclass(frozen=True)
+class _ManifestSnapshot(os.PathLike):
+    """Parse precisely the bytes fingerprinted by the unlocked scanner."""
+    path: Path
+    data: bytes
+
+    def __fspath__(self):
+        return os.fspath(self.path)
+
+    def __str__(self):
+        return str(self.path)
+
+
+def _read_json(path: Path | _ManifestSnapshot) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(path, _ManifestSnapshot):
+            data = _strict_json_loads(path.data.decode("utf-8"))
+        else:
+            data = _strict_json_loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise RunNotFound(str(path)) from exc
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise RunError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise RunError(f"expected object in {path}")
@@ -450,6 +467,22 @@ def _sha256(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _linked_read_closed(row: dict, start: dict) -> bool:
+    # Validate the immutable receipt at replay without consulting a linked
+    # card which can legitimately have advanced since the operator's CAS.
+    def digest(value):
+        return _sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode())
+
+    evidence = row.get("evidence")
+    return (row.get("from_status") == "in_doubt" and row.get("to_status") == "done"
+            and row.get("tool") == start.get("tool") == "coding_session" and start.get("args") == {"action": "list"}
+            and re.fullmatch(r"hand-[0-9a-f]{64}", str(row.get("call_id")))
+            and row.get("outcome") == "unknown" and row.get("replay") is False
+            and row.get("read_start_sha256") == digest(start) and isinstance(evidence, dict)
+            and evidence.get("schema") == "praxis.linked-read.v1" and evidence.get("run_id") == row.get("run_id")
+            and evidence.get("call_id") == row.get("call_id") and row.get("fingerprint") == digest(evidence))
+
+
 def _check_read_deadline(deadline_monotonic: float | None, phase: str) -> None:
     if (deadline_monotonic is not None
             and time.monotonic() > float(deadline_monotonic)):
@@ -534,6 +567,90 @@ _WAL_SNAPSHOT_MAX = 24 * 1024 * 1024
 _WAL_TAG_LIMIT = 100_000
 
 
+def _wal_validator():
+    return _WAL_ABI, getattr(sys, "get_int_max_str_digits", lambda: -1)()
+
+
+@dataclass(frozen=True)
+class _TerminalContent:
+    path: Path
+    manifest: bytes
+    wal: bytes
+    cursor: int
+    reversible: bool
+    tag: bytes | None
+    validator: tuple[bytes | None, int]
+
+
+@dataclass
+class _StreamingWal:
+    stream: Any
+    digest: Any
+    size: int
+
+
+@contextlib.contextmanager
+def _scan_file(path, signature):
+    """Open both inputs without awaiting a FIFO or following a swapped leaf."""
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOCTTY", 0))
+    fd = os.open(path, flags)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode)
+                or (before.st_size, before.st_ino, before.st_dev) != signature[1:4]):
+            raise RunError("unstable run file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            yield stream
+            after = os.fstat(stream.fileno())
+            if ((before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                    != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                raise RunError("run file changed during inspection")
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _reverse_blocks(stream, size, digest=None):
+    """Fixed-size blocks from EOF. Hash exactly the chunks seen by strict replay."""
+    while size:
+        take = min(size, 65536)
+        size -= take
+        stream.seek(size)
+        chunk = stream.read(take)
+        if len(chunk) != take:
+            raise RunError("short WAL read")
+        if digest is not None:
+            digest.update(chunk)
+        yield chunk
+
+
+def _reverse_lines(chunks, limit):
+    """Complete rows only. Join a spanning row once, including its first fragment."""
+    parts = []
+    length = 0
+    tail = True
+    for block in chunks:
+        pieces = block.split(b"\n")
+        for i in range(len(pieces) - 1, -1, -1):
+            part = pieces[i]
+            length += len(part)
+            if limit is not None and length > limit:
+                raise RunError("event too large for unlocked inspection")
+            if part:
+                parts.append(part)
+            if i:
+                # After the last newline there is either EOF or an unfinished row.
+                if not tail:
+                    yield b"".join(reversed(parts))
+                tail = False
+                parts.clear()
+                length = 0
+    if not tail:
+        yield b"".join(reversed(parts))
+
+
 class _WalProofs:
     def __init__(self, base: Path, key: bytes, previous: set[bytes]):
         self.path = base / "tags"
@@ -578,28 +695,11 @@ class _WalProofs:
         except (OSError, ValueError, RuntimeError, ImportError):
             return None
 
-    def cursor(self, manager, path: Path, expected: int) -> tuple[int, bytes | None]:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise RunError("not a regular WAL")
-            if info.st_size > _WAL_SNAPSHOT_MAX or expected <= 0:
-                return manager._last_event_seq(path.parent, strict=True), None
-            data = stream.read(info.st_size + 1)
-        if len(data) != info.st_size:
-            raise RunError("WAL changed during inspection")
-        if not data.endswith(b"\n"):
-            return manager._last_event_seq(path.parent, strict=True), None
-        digits = getattr(sys, "get_int_max_str_digits", lambda: -1)()
-        message = (_WAL_ABI + hashlib.sha256(os.fsencode(path)).digest()
-                   + hashlib.sha256(data).digest() + f"{digits}/{expected}".encode())
-        tag = hmac.digest(self.key, message, "sha256")
-        if tag in self.previous:
-            return expected, tag
-        # Hash and validate one immutable read. Authenticating one version
-        # while parsing another would certify arbitrary bytes on a write race.
-        return manager._last_event_seq(path.parent, strict=True, snapshot=data), tag
+    def tag(self, path: Path, digest: bytes, expected: int, validator) -> bytes:
+        abi, digits = validator
+        message = (abi + hashlib.sha256(os.fsencode(path)).digest()
+                   + digest + f"{digits}/{expected}".encode())
+        return hmac.digest(self.key, message, "sha256")
 
     def remember(self, tag: bytes) -> None:
         if len(self.checked) < _WAL_TAG_LIMIT:
@@ -628,7 +728,7 @@ class RunManager:
         self.promotion_hook = promotion_hook
         self._thread_lock = threading.RLock()
         self._paths: dict[str, Path] = {}
-        # Прогоны, признанные терминальными (см. settled_run_ids). Терминальность
+        # Прогоны, признанные терминальными (см. live_run_ids). Терминальность
         # обычно поглощающая. Guard-owned cancelled — узкое исключение: другой
         # процесс может явно reopen-нуть его, поэтому рядом держим подпись файла.
         self._settled: set[str] = set()
@@ -639,6 +739,8 @@ class RunManager:
         self._settled_signatures: dict[
             str, tuple[tuple[int, int, int, int, int], tuple[int, int, int, int, int]]
         ] = {}
+        self._settled_content: dict[str, _TerminalContent] = {}
+        self._checking: dict[str, object] = {}
         # Reuse immutable Path objects, never directory membership or authority.
         # Each lookup enumerates current names and checks manifest existence.
         self._discovery_rows: dict[str, tuple[str, Path, Path]] = {}
@@ -652,9 +754,10 @@ class RunManager:
 
     @staticmethod
     def _file_signature(path: Path) -> tuple[int, int, int, int, int]:
-        stat = path.stat()
-        return (int(stat.st_mtime_ns), int(stat.st_size), int(stat.st_ino),
-                int(stat.st_dev), int(stat.st_ctime_ns))
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a regular run file")
+        return (info.st_mtime_ns, info.st_size, info.st_ino, info.st_dev, info.st_ctime_ns)
 
     def _settled_signature(
             self, manifest_path: Path) -> tuple[tuple[int, int, int, int, int], tuple[int, int, int, int, int]]:
@@ -670,26 +773,33 @@ class RunManager:
     def _cache_settled(
             self, run_id: str, manifest_path: Path, *,
             signature: tuple[tuple[int, int, int, int, int], tuple[int, int, int, int, int]] | None = None,
-            reversible: bool = False,
+            reversible: bool = False, content: _TerminalContent | None = None,
     ) -> None:
-        self._settled.add(run_id)
-        if reversible:
-            self._reversible_settled.add(run_id)
-        else:
-            self._reversible_settled.discard(run_id)
-        try:
-            self._settled_signatures[run_id] = (
-                signature if signature is not None
-                else self._settled_signature(manifest_path)
-            )
-        except OSError:
-            # Если подпись не снялась, следующий scan обязан перечитать manifest.
-            self._uncache_settled(run_id)
+        with self._thread_lock:
+            self._checking.pop(run_id, None)
+            try:
+                self._settled_signatures[run_id] = (
+                    signature if signature is not None else self._settled_signature(manifest_path))
+            except OSError:
+                self._uncache_settled(run_id)
+                return
+            self._settled.add(run_id)
+            if reversible:
+                self._reversible_settled.add(run_id)
+            else:
+                self._reversible_settled.discard(run_id)
+            if content is None:
+                self._settled_content.pop(run_id, None)
+            else:
+                self._settled_content[run_id] = content
 
     def _uncache_settled(self, run_id: str) -> None:
-        self._reversible_settled.discard(run_id)
-        self._settled.discard(run_id)
-        self._settled_signatures.pop(run_id, None)
+        with self._thread_lock:
+            self._checking.pop(run_id, None)
+            self._settled_content.pop(run_id, None)
+            self._reversible_settled.discard(run_id)
+            self._settled.discard(run_id)
+            self._settled_signatures.pop(run_id, None)
 
     def _validate_id(self, run_id: str) -> str:
         value = str(run_id or "").strip()
@@ -917,34 +1027,60 @@ class RunManager:
             return False
         return True
 
-    def _manifest_rows(self) -> list[tuple[str, Path, Path]]:
-        """Read current membership without recursive per-run directory walks.
+    def _missing_manifest(self, name: str, directory: Path) -> bool:
+        # Ignore an empty reservation, but retain a known run or an orphan WAL.
+        if self._paths.get(name) == directory:
+            return True
+        try:
+            (directory / "events.jsonl").lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            pass
+        return True
 
-        Only immutable logical paths are cached. Late targets, renamed directories
-        and alias changes are rediscovered on every call; a raced listing cannot
-        become a persistent membership verdict. WAL/status validation stays below.
-        """
-        def names_at(path, *, directories_only):
-            found = []
+    def _scan_names(self, path, *, months, uncertain):
+        """Keep partial listings and expose known IDs if membership is uncertain."""
+        found = []
+        try:
             with os.scandir(path) as entries:
                 for entry in entries:
                     try:
-                        if not directories_only or entry.is_dir():
+                        if not months or entry.is_dir():
                             found.append(entry.name)
                     except OSError:
-                        continue
-            return sorted(found, key=os.path.normcase)
-        try:
-            months = names_at(self.root, directories_only=True)
+                        if uncertain is not None:
+                            uncertain.update(n for n, d in self._paths.copy().items()
+                                             if d.parent.name == entry.name)
         except OSError:
-            return []
-        result = []
-        for month in months:
-            path = os.path.join(os.fspath(self.root), month)
+            if uncertain is not None:
+                uncertain.update(n for n, d in self._paths.copy().items()
+                                 if months or d.parent == Path(path))
+                if not months:
+                    uncertain.update(found)
+        return sorted(found, key=os.path.normcase)
+
+    def _expose_uncertain(self, result, uncertain):
+        if not uncertain:
+            return
+        returned = set(result)
+        for name in sorted(uncertain):
             try:
-                names = names_at(path, directories_only=False)
-            except OSError:
+                run_id = self._validate_id(name)
+            except ValueError:
                 continue
+            self._uncache_settled(run_id)
+            if run_id not in returned:
+                returned.add(run_id)
+                result.append(run_id)
+
+    def _manifest_rows(self, *, uncertain=None) -> list[tuple[str, Path, Path]]:
+        """Read current membership. Only full scans collect uncertain candidates."""
+        include_missing = uncertain is not None
+        result = []
+        for month in self._scan_names(self.root, months=True, uncertain=uncertain):
+            path = os.path.join(os.fspath(self.root), month)
+            names = self._scan_names(path, months=False, uncertain=uncertain)
             for name in names:
                 directory = os.path.join(path, name)
                 row = self._discovery_rows.get(directory)
@@ -957,8 +1093,13 @@ class RunManager:
                     # symlink is broken. Its contents must remain unproven below.
                     row[2].lstat()
                 except (FileNotFoundError, NotADirectoryError):
-                    continue
+                    if not include_missing or not self._missing_manifest(name, row[1]):
+                        continue
                 except OSError:
+                    if include_missing:
+                        uncertain.add(name)
+                        result.append(row)
+                        continue
                     # A readable run directory need not be searchable (r--/no x).
                     # glob can still see its names; preserve that fail-open case.
                     # Only this exceptional branch walks an individual run dir.
@@ -1003,96 +1144,122 @@ class RunManager:
                 return raw
             return self._manifest_locked(run_dir)
 
+    def _scan_wal(self, path: Path, expected: int, reusable: bool,
+                  proofs: _WalProofs | None, validator, signature) -> tuple[bytes, bytes | None]:
+        """Return a content digest and optional tag, or leave the run visible."""
+        size = signature[1]
+        with _scan_file(path, signature) as stream:
+            if size > _WAL_SNAPSHOT_MAX:
+                # Separate domain for the reverse block order. No snapshot, no disk tag.
+                digest = hashlib.sha256(b"reverse-64k/" + str(size).encode() + b"/")
+                if not reusable:
+                    seq = self._last_event_seq(path.parent, strict=True,
+                                               snapshot=_StreamingWal(stream, digest, size))
+                    if seq != expected:
+                        raise RunError("WAL cursor mismatch")
+                else:
+                    for _ in _reverse_blocks(stream, size, digest):
+                        pass
+                return digest.digest(), None
+            data = stream.read(size + 1)
+        if len(data) != size:
+            raise RunError("WAL changed during inspection")
+        digest = hashlib.sha256(data).digest()
+        tag = (proofs.tag(path, digest, expected, validator) if proofs is not None and expected > 0
+               and data.endswith(b"\n") else None)
+        if not reusable and (tag is None or tag not in proofs.previous):
+            if self._last_event_seq(path.parent, strict=True, snapshot=data) != expected:
+                raise RunError("WAL cursor mismatch")
+        return digest, tag
+
+    def _inspect_terminal(self, path: Path, previous: _TerminalContent | None,
+                          proofs: _WalProofs | None):
+        before = self._settled_signature(path)
+        size = before[0][1]
+        if size > MAX_ARCHIVE_OBJECT_SIZE:
+            raise RunError("manifest too large for unlocked inspection")
+        with _scan_file(path, before[0]) as stream:
+            data = stream.read(size + 1)
+        if len(data) != size:
+            raise RunError("manifest changed during inspection")
+        digest = hashlib.sha256(data).digest()
+        if previous is not None and (previous.path != path or digest != previous.manifest):
+            return None
+        validator = _wal_validator()
+        reusable = previous is not None and validator == previous.validator
+        if reusable:
+            # Both the exact bytes and the parsing rules must still match.
+            seq, reversible = previous.cursor, previous.reversible
+        else:
+            raw = _read_json(_ManifestSnapshot(path, data))
+            status, seq = raw.get("status"), raw.get("event_seq")
+            if status not in TERMINAL_STATUSES or type(seq) is not int or seq < 1:
+                return None
+            guard = raw.get("resume_stale_guard", {})
+            if not isinstance(guard, dict):
+                return None
+            reversible = status == "cancelled" and guard.get("phase") == "closed"
+        wal, tag = self._scan_wal(path.with_name("events.jsonl"), seq, reusable,
+                                  proofs, validator, before[1])
+        after = self._settled_signature(path)
+        if before != after or (previous is not None and wal != previous.wal):
+            return None
+        if validator != _wal_validator():
+            return None
+        return after, _TerminalContent(path, digest, wal, seq, reversible, tag, validator)
+
     def live_run_ids(self) -> list[str]:
-        """``run_ids()`` без тех, про кого уже нечего решать: терминальных.
+        """Full scan. Only a stable pair of verified contents can skip locked replay.
 
-        Три заботы (доставка текста, жнец осиротевших, durable resume) каждые несколько
-        секунд обходили ВСЕ прогоны и брали эксклюзивный замок на каждом только чтобы
-        прочитать статус. py-spy на живом проде 31.07: **505 из ~600** рабочих сэмплов за
-        30 секунд — это `manifest() → _locked` ровно из этих трёх мест, при том что все
-        1739 прогонов терминальны и решать по ним нечего. Обход идёт в потоке и держит
-        GIL, то есть отъедает у её живого хода, а стоимость растёт линейно с числом
-        прогонов (гарантированный будущий ступор, его уже ловили py-spy раньше).
-
-        Почему статус можно смотреть без замка: терминальность ПОГЛОЩАЮЩАЯ (done /
-        cancelled / failed обратно не оживают), а manifest.json пишется атомарной
-        подменой — рваного чтения не бывает. Любая осечка (нет файла, битый JSON,
-        неизвестный статус) трактуется как «не знаю» и прогон остаётся в выдаче, то есть
-        зовущий идёт прежним путём под замком. Ошибиться эта оптимизация может только в
-        сторону лишней работы, никогда — в сторону пропущенной.
+        Metadata brackets the inspection, never substitutes for reading. A changed
+        terminal is returned for locked replay before the next full inspection.
         """
-        result: list[str] = []
-        if not self.root.exists():
-            return result
-        proofs = (_WalProofs.load() if self.use_verified_wals and not self._settled_ready else None)
-        settled = self._settled
-        for run_id, run_dir, manifest_path in self._manifest_rows():
+        result = []
+        uncertain = set()
+        rows = self._manifest_rows(uncertain=uncertain)
+        proofs = _WalProofs.load() if self.use_verified_wals and rows else None
+        ticket = object()
+        seen = set()
+        for run_id, run_dir, manifest_path in rows:
             try:
                 self._validate_id(run_id)
             except ValueError:
                 continue
+            if run_id in seen:
+                # Never let a later directory settle a different run with this ID.
+                self._paths.pop(run_id, None)
+                uncertain.add(run_id)
+                continue
+            seen.add(run_id)
             self._paths[run_id] = run_dir
-            if run_id in settled:
-                try:
-                    unchanged = (self._settled_signatures.get(run_id)
-                                 == self._settled_signature(manifest_path))
-                except OSError:
-                    unchanged = False
-                if unchanged:
-                    continue
-                # Something durable changed after the terminal verdict. It may be a
-                # WAL-only reversible reopen whose manifest publication crashed.
-                # Do not recache from the stale raw manifest: return the run once so
-                # the ordinary locked path can replay/reduce exact evidence. A benign
-                # terminal-side append costs one extra inspection, never hidden work.
-                self._uncache_settled(run_id)
-                result.append(run_id)
+            if run_id in uncertain:
                 continue
+            # The manager is shared. A later scan or writer may invalidate the
+            # verdict while this thread reads. Never hold a lock across the scan.
+            with self._thread_lock:
+                self._checking[run_id] = ticket
+                prior = self._settled_content.get(run_id)
             try:
-                # A terminal manifest is only a cacheable verdict when it covers
-                # the complete WAL. In particular, a reversible reopen appends
-                # its reducer input before publishing manifest.json; after a crash
-                # in that window a fresh manager has no old signature with which
-                # to notice that the raw terminal manifest is stale.
-                before_signature = self._settled_signature(manifest_path)
-                raw_manifest = _read_json(manifest_path)
-                status = str(raw_manifest.get("status") or "")
-            except Exception:
-                result.append(run_id)  # не знаю — пусть решает обычный путь под замком
-                continue
-            if status in TERMINAL_STATUSES:
-                try:
-                    manifest_seq = int(raw_manifest.get("event_seq") or 0)
-                    if proofs is None:
-                        wal_seq, tag = self._last_event_seq(manifest_path.parent, strict=True), None
-                    else:
-                        wal_seq, tag = proofs.cursor(
-                            self, manifest_path.with_name("events.jsonl"), manifest_seq)
-                    after_signature = self._settled_signature(manifest_path)
-                except (OSError, RunError, TypeError, ValueError):
-                    # This is an unlocked cache optimization. Missing/unreadable or
-                    # structurally corrupt WAL evidence must fail open: expose the
-                    # run to the ordinary locked replay path, never hide it.
+                verdict = self._inspect_terminal(manifest_path, prior, proofs)
+            except (OSError, RunError, ValueError, TypeError, OverflowError, RecursionError):
+                verdict = None
+            with self._thread_lock:
+                if verdict is None:
+                    self._uncache_settled(run_id)
                     result.append(run_id)
                     continue
-                if before_signature != after_signature or manifest_seq != wal_seq:
-                    # The unlocked snapshot raced a writer, or durable reducer
-                    # input is ahead of publication. Never bind the later file
-                    # signature to the earlier terminal observation: expose the
-                    # run so the normal locked reader can replay exact evidence.
-                    result.append(run_id)
+                signature, content = verdict
+                if self._checking.get(run_id) is not ticket:
+                    if self._settled_content.get(run_id) != content:
+                        result.append(run_id)
                     continue
-                if proofs is not None and tag is not None:
-                    proofs.remember(tag)
-                self._cache_settled(run_id, manifest_path,
-                                    signature=after_signature,
-                                    reversible=(status == "cancelled" and
-                                                (raw_manifest.get("resume_stale_guard") or {})
-                                                .get("phase") == "closed"))
-                continue
-            result.append(run_id)
+                if content.tag is not None:
+                    proofs.remember(content.tag)
+                self._cache_settled(run_id, manifest_path, signature=signature,
+                                    reversible=content.reversible, content=content)
+        self._expose_uncertain(result, uncertain)
+        self.verified_wal_hits = proofs.hits if proofs is not None else 0
         if proofs is not None:
-            self.verified_wal_hits = proofs.hits
             proofs.save()
         self._settled_ready = True
         return result
@@ -1100,13 +1267,9 @@ class RunManager:
     def unsettled_run_ids(self) -> list[str]:
         """Дешёвый вид «кто ещё может быть жив» — только для горячего пути (07.11).
 
-        `live_run_ids` на каждый вызов перепроверяет подпись КАЖДОГО уже терминального
-        прогона: lstat манифеста плюс stat манифеста и WAL — около трёх syscall на прогон,
-        а прогонов на проде 07.11 — 9 102. Без конкуренции это ~0,15 с. Но реплика
-        владельца в ЛС ждала этого обхода до `_arm` (`core.notices.note_owner_line` →
-        `agent._live_window_run_ids`), и пока соседний поток пересобирал память группы,
-        каждый syscall ждал GIL до 5 мс: `notices_ms` 6–26 с на живом проде, тогда как в
-        чужих личках (без этого обхода) — 5–10 мс.
+        Это оптимистичная проекция последнего полного обхода. Для актуальной
+        проверки байтов нужны live_run_ids или строгий читатель конкретного хода.
+        Сомнительные после полного обхода остаются в выдаче до новой проверки.
 
         Здесь — только листинг каталогов месяцев. Имена, которые прошлый ПОЛНЫЙ обход уже
         признал терминальными, не трогаются вовсе; остальные (живые, новые, сомнительные)
@@ -1123,24 +1286,20 @@ class RunManager:
         """
         if not self._settled_ready:
             return self.live_run_ids()
-        result: list[str] = []
-        if not self.root.exists():
-            return result
-        settled = self._settled
-        try:
-            with os.scandir(self.root) as entries:
-                months = sorted((e.name for e in entries if e.is_dir()), key=os.path.normcase)
-        except OSError:
-            return self.live_run_ids()
-        for month in months:
+        result = []
+        uncertain = set()
+        seen = set()
+        for month in self._scan_names(self.root, months=True, uncertain=uncertain):
             path = os.path.join(os.fspath(self.root), month)
-            try:
-                with os.scandir(path) as entries:
-                    names = sorted((e.name for e in entries), key=os.path.normcase)
-            except OSError:
-                continue
-            for name in names:
-                if name in settled and name not in self._reversible_settled:
+            for name in self._scan_names(path, months=False, uncertain=uncertain):
+                if name in seen:
+                    self._paths.pop(name, None)
+                    uncertain.add(name)
+                    continue
+                seen.add(name)
+                content = self._settled_content.get(name)
+                if (content is not None and not content.reversible
+                        and content.path.parts[-3] == month):
                     continue
                 try:
                     run_id = self._validate_id(name)
@@ -1155,11 +1314,13 @@ class RunManager:
                 try:
                     row[2].lstat()
                 except (FileNotFoundError, NotADirectoryError):
-                    continue
+                    if not self._missing_manifest(name, row[1]):
+                        continue
                 except OSError:
                     pass  # как в `_manifest_rows`: нечитаемое — не доказательство отсутствия
                 self._paths[run_id] = row[1]
                 result.append(run_id)
+        self._expose_uncertain(result, uncertain)
         return result
 
     def status(self, run_id: str, *, max_events: int | None = None,
@@ -1370,7 +1531,7 @@ class RunManager:
         try:
             # Only the authoritative ResultRef path requests strict_json.
             source = (safe_evidence_stream(path) if strict_json
-                      else path.open(encoding="utf-8"))
+                      else path.open(encoding="utf-8", newline="\n" if strict else None))
             with source as stream:
                 remaining = MAX_ARCHIVE_OBJECT_SIZE
                 def bounded_lines():
@@ -1401,9 +1562,9 @@ class RunManager:
                             raise RunError(f"unterminated event JSON at {path}:{line_no}")
                         continue
                     try:
-                        row = (_strict_json_loads(line) if strict_json
+                        row = (_strict_json_loads(line) if strict or strict_json
                                else json.loads(line))
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         if strict:
                             raise RunError(f"invalid event JSON at {path}:{line_no}")
                         continue
@@ -1437,8 +1598,8 @@ class RunManager:
             return False
         return str((raw or {}).get("status") or "") in TERMINAL_STATUSES
 
-    def _iter_events_reverse(self, run_dir: Path, *, strict: bool = False,
-                             snapshot: bytes | None = None) -> Iterator[dict]:
+    def _iter_events_reverse(self, run_dir: Path, *, strict: bool = False, replay: bool = False,
+                             snapshot: bytes | _StreamingWal | None = None) -> Iterator[dict]:
         """Yield JSONL records newest-first using bounded reverse chunks."""
         path = run_dir / "events.jsonl"
         if snapshot is None and not path.exists():
@@ -1446,62 +1607,35 @@ class RunManager:
                 return                              # 13.09: см. _iter_events — пусто, не отказ
             raise RunError(f"cannot read event stream for {run_dir.name}: events.jsonl is missing")
         try:
-            with (path.open("rb") if snapshot is None else io.BytesIO(snapshot)) as stream:
+            large = isinstance(snapshot, _StreamingWal)
+            source = (contextlib.nullcontext(snapshot.stream) if large else
+                      path.open("rb") if snapshot is None else io.BytesIO(snapshot))
+            with source as stream:
                 stream.seek(0, os.SEEK_END)
-                initial_size = cursor = stream.tell()
-                drop_unterminated_tail = False
-                if cursor:
-                    stream.seek(-1, os.SEEK_END)
-                    drop_unterminated_tail = stream.read(1) != b"\n"
-                remainder = b""
-                skip_eof_separator = not drop_unterminated_tail
-                while cursor > 0:
-                    take = min(cursor, 65536)
-                    cursor -= take
-                    stream.seek(cursor)
-                    block = stream.read(take) + remainder
-                    pieces = block.split(b"\n")
-                    remainder = pieces[0]
-                    complete = pieces[1:]
-                    if drop_unterminated_tail and complete:
-                        complete = complete[:-1]
-                        drop_unterminated_tail = False
-                    for raw in reversed(complete):
-                        if not raw:
-                            if skip_eof_separator:
-                                skip_eof_separator = False
-                                continue
-                            if strict:
-                                raise RunError(f"empty event row in {path}")
-                            continue
-                        skip_eof_separator = False
-                        try:
-                            row = json.loads(raw)
-                        except (UnicodeDecodeError, ValueError):
-                            if strict:
-                                raise RunError(f"invalid event JSON in {path}")
-                            continue
-                        if not isinstance(row, dict):
-                            if strict:
-                                raise RunError(f"event JSON is not an object in {path}")
-                            continue
-                        yield row
-                if not drop_unterminated_tail:
-                    if not remainder:
-                        if cursor == 0 and strict and initial_size:
+                initial_size = stream.tell()
+                if large and initial_size != snapshot.size:
+                    raise RunError("WAL size changed before streaming")
+                blocks = _reverse_blocks(stream, initial_size, snapshot.digest if large else None)
+                for raw in _reverse_lines(blocks, MAX_ARCHIVE_OBJECT_SIZE if large else None):
+                    if not raw:
+                        if strict:
                             raise RunError(f"empty event row in {path}")
-                    else:
-                        try:
-                            row = json.loads(remainder)
-                        except (UnicodeDecodeError, ValueError):
-                            if strict:
-                                raise RunError(f"invalid event JSON in {path}")
-                        else:
-                            if not isinstance(row, dict):
-                                if strict:
-                                    raise RunError(f"event JSON is not an object in {path}")
-                            else:
-                                yield row
+                        continue
+                    try:
+                        row = (_strict_json_loads(raw.decode("utf-8"))
+                               if strict or replay else json.loads(raw))
+                    except (ValueError, RecursionError) as exc:
+                        # Append recovery historically skips broken JSON syntax.
+                        # Duplicate fields and non-JSON constants are ambiguous
+                        # transitions, never eligible for crash replay.
+                        if not strict and (not replay or isinstance(exc, json.JSONDecodeError)):
+                            continue
+                        raise RunError(f"invalid event JSON in {path}") from exc
+                    if not isinstance(row, dict):
+                        if strict:
+                            raise RunError(f"event JSON is not an object in {path}")
+                        continue
+                    yield row
         except (OSError, ContractError, UnicodeError) as exc:
             raise RunError(f"cannot read event stream for {run_dir.name}: {exc}") from exc
 
@@ -1518,18 +1652,24 @@ class RunManager:
         """Load a manifest and replay any WAL events not committed before a crash."""
         path = run_dir / "manifest.json"
         manifest = _read_json(path)
-        known_seq = int(manifest.get("event_seq") or 0)
+        # Coercion here would rewrite a damaged cursor before a proof reader sees it.
+        known_seq = manifest.get("event_seq")
+        if type(known_seq) is not int or known_seq < 0:
+            raise RunError(f"invalid event cursor in {path}")
         changed = False
         pending_rows: list[dict] = []
-        for row in self._iter_events_reverse(run_dir):
-            seq = int(row.get("seq") or 0)
+        for row in self._iter_events_reverse(run_dir, replay=True):
+            seq = row.get("seq")
+            if type(seq) is not int or seq < 1:
+                raise RunError(f"invalid event sequence in {run_dir}")
             if seq <= known_seq:
                 break
             pending_rows.append(row)
         # Reverse scanning stops at the manifest's durable cursor. Replay only
         # the crash tail, in original order, rather than rescanning all history.
-        for row in reversed(pending_rows):
-            seq = int(row.get("seq") or 0)
+        for seq, row in enumerate(reversed(pending_rows), known_seq + 1):
+            if row["seq"] != seq:
+                raise RunError(f"non-contiguous crash tail in {run_dir}")
             kind = str(row.get("kind") or "")
             if kind == "resume_stale_reopened":
                 # Reopening a guard-owned terminal is one WAL transaction.  Do
@@ -1567,6 +1707,10 @@ class RunManager:
                     manifest["recap"] = recap
                 manifest["resume_stale_guard"] = guard
             elif kind == "status_changed":
+                if row.get("control_action") == "resolve_linked_read":
+                    if manifest.get("status") != "in_doubt" or manifest.get("control"):
+                        raise RunConflict("linked read recovery conflicts with source status")
+                    self._assert_terminalizable_locked(run_dir)
                 status = str(row.get("to_status") or manifest.get("status") or "pending")
                 manifest["status"] = status
                 if status == "running" and not manifest.get("started_at"):
@@ -1621,7 +1765,7 @@ class RunManager:
                     "reason": str(row.get("reason") or ""),
                     "requested_at": str(row.get("at") or ""),
                 }
-            manifest["event_seq"] = max(int(manifest.get("event_seq") or 0), seq)
+            manifest["event_seq"] = seq
             manifest["updated_at"] = str(row.get("at") or manifest.get("updated_at") or _utc_now())
             changed = True
 
@@ -1669,7 +1813,7 @@ class RunManager:
         return manifest
 
     def _last_event_seq(self, run_dir: Path, *, strict: bool = False,
-                        snapshot: bytes | None = None) -> int:
+                        snapshot: bytes | _StreamingWal | None = None) -> int:
         last_seq: int | None = None
         expected_seq: int | None = None
         for row in self._iter_events_reverse(run_dir, strict=strict, snapshot=snapshot):
@@ -1773,6 +1917,14 @@ class RunManager:
                 elif any(previous.get(key) != row.get(key) for key in (
                         "tool", "args", "side_effect", "idempotent", "idempotency_key")):
                     conflicting_starts.append(row)
+            elif kind == "status_changed" and row.get("control_action") == "resolve_linked_read":
+                # The read receipt and the existing reply's terminal transition
+                # were committed in ONE append (run_read_recovery). Never infer
+                # a result or apply this exception to any other tool or argument.
+                if _linked_read_closed(row, starts.get(call_id, {})) and call_id not in outcomes:
+                    outcomes[call_id] = row
+                else:
+                    unknown_results.append(row)
             elif kind in TOOL_OUTCOME_KINDS:
                 if call_id not in starts:
                     unknown_results.append(row)

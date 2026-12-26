@@ -65,8 +65,9 @@ class Graph:
         day = Path(now.last[0])
         text = day.read_text("utf8")
         n, digest = self.prefix
-        require(len(text) > n and text.endswith("\n") and
-                sha256(text[:n].encode()).digest() == digest)
+        require(len(text) > n and text.endswith("\n"))
+        checked = sha256(text[:n].encode())
+        require(checked.digest() == digest)
         # Match _event_file_index's strict order, including universal newlines.
         lines = text[n:].splitlines()
         require(0 < len(lines) <= 256 and len(lines) + len(self.extra) <= 2048)
@@ -92,8 +93,9 @@ class Graph:
                 if parent not in hidden:
                     hidden.add(parent)
                     lose.add(parent)
+        checked.update(text[n:].encode())
         require(now == _cut(self.root))
-        return replace(self, cut=now, prefix=(len(text), sha256(text.encode()).digest()),
+        return replace(self, cut=now, prefix=(len(text), checked.digest()),
                        extra=frozenset(seen), visible=self.visible.difference(hidden))
 
     def project(self, parsed):
@@ -170,7 +172,18 @@ def resolve(root, place, parsed, filter_graph):
     if old is not None:
         try:
             require(tuple(parsed.items()) == old.parsed)
-            fresh = old.advance(_cut(root))
+            now = _cut(root)
+            try:
+                fresh = old.advance(now)
+            except Miss:
+                # A parallel chat can append to the shared day during proof.
+                # Retry once from the last proven prefix, never the torn read.
+                if now.base != old.cut.base or now.last[0] != old.cut.last[0]:
+                    raise
+                later = _cut(root)
+                require(later.base == now.base and later.last[0] == now.last[0]
+                        and later.last[1] > now.last[1])
+                fresh = old.advance(later)
         except _ERRORS:
             pass
         else:
@@ -183,7 +196,7 @@ def resolve(root, place, parsed, filter_graph):
     evidence = proof.claim_evidence_index(root)
     shown = filter_graph(parsed, evidence, presentable=True)
     covered = filter_graph(parsed, evidence, presentable=False)
-    if shown:
+    if shown or covered:
         try:
             result = _build(root, place, parsed, evidence, shown, covered)
         except _ERRORS:

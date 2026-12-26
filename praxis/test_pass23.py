@@ -391,6 +391,99 @@ new file mode 100644
         self.assertIn("Интегрировано", out)
         self.assertIn("return 42", (self.project / "app.py").read_text(encoding="utf-8"))
         self.assertFalse(worktree.exists())
+        self.assertEqual(out.receipt['merge_sha'], forge._git_text(self.project, 'rev-parse', 'HEAD'))
+
+    def test_generic_worktree_lost_merge_reply_is_recovered_without_a_second_git_merge(self):
+        import forge_roots
+        task_id = self.start(isolation='worktree')
+        forge.edit(task_id, 'replace', path='app.py', old='41', new='42')
+        args = dict(action='finish', task_id=task_id, title='answer 42')
+        execution = dict(run_id='run-git', call_id='finish', tool='coding_session', args=args)
+        with mock.patch.object(forge.forge_finish, 'merged', side_effect=OSError('lost reply')):
+            with self.assertRaisesRegex(OSError, 'lost reply'):
+                forge.finish(task_id, title=args['title'], _execution=execution)
+        head = forge._git_text(self.project, 'rev-parse', 'HEAD')
+        self.assertTrue(forge.get(task_id)['finish_pending'])
+        self.assertIn('outcome unknown', forge.abandon(task_id, 'not settled'))
+        self.assertIn('outcome unknown', forge._admission_reason(task_id))
+        with forge_roots.transaction(self.project, forge.STATE_DIR):
+            self.assertIsNone(forge.operation_receipt(**execution))
+        # A second ordinary integration can win the race with recovery.
+        second = self.start(isolation='worktree')
+        forge.edit(second, 'replace', path='README.md', old='demo', new='later')
+        later = forge.finish(second, title='advance').receipt['merge_sha']
+        self.assertNotEqual(head, later)
+        with mock.patch.object(forge, '_run', wraps=forge._run) as runs:
+            verdict, proof = forge.operation_receipt(**execution)
+            self.assertEqual((verdict, proof['state'], proof['merge_sha']), ('completed', 'merged', head))
+            self.assertEqual((proof['historical'], proof['observed_head']), (True, later))
+            forge.finish(task_id, title=args['title'], _execution=execution)
+            self.assertFalse(any('merge' in call.args[0] or 'commit' in call.args[0] for call in runs.call_args_list))
+        self.assertEqual(forge.get(task_id)['status'], 'done')
+        self.assertIn('return 42', (self.project / 'app.py').read_text(encoding='utf-8'))
+
+    def test_generic_finish_preserves_ignored_destination(self):
+        (self.project / '.git' / 'info' / 'exclude').write_text('local.txt\n', encoding='utf8')
+        (self.project / 'local.txt').write_text('local')
+        tid = self.start(isolation='worktree')
+        wt = Path(forge.get(tid)['worktree_root'])
+        (wt / 'local.txt').write_text('proposed')
+        subprocess.run(['git', '-C', str(wt), 'add', '-f', 'local.txt'], check=True)
+        self.assertEqual(forge.finish(tid).receipt['state'], 'blocked')
+        self.assertEqual((self.project / 'local.txt').read_text(), 'local')
+        self.assertTrue(wt.exists())
+
+    def test_generic_finish_checkpoint_without_reply_does_not_publish_or_replay(self):
+        tid = self.start(isolation='worktree')
+        wt = Path(forge.get(tid)['worktree_root'])
+        forge.edit(tid, 'replace', path='app.py', old='41', new='42')
+        head = forge._git_text(self.project, 'rev-parse', 'HEAD')
+        args = dict(action='finish', task_id=tid, title='answer 42')
+        call = dict(run_id='run-checkpoint', call_id='finish', tool='coding_session', args=args)
+        real_checkpoint = forge.forge_finish.checkpoint
+
+        def lose_reply(*args):
+            self.assertEqual(real_checkpoint(*args)[0], 'created')
+            raise OSError('checkpoint reply lost')
+
+        with mock.patch.object(forge.forge_finish, 'checkpoint', side_effect=lose_reply):
+            with self.assertRaisesRegex(OSError, 'checkpoint reply lost'):
+                forge.finish(tid, title=args['title'], _execution=call)
+        self.assertIn('outcome unknown', forge._admission_reason(tid))
+        with mock.patch.object(forge.forge_finish, 'git', side_effect=AssertionError('unexpected Git activity')):
+            verdict, proof = forge.operation_receipt(**call)
+        self.assertEqual((verdict, proof['state'], proof['checkpoint_outcome'], proof['publication_started']),
+                         ('failed', 'blocked', 'unknown', False))
+        self.assertFalse(forge.get(tid).get('finish_pending'))
+        self.assertEqual(forge._git_text(self.project, 'rev-parse', 'HEAD'), head)
+        self.assertIn('return 42', (wt / 'app.py').read_text(encoding='utf-8'))
+
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX descriptor custody')
+    def test_checkout_and_worktree_custody_is_passed_to_git(self):
+        import forge_roots
+        tid = self.start(isolation='worktree')
+        task = forge.get(tid)
+        forge.edit(tid, 'replace', path='app.py', old='41', new='42')
+        execution = dict(run_id='busy', call_id='finish', tool='coding_session',
+                         args=dict(action='finish', task_id=tid))
+        with forge_roots.transaction(self.project, forge.STATE_DIR):
+            self.assertEqual(forge.finish(tid, _execution=execution).receipt['state'], 'refused')
+            self.assertEqual(forge.operation_receipt(**execution)[0], 'failed')
+        run = subprocess.run
+        inherited = []
+        self.addCleanup(lambda: [os.close(fd) for fd in inherited])
+        def capture(argv, **kwargs):
+            if 'merge' in argv:
+                inherited.extend(os.dup(fd) for fd in kwargs['pass_fds'])
+            return run(argv, **kwargs)
+        with mock.patch.object(subprocess, 'run', side_effect=capture):
+            self.assertEqual(forge.finish(tid).receipt['state'], 'merged')
+        self.assertTrue(inherited)
+        # Duplicates model a surviving Git process after Python releases its own copies.
+        for root in (self.project, task['worktree_root']):
+            with self.assertRaises(TimeoutError), forge_roots.transaction(root, forge.STATE_DIR, .1):
+                self.fail('publication custody released early')
 
 
 class ForgeAgentSurfaceCase(unittest.TestCase):

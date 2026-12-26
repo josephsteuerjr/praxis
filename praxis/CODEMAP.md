@@ -1,3 +1,66 @@
+## Forge finish/submit, связанный возврат, OpenAI
+
+- `forge_finish.py`, `forge.py`, `selfdev.py`, `agent.py`: идентичность операции, её квитанция в карточке и восстановление без повторного исполнения. `test_forge_contract_0610.py`, `test_selfdev.py`, `test_pass23.py`, `test_truth_agent.py`.
+- `run_read_recovery.py`, `run_manager.py`: операторская сверка доставленного хода с незакрытым чтением и одна запись в WAL. `test_continuity_interrupted_source.py`.
+- `llm.py`, `model_step.py`, `forge_wire.py`: общий OpenAI wire, IPC, проверка и наблюдение кэширования. `test_openai_cache_layout.py`.
+
+## Авторская свёртка в групповом ходе · кандидат
+
+- `frame_epoch.py` фиксирует номера актуальных сообщений в снимке, `group_compaction.py` размечает проекцию для чтения. `frame_continuation.py` не импортирует прошлую рекомендацию.
+- `agent.py` и `tool_text_en.py`: резидентные `compact_prepare`, `compact_write`; `memory_life.py` сверяет события и пишет в прежний канон. `telegram_routes.py` держит область чтения неизменной в момент публикации.
+- `test_group_compact_roundtrip.py` — два групповых хода с подменой Telegram и провайдера. Отдельные проверки: `test_group_compaction_frame.py`, `test_group_compact_tools.py`, `test_group_compact_storage.py`, `test_epoch_pressure_1212.py`.
+
+## Continuity 3–4 · кандидат
+
+- `agent.py` (`_AgentHandRuntime`), `work_bridge.py` — вложенный вызов и квитанция при старте. `test_hand_bridge_1011.py`, `test_run_label_1509.py` — IPC и завершение по известной квитанции без повтора. `forge.py`, `test_forge_recovery_0311.py` — наблюдение результата после восстановления.
+
+- `work_agenda.py` — представления `my_agenda`, источники, группировка и страницы. `work_overview.py` — общие ограниченные читатели. `agenda_forge.py` — семьи исполнения и linked-карточки. `agenda_runs.py` — манифесты и хвост WAL без ремонта.
+- `work_cases.py`, `work_dispatch.py`, `work_hand.py` — срок вместе с входящим, комплект исполнителей. `work_delivery.py`, `telegram_outbox.py`, `mtproto_runner.py` — попытка до и после допуска отправки.
+- `test_agenda_{forge,runs}.py`, `test_work_{agenda,all,times,prewire}.py` — проекции, швы возврата и доставки. `test_work_day.py` через pytest — чтение двух результатов по хешам до одного ответа.
+
+## Continuity 4.5
+
+- `agent.tool_remind_self`, `tasks`, `mtproto_runner._fire_linked_window` — одноразовый личный возврат на связи; `test_work_linked_window.py` проверяет также паузу и слова владельца.
+- `work_closing.report_tail` различает отзыв и отправку; `test_linked_report_basis.py`, `test_linked_poll_recovery.py`, `test_work_notice_input.py` проверяют порядок чтения, решения и отправки.
+
+- `work_frame.py` — срез дел для входа модели; `agenda_forge.linked_summary` и `work_agenda` — адресная проверка источника. `test_work_frame.py`, `test_work_chat.py`, `test_agenda_forge_dm.py`.
+- `work_bridge`, `work_cases`, `work_lifecycle`, `work_reporting`, `work_delivery` — выбор отчёта и промежуточная доставка. `test_work_reporting_choice.py`, `test_work_blocker_notice.py`, `test_work_five_returns.py`.
+- `work_lifecycle.wait_effect`, `work_barrier`, `work_return` — смысл ожидания и проверка при возобновлении. `test_linked_wait_pause.py`.
+- `forge_review_windows`, `forge_review_worker`, `forge_outcome` — протокол v4 и чтение старых проверок. `test_forge_review_rechecks.py`.
+
+## Continuity 0–2
+
+- `work_hand.py` — схема `work` и личный обзор; `work_cases.py` — решение, источник и ревизия в `work_store`. `agent.py` связывает вызов и восстановление с прогоном.
+- `work_dispatch.py` — наблюдение, выбор, захват и передача личному окну из `mtproto_runner.py`; `forge.py` исключает выбранный результат из общего показа.
+- `work_delivery.py` — сверка намерения и квитанции через прямой outbox раннера.
+- `test_work_{chat,hand,cases,dispatch,delivery}.py` — отдельные границы. `test_work_day.py` запускать также через pytest: от личного сообщения и собственного решения до первого входа модели и подтверждения; реальные файловые хранилища, подмены модели и сети.
+
+## Возврат по всем входам шага · кандидат 21 декабря
+
+- agent.tool_remind_self и work_bridge.wait_all направляют прямой личный вызов с after_forge_members. Вторая строгая форма work поддерживает defer с resume_barrier.
+- work_barrier.register и refresh проверяют назначения и связывают одну ревизию готовности с точными результатами. validate сверяет историю и авторство. Источник состояния остаётся в work_lifecycle.
+- work_barrier.page и bundle_fields сохраняют полный упорядоченный состав в work_return.reserve, _join и _verify_membership. Для одиночных ожиданий сохраняется прежняя выдача.
+- work_lifecycle.view и work_overview.render показывают ход ожидания по запросу. work_closing сверяет условие с квитанцией решения.
+- test_work_barrier_2112 использует настоящие карточки, журнал, диспетчер и дисковую очередь с имитацией модели и отправки.
+
+- work_barrier._register повторно проверяет назначения и привязку к делу. work_barrier.withhold_poll и work_bridge.poll сохраняют первый показ за общим возвратом. work_barrier.mute_group удерживает комплект при позднем quiet.
+- work_return._outcome формирует запись исхода и позволяет сверить её до запуска. work_return._source_state сопоставляет с источником смысл исхода участника группы. Дополнительные случаи test_adv_* находятся в том же тестовом модуле.
+
+## Обещание итога · кандидат 21 декабря
+
+- work_lifecycle.accept, materialize, decide и _save сохраняют принятую цель и историю в прежней карточке.
+- work_bridge.describe_pilot и decide объявляют и направляют report отдельно от обычных решений.
+- llm._openai_strict_schema и work_bridge.strict_work_variants оставляют короткую форму для решений без полей отчёта, кроме accept и block. Новые поля доступны во втором варианте work.
+- work_overview показывает незакрытое обещание по запросу. agent.linked_report_available учитывает выбранный профиль перед выделением хода.
+- work_reporting проверяет обещание, точное решение, прямое авторство, адрес и квитанцию. reconcile только читает факт доставки и обновляет карточку.
+- work_reporting._released и private_boundary сверяют завершённый показ, явное возобновление и границы решения личного окна. _settled_block проверяет предыдущее исполнение, _private_correction восстанавливает подсказку.
+- work_reporting.require_release сохраняет ревизию до завершения ходов решения и отчёта. _uncommitted сверяет прямой запрос и отказ, если у старта решения нет соответствующей квитанции в карточке.
+- work_reporting._recorded_read восстанавливает подтверждённое чтение отдельного окна по событию linked_report_read в его журнале. _read_binding связывает квитанцию очереди с исходной ревизией, даже если запись карточки отстаёт. _receipt_request перепроверяет исходную пару модели и незаконченный вызов.
+- work_reporting.private_watch сверяет начало и результаты операций, _private_receipt доказывает исход для локального восстановления одной квитанции в agent. При паузе _pause_context учитывает собственный будильник. work_closing.report_tail различает повтор старого факта и изменение доказательств.
+- work_return._bundle и _admit_run, work_closing.owner и examine связывают отправку и последующее завершение с показанными результатами.
+- agent и run_resume проверяют полномочия исполнения и восстанавливают только связанные вызовы с собственными ключами.
+- mtproto_runner._sync_linked_report, _report_prepared и _direct_outbox_once используют существующий TelegramOutbox. Проверки находятся в test_work_reporting_2112.
+
 ## Личный обзор и возврат к делу · локальный кандидат 18 декабря
 
 - work_receipts.verify_exit и work_return.repair подтверждают выход до привязки. work_lifecycle.observe связывает отдельный отчёт с показанным выходом через report_for.
@@ -75,7 +138,7 @@
 | `dm_continuation.py` | Личная переписка на следующем ходе. Держит начало канонической ленты до свёртки и сверяет её с принятым входом модели. |
 | `focus_interrupt.py` | The owner DM bell yields a closed coding window to the ordinary chat scheduler. The original code run keeps its thread and workers. |
 | `mtproto_runner.py` | Живой Telethon client: update routing, buffers, forum topics, media, delivery/outbox replay, membership/account hooks и единые серверные часы. Перед сетью прямой записи — дверь (`_send_direct_outbox_entry`): срок журнала, повтор после рестарта, свежая строка ящика, отмена и состояние вызова; она повторяется после последнего async-шва транспорта. Владелец уведомлений доказывается через `notification_text.owner_dm`. |
-| `matrix_adapter.py` | Отдельный текстовый Matrix-транспорт для одной приватной pilot-комнаты: allowlist отправителей, durable sync cursor/inbound/outbox, stable transaction id, обычный voice/reply под `_ONE_MIND`, без E2EE и публичных комнат. |
+| `matrix_adapter.py` | Отдельный текстовый Matrix-транспорт для одной приватной pilot-комнаты: allowlist отправителей, durable sync cursor/inbound/outbox, stable transaction id, обычный voice/reply под `_ONE_MIND`, без E2EE и публичных комнат. Для адресного ответа `reply_sync` проверяет комнату, `_target_allowed` допускает исходное или подтверждённое входящее событие этой комнаты, `send_text` передаёт `reply_to` в `m.relates_to → m.in_reply_to → event_id`. Без `reply_to` связь не добавляется. |
 | `llm.py` | Конфигурация ролей моделей, Anthropic/OpenAI protocol adapters, fallback, usage и hosted tools. |
 | `model_step.py` | Тёплые run/task SDK workers, private framed leases, typed errors и parent lifeline; policy остаётся в llm. |
 | `model_progress.py` | Числовая телеметрия аргументов relay, очистка и наблюдение прогресса; без текста и изменения provider input. |
@@ -99,11 +162,28 @@
 | `imagegen.py` | Standalone Codex Images API через OpenAI-канал реле, отдельные настройки images, проверка реального изображения и scoped artifact; общая рука generate_image для GLM и relay voice. |
 | `media_audio.py` | Local STT и XTTS-only facade; прежние TTS отвергаются без fallback. |
 | `video_read.py` | Разбор видео по локальному пути MP4/MOV/WebM/MKV. Через `shell` доступен `python3 /app/video_read.py "путь.mp4" --start 0 --seconds 12 --question "Что видно и слышно? Расшифруй реплики."`. Astra 6.3 получает вместе кадры и звук, если дорожка есть и разрешена. Это отдельный вызов через реле, для передачи нужен доступ. 0,25–600 с за вызов. Для длинного интервала ставь срок 300 с или запускай через `coding_process`. Для деталей сдвигай `--start`. Опции `--frames 1…12`, `--mute`. Путь в сообщении сам по себе видео модели не передаёт. |
+| Адаптивное видео | Для движения и мелких деталей вызови `python3 /app/video_read.py "путь.mp4" --adaptive --json --question "В какой момент вспыхивает индикатор?"`. Модель получает до 4 обзорных кадров и сама запрашивает окна по 1–16 кадров до 120 с, 0,01–120 кадров/с, ширина 64–1280. До 5 обращений к реле. Обычно рассматривается весь файл до 24 часов и 1 ГиБ. Ограничь область через `--start` и `--seconds`, метки считаются от начала файла. Звук добавляется только с `--audio` при разрешении в настройках и повторяется с каждым запросом, до 600 с. `--model` выбирает модель. В JSON смотри `video.overview_seconds`, `reads[].timestamps_seconds` и `usage`. Пустой `reads` означает только обзор. Долгий анализ запускай через `coding_process`. `video_frames.py` извлекает реальные кадры, `video_adaptive.py` ведёт отдельный диалог без доступа к другим инструментам. |
 | `speech_input.py` | «Система → Речь и видео» управляет входящими голосовыми и параметрами `video_read`. В режиме Astra распознавание до 10 минут, при превышении или сбое — локальный Whisper. Прямой `media_audio.transcribe` всегда вызывает локальный Whisper. Для звука видео вместе с изображением есть `video_read`. |
 | `silero_tts_client.py`, `silero_tts_worker.py` | Lazy process-isolated Silero v5_ru: verified local model SHA, JSONL supervisor, timeout/RSS/recycle/parent-death и Piper fallback без импорта PyTorch в runner. |
 | `requirements-silero.txt`, `scripts/provision_silero.py` | Отдельная worker-only Python-среда и verified model provisioning; основной `requirements.txt` остаётся без PyTorch. |
 | `scripts/silero_soak.py` | Bounded 30–60-минутный gate трудного корпуса: latency/RTF, worker+cgroup memory/swap/PSI и idle-unload; не меняет live backend. |
 | `stt_rpc.py` | Authenticated HTTP-over-UDS адаптер для bounded hardbot STT; переиспользует resident Whisper из `mtproto_runner.py`, удаляет private temp audio и не персистит transcript. |
+
+## Проверка завершённых ходов · кандидат 21 декабря
+
+- `run_manager.py` в `live_run_ids` повторно проверяет текущие байты терминальных ходов.
+  `_inspect_terminal` связывает хеш манифеста с курсором и признаком обратимости.
+  `_scan_wal` читает журнал, `_WalProofs` переиспользует подтверждение для снимка,
+  `_reverse_blocks` передаёт крупный журнал строгому читателю по частям.
+- `_scan_file` проверяет дескриптор. `_reverse_lines` собирает строки на границах блоков.
+  `_settled_signature` проверяет метаданные до и после чтения. В `_settled_content`
+  хранятся результаты проверки байтов. `_uncache_settled` снимает подтверждение и
+  прерывает публикацию прежней проверки. `_scan_names` сохраняет сведения при сбое
+  перечисления. Границы проверены в `test_restart_wal.ReviewWal` и смежных тестах.
+  `unsettled_run_ids` сохраняет быстрый путь для уведомлений владельца.
+- `test_restart_wal.TerminalContent` проверяет одинаковые метаданные при разных
+  байтах, ошибки чтения, смену файлов, потоковый путь и границу дешёвого обхода.
+  Прежние проверки `test_latency_0711` и `test_resume_spin` действуют без изменений.
 
 ## Durable runs и Telegram side effects
 
@@ -172,7 +252,10 @@
 | `forge_intelligence.py` | Manifest/source orientation и semantic project model без обязательного LSP. |
 | `forge_process.py` | Supervisor одного detached Forge process с полным log/result. |
 | `forge_worker.py` | Fresh-context worker protocol и tool dispatch. |
-| `forge_swarm.py` | Persistent worker DAG, mailbox и advisory ownership. |
+| `forge_swarm.py` | Составы cast, ширина волны, версии зависимостей, допуск, состояния участников и общий mailbox. |
+| `forge_capacity.py` | Оценка памяти перед стартом обычного процесса Forge с учётом видимых cgroup и резерва. |
+| `forge_mesh.py` | Логические ветви, адресная почта, any/all, обнаружение тупика, квитанции и отмена. |
+| `forge_mesh_runtime.py` | Привязка mesh к попытке, выдача страниц, передача слота и обслуживание очереди. |
 | `forge_verify.py` | Detached verification matrix с bounded parallelism и независимыми logs. |
 | `forge_learning.py` | Evidence-linked reusable lessons завершённых задач. |
 | `test_forge_contract_0610.py` | Контракт задачи (критерии + verify_commands), дедуп верификации по tree-sha и честный finish: regression-набор PR oro/forge-contract-0610. |

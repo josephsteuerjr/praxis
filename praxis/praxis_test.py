@@ -56,6 +56,12 @@ os.environ.setdefault("TELEGRAM_SESSION",
 import _standenv
 
 DROPPED_ENV = _standenv.sanitize()
+# Match the child Python path installed at agent import. That import can first
+# happen inside a test, depending on shard membership; it must not change the
+# environment snapshot under the leak detector.
+_hands = _REPO / 'pyhands'
+if _hands.is_dir() and str(_hands) not in os.environ.get('PYTHONPATH', '').split(os.pathsep):
+    os.environ['PYTHONPATH'] = os.pathsep.join(filter(None, (str(_hands), os.environ.get('PYTHONPATH'))))
 _standenv.install_leak_detector()
 
 if __name__ == "__main__":

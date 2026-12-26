@@ -48,6 +48,12 @@ def start(base, execution, ctx, channel, choice, goal, options):
             work._check(not refusal.exists(), "start refusal missing its intent")
             # Recover a stamped root even if the intent alone is missing.
             root = work.locate(base, origin)
+            # Replaying a stamped legacy root is not a new acceptance. Do not
+            # upgrade its missing choice into either assent or a refusal.
+            if not root:
+                import work_cases
+                if work_cases.report_dm(ctx):
+                    work._check(type(choice.get('report_required')) is bool, work_cases.REPORT_CHOICE)
             run_manager._atomic_json(intent, origin)
             if root:
                 result = "[work] " + root + " · повтор квитанции"
@@ -62,7 +68,9 @@ def start(base, execution, ctx, channel, choice, goal, options):
             row = work.materialize(base, root)
             # The start receipt is immutable. Never echo a later private decision on group retry.
             return result + "\n" + _json({"work": {"id": row["id"], "root_id": root,
-                                         "revision": 1, "phase": "active"}, "timer_created": False})
+                                         "revision": 1, "phase": "active",
+                                         "report_required": bool(row.get('report')),
+                                         "reporting_choice": row.get('reporting_choice', True if row.get('report') else None)}, "timer_created": False})
         except Exception:
             # Forge succeeded. Never present an attempt to repair the projection as a new start.
             return result + "\n" + _json({"root_id": root, "work": "reconcile_from_task",
@@ -107,7 +115,7 @@ def status(base, root, ctx, manager=None):
         if (row["claim"] or {}).get("run_id") == ctx.run_id:
             work_return.capture(base, root, manager, ctx.run_id)
         row = work.read(base, root)
-    return "\n" + _json({"work": work.view(row), "events_enabled": events.enabled(),
+    return "\n" + _json({"work": work.view(row, base=base), "events_enabled": events.enabled(),
                          "results": [dict(key=k, status=r["fact"]["status"],
                                           shown=bool(r["shown"]), decided=bool(r["decision"]))
                                      for k, r in row["results"].items()]})
@@ -128,6 +136,17 @@ def agenda(base, ctx):
             + _json({"linked": detail, "events_enabled": events.enabled()}))
 
 
+def wait_all(base, execution, ctx, kind, goal, members, manager):
+    """Never fall through to the timer path, including on an invalid member."""
+    import work_barrier
+    work._check(isinstance(members, list) and 2 <= len(members) <= 4
+                and all(isinstance(m, dict) and set(m) == {"task_id", "agent_id"}
+                        and all(isinstance(v, str) and v for v in m.values()) for m in members),
+                "supply 2–4 exact Forge task_id / agent_id pairs")
+    args = dict(kind=kind, goal=goal, after_forge_members=members)
+    return _json(work_barrier.register(base, execution, ctx, args, manager))
+
+
 def wait(base, execution, ctx, tid, uid, goal):
     from core import events
     if not work.enabled():
@@ -145,10 +164,9 @@ def wait(base, execution, ctx, tid, uid, goal):
         if work.task(base, fact["root"]).get("linked_work"):
             raise work.Conflict("no authority in this conversation")
         return None
-    import tasks
-    if (tid, uid) in tasks.selected_forge_pairs():
-        raise work.Conflict("existing named return already owns this result")
-    return _json(work.wait(base, fact, execution, ctx, goal=goal, available=events.enabled()))
+    import agent
+    return _json(work.wait(base, fact, execution, ctx, goal=goal, available=events.enabled(),
+                           manager=agent._runs()))
 
 
 def decide(base, root, execution, ctx, choice, manager):
@@ -157,6 +175,14 @@ def decide(base, root, execution, ctx, choice, manager):
     row = _row(base, root, ctx)
     work._check(row, "no linked work in this run")
     import work_return
+    if isinstance(choice, dict) and choice.get("action") == "report":
+        import work_reporting
+        try:
+            return _json(work_reporting.execute(base, root, execution, ctx, choice, manager))
+        except work.Conflict:
+            raise
+        except Exception:
+            raise work.Conflict("report held for reconciliation") from None
     work_return.sync_polls(base, root, manager, deciding=True)
     claim = row.get("claim") or {}
     if claim.get("run_id") == ctx.run_id:
@@ -261,6 +287,11 @@ def poll(base, execution, ctx, tid, uid, render, *, tool="coding_agent"):
             if preview:
                 inline["preview_only"] = True
         item = work.observe(base, fact, inline=inline)
+        if item is None:
+            return "[work] Предыдущий возврат ещё закрывается. Дождись его завершения и проверь результат снова."
+        if inline not in item.get("polls", ()) and item.get("barrier_id"):
+            return ("[work] Этот результат входит в общий комплект. "
+                    "Первый показ сохранён за комплектом. Состояние доступно в my_agenda.")
         if linked:
             work._check(inline in item["polls"], "linked poll not recorded")
             execution["_linked_poll"] = dict(root=fact["root"], key=fact["key"])
@@ -275,9 +306,25 @@ PILOT_GUIDE = (
     "Личный обзор и возврат к делу Forge. В личном ходе my_agenda показывает дела без запуска. "
     "Для каждого нового дела нужен отдельный явный старт из исходного разговора. Не открывай заново уже принятое дело. "
     "Вызови coding_session напрямую с action=start, goal, success_criteria и work.action=accept. "
-    'Пример поля work — {"action":"accept","bounds":"только чтение","next_move":"сверить вывод"}. '
+    'Если берёшься сообщить итог в Telegram, зафиксируй это до обещания, например '
+    'work={"report_required":true,"action":"accept","bounds":"только чтение","next_move":"сверить вывод"}. '
+    'Проверь, что отчёт учтён: remind_self регистрирует ожидание, но не оформляет обещание ответить. '
+    'В исходной личке Telegram выбери явно: true, если человек ждёт итог или препятствие, иначе false. Не оставляй null. '
+    "Если можешь сама исследовать сбой, продолжай: для нового исполнителя свяжи ожидание и defer с resume_on. "
+    "Для собственного шага без исполнителя или позднего отчёта вызови напрямую "
+    "remind_self(kind=linked_window, target=точный code-…, when, goal) в личном ходе. "
+    "Это разовое окно со связью. Простой wake не даёт права отчёта, обычный window отключает Telegram. "
+    "Сначала возобнови приостановленное дело. При ready до отправки сверь статус и сообщи на связи; "
+    "при unknown только сверяй, не повторяй. "
+    "Проверь wake_armed и состояние паузы. При block укажи в blocked_by, от кого или чего зависит продолжение. "
+    "На личном возврате после итогового решения отдельно вызови work.action=report с revision решения. "
+    "Не ставь новое ожидание вместо отчёта. После defer и явного resume можно решить дело "
+    "по уже показанному результату в личном окне. Решение и отчёт вызывай по одному, напрямую. "
     "После старта coding_agent вызови напрямую remind_self(kind=wake, goal, after_forge_task, "
-    "after_forge_agent) с обоими ID, без when и work_id. Дождись отдельного личного хода. "
+    "after_forge_agent) с обоими ID, без when и work_id. Если для шага нужны все 2–4 результата "
+    "одного дела, в личном ходе вместо пары укажи after_forge_members. Для паузы до всех результатов "
+    "задай при defer поле resume_barrier с выданным barrier_id. Сверь wake_armed и wake_note в квитанции. "
+    "На паузе новая подписка сама не разбудит. Если препятствие снято, явно выбери resume, не повторяй подписку. "
     "Для решения передай напрямую в coding_session только action=work, task_id и work с текущей revision. "
     "При отказе не повторяй тот же вызов. Обёртки call и h.hand не подтверждают личный выбор. "
     "Для нового исследования при accept можно закрепить work.requirements в порядке success_criteria. "
@@ -287,9 +334,28 @@ PILOT_GUIDE = (
     "При finish в results внеси показанные неразобранные ключи Forge, даже stalled. "
     "В checks по порядку критериев укажи key из results с достаточным доказательством либо точный "
     "personal:… из observe этого хода и ревизии; дополнительные страницы — в also. "
-    "detail объясняет вывод, но не заменяет чтение. Номер критерия не является ключом. "
+    "detail объясняет вывод, но не заменяет чтение. Номер критерия не является ключом. Для finish явно верни в results и те ключи из промежуточного block, на которые опираются checks. "
     "Личная вычитка не заменяет независимую проверку или привязанный отчёт.\n"
 )
+
+
+def strict_work_variants(schema):
+    """Strict providers pad every key. Keep legacy calls independent of report fields."""
+    fields = schema["properties"]
+    # A resumed call must use the offer frozen before the upgrade, including
+    # its field order and action enums. Older offers had no dependency field.
+    extra = ("report_required", "report_text", "cancel_reason", "resume_barrier")
+    if "blocked_by" in fields:
+        extra += ("blocked_by",)
+    legacy = {k: v for k, v in fields.items() if k not in extra}
+    if "blocked_by" in fields:
+        legacy['action'] = dict(fields['action'], enum=[a for a in fields['action']['enum']
+                                                       if a not in ('accept', 'block')])
+    # Different first keys let a constrained decoder distinguish the two objects.
+    report = {k: fields[k] for k in extra + ("action", "bounds", "next_move", "revision", "reason",
+                                             "requirements", "results", "checks")}
+    report["action"] = dict(fields["action"], enum=["accept", "resume", "finish", "block", "drop", "report", "defer"])
+    return [dict(schema, properties=props, required=list(props)) for props in (legacy, report)]
 
 
 def describe_pilot(tools, reminder, agenda_tool):
@@ -310,10 +376,22 @@ def describe_pilot(tools, reminder, agenda_tool):
                         "спорного исхода. Снять паузу можно только через resume или её условие."),
         "properties": {
             "action": {"type": "string", "enum": ["accept", "continue", "defer", "block",
-                                                  "resume", "drop", "finish", "reconcile", "observe"]},
+                                                  "resume", "drop", "finish", "reconcile", "observe", "report"]},
+            "blocked_by": {"type": "string", "description":
+                "Only block: name the outside dependency and what must change. If you can act, continue instead."},
+            "report_required": {"type": "boolean", "description":
+                "При accept в исходной личке Telegram выбери true для обещанного итога или false без обещания, не null. "
+                "Уведомление о препятствии не заменяет итог нового дела. Для нового обещания при resume укажи true."},
+            "report_text": {"type": "string", "description":
+                "Твой итог для исходного адресата. При finish, block, drop или отдельным прямым report "
+                "с revision решения. После решения вызови report отдельно для отправки, затем закрой ход."},
+            "cancel_reason": {"type": "string", "description":
+                "Только report. Явная причина отзыва до постановки в очередь. Не совмещай с report_text."},
             "bounds": {"type": "string", "description": "Согласованные границы. Изменения обсуди с Егором."},
             "next_move": {"type": "string"}, "revision": {"type": "integer", "minimum": 1},
             "reason": {"type": "string"},
+            "resume_barrier": {"type": "string", "description":
+                               "Только defer. Точный barrier_id из after_forge_members. Не совмещай с resume_on."},
             "resume_on": {"type": "string", "description":
                           "Только defer. Точный target зарегистрированного ожидания из remind_self. "
                           "Другие события не снимут паузу. Без target — только твоё явное resume."},
@@ -364,9 +442,21 @@ def describe_pilot(tools, reminder, agenda_tool):
                                       "success_criteria. Один полный результат Forge применим к нескольким "
                                       "критериям. Личные наблюдения привязаны к одному критерию."},
         }}
+    previous = reminder["input_schema"]["properties"]
+    kinds = previous["kind"]
+    reminder["input_schema"] = dict(reminder["input_schema"], properties={
+        **previous,
+        "kind": dict(kinds, enum=[*kinds["enum"], "linked_window"]),
+        "after_forge_members": {"type": "array", "minItems": 2, "maxItems": 4,
+            "description": "В личном ходе для одного принятого дела дождаться всех результатов. "
+                           "Укажи kind=wake или window и goal, без прочих полей. Для ревью укажи "
+                           "задачу ревью и одного критика, для стенда его задачу и verify-ID.",
+            "items": {"type": "object", "additionalProperties": False, "required": ["task_id", "agent_id"],
+                      "properties": {"task_id": {"type": "string"}, "agent_id": {"type": "string"}}}}})
     reminder["description"] += (" Для принятого дела Forge укажи kind=wake, цель, after_forge_task "
-                                "и after_forge_agent без when и work_id. Отдельный ход только по этому "
-                                "результату или подтверждённой потере. Цель ожидания не меняет next_move. "
+                                "и after_forge_agent без when и work_id. Сверь wake_armed и wake_note. "
+                                "Ожидание не снимает паузу и не меняет next_move. "
+                                "Для своего шага без исполнителя: linked_window, target=code-…, when и goal. "
                                 "passed_unbound означает только выход команд. Для подтверждения критерия вызови "
                                 "bind_verification и coding_verify.poll. Укажи оба показанных результата, "
                                 "для checks используй ключ отчёта.")

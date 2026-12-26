@@ -45,11 +45,14 @@ class ReadOutcomes(unittest.TestCase):
         for call,kwargs,expected in [(agent.tool_fs_read,dict(path='b.txt',task_id=task),'ok'),
                                      (agent.tool_fs_read,dict(path='missing.txt',task_id=task),'refused'),
                                      (agent.tool_fs_ls,dict(task_id=task),'ok'),
-                                     (agent.tool_fs_search,dict(pattern='needle',task_id=task),'ok'),
                                      (agent.tool_coding_inspect,dict(task_id=task,action='nonsense'),'refused'),
                                      (agent.tool_coding_inspect,dict(task_id='code-missing'),'refused')]:
             out,outcome=self.outcome(call,**kwargs)
             self.assertEqual(outcome,expected,(kwargs,out));self.assertIsInstance(out,str)
+        # The public search default is **/*.py; search the fixture's actual type.
+        out,outcome=self.outcome(agent.tool_fs_search,'needle',glob='**/*.txt',task_id=task)
+        self.assertEqual(outcome,'ok',out);self.assertIsInstance(out,str)
+        self.assertIn('b.txt:1:',out)
         self.assertIsInstance(forge.inspect(task,'status'),forge.InspectReply)
 
     def test_remote_reply_is_not_claimed_ok(self):

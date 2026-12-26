@@ -26,6 +26,10 @@ from dotenv import load_dotenv
 
 import praxis_time
 import agent
+import sys
+import work_cases
+import work_dispatch
+import work_delivery
 import owner_telegram_rpc
 import bufstore
 import dm_continuation
@@ -1323,6 +1327,48 @@ def _life_source_persisted(chat_id: str, source_id: str | int | None) -> bool:
 
 
 _LIFE_RECORD_LOCKS: dict[str, asyncio.Lock] = {}
+_LIFE_WAITING = {}
+# Bound the time neighboring topic writers wait for one root lock holder.
+# A larger backlog drains in successive batches; no edit is dropped.
+_EDIT_BATCH_SIZE = 8
+
+
+@dataclass(eq=False)
+class _LifeWrite:
+    line: str
+    kwargs: dict
+    work: asyncio.Task | None = None
+    index: int = 0
+
+
+def _record_edit_batch(chat_id, group):
+    try:
+        saved = memory_life.record_edit_batch(chat_id, group)
+    except Exception:
+        log.exception('Telegram edit batch not acknowledged [%s]', chat_id)
+        return [False] * len(group)
+    _persisted_life_sources.update(_life_source_key(chat_id, kw['source_id'])
+                                   for (_, kw), ok in zip(group, saved) if ok)
+    return saved
+
+
+def _batchable_edit(chat, kw):
+    sid = str(kw.get('source_id') or '')
+    return (kw.keys() <= {'_projection_out', 'direction', 'dedupe_key', 'source_id',
+                          'is_dm', 'actor', 'ts', 'revision_order'}
+            and kw.get('_projection_out') is not None and kw.get('direction') == 'in'
+            and kw.get('dedupe_key') == f'telegram:{chat}:{sid}:in'
+            and sid.partition(':')[0].isdecimal() and sid.partition(':')[2].startswith('edit:')
+            and not _life_source_persisted(chat, sid))
+
+
+async def _drain_life_write(work):
+    while not work.done():
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError:
+            continue
+    return work.result()
 
 
 async def _record_life_message_offloop(chat_id: str, line: str, **kwargs) -> bool:
@@ -1334,26 +1380,49 @@ async def _record_life_message_offloop(chat_id: str, line: str, **kwargs) -> boo
     """
     lock = _LIFE_RECORD_LOCKS.setdefault(str(chat_id), asyncio.Lock())
     queued = time.perf_counter()
-    async with lock:
-        started = time.perf_counter()
-        work = asyncio.create_task(asyncio.to_thread(
-            _record_life_message, chat_id, line, **kwargs))
-        cancelled = False
-        while True:
+    # The existing fair lock remains the FIFO. No debounce: only take edits
+    # that are already waiting, never across an original, delete or replay.
+    waiting = _LIFE_WAITING.setdefault(lock, {})
+    ticket = _LifeWrite(line, kwargs)
+    waiting[ticket] = None
+    try:
+        async with lock:
+            if ticket.work is not None:
+                return ticket.work.result()[ticket.index]  # leader drained under the lock
+            started = time.perf_counter()
+            group = []
+            for entry in waiting:
+                if len(group) == _EDIT_BATCH_SIZE or not _batchable_edit(chat_id, entry.kwargs):
+                    break
+                group.append(entry)
+            if len(group) > 1:
+                edits = [(entry.line, entry.kwargs) for entry in group]
+                work = asyncio.create_task(asyncio.to_thread(_record_edit_batch, chat_id, edits))
+                for index, entry in enumerate(group):
+                    del waiting[entry]
+                    entry.work, entry.index = work, index
+            else:
+                work = asyncio.create_task(asyncio.to_thread(
+                    _record_life_message, chat_id, line, **kwargs))
+                del waiting[ticket]
+                ticket.work = work
             try:
                 result = await asyncio.shield(work)
-                break
+                if len(group) > 1:
+                    result = result[0]
             except asyncio.CancelledError:
-                cancelled = True
-                if work.done():
-                    result = work.result()
-                    break
-        log.info("telegram_life_timing chat_id=%s queue_ms=%.3f persistence_ms=%.3f ok=%s",
-                 chat_id, (started - queued) * 1000,
-                 (time.perf_counter() - started) * 1000, bool(result))
-        if cancelled:
-            raise asyncio.CancelledError
-        return result
+                await _drain_life_write(work)
+                raise
+            log.info("telegram_life_timing chat_id=%s queue_ms=%.3f persistence_ms=%.3f ok=%s rows=%d",
+                     chat_id, (started - queued) * 1000,
+                     (time.perf_counter() - started) * 1000, bool(result), max(1, len(group)))
+            return result
+    finally:
+        waiting.pop(ticket, None)
+        if not waiting and _LIFE_WAITING.get(lock) is waiting:
+            del _LIFE_WAITING[lock]
+        if ticket.work is not None and not ticket.work.done():
+            await _drain_life_write(ticket.work)  # cancelled follower after submission
 
 
 def _record_life_message(chat_id: str, line: str, *, actor: str, direction: str,
@@ -2187,8 +2256,18 @@ def _wants_inbox(is_private: bool, is_owner: bool, msg, addressed: bool = False)
     return bool(has_file)
 
 
+def _document_receipt(relative: str, expected: int) -> dict:
+    path = workshop.BASE / relative
+    with path.open('rb') as handle:
+        digest = hashlib.file_digest(handle, 'sha256').hexdigest()
+        size = os.fstat(handle.fileno()).st_size
+    if expected and size != expected:
+        raise ValueError('incomplete inbox download')
+    return dict(path=relative, size=size, sha256=digest)
+
+
 async def _inbox_download(msg, *, scope: str = "", chat_id: str | int | None = None,
-                          chat_kind: str = "", chat_label: str = "") -> str | None:
+                          chat_kind: str = "", chat_label: str = "", receipt=None) -> str | None:
     """Скачать Telegram-файл в scoped workspace/inbox. -> буфер-тег ('[Файл: имя → путь]' или честный
     отказ по капам) | None при неожиданном сбое (остаётся обычный медиа-тег)."""
     try:
@@ -2204,6 +2283,8 @@ async def _inbox_download(msg, *, scope: str = "", chat_id: str | int | None = N
         if not got:
             return f"[Файл: {name} — скачать не вышло]"
         rel = Path(str(got)).resolve().relative_to(workshop.BASE.resolve()).as_posix()
+        if receipt is not None:
+            receipt.update(await asyncio.to_thread(_document_receipt, rel, size))
         log.info("inbox: сохранила Telegram-файл %s → %s", name, rel)
         return f"[Файл: {name} → {rel}]"
     except Exception:
@@ -2701,7 +2782,6 @@ def _group_context_frozen(chat_id: str, policy: dict, *, epoch_sink=None) -> tup
             whole_room=scope.whole_room, members=scope.members, thread_word=scope.thread_word,
             summary_max_chars=agent._summary_context_budget(chat_id), for_wake=True)
         frame_epoch.require_servable(selection)
-        epoch_repair.offer_archive_check(chat_id, selection)
         if epoch_sink is not None:
             epoch_sink.update(selection)
         rows = selection["rows"]
@@ -3311,12 +3391,9 @@ def _persisted_revision_order(chat_id: str, message_id: int, source_id: str, *,
     if ":edit:" not in str(source_id):
         return None
 
-    def exact_source(row):
-        return str(row.get("source_id") or "") == str(source_id)
-
     try:
         rows = memory_life.iter_events(
-            chat_id=chat_id, kinds={"conversation_message"}, where=exact_source,
+            chat_id=chat_id, kinds={"conversation_message"}, where=memory_life.EditSource(source_id),
             strict=True)
     except Exception:
         log.exception("durable edit order read failed [%s] #%s", chat_id, message_id)
@@ -3915,9 +3992,12 @@ async def on_edited(event, *, _admission_completion=None) -> None:
     # before archive/buffer/wake effects: unknown age is not proof of freshness.
     # Confirmed absence in both sources keeps the captured reception order, so a
     # genuinely new post-restart edit remains admissible above restored evidence.
+    order_started = time.perf_counter()
     durable_order = await asyncio.to_thread(
         _persisted_revision_order, chat_id, int(mid), base_source_id,
         peer_id=None if is_private else peer_id)
+    log.info('telegram_edit_order ms=%.3f replay=%s',
+             (time.perf_counter()-order_started)*1000, durable_order is not None)
     if durable_order is not None:
         reception_order = durable_order
         _revision_reception_orders[(peer_id, int(mid), base_source_id)] = durable_order
@@ -5045,9 +5125,11 @@ async def on_new(event) -> None:
     download_scope = ("group" if not is_private else "owner" if is_owner else
                       "family" if fam else "known" if known else "unknown")
     desc = await _chat_descriptor(event, peer_id)  # нужен и каталогу inbox, и мета хода
+    document = {} if is_private and work_cases.enabled() else None
     if _wants_inbox(is_private, is_owner, msg, addressed):
         inbox_tag = await _inbox_download(
             msg, scope=download_scope, chat_id=chat_id,
+            **({'receipt': document} if document is not None else {}),
             chat_kind="private" if is_private else "group",
             chat_label=name if is_private else str(desc.get("title") or ""))
         if inbox_tag:
@@ -5296,9 +5378,14 @@ async def on_new(event) -> None:
             log.exception("follow-up ledger не записал входящее [%s] #%s", chat_id, mid)
     if not await reconcile_current_input():
         return
-    # Passive group traffic also ages into memory; compaction cannot depend on
-    # Praxis being addressed and producing an outgoing turn.
-    if not _under_tests():
+    if document is not None and mid and not msg.out and current_source == str(mid):
+        try:
+            await asyncio.to_thread(work_dispatch.observe, chat_id, int(mid), sender_id=sender_id,
+                                    document=document or False, reply_to=reply_to_mid or 0, text=text)
+        except Exception:
+            log.exception('Continuity: incoming not bound [%s] #%s', chat_id, mid)
+    # Groups measure the exact tape at the next turn, not a saved offer.
+    if is_private and not _under_tests():
         asyncio.create_task(_maybe_compact(chat_id))
     if mid is not None:  # PASS 15: карта адресных ответов (ОТВЕТ->#id)
         _recent_msgs[chat_id].append((int(mid), name, body[:60]))
@@ -6060,6 +6147,83 @@ async def _journal_row(key: str) -> dict | None:
     return current
 
 
+def _report_authority(row):
+    from work_reporting import source
+    a = source(agent.BASE, row, agent._runs())
+    if a["scope"] == "owner" and _owner_dm()[0] != int(a["room"]):
+        raise ValueError("owner changed")
+    return a
+
+
+def _report_prepared(entry):
+    """The outbox may only run the pending tool of this private return."""
+    import work_reporting as reports
+    manager = agent._runs()
+    rid, cid = entry["run_id"], entry["call_id"]
+    current = manager.context(rid)
+    started = manager.outstanding_tools(rid)[cid]
+    req = reports.request(started["tool"], started["args"], cid)
+    if not req or entry["purpose"] != reports.PURPOSE or entry["state"] not in {"pending", "in_flight"}:
+        raise ValueError("unbound report")
+    if entry["attempts"] != 0:
+        raise ValueError("report attempt already spent")
+    root = req["args"]["task_id"]
+    row = reports.work.read(agent.BASE, root)
+    reports.check_entry(row, entry)
+    if reports.state(row) != "queued":
+        raise ValueError("report no longer queued")
+    reports.admit(agent.BASE, current, manager, req)
+    # This guard also runs synchronously after the last outbox await.
+    _report_authority(row)
+    if rooms.is_frozen(entry["peer_id"], strict=True):
+        raise ValueError("report conversation frozen")
+    return True
+
+
+def _sync_linked_report(row, req, dispatch):
+    """One existing outbox intent. An ambiguous attempt can only be read back."""
+    import work_reporting as reports
+    outbox = _direct_outbox()
+    rep = row["report"]
+    delivery = rep["delivery"]
+    key = delivery["idempotency_key"]
+    entry = outbox.get(key)
+    if not dispatch:
+        return entry
+    if entry:
+        reports.check_entry(row, entry)
+        if entry["state"] != "pending" or entry["attempts"]:
+            return entry
+    if entry is None:
+        try:
+            manager = agent._runs()
+            reports.admit(agent.BASE, manager.context(delivery["run_id"]), manager, req)
+            a = _report_authority(row)
+            peer = int(a["room"])
+            if rooms.is_frozen(peer, strict=True):
+                raise ValueError("report conversation frozen")
+            # Unlike ordinary queued messages a linked report has no background
+            # sender. A closed line is a proven refusal only BEFORE prepare_text.
+            if _EXPECT_DISCONNECT.is_set() or not client.is_connected():
+                raise reports.BeforeIntent()
+        except Exception:
+            raise reports.BeforeIntent() from None
+        try:
+            entry = outbox.prepare_text(key, peer_id=peer, topic_id=a["topic"], reply_to=a["reply_to"],
+                                        text=reports.text(rep["draft"]["text"]), run_id=delivery["run_id"],
+                                        call_id=delivery["call_id"], purpose=reports.PURPOSE)
+        except telegram_outbox.TelegramOutboxConflict:
+            # The key may have been acquired after get(). Read and verify, never dispatch.
+            return outbox.get(key)
+    reports.check_entry(row, entry)
+    try:
+        _threadsafe_result(lambda: _send_direct_outbox_entry(entry), 30)
+    except Exception:
+        # An exception, even a timeout after the receipt was written, is not the outcome.
+        pass
+    return outbox.get(key)
+
+
 def _require_direct_outbox_proof(entry: dict, *, final: bool = False):
     """Допустить запись только по свежему полному доказательству перед сетью.
 
@@ -6069,6 +6233,12 @@ def _require_direct_outbox_proof(entry: dict, *, final: bool = False):
     """
     key = str(entry.get("key") or "")
     try:
+        if work_delivery.owns(entry):
+            work_delivery.require_prepared(entry, sys.modules[__name__])
+            return lambda: work_delivery.require_prepared(entry, sys.modules[__name__])
+        if key.startswith("linked-report:") or entry.get("purpose") == "tool:linked_report":
+            _report_prepared(entry)
+            return lambda: _report_prepared(entry)
         prepared = agent.direct_outbox_prepared(dict(entry))
     except Exception as exc:
         if isinstance(exc, agent.TelegramRecoveryRefusal) and not final:
@@ -6236,7 +6406,8 @@ async def _final_direct_outbox_door(
         # rechecked at the final door and an unreadable freeze state is closed too.
         raise agent.DurableSideEffectPending(key, frozen)
     run_id = str(entry.get("run_id") or "")
-    if run_id and await asyncio.to_thread(_run_cancel_requested, run_id):
+    continuity_report = work_delivery.owns(entry)
+    if run_id and not continuity_report and await asyncio.to_thread(_run_cancel_requested, run_id):
         retired = await _retire_cancelled_direct_outbox(
             entry, "cancelled by owner before acceptance")
         raise _DirectOutboxSettled(retired)
@@ -6267,7 +6438,7 @@ async def _final_direct_outbox_door(
                 raise ValueError("linked authority changed")
         except Exception as exc:
             raise agent.DurableSideEffectPending(key, "linked authority unavailable at send") from exc
-    if run_id and _run_cancel_requested(run_id):
+    if run_id and not continuity_report and _run_cancel_requested(run_id):
         retired = await _retire_cancelled_direct_outbox(
             entry, "cancelled by owner before acceptance")
         raise _DirectOutboxSettled(retired)
@@ -6331,6 +6502,7 @@ async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
                   "old intent retained as evidence and must be reassessed")
         return await asyncio.to_thread(_quarantine_direct_outbox, key, reason)
     purpose = str(entry.get("purpose") or "")
+    continuity_report = work_delivery.owns(entry)
     if purpose.startswith("tool:"):
         # ⚠ 21.09, из записки «почему архивы уходили» (20.09): отмена хода с висящим
         # send-намерением не смела исполнять это намерение. Инцидент: отмена в 16:46,
@@ -6341,7 +6513,7 @@ async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
         # БЕЗ сети, с причиной, которую увидят и владелец, и леджер прогона.
         # Записи без run_id и повторы после явной приёмки (state=accepted выше) — не трогаем.
         run_id = str(entry.get("run_id") or "")
-        if run_id and await asyncio.to_thread(_run_cancel_requested, run_id):
+        if run_id and not continuity_report and await asyncio.to_thread(_run_cancel_requested, run_id):
             return await _retire_cancelled_direct_outbox(
                 entry, "cancelled by owner before acceptance")
         await asyncio.to_thread(_require_direct_outbox_proof, dict(entry))
@@ -6367,8 +6539,9 @@ async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
     if not ready:
         # Retry deadlines are owned by the durable outbox clock.
         raise agent.DurableSideEffectPending(key, "outbox retry deadline not reached")
-    if purpose.startswith("tool:") and await asyncio.to_thread(
-            _replay_holds_unconfirmed, dict(current if current is not None else entry)):
+    if (purpose.startswith("tool:") and purpose != "tool:linked_report" and not continuity_report
+            and await asyncio.to_thread(
+                _replay_holds_unconfirmed, dict(current if current is not None else entry))):
         raise agent.DurableSideEffectPending(
             key, "an unconfirmed attempt is retried by the outbox clock alone")
     peer_id = int(entry["peer_id"])
@@ -6413,7 +6586,16 @@ async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
             # Recheck authority/cancellation after the last transport await. The
             # expected binding lets only this attempt-owned path pass in_flight.
             nonlocal wire_started
-            await prewire_door()
+            current_attempt = await prewire_door()
+            if continuity_report:
+                try:
+                    # The existing door just proved this exact outbox attempt.
+                    # No yield between the card's wire admission and transport.
+                    work_delivery.claim_transport(current_attempt, sys.modules[__name__], outbox=outbox)
+                except Exception as exc:
+                    pending = agent.DurableSideEffectPending(
+                        key, f"continuity report wire admission held ({type(exc).__name__})")
+                    raise _DirectOutboxPreWirePending(pending) from exc
             wire_started = True  # From here a cancelled wait cannot prove no RPC.
 
         reply_to = entry.get("reply_to")
@@ -6428,7 +6610,8 @@ async def _send_direct_outbox_entry(entry: dict, *, entity=None) -> dict:
                 reply_to=reply_to,
                 random_id=int(entry["random_id"]),
                 before_send=_DirectSendDoor(peer_id, before_send),
-                **({'expected_user_id': peer_id} if purpose == 'task:email-disabled' else {}),
+                **({'expected_user_id': peer_id}
+                   if continuity_report or purpose == 'task:email-disabled' else {}),
             )
         elif entry.get("kind") == "file":
             # ⚠ Здесь стояло `kind="document"` константой. Намерение могло говорить «фото»
@@ -6662,7 +6845,9 @@ def _announce_direct_outbox_dead_letter(entry: dict, error: BaseException | str)
 
 
 def _settle_direct_outbox_dead_letter(entry: dict, error: BaseException | str, *, outbox=None) -> bool:
-    if _announce_direct_outbox_dead_letter(entry, error) is not True:
+    # Continuity updates its own card. The generic run/owner notification can
+    # copy the report body to an audience other than the original DM.
+    if not work_delivery.owns(entry) and _announce_direct_outbox_dead_letter(entry, error) is not True:
         return False
     if entry.get("pending_settlement_id"):
         try:
@@ -6900,6 +7085,23 @@ async def _reconcile_direct_outbox_entry(entry: dict) -> bool:
     key = str(entry.get("key") or "")
     if key in _DIRECT_OUTBOX_RECONCILED:
         return True
+    if work_delivery.owns(entry):
+        try:
+            if await asyncio.to_thread(work_delivery.reconcile, entry, _direct_outbox()):
+                _DIRECT_OUTBOX_RECONCILED.add(key)
+                return True
+        except Exception as exc:
+            log.warning("continuity report receipt held [%s] (%s)", key, type(exc).__name__)
+        return False
+    if key.startswith("linked-report:"):
+        import work_reporting
+        try:
+            if await asyncio.to_thread(work_reporting.reconcile, agent.BASE, entry):
+                _DIRECT_OUTBOX_RECONCILED.add(key)
+                return True
+        except Exception:
+            pass
+        return False
     purpose = str(entry.get("purpose") or "")
     if not purpose.startswith("tool:"):
         _DIRECT_OUTBOX_RECONCILED.add(key)
@@ -7061,6 +7263,10 @@ async def _direct_outbox_once() -> None:
         pending = ()
     sent_count = 0
     for entry in pending:
+        if work_delivery.owns(entry):
+            continue  # The reporting tick alone owns first dispatch; retries are read-only.
+        if str(entry["key"]).startswith("linked-report:") or entry.get("purpose") == "tool:linked_report":
+            continue  # Only the exact outstanding report tool can own the first attempt.
         if str(entry.get("purpose") or "") == "task:message":
             reason = ("legacy scheduled message lacks a fresh due-time model decision; "
                       "old intent retained as evidence and must be reassessed")
@@ -8500,7 +8706,8 @@ async def _run_pass(chat_id: str) -> None:
             # PASS 21: ЛС-триггер, сгоревший об _passing, больше не теряется
             _dm_rearm.discard(chat_id)
             _arm(chat_id)
-        asyncio.create_task(_maybe_compact(chat_id))  # §6: сворачивание фоном, вне пути ответа
+        if is_dm:
+            asyncio.create_task(_maybe_compact(chat_id))
         if notice_ids and group_state_persisted:
             try:
                 from core import notices as core_notices
@@ -8922,18 +9129,18 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
         if on_open is not None:
             try:
                 claimed = await on_open()
-                if work_id and claimed is not True:
+                if (work_id or assigned_run_id) and claimed is not True:
                     return False
                 if claimed is False:
                     return False
             except Exception:
                 log.exception("mark-on-open таск-окна упал")
                 return False
-        elif work_id:
+        elif work_id or assigned_run_id:
             raise ValueError("specific work needs a claimed occurrence")
         work_kwargs = ({"work_id": work_id, "assigned_run_id": assigned_run_id,
                         "work_alarm_id": work_alarm_id}
-                       if work_id else {})
+                       if work_id else {"assigned_run_id": assigned_run_id} if assigned_run_id else {})
         if focus_result is not None:
             work_kwargs["focus_result"] = focus_result
         ok = False
@@ -11785,7 +11992,10 @@ def _focused_forge_keys() -> set[str]:
     from core import subagents
     import tasks
 
-    return {subagents.event_key(*pair) for pair in tasks.selected_forge_pairs()}
+    pairs = set(tasks.selected_forge_pairs())
+    if work_cases.enabled():
+        pairs.update(work_dispatch.forge_pairs())
+    return {subagents.event_key(*pair) for pair in pairs}
 
 
 def _release_focused_forge_waits() -> None:
@@ -11808,10 +12018,53 @@ def _release_focused_forge_waits() -> None:
             tasks.admit_forge_result(alarm, receipt)
 
 
+async def _fire_linked_window(t: dict) -> bool | None:
+    """A single fresh private turn, not a presentation claim or a report retry."""
+    import run_context
+    import tasks
+    import work_lifecycle as work
+    import work_return
+
+    root = t.get("target")
+    if (not work.enabled() or t.get("author") != "praxis" or t.get("recur") or t.get("work_id")
+            or not isinstance(root, str) or not work.ROOT.fullmatch(root)
+            or not t["goal"].startswith(f"linked-window:{root} ")):
+        return False
+    rid = run_context.new_run_id()
+
+    def take():
+        row = work.read(agent.BASE, root)
+        if not row or row["start_seal"] != t["linked"]["seal"]:
+            return False
+        if row["phase"] in work.CLOSED:
+            tasks.cancel(t["id"])
+            return False
+        if (row["phase"] in work.PAUSED or row["claim"]
+                or not agent.run_is_terminal(t["linked"]["origin"]["run_id"])
+                or not work_return._allow(agent.BASE, row, agent._runs())):
+            return False
+        return tasks.claim_open(t["id"], "linked_window", run_id=rid, linked_alarm=t)
+
+    async def claim():
+        return (not _EXPECT_DISCONNECT.is_set() and client.is_connected()
+                and await asyncio.to_thread(take))
+
+    def confirm(opened):
+        from core import notices
+        if opened != rid or not tasks.confirm_work_run(t["id"], None, rid,
+                handoff=lambda: notices.bind_alarm_run(t["id"], rid)):
+            raise ValueError("linked window claim changed before handoff")
+
+    return await _task_window(t["goal"], on_open=claim, on_run=confirm,
+                              keep_transport=True, assigned_run_id=rid)
+
+
 async def _fire_task(t: dict) -> bool | None:
     """Исполнить сработавшую задачу. Модель зовётся только здесь, не на каждом тике."""
     kind, goal, target = t.get("kind"), t.get("goal", ""), t.get("target", "")
     log.info("НАМЕРЕНИЕ #%s [%s] -> %s", t.get("id"), kind, (goal or target)[:60])
+    if kind == "linked_window":
+        return await _fire_linked_window(t)
     if t.get("work_id"):
         return await _fire_bound_work(t)
     if kind in ("window", "wake", "note", "message"):
@@ -12015,7 +12268,7 @@ async def _fire_due_tasks() -> None:
         # и due() его больше не вернёт. Открытое окно метится до disconnect, поэтому рестарт
         # посреди окна не даёт повторного срабатывания (граница at-most-once сохранена, сдвинута
         # на момент открытия — руминация-петля 06.07 не возвращается).
-        if t.get("kind") in ("window", "wake", "note", "message"):
+        if t.get("kind") in ("window", "wake", "note", "message", "linked_window"):
             # Оба помечаются сработавшими при РЕАЛЬНОМ подъёме (внутри _task_window /
             # _wake_pass, под _ONE_MIND), а не здесь: отложенное занятым замком намерение
             # обязано остаться due, иначе оно теряется молча.
@@ -12034,6 +12287,13 @@ async def _fire_due_tasks() -> None:
             await _fire_task(t)
         except Exception:
             log.exception("часы: задача упала [%s]", t.get("id"))
+    if work_cases.enabled():
+        await work_dispatch.tick(sys.modules[__name__])
+
+
+async def _continuity_reports_once():
+    if work_cases.enabled():
+        await work_delivery.tick(sys.modules[__name__])
 
 
 async def _consolidate_once() -> None:
@@ -13480,6 +13740,15 @@ def _release_stale_task_claims() -> list:
                 context = manifest.get("context") or {}
             except RunNotFound:
                 return "absent" if manager.creation_absent(run_id) else "unknown"
+            alarm = alarms.get(alarm_id) or {}
+            if alarm.get("kind") == "linked_window":
+                import work_reporting
+                ctx = manager.context(run_id)
+                if (ctx.run_id != run_id or ctx.goal != alarm["goal"].strip()[:2000]
+                        or not work_reporting.private(ctx)):
+                    return "unknown"
+                notices.bind_alarm_run(alarm_id, run_id)
+                return "bound"
             if (context.get("run_id") != run_id or context.get("work_id") != work_id
                     or context.get("work_alarm_id") != alarm_id
                     or context.get("scope") != "owner" or context.get("principal_id") != "praxis:self"
@@ -13493,7 +13762,6 @@ def _release_stale_task_claims() -> list:
                     or not card or run_id not in (card.get("run_ids") or ())):
                 return "unknown"  # preserve the claim until run custody/exposure is settled
             notices.bind_alarm_run(alarm_id, run_id)
-            alarm = alarms.get(alarm_id) or {}
             if alarm.get("forge_result"):
                 _ack_focused_forge(alarm)
             return "bound"
@@ -14245,9 +14513,6 @@ async def _epoch_repair_once() -> None:
         _EPOCH_REPAIR_TASK = None
     requests = await asyncio.to_thread(epoch_repair.pending)
     if not requests:
-        hint = epoch_repair.next_archive_check()
-        if hint is not None:
-            _EPOCH_REPAIR_TASK = asyncio.create_task(asyncio.to_thread(epoch_repair.check_archive, hint))
         return
 
     def armed_ids(chat):
@@ -14408,6 +14673,8 @@ def _clock_jobs() -> dict:
     }
     if os.getenv("PRAXIS_OWNER_TELEGRAM_SOCKET"):
         jobs["owner_telegram"] = (5.0, _owner_telegram_wake_once)
+    if work_cases.enabled():
+        jobs['continuity_reports'] = (15.0, _continuity_reports_once)
     return jobs
 
 
@@ -14445,7 +14712,8 @@ def _clock_initial_deadlines(now: float, jobs: dict) -> dict[str, float]:
 # `accepted()` 0,9 с при 2 701 записи), модель не зовёт и держит свой межпроцессный замок —
 # ему нечего ждать в общей очереди. Таблица `_clock_jobs()` не меняется: разрез делает `_clock`.
 # Keep attachment retries independent of slow memory work and durable resumes.
-_CLOCK_SIDE_CARES = frozenset({"direct_outbox", "media", "voice_jobs", "owner_telegram", "schedule"})
+_CLOCK_SIDE_CARES = frozenset({"direct_outbox", "media", "voice_jobs", "owner_telegram", "schedule",
+                               "continuity_reports"})
 
 
 def _split_clock_jobs(jobs: dict) -> tuple[dict, dict]:
@@ -14795,6 +15063,8 @@ async def _startup_memory_maintenance(chat_ids: tuple[str, ...]) -> None:
     semantics, but only one startup check in flight and no gate on readiness.
     """
     for chat_id in chat_ids:
+        if memory_life.is_group_place(chat_id):
+            continue
         try:
             await _maybe_compact(chat_id)
         except asyncio.CancelledError:
@@ -14921,6 +15191,7 @@ async def main() -> None:
         agent._TELETHON["read_other_chat"] = _sync_read_chat
         agent._TELETHON["fetch_context"] = _sync_fetch_context
         agent._TELETHON["send_message"] = _sync_send_message
+        agent._TELETHON["linked_report"] = _sync_linked_report
         agent._TELETHON["reply"] = _sync_reply
         agent._TELETHON["send_file"] = _sync_send_file
         agent._TELETHON["project_direct_outbox_acceptance"] = (

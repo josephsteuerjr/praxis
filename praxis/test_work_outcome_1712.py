@@ -2385,7 +2385,10 @@ class Architecture(unittest.TestCase):
 
     def test_fourteenth_real_verify_returns_before_bind_and_poll_proves_report(self):
         import forge_battery
-        import test_forge_battery_server as battery
+        # A first import of the server fixtures sets TELEGRAM_SESSION. Isolate
+        # that bootstrap, not the test: keep the environment leak guard active.
+        with patch.dict(os.environ):
+            import test_forge_battery_server as battery
         new_id = forge._id
         h = helpers.Work("test_actual_worker_event_and_repair_return_once")
         h.setUp()

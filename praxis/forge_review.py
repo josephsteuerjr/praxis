@@ -433,6 +433,7 @@ def prepare(task_id,*,criteria='',previous_review_id='',paths=None,merge_id=''):
 
 
 def start(task_id,review_id,*,critics=1,max_iters=0,model=''):
+    import forge_wire
     if type(critics) is not int or not 1<=critics<=8:raise PreflightRefusal('explicit critic count must be 1..8')
     with _preflight():
         _require_kind(_record(task_id,review_id)[1],'review')
@@ -442,7 +443,13 @@ def start(task_id,review_id,*,critics=1,max_iters=0,model=''):
             _require_kind(record,'review')
         with _admission_preflight(task_id,'task control forbids review start'):
             validate_snapshot(directory,record['subject_sha256'])
-        if record['units']:return status(task_id,review_id)
+            if record['units']:return status(task_id,review_id)
+            # Bind every reservation to the certified model, never the ambient
+            # voice. A changed policy is rechecked at the worker and wire.
+            try:
+                model = forge_wire.policy(None, {'model':model})['model']
+            except ValueError as exc:
+                raise _InvalidReviewInput('review route unavailable: ' + str(exc)) from exc
         tid='code-'+uuid.uuid4().hex[:8]
         script=str(Path(__file__).with_name('forge_review_worker.py'))
         bound=forge.self_review_task(tid,str(directory),record['subject_sha256'],script,max_active_workers=critics)

@@ -37,6 +37,8 @@ DEFAULT_BASE_BACKOFF_SECONDS = 5.0
 DEFAULT_MAX_BACKOFF_SECONDS = 3600.0
 STARTUP_RECOVERY_REASON = "runner stopped during a Telegram request; transport outcome is unknown"
 INTERRUPTED_TRANSPORT_REASON = "Telegram transport interrupted; transport outcome is unknown"
+CONTINUITY_REPORT_PURPOSE = "tool:continuity_report"
+CONTINUITY_REPORT_PREFIX = "continuity-report:"
 _RECOVERY_DEAD_LETTER_REASONS = {STARTUP_RECOVERY_REASON, INTERRUPTED_TRANSPORT_REASON}
 
 _EVENT_KINDS = frozenset({
@@ -451,7 +453,8 @@ class TelegramOutbox:
         self._held_recovery_attempts: dict[str, str] = {}
         self._unsettled_dead_letters: dict[str, str] = {}
         self._unreadable_at_recovery: set[Path] = set()
-        self.recover()
+        self._startup_report_attempts: dict[str, dict[str, Any]] = {}
+        self._recover(opening=True)
 
     def _directory(self, name: str) -> Path:
         path = self.root / name
@@ -1509,7 +1512,7 @@ class TelegramOutbox:
 
     def recover_attempt(
         self, idempotency_key: str, attempt_event_id: str, error: object, *,
-        prewire: bool = False,
+        prewire: bool = False, startup_report: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
         key = _key(idempotency_key)
         error_text = str(error or "Telegram attempt recovery")[:4000]
@@ -1520,6 +1523,13 @@ class TelegramOutbox:
                 return None, False
             if state.get("attempt_event_id") != attempt_event_id:
                 return self._public(state), False
+            if startup_report is not None:
+                # The caller holds the matching queued card's lock. Never let a
+                # stale opening snapshot release a live successor or a receipt.
+                if (not prewire or state["state"] != "in_flight" or state["attempts"]
+                        or self._startup_report_attempts.get(key) != startup_report
+                        or self._public(state) != startup_report):
+                    return self._public(state), False
             if state["state"] == "dead_letter":
                 return self._public(state), True
             if state["state"] != "in_flight":
@@ -1531,6 +1541,7 @@ class TelegramOutbox:
             else:
                 row = self._retry_row(state, error_text, current, None)
             state = self._publish_failure_locked(state, row)
+            self._startup_report_attempts.pop(key, None)
             return self._public(state), True
 
     def cancel(self, idempotency_key: str, reason: str) -> dict[str, Any]:
@@ -1645,6 +1656,17 @@ class TelegramOutbox:
             self._append_event_locked(self._event_path(state["id"]), row)
             return self._public(self._apply_event(state, row), verify_file=True)
 
+    def _defer_report_locked(self, state: dict[str, Any], *, opening: bool) -> bool:
+        # A report has a second, durable wire door on its card. The generic
+        # startup pass cannot distinguish resolution from send, and must not
+        # take the card lock under the outbox lock. Leave the marker intact.
+        if (state["state"] != "in_flight" or state["purpose"] != CONTINUITY_REPORT_PURPOSE
+                or not state["key"].startswith(CONTINUITY_REPORT_PREFIX)):
+            return False
+        if opening:
+            self._startup_report_attempts[state["key"]] = self._public(state)
+        return True
+
     def held_recovery_attempts(self) -> dict[str, str]:
         """Retry startup reads and return exact attempts still needing settlement."""
         with _LOCAL_LOCK:
@@ -1659,6 +1681,11 @@ class TelegramOutbox:
                 except TelegramOutboxIntegrityError:
                     continue
                 settled = state is not None and self._track_dead_letter_locked(state)
+                # First successful startup read. begin_attempt rejects this
+                # path until we discard it here under the same lock.
+                if state is not None and self._defer_report_locked(state, opening=True):
+                    self._unreadable_at_recovery.discard(path)
+                    continue
                 if state is not None and state.get('attempt_event_id') and (
                         state['state'] == 'in_flight' or
                         (state['state'] == 'dead_letter' and state['last_error'] in _RECOVERY_DEAD_LETTER_REASONS
@@ -1674,7 +1701,9 @@ class TelegramOutbox:
 
     def recover(self) -> dict[str, int]:
         """Repair journals and quarantine orphan/torn artifacts without deleting evidence."""
+        return self._recover(opening=False)
 
+    def _recover(self, *, opening: bool) -> dict[str, int]:
         with self._guard():
             states: list[dict[str, Any]] = []
             held_blobs: set[str] = set()
@@ -1695,9 +1724,10 @@ class TelegramOutbox:
                     held_blobs.add(f"{path.name[:-6]}.blob")
                     self._unreadable_at_recovery.add(path)
                     continue
+                first_read = opening or path in self._unreadable_at_recovery
                 self._unreadable_at_recovery.discard(path)
                 if state is not None:
-                    if state["state"] == "in_flight":
+                    if state["state"] == "in_flight" and not self._defer_report_locked(state, opening=first_read):
                         row = self._retry_row(
                             state,
                             STARTUP_RECOVERY_REASON,

@@ -15,7 +15,7 @@ def source_selection_schema(*, nested=False):
 def extend(tools,obj):
     by_name={t['name']:t for t in tools}
     def properties(name):return by_name[name]['input_schema']['properties']
-    properties('coding_session')['max_active_workers']={'type':'integer','description':'Positive active-slot policy shared by this task and every nested agent; default 8. Not a total tree size.'}
+    properties('coding_session')['max_active_workers']={'type':'integer','description':'Optional positive cap across this task and nested agents. Omit for memory-based process admission. Not a total tree size.'}
     agent=properties('coding_agent')
     agent['action']['enum']+=['disposition','tick','payload','events']
     agent.update({'result_sha256':{'type':'string','description':'Exact hash of the observed result.json bytes.'},
@@ -25,9 +25,19 @@ def extend(tools,obj):
                   'offset':{'type':'integer'},'limit':{'type':'integer'},'after_seq':{'type':'integer'}})
     agent['sources']=source_selection_schema()
     by_name['coding_agent']['description']='Spawn/poll/stop/list a real fresh-context team member, record exact-result disposition, or drain the durable queue. payload reads an exact result/request/payload page: pass payload_sha256 (result_sha256 is also accepted for kind=result); follow next_offset until complete. events reads ordered durable events. Parent identity is runtime-owned; queued editing workers share one root. Read-only critics advise; acceptance never relabels their findings.'
-    swarm=properties('coding_swarm');swarm['action']['enum']+=['checkpoint','rework']
+    swarm=properties('coding_swarm');swarm['action']['enum']+=['checkpoint','rework','spawn','send','cancel','view','cast']
     swarm['result_sha256']={'type':'string'}
-    by_name['coding_swarm']['description']='Durable dependency graph, exact-result acceptance and rework. plan nodes include phase/success_criteria; dependencies require the exact accepted result revision. For action=checkpoint put a JSON object with next_action/unresolved_reviews in plan (message accepts the same object for compatibility). rework needs node_id, current result_sha256 and concrete correction message. Ownership is advisory.'
+    by_name['coding_swarm']['description']=(
+        'Launch a wave via plan then start. Repeat roles freely. Pass JSON nodes or {"team":"studio","brief":"..."} '
+        'for read-only starting teams: studio (5 design), trace (4 investigation), jury (3 advisory). '
+        'cast previews editable nodes without saving. Omit max_parallel for adaptive width. Workers can spawn recursively, '
+        'send across branches, wait for any/all and cancel descendants. view returns roster and addressed inbox. '
+        'To extend a running team pass a JSON object in plan with a stable unique request_id: '
+        'spawn adds id, brief, optional role (worker/scout/reviewer), model, phase, success_criteria, owns or deps; '
+        'send adds target and message; cancel adds target (subtree). Queued is not started. '
+        'Only deps require exact accepted results. File claims are advisory. '
+        'checkpoint takes next_action/unresolved_reviews JSON in plan or message. '
+        'rework needs node_id, current result_sha256 and a correction message.')
     properties('coding_inspect')['action']['enum']+=['coordination','source_revision']
     tools.extend([
         {'name':'coding_control','description':'Pause/Stop/Resume a task or selected agent subtree. Resume needs current generation and proven old-writer exit, creates a new identity and retains history. For damaged shared history, prepare_recovery preserves exact journal bytes and a pre-reboot witness; it requires host_binding=verified-local-execution-host and a concrete reason on the independently verified original Linux host, after Stop. After an actual later reboot of that same host, recover can release old process custody. Unknown action outcomes remain unknown; this does not reboot, resend or replay anything. Diagnostic codes include exact line, byte offset and hashes when available.',
@@ -67,6 +77,8 @@ def extend(tools,obj):
         'limit':'Maximum page length; outputs expose the next offset explicitly.',
         'after_seq':'Last consumed event sequence, for ordered journal paging.'})
     review_schema=next(t for t in tools if t['name']=='coding_review')['input_schema']['properties']
+    review_schema['model']['description'] = ('start uses the bound review route; an explicit model must match it. '
+                                             'start_merge defaults to the voice route.')
     review_schema.update({'verification_id':{'type':'string'},'expected_candidate_sha256':{'type':'string'}})
     descriptions.update({'verification_id':'Actual canonical verification matrix identity from the exported stand.',
         'expected_candidate_sha256':'Exact planned source composition SHA; distinct from review subject and result hashes.'})

@@ -192,7 +192,7 @@ class TeamConsumers:
     process_mode = False
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="forge-team-", dir=CORE)
+        self.tmp = tempfile.TemporaryDirectory(prefix="forge-team-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.tid = "code-12345678"

@@ -579,6 +579,21 @@ class TestUnitLivenessNeedsABirthMark(unittest.TestCase):
         self.assertEqual(forge._unit_state(d)["status"], "lost")
 
 
+class ProcGroupCensus(unittest.TestCase):
+    def test_departed_during_stat_is_not_an_unreadable_live_process(self):
+        with mock.patch.object(forge.sys, 'platform', 'linux'), \
+             mock.patch.object(Path, 'iterdir', return_value=[Path('/proc/21'), Path('/proc/22')]), \
+             mock.patch.object(Path, 'read_bytes') as read:
+            for error in (FileNotFoundError(), ProcessLookupError()):
+                read.side_effect = [error, b'22 (child) S 1 22 1']
+                self.assertIs(forge._group_live_members(23), False)
+                read.side_effect = [error, b'22 (child) S 1 23 1']
+                self.assertIs(forge._group_live_members(23), True)
+            for error in (PermissionError(), OSError('I/O'), b'bad stat'):
+                read.side_effect = [error, b'22 (child) S 1 22 1']
+                self.assertIsNone(forge._group_live_members(23))
+
+
 class TestKillTreeProvesItIsKillingItsOwnProcess(unittest.TestCase):
     """Верификация 27.07: метке рождения forge уже научен, а `killpg` шёл по ГОЛОМУ номеру.
 

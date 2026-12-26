@@ -611,6 +611,14 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                                     ("blocks", "n", "anchor", "frozen_at", "reason", "chars")}
         selected["dossier_accumulator"] = copy.deepcopy(record.get("dossier_accumulator") or {})
         selected["hot_scope"] = hot_scope
+        # The append tape also contains superseded revisions and archive-only
+        # evidence. Freeze the native addresses of *current* foldable events
+        # beside the wake, not in `tape` or the reusable epoch document. Reuse
+        # the revision election above; never read the journal again at render.
+        eligible = memory_life.group_compact_rows(chat_id, snapshot, lineage=lineage)
+        selected["compact_ids"] = {
+            str(mid): row["id"] for mid, row in eligible.items()
+            if not scoped or verdict_of(row, hot_key(row)) == "in"}
         if not whole_room:
             log.info("epoch hot scope [%s]: policy=%s shown=%d unresolved=%d out=%d out_chars=%d",
                      chat_id, hot_scope["policy"], hot_scope["shown_rows"],

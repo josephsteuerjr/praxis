@@ -45,8 +45,14 @@ class TheContractIsInK(unittest.TestCase):
         self.assertGreaterEqual(named, {"fs_read", "edit", "fs_search", "shell", "python",
                                         "proposal", "project", "coding_run", "coding_inspect"})
         self.assertEqual(sorted(named - set(agent.TOOL_IMPL)), [])
-        for name in named:
-            self.assertIn(name, agent._hands_contract_text())
+        group = agent.ChannelContext(chat_id='-10042', is_dm=False)
+        for ctx, excluded in ((None, {'compact_prepare', 'compact_write'}),
+                              (group, {'memory_compact'})):
+            contract = agent._hands_contract_text(ctx)
+            for name in named - excluded:
+                self.assertIn(name, contract)
+            for name in excluded:
+                self.assertNotIn(name, contract)
 
     def test_numbers_are_the_real_limits(self):
         text = agent._hands_contract_text()

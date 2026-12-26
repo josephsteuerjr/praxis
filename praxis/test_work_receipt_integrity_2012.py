@@ -212,3 +212,85 @@ def test_actual_keat_revocation_and_conflicts(pump, monkeypatch, tmp_path, mode)
         assert not wr.presentation_valid(manager, row, a["key"])
     _tick()
     assert len(model.requests) == 2 and len(_pending()) == (0 if mode == "clean" else 2)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("event_seq", True), ("event_seq", 1.0), ("event_seq", "1"),
+    ("seq", True), ("seq", 1.0), ("seq", "1"),
+])
+def test_journal_sequence_requires_plain_integer(field, value):
+    # A one-event journal is where True can also impersonate the manifest cursor.
+    row = dict(kind="run_created", run_id="r", seq=1)
+    manifest = dict(event_seq=1)
+    manager = types.SimpleNamespace(iter_events=lambda rid, strict: iter([row]))
+    assert wr._complete_journal(manager, "r", manifest) == [row]
+    (row if field == "seq" else manifest)[field] = value
+    with pytest.raises(wr.work.Conflict, match="incomplete run journal"):
+        wr._complete_journal(manager, "r", manifest)
+
+
+@pytest.mark.parametrize("damage", ["boolean", "float", "later-float", "manifest-float"])
+def test_journal_sequence_refuses_both_decisions_across_restart(pump, monkeypatch, damage):
+    from unittest.mock import Mock
+
+    import run_manager
+    from test_work_lifecycle_1612 import bound, turn
+
+    monkeypatch.setenv("PRAXIS_WORK_LOOP", "off")
+    monkeypatch.setenv("HOME", str(agent.BASE))
+    for number in (2711, 2712):
+        _publish(ROOT, number, awaited=True)
+    _tick()
+    (rid, _, _), = pump
+    manager = agent._runs()
+    manager.use_verified_wals = True
+    assert rid not in manager.live_run_ids()
+    card = _card()
+    keys = list(card["results"])
+    assert len(keys) == 2 and not _pending()
+    assert all(wr.presentation_valid(manager, card, k) for k in keys)
+
+    path = manager.path(rid)
+    wal, manifest = path / "events.jsonl", path / "manifest.json"
+    if damage == "manifest-float":
+        data = json.loads(manifest.read_bytes())
+        data["event_seq"] = float(data["event_seq"])
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+    else:
+        lines = wal.read_bytes().splitlines(keepends=True)
+        index = len(lines) // 2 if damage == "later-float" else 0
+        row = json.loads(lines[index])
+        assert row["seq"] == index + 1
+        row["seq"] = True if damage == "boolean" else float(row["seq"])
+        lines[index] = json.dumps(row).encode() + b"\n"
+        wal.write_bytes(b"".join(lines))
+
+    # Observe the real delivery boundaries as well as the durable delivery ledger.
+    watched = []
+    for module, name in ((events, "mark_forge_publications"), (events, "reserve_owner_transport"),
+                         (agent, "forge_event_turn"), (agent, "run_delivery_started"), (wr, "before_outbox")):
+        spy = Mock(wraps=getattr(module, name))
+        monkeypatch.setattr(module, name, spy)
+        watched.append(spy)
+    files = (wal, manifest, events.DELIVERED, events.JOURNAL)
+    snapshot = [p.read_bytes() for p in files]
+    for attempt in range(2):
+        if attempt:
+            manager = run_manager.RunManager(agent.BASE)
+            monkeypatch.setattr(agent, "_RUN_MANAGER", manager)
+        assert rid in manager.live_run_ids() and rid in manager.unsettled_run_ids()
+        assert not any(wr.presentation_valid(manager, _card(), k) for k in keys)
+        choice = dict(action="continue", reason="verified", revision=card["revision"],
+                      next_move="inspect", results=keys)
+        args = dict(action="work", task_id=ROOT, work=choice)
+        with bound(turn(None), "coding_session", args, f"decision-{attempt}"):
+            answer = agent.tool_coding_session(**args)
+        assert "cannot verify original presentation" in answer
+        assert not any(_card()["results"][k]["decision"] for k in keys)
+        _tick()
+        after = _card()
+        assert not any(after["results"][k]["decision"] for k in keys)
+        assert len(pump) == 1 and not _pending()
+        assert [p.read_bytes() for p in files] == snapshot
+        for spy in watched:
+            spy.assert_not_called()

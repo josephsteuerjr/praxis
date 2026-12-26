@@ -1,8 +1,9 @@
 """
 Praxis — её запланированные к сроку НАМЕРЕНИЯ. Не тикеты-обязательства и не беклог: каждая
 запись — её (или Егора) сознательный выбор вернуться к чему-то в момент T, а не диспетчер
-жизни. Четыре честных вида:
+жизни. Пять видов:
   kind=window  — уйти в фокус/к себе (её сознательный ретрит; Telethon закроется на окно);
+  kind=linked_window — разовое личное окно для принятого дела Forge, без разрыва Telegram;
   kind=wake    — её собственный будильник: живой ход, Telegram ОТКРЫТ (см. ниже);
   kind=message — намерение что-то сказать человеку; к сроку сначала живой пересмотр;
   kind=note    — напоминание себе/владельцу к сроку.
@@ -46,14 +47,14 @@ from pathlib import Path
 
 BASE = Path(os.environ.get("PRAXIS_BASE") or Path(__file__).resolve().parent)
 TASKS = BASE / "memory" / "tasks.json"
-KINDS = ("window", "wake", "email", "message", "note")
+KINDS = ("window", "wake", "email", "message", "note", "linked_window")
 AUTHORS = ("praxis", "owner", "app")
 # Old readers only admit `pending`; they must never upgrade a scoped return to a generic wake.
 _FOCUS_PENDING = "focus_pending"
 
 
 def _is_open(row: dict) -> bool:
-    if row.get("work_id"):
+    if row.get("work_id") or row.get("kind") == "linked_window":
         return row.get("status") == _FOCUS_PENDING
     return row.get("status") == "pending"
 
@@ -236,7 +237,8 @@ def _next_recur_inner(recur: str, now: _dt.datetime) -> str | None:
 def add(kind: str, goal: str, when: str | None = None, target: str | None = None,
         target_id=None, risky: bool = False, author: str = "praxis",
         after_run: str | None = None, swapped_from: str | None = None,
-        work_id: str = "", after_forge: tuple[str, str] | None = None) -> dict:
+        work_id: str = "", after_forge: tuple[str, str] | None = None,
+        linked: dict | None = None) -> dict:
     """PASS 9.4: target_id — id, отрезолвленный при постановке (планировщик шлёт по нему,
     без повторного поиска); risky — адресат незнаком (нет в known_ids/people).
     PASS 26: author — кто наметил намерение (praxis|owner|app), провенанс с рождения.
@@ -254,6 +256,10 @@ def add(kind: str, goal: str, when: str | None = None, target: str | None = None
         "created": _now().isoformat(timespec="minutes"),
         "author": author if author in AUTHORS else "praxis",
     }
+    if kind == "linked_window":
+        if not linked or author != "praxis" or recur or work_id or after_run or after_forge:
+            raise ValueError("expected one private linked window")
+        task.update(linked=linked, status=_FOCUS_PENDING)
     if work_id:
         if kind not in {"window", "wake"} or author != "praxis" or recur:
             raise ValueError("work_id requires a one-shot self window or wake")
@@ -286,6 +292,16 @@ def add(kind: str, goal: str, when: str | None = None, target: str | None = None
         except Exception:
             pass
     items = _load(strict=True)
+    if kind == "linked_window":
+        for prior in items:
+            if prior.get("kind") != kind:
+                continue
+            if (prior.get("linked") or {}).get("origin", {}).get("call_key") == linked["origin"]["call_key"]:
+                if prior["linked"] != linked:
+                    raise ValueError("linked alarm call changed")
+                return prior
+            if _is_open(prior) and prior.get("target") == target:
+                raise ValueError("linked window already scheduled: #" + prior["id"])
     if work_id and any(row.get("work_id") == work_id and _is_open(row)
                        for row in items):
         raise ValueError("a return for this work is already pending; use its alarm or cancel it")
@@ -403,7 +419,7 @@ def call_occurrence_if_open(snapshot: dict, operation):
 
 @_serialized_writer
 def claim_open(task_id: str, kind: str = "", *, run_id: str = "", work_id: str = "",
-               forge_result: dict | None = None) -> bool:
+               forge_result: dict | None = None, linked_alarm: dict | None = None) -> bool:
     """Взять намерение В РАБОТУ, но НЕ погасить его. True — взяли.
 
     ⚠ Нашла Праксис, читая наши коммиты: «намерение может быть помечено сработавшим до
@@ -427,9 +443,14 @@ def claim_open(task_id: str, kind: str = "", *, run_id: str = "", work_id: str =
     items, changed = _load(strict=True), False
     for t in items:
         if t.get("id") == task_id and _is_open(t) and not t.get("claim"):
+            if kind == "linked_window" or t.get("kind") == "linked_window":
+                if not run_id or kind != t.get("kind") or t != linked_alarm:
+                    return False
             t["claim"] = {"at": _now().isoformat(timespec="seconds"),
                           "for": kind or t.get("kind") or ""}
-            if run_id:
+            if kind == "linked_window":
+                t["claim"]["run_id"] = run_id
+            elif run_id:
                 if (not work_id or t.get("work_id") != work_id or t.get("kind") != kind
                         or t.get("forge_result") != forge_result
                         or (t.get("after_forge") and not forge_result)):
@@ -442,7 +463,7 @@ def claim_open(task_id: str, kind: str = "", *, run_id: str = "", work_id: str =
 
 
 @_serialized_writer
-def confirm_work_run(task_id: str, work_id: str, run_id: str, *, handoff=None) -> bool:
+def confirm_work_run(task_id: str, work_id: str | None, run_id: str, *, handoff=None) -> bool:
     items = _load(strict=True)
     for t in items:
         if (t.get("id") == task_id and _is_open(t)

@@ -1,10 +1,11 @@
 """Actual isolated test execution bound to exact frozen review composition."""
+from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import re
 import sys
 import time
-import types
 import unittest
 from unittest import mock
 import forge
@@ -14,6 +15,77 @@ import forge_review_worker
 import forge_runtime
 import forge_worker
 import test_forge_wave2_server as fixtures
+from test_forge_critic_crash import POLICY, setup
+from test_forge_review_packing import CriticSDK
+from test_forge_review_windows import read
+
+
+class BatteryLogs(unittest.TestCase):
+    def collect(self,*outputs,kinds=None):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            unit=Path(tmp);(unit/'logs').mkdir();checks=[]
+            for i,text in enumerate(outputs):
+                log=unit/'logs'/str(i);log.write_bytes(text.encode())
+                checks.append(dict(id=str(i),kind=kinds[i] if kinds else 'test',command='test',exit=0,status='passed',log=str(log)))
+            return forge_battery._collect_logs(unit,checks,['test']*len(checks),checks)
+
+    def test_skip_only_exit_zero_is_not_execution(self):
+        import subprocess
+        script='''import unittest
+class Cases(unittest.TestCase):
+    @unittest.skip("offline")
+    def test_skip(self): self.fail()
+unittest.main()
+'''
+        result=subprocess.run([sys.executable,'-I','-c',script,'-q'],capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('OK (skipped=1)',result.stderr)
+        with self.assertRaisesRegex(forge_review._InvalidReviewInput,'no actual'):
+            self.collect(result.stderr)
+
+    def test_fixture_skip_can_look_identical_to_skip_only(self):
+        import io
+        class Fixture(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls): raise unittest.SkipTest('fixture')
+            def test_unreachable(self): self.fail()
+
+        stream=io.StringIO()
+        suite=unittest.TestSuite([unittest.FunctionTestCase(lambda: None),Fixture('test_unreachable')])
+        result=unittest.TextTestRunner(stream=stream,verbosity=0).run(suite)
+        self.assertTrue(result.wasSuccessful())
+        self.assertEqual((result.testsRun,len(result.skipped)),(1,1))
+        # Without the runner's callbacks we cannot prove the pass from this log.
+        with self.assertRaisesRegex(forge_review._InvalidReviewInput,'no actual'):
+            self.collect(stream.getvalue())
+
+    def test_per_log_counts_and_raw_bytes(self):
+        outputs=['Ran 3 tests in 0.001s\n\nOK (skipped=2)\n',
+                 'Ran 2 tests in 0.001s\r\n\r\nOK\r\n',
+                 '=== 4 passed, 2 skipped in 0.10s ===\n', '2 skipped in 0.01s',
+                 'Ran 0 tests in 0.000s\n\nOK (skipped=1)\n']
+        logs,contents,total=self.collect(*outputs)
+        self.assertEqual([row['tests_observed'] for row in logs],[1,2,4,0,0])
+        self.assertEqual(total,7)
+        self.assertEqual(contents,[s.encode() for s in outputs])
+
+    def test_only_test_contracts_supply_passes(self):
+        with self.assertRaisesRegex(forge_review._InvalidReviewInput,'no actual'):
+            self.collect('2 passed in 0.02s','Ran 1 test in 0.1s\nOK (skipped=1)',kinds=['diagnostic','test'])
+        logs,_,total=self.collect('OK: fixture ready\nRan 3 tests in 0.1s\nOK (skipped=1, expected failures=1)\ntrailer',
+                                  'Ran 2 tests in 0.1s\nOK (expected failures=1)')
+        self.assertEqual([x['tests_observed'] for x in logs],[1,1])
+        self.assertEqual(total,2)
+
+    def test_no_unambiguous_positive_evidence(self):
+        ran='Ran 1 test in 0.001s\n\n'
+        for output in ['', 'Ran 0 tests in 0.000s\n\nOK', '1 skipped in 0.01s',
+                       ran, ran+'OK (skipped=?)', ran+'OK (expected failures=1)',
+                       ran+'OK\n'+ran+'OK (skipped=1)', 'debug: 99 passed\n'+ran+'OK (skipped=1)',
+                       '1 passed in 0.01s\n1 skipped in 0.02s']:
+            with self.subTest(output=output), self.assertRaisesRegex(forge_review._InvalidReviewInput,'no actual'):
+                self.collect(output)
 
 
 class BoundBattery(unittest.TestCase):
@@ -36,6 +108,15 @@ class BoundBattery(unittest.TestCase):
         self.assertTrue((unit/'result.json').exists(),text)
         self.assertEqual(json.loads((unit/'result.json').read_text())['status'],'passed')
         return match.group(),unit
+
+    def test_real_skipped_battery_cannot_be_bound(self):
+        (self.root/'test_candidate.py').write_text('import unittest\nclass Case(unittest.TestCase):\n @unittest.skip("offline")\n def test_no(self):self.fail()\n')
+        self.rid=forge_review.prepare(self.tid)['id']
+        self.plan=forge_battery.prepare(self.tid,self.rid)
+        vid,_=self.execute()
+        with self.assertRaisesRegex(ValueError,'no actual'):
+            forge_battery.bind(self.tid,self.rid,vid,self.plan['candidate_sha256'])
+        self.assertFalse(forge_battery.status(self.tid,self.rid)['qualified'])
 
     def test_actual_battery_attaches_exact_logs_to_fresh_critic_subject(self):
         vid,unit=self.execute()
@@ -104,7 +185,8 @@ class BoundBattery(unittest.TestCase):
         subject=forge_review.prepare(self.tid,merge_id=merged['id'])
         spawn=forge._spawn_runner
         def critics(script,request,log):return spawn(Path(__file__).resolve(),request,log)
-        with mock.patch.object(forge,'_spawn_runner',side_effect=critics):
+        with mock.patch.object(forge,'_spawn_runner',side_effect=critics), \
+             mock.patch.dict(os.environ,PRAXIS_REVIEW_BOUND_V1=json.dumps(POLICY)):
             started=forge_review.start(self.tid,subject['id'],critics=2,max_iters=3)
         review_tid=started['review_task_id']
         try:
@@ -128,20 +210,15 @@ class BoundBattery(unittest.TestCase):
 
 def process_critic(path):
     path=Path(path).resolve();request=json.loads(path.read_text())
-    forge.TASKS_DIR=path.parents[3];forge.STATE_DIR=forge.TASKS_DIR.parent;forge.BASE=forge.TASKS_DIR.parents[2]
     directory=Path(request['root']);subject=json.loads((directory/'subject.json').read_text())
-    coverage=[side+'/'+name for side,rows in subject['manifests'].items() for name,row in rows.items() if row['exists']]
-    calls=[{'type':'tool_use','id':'read-'+str(i),'name':'review_source','input':{'action':'read','side':value.split('/',1)[0],
-            'path':value.split('/',1)[1]}} for i,value in enumerate(coverage)]
-    count=0
-    def chat(*args,**kwargs):
-        nonlocal count
-        count+=1
-        if count==1:return types.SimpleNamespace(model='deterministic-critic',stop_reason='tool_use',text='',usage={},blocks=calls)
-        return types.SimpleNamespace(model='deterministic-critic',stop_reason='end_turn',usage={},blocks=[],text=json.dumps({
-            'subject_sha256':request['self_review']['subject_sha256'],'verdict':'clear','summary':'actual frozen-source and battery-log reads',
-            'findings':[],'coverage':coverage}))
-    with mock.patch.object(forge_worker.llm,'chat',side_effect=chat):return forge_review_worker.run(path)
+    reads = [read(name, side=side) for side, rows in subject['manifests'].items()
+             for name, row in rows.items() if row['exists']]
+    # Keep both real subprocess critics and the real wire/proof adapter. The
+    # SDK receives the pages, acknowledges them, then returns a separate verdict.
+    with ExitStack() as stack:
+        setup(path.parents[6], stack)
+        stack.enter_context(mock.patch.object(forge_worker.llm, '_client_for', return_value=CriticSDK(reads)))
+        return forge_review_worker.run(path)
 
 
 if __name__=='__main__':

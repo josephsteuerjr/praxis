@@ -10,7 +10,9 @@ def event(status='completed',**extra):
 def real_stream_adapter():
     tree=ast.parse((BASE/'llm.py').read_text(encoding='utf8'))
     names={'LLMResponse','_openai_from_stream','_openai_stream_result','_relay_terminal_of',
-           '_openai_cached_tokens','_stream_transport_error','_openai_stop_reason'}
+           '_openai_cached_tokens','_stream_transport_error','_openai_stop_reason',
+           '_parse_critic_or_regular_args','_usage_field','_openai_usage_values',
+           '_openai_usage','_openai_fresh_in'}
     keep=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in names]
     ns={'dataclass':dataclasses.dataclass,'field':dataclasses.field,'provider_observation':po,
         'json':json,'USAGE_SCHEMA':2,'MALFORMED_JSON_KEY':'_bad_json','MALFORMED_JSON_KEEP':1000,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from unittest import mock
 
@@ -19,14 +20,18 @@ def room_ctx(*, owner: bool, known: bool = True) -> agent.ChannelContext:
                                 owner=owner, known=known)
 
 
-def system_for(ctx: agent.ChannelContext) -> str:
+def system_parts(ctx: agent.ChannelContext, state: str = "") -> tuple[str, str]:
     # Frame construction normally observes the live server body.  This regression is
     # about deterministic audience/tool structure, so isolate it from that body.
-    with (mock.patch.object(agent, "build_state_block", return_value=""),
+    with (mock.patch.object(agent, "build_state_block", return_value=state),
           mock.patch.object(agent, "build_state_evidence_block", return_value="")):
         persona, dynamic, _ = agent._build_prompt_parts(
             speaker="speaker", query="hello", ctx=ctx)
-    return persona + dynamic
+    return persona, dynamic
+
+
+def system_for(ctx: agent.ChannelContext) -> str:
+    return "".join(system_parts(ctx))
 
 
 def first_seam(left: list[str], right: list[str]) -> int:
@@ -56,6 +61,26 @@ class CachePrefixStability(unittest.TestCase):
             wire = lambda tools: json.dumps(llm.tools_to_openai(tools), ensure_ascii=False)
             self.assertEqual(wire(owner), wire(other))
         self.assertFalse({"admit", "computer_access"} & set(tool_offerings.offered_names(owner)))
+
+    def test_split_openai_wire_keeps_room_prefix_across_state_changes(self):
+        contexts = [room_ctx(owner=True), room_ctx(owner=True)]
+        texts = [system_parts(ctx, state) for ctx, state in
+                 zip(contexts, ("\nroom state fixture A\n", "\nroom state fixture B\n"))]
+        model = "gpt-5.6-terra"
+        history = [{"role": "user", "content": "fixture"}]
+        with mock.patch.dict(os.environ, {"PRAXIS_PROMPT_CACHE": "1"}):
+            bodies = [llm.openai_request_body(model, system=agent._system(*parts),
+                      messages=history, tools=agent.catalog_tools_for(ctx),
+                      layout=llm.OPENAI_CACHE_SPLIT)[0] for ctx, parts in zip(contexts, texts)]
+        left, right = bodies
+        self.assertEqual(len(left['messages']), 3)
+        self.assertEqual(len(right['messages']), 3)
+        self.assertEqual(left['messages'][0], right['messages'][0])
+        self.assertEqual(left['messages'][0]['content'], texts[0][0])
+        self.assertNotEqual(left['messages'][1], right['messages'][1])
+        self.assertTrue("room state fixture A" in left['messages'][1]['content'])
+        self.assertTrue("room state fixture B" in right['messages'][1]['content'])
+        self.assertEqual(left['tools'], right['tools'])
 
 
 if __name__ == "__main__":

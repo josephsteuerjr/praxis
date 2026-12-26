@@ -273,7 +273,7 @@ def task_detail(tree: Path, task_id: str) -> dict:
             "success_criteria":task.get('success_criteria',[]),'swarm':graph,
             'coordinator':_read(folder,'coordinator-checkpoint.json'),
             'counts':counts,'usage':forge_usage.summary(folder),
-            'max_parallel':graph.get('max_parallel',3),
+            'max_parallel':graph.get('max_parallel'),
             "created": task.get('created') or '',
             "finished": max([str(task.get('finished') or '')] + [str(unit.get('finished') or '') for unit in units]),
             "priority": task.get("priority"), "control": _read(folder, "control.json"),

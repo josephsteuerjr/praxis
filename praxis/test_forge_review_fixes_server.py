@@ -246,6 +246,7 @@ class ProviderAttempt(test_llm.Base):
 
 
 def race_start(base,tid,rid,index):
+    from test_forge_critic_crash import POLICY
     base=Path(base);forge.BASE=base;forge.STATE_DIR=base/'memory/.forge';forge.TASKS_DIR=forge.STATE_DIR/'tasks'
     original=forge_review._record;first=True
     def stale(*args):
@@ -259,7 +260,8 @@ def race_start(base,tid,rid,index):
     def admit(*args,**kwargs):
         with (base/'admissions').open('a') as stream:stream.write(args[0]+'\n')
         return 'fixture: no model launched'
-    with mock.patch.object(forge_review,'_record',side_effect=stale),mock.patch.object(forge,'agent',side_effect=admit):
+    with mock.patch.dict(os.environ,PRAXIS_REVIEW_BOUND_V1=json.dumps(POLICY)), \
+         mock.patch.object(forge_review,'_record',side_effect=stale),mock.patch.object(forge,'agent',side_effect=admit):
         forge_review.start(tid,rid,critics=1)
     return 0
 

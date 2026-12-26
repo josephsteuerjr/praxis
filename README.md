@@ -28,7 +28,7 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 ## Reading the source
 
 This branch combines Hélène 3.7.0 with the Praxis cloud snapshot from
-20 December 2026 UTC. For the exact sources of the published packages, use
+26 December 2026 UTC. For the exact sources of the published packages, use
 [the v3.7.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.0) or
 [the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.7.0/Helene-3.7.0-source.zip).
 
@@ -65,6 +65,12 @@ delivery of long replies. The desktop keeps the message box visible in
 narrow windows. The bundled Relay supports video reading, including optional
 follow-up requests for details within a clip.
 [Release notes and downloads](https://github.com/josephsteuerjr/praxis/releases/tag/v3.6.0).
+
+## Cloud snapshot, 26 December 2026
+
+The cloud agent can coordinate teams in Forge, revisit work outside Forge and
+write its own group summaries. The cloud snapshot and Hélène release do not
+share a deployment or a profile. See [source bindings](SOURCE-SNAPSHOTS.md).
 
 ## Earlier cloud and window updates
 

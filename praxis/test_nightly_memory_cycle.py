@@ -413,7 +413,10 @@ class TestGnomes(NightBase):
 
 class TestFoldOffersDegraded(NightBase):
     def test_pending_offers_are_neither_failed_nor_written_by_the_clock(self):
-        place = "-3001"
+        place = "3001"
+        ml._note_fold_offer("-3001", {"count": 860, "tokens": 10, "fold": 100})
+        self.assertNotIn("-3001", nm.open_offers())
+        self.assertIn("-3001", ml.fold_offers())  # ignore historic offers, never purge them
         ml._note_fold_offer(place, {"count": 300, "tokens": 10, "fold": 100})
         with mock.patch.object(ml, "fold_now", side_effect=AssertionError("clock cannot fold")):
             out = nm.resolve_fold_offers()

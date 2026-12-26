@@ -164,6 +164,32 @@ class HandMessageIds(RunLabelBase):
 class RunOutcome(RunLabelBase):
     """Что прогон говорит о себе, когда рука уже сказала."""
 
+    def test_failed_nested_list_reconciled_without_replaying_chat_or_reply(self):
+        # Old pilot-v2: the script failed before dispatching its nested list,
+        # yet the outer chat continued to an accepted reply. Operator proof is
+        # explicit here, NOT inferred by the runtime from a missing trace.
+        rid, manager = self.rid, self.manager
+        child = 'hand-' + 'a' * 64
+        manager.start_tool(rid, 'outer', 'python', {}, side_effect=True)
+        manager.append_event(rid, 'hand_requested', call_id=child, parent_call_id='outer', tool='coding_session')
+        manager.start_tool(rid, child, 'coding_session', {'action':'list'}, side_effect=True)
+        manager.store_result(rid, 'script exited 1', name='python', call_id='outer')
+        self.hand_spoke('reply-once', 177)
+        self.assertFalse(self.close_as_note())
+        self.assertEqual(set(manager.outstanding_tools(rid)), {child})
+        before = len(manager.events(rid))
+        manager.recover(run_ids={rid})
+        self.assertEqual(manager.manifest(rid)['status'], 'in_doubt')
+        manager.resolve_in_doubt(rid, child, 'not_applied', actor='operator:fixture',
+                                evidence={'fixture': 'raised before list'}, reason='verified predispatch failure')
+        self.assertEqual(manager.manifest(rid)['status'], 'paused')
+        self.assertTrue(agent.run_delivery_finalize_recovered(rid))
+        self.assertTrue(agent.run_delivery_finalize_recovered(rid))
+        self.assertEqual(self.terminal_ids(), ['177'])
+        self.assertEqual(manager.manifest(rid)['status'], 'done')
+        self.assertFalse(any(e['kind'] in {'model_started','tool_started','direct_outbox_intent'}
+                             for e in manager.events(rid)[before:]))
+
     def test_a_turn_that_spoke_by_hand_is_not_a_silent_decision(self):
         self.hand_spoke("call-a", 105460)
         self.hand_spoke("call-b", 105461)

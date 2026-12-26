@@ -28,21 +28,27 @@ def overlaps(left: str | Path, right: str | Path) -> bool:
 
 
 @contextlib.contextmanager
-def transaction(root, state_dir: Path, timeout: float = 60):
-    if not root:
-        yield
+def transaction(root, state_dir: Path, timeout: float = 60, *, also=()):
+    """Lock the union once, ancestors first. A worktree may nest in its destination.
+
+    On POSIX, pass the yielded descriptors to Git writers so a dead caller
+    cannot release custody while its child is still publishing a checkout.
+    """
+    roots = {physical(value) for value in (root, *also) if value}
+    if not roots:
+        yield ()
         return
-    root=physical(root)
+    paths = roots.union(*(path.parents for path in roots))
     directory=Path(state_dir)/'root-mutexes'
     directory.mkdir(parents=True,exist_ok=True)
     handles=[]
     deadline=time.monotonic()+max(.1,float(timeout))
     try:
-        for current in [*reversed(root.parents),root]:
+        for current in sorted(paths, key=lambda p: os.path.normcase(str(p))):
             digest=hashlib.sha256(os.path.normcase(str(current)).encode()).hexdigest()
             handle=(directory/(digest+'.lock')).open('a+b')
             handles.append(handle)
-            exclusive=current==root
+            exclusive=current in roots
             while True:
                 try:
                     if os.name=='nt':
@@ -59,9 +65,9 @@ def transaction(root, state_dir: Path, timeout: float = 60):
                     break
                 except OSError:
                     if time.monotonic()>=deadline:
-                        raise TimeoutError(f'physical-root transaction unavailable: {root}')
+                        raise TimeoutError(f'physical-root transaction unavailable: {current}')
                     time.sleep(.02)
-        yield
+        yield tuple(h.fileno() for h in handles) if os.name == 'posix' else ()
     finally:
         for handle in reversed(handles):handle.close()
 

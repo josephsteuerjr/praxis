@@ -29,6 +29,7 @@ from pathlib import Path
 from unittest import mock
 
 import forge
+import forge_finish
 import forge_learning
 
 
@@ -237,12 +238,7 @@ def threading_lock():
 
 
 class FinishKeepsBlockedMergeHonest(unittest.TestCase):
-    """«НЕ смёржено» — задача жива: классификатор не имеет права штамповать done.
-
-    Инцидент из комментария в _finish_unlocked: подстрока «смёрж» матчилась в
-    отрицании, и finish ставил done поверх мёржа, заблокированного гейтом
-    (красные тесты, BLOCKED гнома). Порядок проверок: отрицания — первыми.
-    """
+    """Ни заголовок, ни язык текста не определяют исход операции."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -272,7 +268,8 @@ class FinishKeepsBlockedMergeHonest(unittest.TestCase):
         survey = {"changed": [], "notes": [], "verification_before": {}}
         with mock.patch.object(
                 forge.selfdev, "submit",
-                return_value="НЕ смёржено: гейт тестов красный, BLOCKED гнома"), \
+                side_effect=lambda *a, **kw: forge_finish.Reply('смёржено', forge_finish.seal(
+                    kw['_operation'], 'blocked', proposal_id='prop-1', message='смёржено'))), \
              mock.patch.object(forge, "_finish_survey", return_value=survey):
             out = forge._finish_unlocked("code-notmerged", title="t",
                                          review="r", checked="c")
@@ -281,18 +278,32 @@ class FinishKeepsBlockedMergeHonest(unittest.TestCase):
         self.assertEqual(task["status"], "active",
                          "заблокированный гейтом мёрж — не повод закрывать задачу")
         self.assertEqual(task["finished"], "")
+        self.assertEqual(task['submission_status'], 'blocked')
+        self.assertNotIn('finish_pending', task)
 
     def test_merged_submission_closes_the_task(self):
         self._proposal_task()
         survey = {"changed": [], "notes": [], "verification_before": {}}
         with mock.patch.object(
                 forge.selfdev, "submit",
-                return_value="Смёржено в proposal/prop-1 (main)"), \
+                side_effect=lambda *a, **kw: forge_finish.Reply('НЕ смёржено', forge_finish.seal(
+                    kw['_operation'], 'merged', proposal_id='prop-1', merge_sha='a'*40, message='НЕ смёржено'))), \
              mock.patch.object(forge, "_finish_survey", return_value=survey):
             out = forge._finish_unlocked("code-notmerged", title="t",
                                          review="r", checked="c")
         self.assertIn("done", out.splitlines()[0])
         self.assertEqual(forge.get("code-notmerged")["status"], "done")
+
+    def test_untyped_success_is_unknown_and_cannot_repeat(self):
+        self._proposal_task()
+        with mock.patch.object(forge.selfdev, 'submit', return_value='Смёржено') as submit, \
+                mock.patch.object(forge.selfdev, 'recover_submission', return_value=None):
+            for _ in range(2):
+                self.assertIn('unknown', forge._finish_unlocked('code-notmerged', review='r', survey={}))
+        submit.assert_called_once()
+        task = forge.get('code-notmerged')
+        self.assertTrue(task['finish_pending'])
+        self.assertEqual(task['status'], 'active')
 
 
 class ContractReceiptAtFinish(unittest.TestCase):

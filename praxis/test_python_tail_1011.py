@@ -48,12 +48,19 @@ class AllHandsNative(unittest.TestCase):
                 self.assertEqual('reply' in names,ctx.chat_id is not None)
 
     def test_contract_names_every_family_and_h_hand_as_a_scripting_tool(self):
-        text=agent._hands_contract_text()
-        for _,names in agent.HAND_GROUPS:
-            for name in names:self.assertIn(name,text)
-        self.assertIn("h.hand('имя'",text);self.assertIn("r['outcome']",text)
-        self.assertIn("h.describe('имя')['content']",text)
-        self.assertNotIn('Редкие руки',text);self.assertNotIn('Делегирование владельца',text)
+        group=agent.ChannelContext(chat_id='-10042',room_id='-10042',is_dm=False,known=True)
+        compact={'memory_compact','compact_prepare','compact_write'}
+        for ctx,expected in ((self.ctx(),{'memory_compact'}),
+                             (group,{'compact_prepare','compact_write'})):
+            text=agent._hands_contract_text(ctx)
+            schemas={t['name'] for t in agent.offered_tools_for(ctx) if t.get('input_schema')}
+            self.assertEqual(schemas & compact,expected)
+            self.assertEqual({name for name in compact if name in text},expected)
+            for _,names in agent.HAND_GROUPS:
+                for name in set(names)-(compact-expected):self.assertIn(name,text)
+            self.assertIn("h.hand('имя'",text);self.assertIn("r['outcome']",text)
+            self.assertIn("h.describe('имя')['content']",text)
+            self.assertNotIn('Редкие руки',text);self.assertNotIn('Делегирование владельца',text)
         for owner in (True,False):
             prompt=agent.build_system_prompt(speaker='fixture',owner=owner)
             self.assertIn('h.hand(',prompt);self.assertIn('in_doubt',prompt)

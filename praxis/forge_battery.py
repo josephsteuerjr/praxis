@@ -163,6 +163,25 @@ def _bind(task_id,review_id,verification_id,expected_candidate_sha256):
     return status(task_id,review_id)
 
 
+def _observed_tests(text):
+    # One check, one complete summary. Never pick the largest of conflicting runs.
+    lines=[line.strip() for line in text.splitlines() if line.strip()]
+    markers=[i for i,line in enumerate(lines) if re.match(
+        r'(?:Ran \d|(?:OK|FAILED)(?:$| \()|(?:=+ )?(?:no tests ran|\d+ (?:passed|skipped|failed|errors?|xfailed|xpassed|deselected)\b))',line)]
+    if len(markers)==2 and markers[1]==markers[0]+1:
+        ran=re.fullmatch(r'Ran (\d{1,12}) tests? in \d+(?:\.\d+)?s',lines[markers[0]])
+        ok=re.fullmatch(r'OK(?: \((?:skipped=(\d{1,12})(?:, expected failures=(\d{1,12}))?|expected failures=(\d{1,12}))\))?',lines[markers[1]])
+        if ran and ok:
+            # Lower bound only: fixture/subtest and repeated skip records can
+            # outnumber skipped cases. Quiet unittest provides no case identities.
+            return max(0,int(ran[1])-sum(int(n or 0) for n in ok.groups()))
+    if len(markers)==1:
+        passed=re.fullmatch(r'(?:=+ )?(\d{1,12}) passed(?:, \d+ (?:skipped|warnings?|xfailed|xpassed|deselected))*'
+                            r' in \d+(?:\.\d+)?s(?: \([\d:]+\))?(?: =+)?',lines[markers[0]])
+        if passed:return int(passed[1])
+    return 0
+
+
 def _collect_logs(unit,checks,commands,received):
     logs=[];contents=[];executed=0
     for index,row in enumerate(checks):
@@ -173,8 +192,8 @@ def _collect_logs(unit,checks,commands,received):
         if not log.resolve().is_relative_to((unit/'logs').resolve()) or log.is_symlink() or not log.is_file():
             raise review._InvalidReviewInput('verification log escaped producer directory')
         raw=log.read_bytes();text=raw.decode('utf-8',errors='replace')
-        counts=[int(number) for pair in re.findall(r'Ran (\d+) tests?|(?:^|\s)(\d+) passed',text) for number in pair if number]
-        count=max(counts,default=0);executed+=count
+        count=_observed_tests(text) if received[index].get('kind') == 'test' else 0
+        executed+=count
         sha=review.digest(raw);name=f'check-{index:03d}-{sha}.txt'
         logs.append({'check_id':row.get('id'),'command':commands[index],'sha256':sha,'bytes':len(raw),'tests_observed':count,'file':name})
         contents.append(raw)

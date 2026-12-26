@@ -37,20 +37,18 @@ class CachedPrefixIsVisible(unittest.TestCase):
         self.assertEqual(
             llm._openai_cached_tokens({"prompt_tokens_details": {"cached_tokens": 7}}), 7)
 
-    def test_absent_details_are_zero_not_a_crash(self):
-        self.assertEqual(llm._openai_cached_tokens(_Usage(10, 1)), 0)
-        self.assertEqual(llm._openai_cached_tokens(None), 0)
-        self.assertEqual(llm._openai_cached_tokens({}), 0)
+    def test_absent_details_are_unknown_not_zero(self):
+        self.assertIsNone(llm._openai_cached_tokens(_Usage(10, 1)))
+        self.assertIsNone(llm._openai_cached_tokens(None))
+        self.assertIsNone(llm._openai_cached_tokens({}))
 
     def test_garbage_does_not_poison_accounting(self):
-        self.assertEqual(llm._openai_cached_tokens({"prompt_tokens_details": "нет"}), 0)
-        self.assertEqual(
-            llm._openai_cached_tokens({"prompt_tokens_details": {"cached_tokens": "х"}}), 0)
-        self.assertEqual(
-            llm._openai_cached_tokens({"prompt_tokens_details": {"cached_tokens": -5}}), 0)
+        self.assertIsNone(llm._openai_cached_tokens({"prompt_tokens_details": "нет"}))
+        for value in ("х", "7", -5, False, 4.2, None):
+            self.assertIsNone(llm._openai_cached_tokens({"prompt_tokens_details": {"cached_tokens": value}}))
 
     def test_zero_cache_is_not_recorded_as_a_hit(self):
-        """Ноль кэша и отсутствие кэша одинаково не должны попадать в учёт как попадание."""
+        """An explicitly observed zero is a measurement, not a hit."""
         self.assertEqual(llm._openai_cached_tokens(_Usage(10, 1, _Details(0))), 0)
 
     def test_completion_usage_attests_normalized_schema_without_inventing_creation(self):

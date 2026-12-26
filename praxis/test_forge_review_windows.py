@@ -27,9 +27,9 @@ def _policy(limit=1_000_000, reserve=2048):
 
 
 def _llm():
-    # The transport conversion is deliberately a double in this standalone exercise.
-    return SimpleNamespace(messages_to_openai=lambda messages: json.loads(json.dumps(messages)),
-                           tools_to_openai=lambda tools: tools, system_text=lambda text: text)
+    # Fake the SDK answer, not the lowering that admission and replay verify.
+    import llm
+    return llm
 
 
 def _tools(*items):
@@ -728,7 +728,8 @@ class RelayBudgetTests(unittest.TestCase):
                 wire = dict(input_bound=expected - p['reserve'])
                 good = {'in': wire['input_bound'] - 1024, 'cache_read': 1024, 'out': 131072}
                 forge_wire.check_usage(p, good, wire)
-                for invalid in [None, {}, {'out': 8}, {'in': 17}, dict(good, out=0),
+                forge_wire.check_usage(p, {'in': 0, 'cache_read': wire['input_bound'], 'out': 2}, wire)
+                for invalid in [None, {}, {'out': 8}, {'in': 17}, {'cache_read': 9, 'out': 1}, dict(good, out=0),
                                 dict(good, out=131073), dict(good, cache_read=1025),
                                 dict(good, out=True), dict(good, cache_read=-1)]:
                     with self.assertRaises(forge_wire.BudgetError):

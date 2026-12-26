@@ -29,11 +29,14 @@ class ProviderOutcomeUnknown(RuntimeError):
 def _error(error):
     import llm
     value = {'type': type(error).__name__, 'message': str(error)}
+    cache = getattr(error, 'request_cache', None)
+    if isinstance(cache, dict):value['request_cache'] = cache
     if isinstance(error, llm.RelayTerminalError):
         value['terminal'] = {key: getattr(error, key) for key in
             ('code', 'slot', 'resets_at', 'attempts', 'synthetic')}
-    if isinstance(error, llm.TornStreamError):
-        value['partial'] = asdict(error.partial) if error.partial is not None else None
+    partial = getattr(error, 'partial', None)
+    if isinstance(partial, llm.LLMResponse):
+        value['partial'] = asdict(partial)
     if isinstance(error, llm.RunawayGenerationError):value['metrics'] = error.metrics
     status = getattr(error, 'status_code', None)
     if type(status) is int:value['status_code'] = status
@@ -46,7 +49,11 @@ def _raise(value):
     terminal = value.get('terminal')
     if terminal is not None:
         cls = llm._RELAY_TERMINAL_CLASSES.get(terminal.get('code'), llm.RelayTerminalError)
-        raise cls(message, **terminal)
+        error = cls(message, **terminal)
+        partial = value.get('partial')
+        if partial is not None:
+            error.partial = llm.LLMResponse(**partial)
+        raise error
     if name in ('TornStreamError', 'SpeedStreamRejected'):
         partial = value.get('partial')
         raise getattr(llm, name)(message, partial=llm.LLMResponse(**partial) if partial else None)
@@ -302,7 +309,12 @@ def call(framework, model, kwargs, config, *, run_id='', base=None, single_attem
         if step_control.requested(run_id, home):
             worker.stop_tree()
             raise step_control.StepCancelled('provider attempt cancelled before result admission')
-        if 'error' in result:_raise(result['error'])
+        if 'error' in result:
+            try:_raise(result['error'])
+            except Exception as error:
+                cache = result['error'].get('request_cache')
+                if isinstance(cache, dict):error.request_cache = cache
+                raise
         response = llm.LLMResponse(**result['response'])
         if 'stream_ms' in result:
             response._stream_ms = result['stream_ms']
