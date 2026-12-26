@@ -1,0 +1,18 @@
+Praxis
+Copyright 2026 Yegor Kosyrev <y.kosyrev@mailfence.com>
+Telegram: @tatarskiy_e4pochmak
+https://github.com/josephsteuerjr/praxis-open-source
+
+Licensed under the Apache License, Version 2.0.  The complete terms are in
+LICENSE, verbatim and unannotated: any addition inside that file breaks
+automatic license detection, so everything the authors want to say themselves
+lives here instead.
+
+This repository carries a second component under a different license.  Files
+under `relay/` are Praxis Relay, licensed under the MIT License; their
+copyright and permission notice is in `relay/LICENSE` and must be preserved
+when redistributing Relay or substantial portions of it.  The presence of both
+components in one repository does not replace either component's notice.
+
+"Praxis" is the name of this project.  The license covers the code, not the
+name: a fork is welcome and should carry its own.

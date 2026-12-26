@@ -1,0 +1,14 @@
+import {strict as assert} from 'node:assert';
+import {readFileSync} from 'node:fs';
+import {stripTypeScriptTypes} from 'node:module';
+import './voice-session-210.test.mjs';
+const source=readFileSync(new URL('../../ui-kit/window/main.ts',import.meta.url),'utf8');
+const start=source.indexOf('  function onComposerKeydown('),end=source.indexOf('  say.addEventListener("keydown", onComposerKeydown)',start);
+assert.ok(start>=0&&end>start);
+const make=new Function('doSend','sending',stripTypeScriptTypes(source.slice(start,end))+';return onComposerKeydown;');
+let sent=0;
+const event=(patch={})=>({key:'Enter',preventDefault(){this.defaultPrevented=true;},...patch});
+make(()=>sent++,false)(event());assert.equal(sent,1);
+for(const patch of [{altKey:true},{ctrlKey:true},{metaKey:true},{shiftKey:true},{isComposing:true},{repeat:true},{defaultPrevented:true},{key:'Escape'}])make(()=>sent++,false)(event(patch));
+make(()=>sent++,true)(event());assert.equal(sent,1,'modified shortcut, IME, key repeat and pending send never submit text');
+console.log('composer Enter arbitration PASS');

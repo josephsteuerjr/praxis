@@ -1,0 +1,31 @@
+{
+  "version": "1.4.2",
+  "source_commit": "863b7bfd1ee8f408ff2d88d02c3b7f636af33c40",
+  "project": "https://github.com/josephsteuerjr/praxis-relay/releases/tag/v1.4.2",
+  "platforms": {
+    "windows-x86_64": {
+      "name": "praxis-relay-1.4.2-windows-x64.zip",
+      "size": 9636283,
+      "sha256": "a17ec4ee8044047b04f774d3e2d04891c87e860140c313abf479e4592886bf09",
+      "url": "https://github.com/josephsteuerjr/praxis-relay/releases/download/v1.4.2/praxis-relay-1.4.2-windows-x64.zip"
+    },
+    "linux-x86_64": {
+      "name": "praxis-relay-1.4.2-linux-x64-headless.tar.gz",
+      "size": 4239280,
+      "sha256": "84fd69f42562e067b57660245428e7f724e1013ebd12cc2201dd385324d857e5",
+      "url": "https://github.com/josephsteuerjr/praxis-relay/releases/download/v1.4.2/praxis-relay-1.4.2-linux-x64-headless.tar.gz"
+    },
+    "macos-arm64": {
+      "name": "praxis-relay-1.4.2-macos-arm64-headless.tar.gz",
+      "size": 3959904,
+      "sha256": "bc5aa8804dbb5e7c9580d6205ffaad31cb8bf2e926fb4421013d41dcc722df6e",
+      "url": "https://github.com/josephsteuerjr/praxis-relay/releases/download/v1.4.2/praxis-relay-1.4.2-macos-arm64-headless.tar.gz"
+    },
+    "macos-x86_64": {
+      "name": "praxis-relay-1.4.2-macos-x86_64-headless.tar.gz",
+      "size": 4198963,
+      "sha256": "12358a7067267939bed853fe4fbace9ad750e83aab126336fdf7a5b57da490f6",
+      "url": "https://github.com/josephsteuerjr/praxis-relay/releases/download/v1.4.2/praxis-relay-1.4.2-macos-x86_64-headless.tar.gz"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+/* Same desktop program; only Telegram's viewport and window chrome differ. */
+.program-login { max-width:480px;margin:15vh auto;padding:24px;font:18px/1.6 system-ui;color:#29251f;background:#f8f1e8;border-radius:20px; }
+.program-login button { padding:12px 18px;border:1px solid #bcb4a8;border-radius:20px;background:transparent;font:inherit; }
+.telegram-shell #app[hidden] { display:none; }
+.telegram-shell #app {
+  position:fixed;top:var(--app-top,0px);left:0;width:100%;
+  height:calc(var(--app-height,100dvh) / var(--ui-scale,1));
+  padding:var(--app-safe-top,0px) var(--app-safe-right,0px) var(--app-safe-bottom,0px) var(--app-safe-left,0px);
+  min-height:0;
+}
+.telegram-shell #chrome .controls { display:none; }
+.telegram-shell #chrome { -webkit-app-region:no-drag; }
+@media(max-width:760px) {
+  .telegram-shell #app.narrow-navigation #rail,.telegram-shell #app.narrow-activity.with-panel #panel {
+    top:calc(var(--app-top,0px) + var(--app-safe-top,0px) + var(--chrome-h));
+    bottom:calc(var(--app-bottom,0px) + var(--app-safe-bottom,0px));
+  }
+}
+.program-login { position: fixed; z-index: 10000; inset: 0; background: var(--paper, #faf8f4); }
+#app[hidden] { display: none !important; }

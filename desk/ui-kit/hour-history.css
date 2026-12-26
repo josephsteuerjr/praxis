@@ -1,0 +1,10 @@
+.hour-history { margin: 0 auto 12px; font: 400 14px/1.55 var(--sans); color: var(--ink); overflow-wrap: anywhere; }
+.hour-history summary { cursor: pointer; width: fit-content; min-height: 44px; box-sizing: border-box; padding-block: 11px; }
+.hour-history[open] { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.hour-history > div:first-of-type { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hour-history button { cursor: pointer; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 9px; padding: 6px 12px; min-height: 44px; }
+.hour-history button:disabled { cursor: default; color: var(--muted); }
+.hour-history [role=status] { font-size: 13px; margin-inline-start: 4px; }
+.hour-history .hour-list { max-height: min(42vh, 380px); overflow-y: auto; font-variant-numeric: tabular-nums; }
+.hour-history strong { display: block; margin-block: 12px 4px; font-weight: 600; }
+.hour-history .hour-list div { margin-block: 4px; }

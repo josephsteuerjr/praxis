@@ -1,0 +1,68 @@
+# Hélène на сервере: один контейнер с каналом и раннером, данные агента и
+# конфиг — на хосте рядом. Запуск из корня поставки:
+#   docker compose -f server/docker-compose.yml up -d --build
+#
+# Наружу канал выходит ТОЛЬКО на 127.0.0.1:8094 хоста; в мир его выпускает
+# Caddy (или Tailscale) владельца — см. server/README-СЕРВЕР.md.
+#
+# Имя проекта — явное. Без него compose берёт имя папки файла («server») и
+# на общем сервере видит в «своём» проекте чужие контейнеры — проверено на
+# VPS автора 06.09: чужой `wedding` попал в предупреждение об «orphans».
+# Никогда не запускать с --remove-orphans.
+name: ${HELENE_PROJECT:-helene}
+
+services:
+  helene:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    container_name: ${HELENE_CONTAINER:-helene}
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONUTF8=1
+      - XDG_DATA_HOME=/opt/helene/.local/share
+      - HELENE_COMPONENT_PROGRAM=/opt/helene
+      # Публичный адрес канала для строки ключа окна (печатается при старте).
+      - HELENE_PUBLIC_URL=${HELENE_PUBLIC_URL:-}
+      # Host-заголовки, которые канал пускает сверх localhost/IP/*.ts.net —
+      # имя, по которому окно и телефон приходят через Caddy.
+      - HELENE_HOSTS=${HELENE_HOSTS:-}
+      - HELENE_XTTS_PYTHON=${HELENE_XTTS_PYTHON:-}
+      - HELENE_HOST_BROKER_SOCKET=/run/helene-host/broker.sock
+      # STT — та же коробка, что у Праксис (тома и модель ниже). Пусто в
+      # HELENE_MODELS — модели нет, голосовые не расшифровываются, дерево
+      # говорит об этом само.
+      - PRAXIS_AUDIO_MODEL_DIR=/models/audio
+      - PRAXIS_STT_MODEL=/models/audio/whisper/faster-whisper-large-v3-turbo
+      - PRAXIS_STT_REVISION=
+      - PRAXIS_STT_COMPUTE_TYPE=int8
+      - PRAXIS_STT_CPU_THREADS=${HELENE_STT_THREADS:-3}
+      - PRAXIS_STT_BEAM_SIZE=5
+      - PRAXIS_STT_LOCAL_FILES_ONLY=1
+      - PRAXIS_STT_KEEP_LOADED=${HELENE_STT_KEEP_LOADED:-0}
+    ports:
+      - "127.0.0.1:${HELENE_PORT:-8094}:8094"
+    volumes:
+      - ../data:/opt/helene/data
+      - ../helene.json:/opt/helene/helene.json
+      # Empty by default. Host owner provisions this separately; no root grant on update.
+      - ${HELENE_HOST_BROKER_DIR:-../.host-access}:/run/helene-host:ro
+      # Код агента — с диска сервера, а не из образа (27.09). Агент правит себя
+      # (`tree/`, `app/` — навык my-own-code), и правка, жившая в слое контейнера,
+      # молча пропадала при любой пересборке, а сам агент продолжал думать, что она
+      # есть. Образ несёт Python и библиотеки; код лежит рядом, как у Праксис.
+      # Исполнитель обновлений (server/updater) переносит правки агента на новую
+      # версию; распаковка поставки поверх руками — затрёт их (README-СЕРВЕР, §3.2).
+      - ../tree:/opt/helene/tree
+      - ../app:/opt/helene/app
+      - ../relay-product:/opt/helene/relay-product:ro
+      - ../components:/opt/helene/components
+      - ../component-store:/opt/helene/.local/share/helene/component-store-v1
+      - ../component-state:/opt/helene/component-state
+      # Модели тяжёлые и живут вне поставки; в контейнере только читаются.
+      # На сервере автора это /opt/praxis-models (та же модель, что у Праксис).
+      - ${HELENE_MODELS:-./models}:/models:ro
+      - ${HELENE_XTTS_RUNTIME:-./xtts-runtime}:/opt/helene-xtts:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

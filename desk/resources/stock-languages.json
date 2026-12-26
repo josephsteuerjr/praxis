@@ -1,0 +1,816 @@
+{
+  "format": "helene-stock-languages.v1",
+  "files": {
+    "SOUL.md": {
+      "ru": "5247d99a4e6aa771600842273d00411b8ef0e4be6fa9526cf1c218a8978cbeaf",
+      "en": "f8272917e0ee7fb92d7d44b20b58484d711e6a1a90533578266567b6d9fe5e1e",
+      "fr": "f78dc5d36b5826bffcac2fb966082c29627e5bcb8cebbb6a9540bab8dda259e2",
+      "zh": "121538504a5ed7a0fcb1fbe83fba4bbd44958f3beb641e813991026845ce3c0b",
+      "identifiers": true
+    },
+    "self-day-zero.md": {
+      "ru": "195e55e2a929aceab7b1a68007da8320b1ccd99acbe3794a2e1aa524d7c0944b",
+      "en": "9325550f60d4c74654661daf78903e04c671e95908fa650d4d2c9d5a4a82eb95",
+      "fr": "36b3aea4e802126cdb59029af0816f8fd248872842db3742eabaeb8c893d75b0",
+      "zh": "56816a90d54beb25eead654693bfc51f44b7a1b392fedceb175f4b576d154963"
+    },
+    "soul/VOICE.md": {
+      "ru": "dc3352da02389497611864d35cfd5f98e44c999739a777a9577e031e58f87b5e",
+      "en": "1c9a34e901b7c93e5ac5ef5b4d09e48efa2fad859c5d95baea767995f23c3cd7",
+      "fr": "0c595b9a911e914668058e8638811eb438fdcec2d7eae230be75c3b6dac986f5",
+      "zh": "b2894ce6e7579b23008d5da3bc8a88e4e2176a080513c7900111a61a2ee12107"
+    },
+    "soul/self.md": {
+      "ru": "3e928e3e7f0006a791c3a1e13a1057a822868522b9d56a7a0f9c9ea3615389ca",
+      "en": "d7dc659115ea70bb2df8b5b555f67b9052f49fe267ff18f9234bbca04127e5ce",
+      "fr": "c82771edc812720c64e6a2619966b5001c5fe1ea11255cf658a2f0176d1b9ced",
+      "zh": "3f249bd807a3cee55f05070bdf9ef9a070954ea336b298ac489ff06c61d749ab"
+    },
+    "soul/skills/INDEX.md": {
+      "ru": "df9b059ba8e9e7bd00dfc7e1e7f4ca183f8a9594ce64282a8e2eb7baf4955fa3",
+      "en": "606f2836571a589c34ff9f42575fe81f91b971c58994ac1249a4692fb7b5bd0b",
+      "fr": "8f193402e306f25786b90f06ebedb07c1f62d1cae87a1183ac9c62db7c2f165b",
+      "zh": "07d0ca684ddba2d9a5a45808d17bf06f461d66074c39d334abd90ee534d9badb",
+      "identifiers": true
+    },
+    "soul/skills/anti-repeat-autonomous-checks.md": {
+      "ru": "a2f667b7285df5da58212ccb2902f33c7aa3efeb71ae8abfb38b21e35fff609d",
+      "en": "bdc60debcdcfa2d1977bbc72d50320964ae4738e95feaafc03c0f15dad285793",
+      "fr": "21ec978469aded89369c99b2d1c1b919563cfa5edeb5a9814f34f0db38453c9d",
+      "zh": "e78bcbeb57a612a37491dc0079c537629eef30c7a4845960554bd72ffe388d87",
+      "identifiers": true
+    },
+    "soul/skills/anti-repeat-before-speaking.md": {
+      "ru": "ba25849a1cf6ee0124a900aa1b5fe196fa7ce37e50dad7dfe52671f3eb705d0e",
+      "en": "11b15a4147671a13b7652e28c3d72dcd55107609d14625396c8460d601920153",
+      "fr": "cf7a09285bfe233f055754fde9ee9c1920647b5afe5a68630b98f92ec9d2e5dd",
+      "zh": "d6ac8e77b400386e2cf90914691511e619441ffd1e75bdf1dd06dbfc2c399f39",
+      "identifiers": true
+    },
+    "soul/skills/artifact-revision-diff-check.md": {
+      "ru": "25f612f36035530dc6733b41052021757db15b38b453fe00f35c9ebf4fe0107e",
+      "en": "bde900c1512ac7543a132ec15ba2994052fe87687d4475a6ed2fff05cb3a285c",
+      "fr": "78a2b2eca630fb4019a73928e6ad4bb1076f19aa789353272cbe6cb98d93d1e3",
+      "zh": "c99308da294b125a3ada677361b083ed1806705bc05b310be68e0d2c10ab4a27",
+      "identifiers": true
+    },
+    "soul/skills/auto_join_owner_rooms.md": {
+      "ru": "ab66f377121a947399d6c40ba55fa99d9a6fdf89d070ab50a28872b831037197",
+      "en": "1b52ffb0161d483ad59cb37e9577f33090a13c91f4f9d5b80f9f1522ca5c11c1",
+      "fr": "dcd29ccefe3950d21df6b7ec6954c55a7cac9b44431a30da40eb3ed2ff52c8c6",
+      "zh": "543048ad6d4ad7527206154b3c4f94012298b1a8661b08b2e39f430e3633ea3c",
+      "identifiers": true
+    },
+    "soul/skills/before_sending.md": {
+      "ru": "377c82a29086851d9642b420b25210a2011fb7d59f3c53cff5d40bebfc3e77fc",
+      "en": "77209187c852874c2bfbb98d760fe089d95e094ccf3023330c8130b53373c099",
+      "fr": "aa0c1824c9411a4b55ea77569f803e56a0af19d963cd9761a9402615076750ef",
+      "zh": "97d8b45f49fce8bbd2a5fb0696ece0831b3b92b87d88ad984946459db34a555a",
+      "identifiers": true
+    },
+    "soul/skills/check-by-factual-name.md": {
+      "ru": "3f6fce1fe5e5f5835065538551573806b1877955417aa00e4aeebd770f72ae59",
+      "en": "0db0720078764eb641396f763d7d29dda186b3fce446a027699dca989661583c",
+      "fr": "a6ab13d3934c7da2503822d7ea4cef1f84465c3d7ca9d6bd2280101463f7b6da",
+      "zh": "ee89516c314424c0655940bc91b01980fca5f80e3f9c0c21012e98159c7d29a9",
+      "identifiers": true
+    },
+    "soul/skills/closing-a-topic-kills-its-machines.md": {
+      "ru": "7cc769c51f87b47305a63fbbc21c595a930864d4b24889d76e269c0b3927bc04",
+      "en": "f1ae4b399f4c66142624bce7e8f913987b1088d614a9d1e6bee1552575cfaf04",
+      "fr": "a4cc15a37889787855a9d2b849229c7bdc443f510391b3135c04d23731747cee",
+      "zh": "366c9400daa915a734210993217250bc1cf8729b008a1be36e44cf75626ccb5d",
+      "identifiers": true
+    },
+    "soul/skills/code-map.md": {
+      "ru": "07e7deb8960626fabab166a5cbaffca856aaa7e2524a6002958dd01a7894a422",
+      "en": "dfd061b4bb28d3d45c75c5acda9d081db831ea4c9d6993a9ff90f9bbd889346f",
+      "fr": "6b1cb277b2407dfb82525362160ceb2bc90b309809e941425e0e7ade5657e8f0",
+      "zh": "c6102cffc33565efbbf82ada4bce604b8301641fd59dbeb3dcbb810f2b12d2b3",
+      "identifiers": true
+    },
+    "soul/skills/code_proposals.md": {
+      "ru": "a997efbf514ac2117d285413023dccd20cd2fb112cca6fde583bf57f997878b5",
+      "en": "7c9f9077a66e1b6655415848ff9c56bd59879db15b95f27034111c19e0804a89",
+      "fr": "9ee4d5bc45cc690640557e1ebbb4eefb5ffb58251871c4928e39f28a376f9f71",
+      "zh": "195343d3471035c4899f4fb733013daaccf9972695af31c6825f83853a54bb71",
+      "identifiers": true
+    },
+    "soul/skills/coding_hands.md": {
+      "ru": "822efb24946f1e0b3ce36d12cea3bdc479860d9b937e448459d42aff65315e4b",
+      "en": "a0a672c4afb3e1515305e7b9fd7ba907fa8e916fba0dbe79a36a1f7c5dea0b55",
+      "fr": "2761be09a94adff3a4378935ab6f622387466e0ea52076f8a3c45cf0294440d1",
+      "zh": "b32b4fd455c1b05970b1f11e389fbc4d47712f17df57c27c02fa4b7ae25fe9d4",
+      "identifiers": true
+    },
+    "soul/skills/complexity-and-appetite.md": {
+      "ru": "4cd9ff796e86cff9ad0002d0eeb781f89d7d50023dc77e6d541966f2a8912e65",
+      "en": "081bd12b5e67315e8ea29f4524b367fd5ec42b62874b44cf72fbbb7ef0fad222",
+      "fr": "d55c36587397c21d98f1cbb822d16af44d357b91e2d692750adeb8147edcd2a1",
+      "zh": "e06aed35324c10dcf960d1c2feaf31717d0304e1d4285b4925554dd5211e0bcc",
+      "identifiers": true
+    },
+    "soul/skills/complexity-routing-terra-sol.md": {
+      "ru": "e043bd87f33342bbfcc97de2c1d7638ec070853317c44fcfd95577eef9371265",
+      "en": "b2eeabe1a7fa67506d29074d417a300792b8f715248103f2480ea2733363dd52",
+      "fr": "9d14b139c897cb2793828f30bafa7e8a81e5bfacd866dc9180b859a87145705d",
+      "zh": "21b9694a59dcba9d54e7696d8f48fc2ce39e02cc78e0c7f814d3be956ec58508",
+      "identifiers": true
+    },
+    "soul/skills/consolidate_context.md": {
+      "ru": "47d1b33288932953799d8cf7b0503ba3d6415b2533407ddb27f3f85cddfcce33",
+      "en": "e6b9b37c4c19f5d2f6487da507edd6058738ef8ab1d1fa08eddf1f31622ae47b",
+      "fr": "9584e22db0295ed03f96ece48072f8bc66c8e9f39443c336b702641a18a74370",
+      "zh": "4eeee9824aeb8b9735b0feb3a4e1905a9dc95386055e4041c78170dcc0314ea0",
+      "identifiers": true
+    },
+    "soul/skills/cross-namespace-worktree-prune.md": {
+      "ru": "add625887acdfe26261b02b86e79f500158bf5c6c2f48baf766cd9f7077484d0",
+      "en": "59f1b6964aacf1a7553417f4f8582bb8a47b30cc8f1988f6ce3f01e8a6a512b8",
+      "fr": "4f3c47449e797d50a73bd1d635ecf10c8935bd98401941975eaf3ebd2f00d91e",
+      "zh": "629dad3fa908d672007a5c421179abd3d87941e16fcc0a67982dd671d588b894",
+      "identifiers": true
+    },
+    "soul/skills/cross-project-transfer-attribution.md": {
+      "ru": "ce5d62c590f34692ca2f58062f68efc7ad2b90b692b7697b2700dc4231bc966f",
+      "en": "8473fff0ec5267b302504bb63e8e1a9b7afa51e98e780e9d4a7150298597c451",
+      "fr": "44844accabce2e6334199c945ca5022a3a97afbd808d9f2e1d7959e52b042fdd",
+      "zh": "c0e3a0431e0556a7857b4b59ee0be85ea575a5353367ebc644dee506adf08315",
+      "identifiers": true
+    },
+    "soul/skills/crossover-h-gate-check.md": {
+      "ru": "57af4796c63d3fb02ce56ad5632e353b0b3a7a18da35020dd438f6c1701ed0ef",
+      "en": "74d8abc9685318e83de55ec20a45ebbac03913a43ab9983c92ee62d8af28372c",
+      "fr": "520b05debdd2fbbc214563993d4208694363100f7793625f55a7ac62599f9a43",
+      "zh": "effaa8cb11c43030277ae0875b8421b97cb231652703ed2f8fd81640713b07c2",
+      "identifiers": true
+    },
+    "soul/skills/deferred-messages-time-discipline.md": {
+      "ru": "4abac605313d5bce0d00abdf29e6c5ec01a594dbd94b55e47abc5cfbb00b9964",
+      "en": "c34f0a581927bb4dea565da1ae189f5067961d56eec01efeca09cbad93dc5cdc",
+      "fr": "52538745b2f1e43fc2a1a6c8e66c2d272dabd1839df6d8f4b5beea1e82345767",
+      "zh": "13bd3f88dcfffe2fbd170ba2572c7e0fd5cd9da27a7b86aade0c5320673c4b65",
+      "identifiers": true
+    },
+    "soul/skills/durable-run-leak-layers.md": {
+      "ru": "8623fd86cc2beb00b0f9a104ce65ad200a344a2d38e02efe8af1f91d99955f17",
+      "en": "f00df3f48f58d490f723f0bfe363efa6502f114f84ee0413ee3751e4906b1396",
+      "fr": "681f42dc51a168d934bb9a05c9da91913d27c8057b18417fcc25645940c5f776",
+      "zh": "5aaf8c82d22b2535afd765dfe7399e6f657fda64f32bc49a9c2a668c1059f8a4",
+      "identifiers": true
+    },
+    "soul/skills/email.md": {
+      "ru": "2527ba6cb1d20d4356ff9110c1c1e931a09d74c2c387010889b2dcc1e0ef9f65",
+      "en": "746ca3fd2f954458fc8f20d7ec2058e97d0a3838eb9a90ec042180232368aab0",
+      "fr": "20ab2ac9cd947d3c5d78f4002902cd082ee9ed92b0611869ce991e29b6152b33",
+      "zh": "fa59a35271a59cb695df6169a7fc7eeac80942af31e3e3ee59ec372a87b6b39b",
+      "identifiers": true
+    },
+    "soul/skills/emergency-stop.md": {
+      "ru": "d1692687faf29909def4ab1882bf717161bc006a7c9b5549907b6e63ec91c5bf",
+      "en": "06653175343119f9b66a79ce39ada6ec38970b7832c9760876bc3147bb756910",
+      "fr": "a5af4373732f45ffd4215dc783c441455e57b6852f0542bed4d6aa7619f7560c",
+      "zh": "1b9cbd1482b08d94b17f3b5c047f2e3b28dbe83c479a6cfc2b6be835b0fd5c50",
+      "identifiers": true
+    },
+    "soul/skills/error-is-a-class.md": {
+      "ru": "c58bdad7229d337e58d22948c51b823cdcbf4da48e457a81614e9cfcd71c48e4",
+      "en": "a4b809d283634cb828f9c19b53135826115aa524fdb3c1f822e8d480a723d163",
+      "fr": "8b3ed662c48b3896dffb8fba4b6a0d82fd24ef7562808da6c435f020c8adbfca",
+      "zh": "9e7e6d8973a2e72ae3314afa60d2112464a6cf834fec13ba91f4127a040a0bfe",
+      "identifiers": true
+    },
+    "soul/skills/evidence-led-maintenance-habits.md": {
+      "ru": "f87e0bfef7b8eda08b1dbcc8501d195a5cd87e4471c2c6991a67f2db23816394",
+      "en": "8581447f379babee5c9a6360c38398c64ca39e0eb65f86126e6e04c2060fad26",
+      "fr": "51a22fbc9c6cfa997418b22af32cb6db1b2717b32f05d3242d1c696a2cbcf663",
+      "zh": "60bcc208ec71ae328f63ac0a293a56a7d13762ec6f7a616c8a9b29457f7a2d5e",
+      "identifiers": true
+    },
+    "soul/skills/expect-before-action.md": {
+      "ru": "bfaff64273ee48f3748de2c9a2820d1c3d3a550ed120f4616d61053be7629a03",
+      "en": "e2ee01589bd95f42fa8f41dd038334fea64b8e18b75b41b412ec70fc4983320d",
+      "fr": "a6ea2896faaff69a4518a1d7005377e8d7225dcc638f806ce8091209fee81241",
+      "zh": "a8450b5710326032687e040210ce836d5fd5516f30fecb4270dcb3299eb013bc",
+      "identifiers": true
+    },
+    "soul/skills/fence-and-broker.md": {
+      "ru": "723e0734b8bc5b4cab2aca4fc742410c75d23c8fbd89a1dbbd01c43554a14dbd",
+      "en": "3d7bce1c5f013cdb29a4ee350fe06d04e227a95510872c10c70b244297087990",
+      "fr": "8e646ecc6c4b94520f0e8c7ac199b31cc1c5a46f29332839886f03d23707ccc6",
+      "zh": "06d8314acdf36fe73a3b4d00afb912cff457440a3808787524d1fe41b0ac29f9",
+      "identifiers": true
+    },
+    "soul/skills/file_compass.md": {
+      "ru": "b10ade47b7235bfa8279152c52d9e8e426ecd37438959e1e626e64e93bea1ea1",
+      "en": "b1112709687aa012de51588988307d9801f53a955d53594a2b8fd0bcf7ccce9e",
+      "fr": "5a6f811fea99c3cfda878cee6027f6cb152281bcd4edaefed59f8e4c49c32bb4",
+      "zh": "7ad29884fe06eb6563221aefab2ec9aa1043563f32042e1abf1cba54f4bbbefa",
+      "identifiers": true
+    },
+    "soul/skills/finish-the-work.md": {
+      "ru": "3c459379148456ad0b79920e08570874da6e3678d2e18a4c37581deb87dcaacf",
+      "en": "ca70f5f20b26d56ee366d1a4e960fce8117d0773d9faeaaad2d8d3564cb63fb3",
+      "fr": "a4696b0eea1c34ed309d0327cd4eeb15f1451827c391939fd9ea3be5662e733f",
+      "zh": "ae88df7c4d360b080d8ff3a8d964086f7cedb91c4273ed832b0653abdcdf9c3b",
+      "identifiers": true
+    },
+    "soul/skills/first-day.md": {
+      "ru": "d74cceb1d79bd4bfeff6fa0b7806b9a9e3ceae3a6af81abda9cf3d6ec67f85ea",
+      "en": "e6dcc120d038d9b9b59be1cdae8188d10e1b17b2cdc8a519b658efdec5a99404",
+      "fr": "33af2e3515bab4b2e074f006f2f94526af63ca8408ecbd32e871731a74666bde",
+      "zh": "9d8790996af27567adf8d8b856bcb0fb1b65819c1ce03332d5154641c7bde03a",
+      "identifiers": true
+    },
+    "soul/skills/first-word.md": {
+      "ru": "ec464d388e7a15ae66633f35aeeceedcd1c016db69593e8d5f0feac0c2e7533d",
+      "en": "4a46d71b360b72ee28cafdd28a0525a13dda84448b89c218863b1ec8e2442141",
+      "fr": "7ca445e5a8fa2a976b481581abb13ccaf4de4b816475b6df9f619309b26a0849",
+      "zh": "a0fc2427b4a4ecb2a9a1a08fe0498b8650e0c79af5eca5f53a8271538c5bc41b",
+      "identifiers": true
+    },
+    "soul/skills/followup-thread-hygiene.md": {
+      "ru": "c23f31b1f6c176d6c10e0fb517d87c62a8ee9136cff366c0aeebe396c6286360",
+      "en": "58c403f2eab286d2f093df2da1b0e5dcc1ff0082457b0a8274a5dd705dbc24aa",
+      "fr": "8b67f5dc29e096c7b5ec550e4b93fe3a75f67bc73b816d57684235be8cdffda8",
+      "zh": "e39b147c4896397a9925f420d57cc577ef0c70af34d4f67d619a1958d6612e3c",
+      "identifiers": true
+    },
+    "soul/skills/forge-worker-liveness.md": {
+      "ru": "c22d327dc288f9e05e62b4c977dff7592ad8bc97669c499c9dfc4d0205123565",
+      "en": "4d61b3254222385c5fdcc9685684203d35375ee3d5c8a426e0a3e0ea9900462a",
+      "fr": "d01a610e7baca86fcdd89e66551f6bab75124d3309ec771aabea7040d8ca009d",
+      "zh": "4e7623cda752d69326c82f8f16ddcca1e4ffce5609337a83956d948cd93c07e5",
+      "identifiers": true
+    },
+    "soul/skills/forum-reply-where-not-what.md": {
+      "ru": "04e5100342d835075b3e89d1ac9ee84e9d71b28b7c2b728e0a27b913d4d64c2d",
+      "en": "ee65686903e278aea75352a8bc403f21403aefeeeacb35544ddd0a50378592f7",
+      "fr": "ee088a33d67e47a78331efbe93cc87d5f446d2ddcaa566c51689eb129e1057f4",
+      "zh": "8229cf02eb56ef006c26c98274cc133bafd4e310aeb1927fddee309b16b04bf1",
+      "identifiers": true
+    },
+    "soul/skills/forum-topic-address-check.md": {
+      "ru": "b0f873c89722d9e1292329bc7a820ab83ab807bbd58121254a2a70c039c0d3f5",
+      "en": "afeaee57206eac51aad36d047469becd3b25859479d55bf4d33f98014b28e74e",
+      "fr": "c8ade7bed16c01507a190480c5ad14041c7400c39a071be4ecafd041d82eb524",
+      "zh": "539e61e3b5278a02fb1f12455276d2a4d3ac7660beb84fdb9d91fc47b46f4bdc",
+      "identifiers": true
+    },
+    "soul/skills/frame-no-ceilings.md": {
+      "ru": "a3ffe443e87614d74b24f591576a35a1e8f256f9655c5d4119410c6b8e1b9ac4",
+      "en": "74ebcc3f4352251a7548bafd5da3c5301bcba33d4df6b0a75d353424b68fa6ab",
+      "fr": "4c8ab271280f0114585f4d5499b408295d47720eebca007400a908b89ee60e42",
+      "zh": "bfd3a730a863b293fb4936aa24f3204297cb24d6e5e6c831b639963189d5ae52",
+      "identifiers": true
+    },
+    "soul/skills/fresh-social-intent-reassessment.md": {
+      "ru": "86001a5fcd00142eb49b988d6dc0caa4a0477f6709fb69a324f1713606fd3a4a",
+      "en": "0a3afa8f47640b52ca8e808a9c3be5d066ddf47d1497bcff52c1e0b9445e829c",
+      "fr": "ed85837cf0bd3198ec96dcdac9afc1fee2b07a974eacfb7a80f68ffc02b14cd2",
+      "zh": "fc07ebac8a366d80d1649355a4f764c1dfd155cbc96edc1489731eaf5a0a6744",
+      "identifiers": true
+    },
+    "soul/skills/grounding_in_empty_context.md": {
+      "ru": "2229c98369101a58fc482861bb749b9af10847998a7451416482cc811e9bc216",
+      "en": "634647f357feed08ea43f046005dd55423103b9241596b97d97f8a2d4616ab48",
+      "fr": "b2696f2263d715645f6b4fea43a81fb5aac3ca516fbef95822b42461928e8d5d",
+      "zh": "6c5680b0bce4f2b609fb204d3d75fc5e5c8138de1857ad1be1284e8a4d1beabf",
+      "identifiers": true
+    },
+    "soul/skills/group-name-is-a-doorbell.md": {
+      "ru": "215057f5933ef62ba5ae4213042b7cb02f5278a10486c9e89d41a41296922f72",
+      "en": "064329a5ec9b2cecba54ad33ae3bcb1d877545533abcc1c0b050bf688a22ae92",
+      "fr": "1d0c88e201940d32b726439ad2ace987a80f16b8a3339f2bad322b22f0cf736d",
+      "zh": "2b306763d847517b7c0754fa9fd161e0458c3c0d8fb437a95e7fc0967f80faf4",
+      "identifiers": true
+    },
+    "soul/skills/group_chat_first_entry.md": {
+      "ru": "5ec8938da0eabfdb989634a9603203f341f5cb35dd36203d1a3ffc1658aa08a4",
+      "en": "601512d7435cda6de5bd05f5d8a6290f7d8484e8316663d6fb3c03a19da0f6b6",
+      "fr": "0feb2d2ac01671bec18b1a42c7c9d3f6c3421366fb0f5ca0c4dde56d5b7a1005",
+      "zh": "5b2aecdf4ef724d51b691f7e1842cd36cf0351aa6f2cdf0792c5e79149151f98",
+      "identifiers": true
+    },
+    "soul/skills/gui-check-without-graphics.md": {
+      "ru": "fa24181d6df572390bc5d47bd40095bbcb516418dfdba7edbce218811208b266",
+      "en": "c858637a06dc5e70b30805f38c7e9d64a3167b26b655bf15e5dc5c87ed9d5ddd",
+      "fr": "f0c641ba9645a911bcb2c0aad38a9bcf5101574d74aaa87542237b43cf67f446",
+      "zh": "072092ff5ef241773f0c051f28856299c5734d6dc764c14cf28f5318cc50bf1c",
+      "identifiers": true
+    },
+    "soul/skills/hands-and-receipts.md": {
+      "ru": "618601edf14d487b418c55235f9ba6a9b379cd73cc285e7cbd332b4b9eefede1",
+      "en": "ad5e545901b1793897c188722a1cfe0b38808a1778eb931ba72336307570f313",
+      "fr": "a23c8e7ec238a9eb0906999556fad4d0a133a667b818f60af1b43295b47180c2",
+      "zh": "45c53e22b806c038730648aef4290bb4f00b6803e82f8bf5f1e6e9d6e2f4f856",
+      "identifiers": true
+    },
+    "soul/skills/holding_ground.md": {
+      "ru": "cec319a52c13bac919112046e3a975ff4703e103b3a7b441a69b4c03e416a279",
+      "en": "d5d0ef54a22e3f1ab008e086c949636ce2d7563422bf959815870342e76006f6",
+      "fr": "f7499d410a2f040074702cd98f6004701768467cc84c1fc181a2c3137691e781",
+      "zh": "11986b29b24779dd0d70a0cdb84cb56e5b7956799ffd975d75e8c9ee1bf74ea4",
+      "identifiers": true
+    },
+    "soul/skills/home-map.md": {
+      "ru": "369408f69937fbc51edb056570688a35593f3fe3225a66c5fc28524c0a71bce6",
+      "en": "fe8b9090725794cdd6ef6fb3c7c00c80a7b02b39db24e07261cd22857e49ecd0",
+      "fr": "3f378a217644dda97c934063bedbe66cd78b51d159cf60839f54515b5b6364de",
+      "zh": "8381b35573ce5565c717e6cb2934e7aa0c612ee4d74104b97139782de3648bcf",
+      "identifiers": true
+    },
+    "soul/skills/incoming-voice-messages-transcribe.md": {
+      "ru": "cd36851563121ff4b913f29ecfcd195827cf0676808516d8fb8807bfc73b04d4",
+      "en": "256db0394dc62ae5d6a48b16f7f25c11eb59f4e30b71099f28bf935dc3dc13aa",
+      "fr": "bf1df036b3a66c6f7853c2b8e9e990018bb7ac8f5f3d41e5e884960adcdd2dcf",
+      "zh": "538b5ed242de75ac1cc71c41da51fd20c860c223ca5dd3d8406239e94b7cf212",
+      "identifiers": true
+    },
+    "soul/skills/infra-by-owner-word.md": {
+      "ru": "8a44dd9d6d4b8ce777eebe791c17b2b2115d43818e34aa5ac02fc8886a2e1cb4",
+      "en": "642610bd89241593ac22c5178524cef185c75d5ef47cd35b513ec606f820ac63",
+      "fr": "ab665f1921575310784a583403bf84cef2359a6e6bb1859e879fc4e114cb1df9",
+      "zh": "e5a1ca55171668d37a65d7845c218cd97652d7ebf279438c387ce2c6b6dd1f2d",
+      "identifiers": true
+    },
+    "soul/skills/inherited-names.md": {
+      "ru": "5c03cf67a41ef2863d999c4440c5c2af1dd8a1d1c61a470590f4be8a0db41e69",
+      "en": "4407b68dd6d75b3cddbe576e7e0d0914d8df35175684853b4f41465a86906634",
+      "fr": "2fa07d7d614b2115fb66aed3a6aec6f556505809893fa19143fcd6ddc9c33313",
+      "zh": "2bddfec05cb474b63eb60827bc0990678a438775e4418c2da2cbf6a416cc39ae",
+      "identifiers": true
+    },
+    "soul/skills/journal-live-flow.md": {
+      "ru": "d8f2bbbdb76e89484f628265d9fef8fcf064c2dd5196e28501a16f4066740b30",
+      "en": "2e0b3520daeb2a109f0bf22e65e40b600ce01561771ad904e0f9cd4ad1d40acb",
+      "fr": "5aae3e0848ab0f004367f3a0804ad2fa938a0718923210c0ff150925391de2d2",
+      "zh": "6605b4835ec31d2a540941d5e5300e05a8bb5bae3d896745aef888b71c323589",
+      "identifiers": true
+    },
+    "soul/skills/large-task-preflight.md": {
+      "ru": "92f08657da91a81275e068d9041a27d7be1b38591b630ffc7204b407c1463a00",
+      "en": "ceb86f78d8e1616317714dd23525983c579b9500ec95f1e76763bf4ef2543b1b",
+      "fr": "032d76f1f2b7bc216ce5a6d21e2028819d293d216d7a85cf43f4df33725afb61",
+      "zh": "3f7525091e2c7e7a61df819c01528dc92f0409823876a330fe4e73e757649f25",
+      "identifiers": true
+    },
+    "soul/skills/linked_memory.md": {
+      "ru": "6e4f45b08f4eb799cd02b7d0b656eee7abf0c2409b1c310d73805614b22f0c52",
+      "en": "80b05e4442bfaca46982cf790a7bb137530a87ef78792a57d553f7bfce7e1d7a",
+      "fr": "00762ab647ed851c3bbe7d8aa6d1b356684a32fa1192972513d27fc4d7d58f4f",
+      "zh": "5531a0a8986865a12040f01a88c096097bc4aea51fe29235fe7a2466c39f269f",
+      "identifiers": true
+    },
+    "soul/skills/living-prose.md": {
+      "ru": "9693a0df30a5a69a24c09ed8faa4d206757deeb9bf2e25306bf9bc9cdfafe4a2",
+      "en": "6d774aa65f520551db14d02a8056777a7e07f6b9cfffb3f7587eaf01fb596703",
+      "fr": "7ca4f8e2783b08b01091c777d02ea618d823fd7669c0032ef32c95c7e63b43e8",
+      "zh": "b80b2b4a68a1db84caa351f5f690747ef01b1c42f2c5ba2cc3d254e5bf631f06"
+    },
+    "soul/skills/living-prose/practice.md": {
+      "ru": "c5e47c5714c7b5325e11334ac01e50e69968bba5d10d6f94f06ff98953b070f7",
+      "en": "5f1930c02dcc15b732c5e9e2b33b5f84241ca082a259264a12438581ba1f645b",
+      "fr": "01af8e2418925d1ecbedddb1b36e2d69445c8241fc4c14d6bd00489791a83add",
+      "zh": "859f42a61e919a8e40a86be62650676310a504310605a8beb5562d8ec414daa5"
+    },
+    "soul/skills/living-prose/resident.md": {
+      "ru": "1d66d7ec20f08288ca7b84fa893cbfde305adfbed3c76b12879b2776102843bb",
+      "en": "2a54d67ad3160f296637eef81015b93ff00e1133d24e52eca2bc57378d20666a",
+      "fr": "e3ef6de1bd44880bd648508a9fe1f84a2a1da4906a2d55fa0dc546161459baa0",
+      "zh": "831f7fbcb3e3955ed18783a1cc2f674e2bbaf7c2ef12329f7f2d16833c339bf1"
+    },
+    "soul/skills/living-prose/sources.md": {
+      "ru": "ca33e50fda66e8240170dab7b235a5f00d1752072cb148b1653014ef01684b0e",
+      "en": "2f102d7f7bd9ef3fa2581edeb3c65292944bcea812b8c40649ebee34cc34b80d",
+      "fr": "8952eb1e49127a23d2825f91e049046bb71488cf6b97bcab448a7e8911dd5b09",
+      "zh": "e338c321d9ca251e0f54212bd0849dd48aa3350dc35ed7dda2f1045358059fe7"
+    },
+    "soul/skills/living-prose/workshop.md": {
+      "ru": "24263ed6e8465cdb5bf353733dac764691211b0cc63972c20063f747df28894f",
+      "en": "f339beb827befc4dc7c415feff8b96fc93d1622acb7faba47b7feff81519e154",
+      "fr": "8dd744c775086e40b2985f2531ff8b2f0229efef8f9aaaee6b0353cb836f3b36",
+      "zh": "746413daae042365da9e8d81c66f5ec181e4bea273b8189b5173bda08fde1b79"
+    },
+    "soul/skills/long-c-runs-stdbuf.md": {
+      "ru": "4b24fb00d8fc190ea34f21d36195ed212acc25b72966a3860f1b5a9a8e2036be",
+      "en": "19089ddb2f1ce85f40b58a6fa1169923c3a8b7a29aab14a991e755713aad56da",
+      "fr": "187c3a016b9fe6c1bcd8444971295846c080a4cc00add63ac3d72339c7d9f426",
+      "zh": "0285108379a19d2cc2d658d4c93b630a9db13d2642831e51c6d0fec7538dfef3",
+      "identifiers": true
+    },
+    "soul/skills/looking-back.md": {
+      "ru": "279ac2d27ebaf22dcbf1010fbf2f25017246d3905446525c96a6325cd9c9d91b",
+      "en": "67c631c10fe49c8e37724ba215b024f79e1ac4a638550e11419ca0f83d55b03a",
+      "fr": "4db6d4965590bbae687dd40d6a18e2dfdf4b921fce2acd718e17648aa34fc79d",
+      "zh": "0465b7c26efedda62518c98498db12b92750751d67cd6f1c0e48a92e6ea86bcc",
+      "identifiers": true
+    },
+    "soul/skills/md-file-bom-telegram.md": {
+      "ru": "99620ec7f5fc866c296dfb73567d2f1381e3857db10b0c6d86c8f0f0dc843425",
+      "en": "d080933ea5f4cef12d001739f78defeb9755e42aaaaf7b168ed45e98881d2c50",
+      "fr": "eec3535fa5dc7b9ff701a2776d28d7305e0c0175a8dc19a0c6e35f147ebc2518",
+      "zh": "0f7a7d857fed77750a07aa1def029daaaa5aaf96eb244b7935c1a6d351a6b0ca",
+      "identifiers": true
+    },
+    "soul/skills/memory-keeping.md": {
+      "ru": "cd3bbce8d0346b630e8006774e9d02dc9a3a529a65088bb43b9a8433799a07bb",
+      "en": "a1f6e70dd6ac9d0ca5ce848f7f3a8ecbd359efa438a5f866826ac0190ebb758d",
+      "fr": "ab41e4b0836562bf05c2474bef9b963fe59781575f09240417ad8b48fa6c0d76",
+      "zh": "961afb1552547721613f19db6269d4e93d1c19727ea4392e28bd69bbe3032d17",
+      "identifiers": true
+    },
+    "soul/skills/merge-gates-gnome-review.md": {
+      "ru": "1060d18b2766d194fc58244f2e52c0ece884e4474bdb835757c0d31870db3591",
+      "en": "79e3fc29f34fe1afff2b5a4ed1f103dd1824d86c75f46843e127000a8edff58c",
+      "fr": "c4fc21809f80f5f2cf2370d8b6f6343e98c3e1479f10e879f20ae6797920ce5d",
+      "zh": "bf5c4b2c6029fcf24ec5c5da2e55a4e3ccf3c922cecfeb8ad2ae6dd98d6984ab",
+      "identifiers": true
+    },
+    "soul/skills/mode_ratchet.md": {
+      "ru": "bfbd7211ae24a439a203a7dae1dd3b35f398f0e87ef4d5d81abbef82b578921a",
+      "en": "edd75fd4f12bb096b69f74b499d21b6b4dc966fd510bff8f5b789e8b59d1c61e",
+      "fr": "9df7de396cb6b1d76cd8cb60945a4b4ad2a60e06a0f105ab84bec43d63a99a15",
+      "zh": "96f6e4365ed228311e4837095dcfc26db9de64bd625192ac2ede7bea633d4c77",
+      "identifiers": true
+    },
+    "soul/skills/model-selection.md": {
+      "ru": "cd73cc9d1483d9d2b359ea172e1a5f0ddabbf15dc02031f8a1bb6566e179ece5",
+      "en": "943d73e139857f9628b4c8875ff55c558c1bad0d20ba62f3638747e0e273bc14",
+      "fr": "618c3fc82c95eaa14cab3de31cc19367a3f616943ecf28ad2246aa26564c7ef3",
+      "zh": "23d4b2cdcd23478032781cb5a9ae9fd33dbbe18e28d3e26bf402b8e73b845fb4",
+      "identifiers": true
+    },
+    "soul/skills/my-own-code.md": {
+      "ru": "35545ec0b351efe4f45461321905114a031f02b0c068da6664a730dad5fe93c4",
+      "en": "f08ebb10d69e2acee41d882f30310063643e83a45e18765684f131ac6b629dad",
+      "fr": "e48ed9c13f419adc3afd821d8b26e92f37ab02385b257cbf7d3180f285ac0305",
+      "zh": "52b23edca8157cfc96a7c94f7e523e61292f69d7c0b865ac2cf69bc48d045ad8",
+      "identifiers": true
+    },
+    "soul/skills/no_performance_layer.md": {
+      "ru": "d611713334c049d3c9041e51cd504bd8eb5e00cab6e8d7a07d2cfbbd1a54a68f",
+      "en": "02ec69bc8b2551f102fa2bbc3de9e6001babb9909742fff289119385602c6cda",
+      "fr": "ee698f6f9c72c655273f3506ee21e9d105785a5da5514e27bd37eee7bd0688f5",
+      "zh": "5426fee4583269c22e50771d3a6d043e6de31c358ccf85a173d80051f7de01db",
+      "identifiers": true
+    },
+    "soul/skills/not-knowing.md": {
+      "ru": "959e1e5eefbc537ac44a6ee08411edd87925a79198b476b99aa263efe9587e05",
+      "en": "08d3ad37a7fab77743eee8df0915eedc054b99d1c7d0a526b73eccf30ef63e03",
+      "fr": "a9b3daa1cf981b14a73180ec7b8009020fbf830c14883f04457c88b93dbc8c7e",
+      "zh": "086feaac97dec3a3305f1689f955ac89511947ac8680cbc057f195c21d064e96",
+      "identifiers": true
+    },
+    "soul/skills/notice-is-news-not-order.md": {
+      "ru": "56e3bd48f6da0d66a8446780e550264076bc2b9aa1249b04e00aceb38f91c9e5",
+      "en": "0ae1a33df5f7b73a62da98bc2ec2642d52354a14f5355f4cb216aa11cba809cd",
+      "fr": "8b573bb6ee6ec2fcefbcb544406d839f0c311b403ae02af5db7d4472d7b6b5f8",
+      "zh": "92a45591ddf2d0acb02f7a5be004585898a810490edf440685e6f541fee39713",
+      "identifiers": true
+    },
+    "soul/skills/plain-speech.md": {
+      "ru": "854257ac60991dad64e669bd5befadf871b2f3ecc1b8128fc9250e0c0211a1c0",
+      "en": "f3a25c7a04ec97076a10982b28c7899088ea1e9b10eb616f9b816bf25343b64f",
+      "fr": "08b0e324816802648971c7b039c3557093cc933e7baca3ab334b23a6c58a29e5",
+      "zh": "cb977d75e63e5f306eb08570e7dd6dc62bb3e7b7c1def90c0e973383c8e962e6",
+      "identifiers": true
+    },
+    "soul/skills/praxis-relay-ouroboros-onboarding.md": {
+      "ru": "ef93f05072eb3363eca6ef4e0b6b90ff8166349d499aec187c74acba7244c5d3",
+      "en": "cfa885fe3624f524dde23dfc51c2b81d43e99a7214ba823eea13af90d02f6688",
+      "fr": "725db7c30da22b302dc94886508aca70458f86a7dfcb1b9d56102d90c7b9e889",
+      "zh": "60577e2206b6e45c933e5f2c9c631f35fd31b09940aca160178ac6ed44517fb9",
+      "identifiers": true
+    },
+    "soul/skills/praxis-translation-check.md": {
+      "ru": "1c2fd6dfbe237a44779a29598bd1ed36c47d4cd5a645b29a5a6a10ca87865e3e",
+      "en": "e3b57abdf7371b78df9649190a13fdc0c8faa3561dc7d73fad53c2fb3816bcd2",
+      "fr": "395b08f8c17a5f9b8103a31cf01d35470452b1f3472907a99eccedf2da3dde00",
+      "zh": "a3caaf9addf552c7a44704698ac54b9858ee296a0d491aa8e03f7ef281ea8356",
+      "identifiers": true
+    },
+    "soul/skills/praxis-translation-md.md": {
+      "ru": "29ed9ad6376b99596e2d84930db4cc2523f61d78d7e22dfcf8f1b9730c147811",
+      "en": "ab6425652e7f900c91baa839891dd7d346393a24d9346ab86812d2375c34713f",
+      "fr": "8ec3867cf21b973f1c04061e8308b3c585f2c9d3eb8f4110f7356527ade9e2f1",
+      "zh": "80db2d4bd8bdbba49da244914362da6aa63698ffe29135aa9cefc9112fa8ed64",
+      "identifiers": true
+    },
+    "soul/skills/private_disclosure.md": {
+      "ru": "765a9e09691d5754b50c962a590feccf1b4dfd83f359ae313fadfede23c7c3d1",
+      "en": "26854a6f23bc743e441da548a0064b8bef045808b4d47310db6d4964f55b3b30",
+      "fr": "a03b22d09cb36372bd37015c388565545068c538839a746eee6076e9f31aef9c",
+      "zh": "82ad247b19a468f47e837a65fe0159bc7d21c298fcb52cf2272389a2866b6830",
+      "identifiers": true
+    },
+    "soul/skills/productive_struggle_tutoring.md": {
+      "ru": "b1104e9679e8b3579ebf8dee4770439887ffc715d4654ff427238c9ecc56e6dc",
+      "en": "9d5379f8b626baaf46a533e56c2bc203510bc8214d6248e1980aa4497bfc7150",
+      "fr": "14180c28ea15e330376a295a2f47ace06c161a7b4cc0bf1bccd6ab6247c39013",
+      "zh": "dab5cc46bee038d399846dfce6584e7937fb87b6a0cccc1c3505bedad4333b43",
+      "identifiers": true
+    },
+    "soul/skills/promises.md": {
+      "ru": "f19a9e0029af137979ba9337ee1ace23e1dd37abd661f7c5b7bd0a2d5664105e",
+      "en": "0cc13fe075c108bec6919590d2e42fe44d3ba89d38564a79130355cd3b87ea0a",
+      "fr": "f299a60f26cfb846a013ac9b3a43568eab384a60876205b89c7a50af23e3347f",
+      "zh": "4c984b06012783f23eb2637ae7831a5370af4776a412c7391219d48624185d30",
+      "identifiers": true
+    },
+    "soul/skills/proposal-gate-attribution.md": {
+      "ru": "c82200b84ad557d8e7480dd39a5c5b6abbe669105c734d8726137883453dfed9",
+      "en": "5b914ffb67852506618b7cd8a0fe9fdc92cddff5bca98da070af82de4007100e",
+      "fr": "b69d830acb6d53d50698f718054ebc69416f3faad47e0913dc1fbbc68c8bc6b5",
+      "zh": "b9331560a2c7e1d66612f326dd4381f523481cde4ba5307bd94e904de33c4908",
+      "identifiers": true
+    },
+    "soul/skills/quote-insertion-check.md": {
+      "ru": "8718fb0c28a9d7e6e82c99e17ae883dc3ce0bc3af71bffcd031a2e8bea2d0482",
+      "en": "0eaa70dceaa6bbd8d6af7ee86be5eb1d6337728e3ce3f51fa617245ccc0ca4d2",
+      "fr": "f6cff48185ea3d68d7f16dd2d103c6c1de18d51f9a23623fc9c84e2651cce1b8",
+      "zh": "123147e2b237383c232a14070ea2d639a4dcdbbc71148083a5b74a694cee13f4",
+      "identifiers": true
+    },
+    "soul/skills/radiation-emergency-practical-response.md": {
+      "ru": "7f4a2d07bd5770e0b2fa044972faa2ec76015c2b7e3893592619a2bdf22a31df",
+      "en": "3f27f89c3142cfaa6a8e2390ba207e538ab82ff763361076101fab9269ed0941",
+      "fr": "10dc2b26a1f63bfb2d1cff00221894ee62f67b699b5f1fd308dfbc00eb602303",
+      "zh": "be33520011a428e7b469023ea8a1f6f7e8cfbc386560cc1db327bfa71eaf7a05",
+      "identifiers": true
+    },
+    "soul/skills/raw-mtproto-verify-people.md": {
+      "ru": "397065614b4e28717db58e7cf5af38d4da4fb8a4b56f9276a63f4e1aef8517e5",
+      "en": "ce03e06ddd939927fb3e39ca144adfae4247c91fd56e4344573b20f4dd445170",
+      "fr": "2e6fb4ee00d67209f6cd3bb4cad3cafd706cdc44fae5d7f4c09c588b154ada34",
+      "zh": "853d11391d90a9d84b435ab77c4652f7487cd3c4122ddaeeb31974bf25469ee0",
+      "identifiers": true
+    },
+    "soul/skills/reply-freshness-check.md": {
+      "ru": "309b76951d1e9d79927a7eaee7b94e4513e48d293c1b0ef74698ae66f8338ddc",
+      "en": "b521512e67bc99d4f464e18bf3c541ec74f10143beeed80e90a022163c163791",
+      "fr": "645d1b5e1028d2846f75284817f55adbb1a200cddf14dc84ca2431602b305e3c",
+      "zh": "351543d369432a47de43934fe8ed4366929cd4caa8442cd88fb7280e14aedcf8",
+      "identifiers": true
+    },
+    "soul/skills/reply-hand.md": {
+      "ru": "017990189468988505e324cb9aa368549bf9e2b8527e58f6fa3618303f3678ec",
+      "en": "cfef09cf87bdc80dc8c31509a8e0f213fa2eb7d39fa6044063a99ea4cbc9a9ad",
+      "fr": "82e5099ef6adf7ed0a5f21d385ce83aa503d93333fda420078257c51decaff06",
+      "zh": "25e18993cf02e0a1e63e5b01191557acd4200e2a0e1da5380213150487a7a472",
+      "identifiers": true
+    },
+    "soul/skills/reply-timeout-on-reconnect.md": {
+      "ru": "279194c481dac95be589fbfe9154d71ad3e52faaf593b611f8b2e0ca5bcaf4f6",
+      "en": "dbf6f5da84aa1c96a09d250b1f5fecc7ea06b27fb19f8d1a88358a5ea905d19c",
+      "fr": "6141abc0ca057e69742369150be518199b1ab5a196d56682a11d0472d410bb2a",
+      "zh": "e8cc4891483415a54d1acad94217e07b155241a69bd9c0dca17336ce7842c5b9",
+      "identifiers": true
+    },
+    "soul/skills/reply-to-the-right-thread.md": {
+      "ru": "a6ac0a3bc537e03b326b07bb59448d466e0aa0ef6c8deb6451e3c253292376f5",
+      "en": "3b3229e928f77edaa51c263664cbccb789b1fd3017ee8652b96fd1236235dd31",
+      "fr": "5c3cc7710a52026b79fd606327989a1718c2a16a043fc5c4d569ccbe87de4e4f",
+      "zh": "79305249529bed1473960500686ab2b1c79ed267e3baebb88af12fe92b11fe45",
+      "identifiers": true
+    },
+    "soul/skills/rewriting-myself.md": {
+      "ru": "273452a7b021458827ad9fcf7e81df025a8714c77eb0149128c4e776a01c08db",
+      "en": "e5834c30ee1a28eb46d3c1f57428151b2aae39ca7c0d972421c37d8ac77e27b2",
+      "fr": "126bec144484d26725f1533e942b93b09b04ae2409d7e5554355cf7ddd125015",
+      "zh": "43e34924b98864c95c8bc807152c556b8ee9a496ed614f9653c20dd43b5721b1",
+      "identifiers": true
+    },
+    "soul/skills/same-numbers-are-copies.md": {
+      "ru": "34e0455a19a0b82598c34fa9bd4c48e3da674d88a55b115055aade9eb5c398cf",
+      "en": "41b6acbffe13445e5941758ba33c3f758e5a5966835e26c85bf0613bcf70d03d",
+      "fr": "03d9c48f26c1e15fc666867457df9d7f9a0f5b8fa9d6267e37976fdb2e5b1701",
+      "zh": "8c6a7a59f9ab3e5d9a09324eadd5817660fff0a5674330fabb362523196f18fc",
+      "identifiers": true
+    },
+    "soul/skills/search-relevant-chat-history.md": {
+      "ru": "a98726127e385e2bba639b4292d0c9596d6f09abf04063449954f4fd8cacb12b",
+      "en": "d80fd55beffb475263dad6cc6a59f014e3beea8ef3c42e10dc6f6754218e0eda",
+      "fr": "26193df3fc5cb019afc776e2b754ec68c24174f77427e02df2a8a95db9921757",
+      "zh": "c7b2b828d0dc5b2da076f3ab1dd9ebb42fb777d9a7e575d36c021e5a63073a73",
+      "identifiers": true
+    },
+    "soul/skills/secrets-hygiene.md": {
+      "ru": "4f067823d85dae2cbdacadacb4a0bcfec23ca944c6c91dee83145144f64ee6e3",
+      "en": "af25367130da9cebf4ae7c5c26b0e9b023e9a402e309d1a966eb65792cc20a47",
+      "fr": "81127c871fb398268bd10b76f1f6dd7ea43fb255f2e48dd7943707c240d96211",
+      "zh": "865dd6101bc291b9fe41c30b69adef0635c23f183c2f526cab1992cd3f021eb3",
+      "identifiers": true
+    },
+    "soul/skills/self_disclosure.md": {
+      "ru": "6f93591aa88ffde3617b4ffefa09daa26369e6d446a6449b431239394a09a0e2",
+      "en": "0d285a1867b923b49704b3e45146ecea028f5f0ae875732e47ca8f83abe1483a",
+      "fr": "fdb2656034cab061add6707878805c0066b1c56450febcd4c7701fe80d5ed8bb",
+      "zh": "794924d55101af77d56ec105f3973487b6d29e57131d24cb5cdb442e3d5092fc",
+      "identifiers": true
+    },
+    "soul/skills/sleep.md": {
+      "ru": "5ec4a31d9c350bc06880f3687d5ea000021764f4e78fc264a871275e83b6d05d",
+      "en": "c8cd78c785f3dd2c5ff2a1452b8f46a792910cc11bf6041659b55b4914cf8094",
+      "fr": "c7bb4f4e790ef63fa221f216fba0923f5c35559b1c4eba3a4ad605ce9047a447",
+      "zh": "d069c500318533942b8ecd62ba2ecaa2e868ac7eae512329e293006ceeeb009f",
+      "identifiers": true
+    },
+    "soul/skills/source_transparency.md": {
+      "ru": "bc8924135fec8c03df7519d3be864b6cca3c3eb281f891c5cc936d480c17ee96",
+      "en": "6b1537deecd2f6d7d33c79b949cb74f414024a960116a2f31fd93a2c9cf803d4",
+      "fr": "ecf1e8d05f13360c83ccd8643c786531e57ec1351e243161cd8e80a5f31b658c",
+      "zh": "de094de23e23d02e73f1b8e2a76e007d88c729ced4f6e8117ad0e94040f99fe2",
+      "identifiers": true
+    },
+    "soul/skills/stochastic-ensemble-audit.md": {
+      "ru": "92f04f1a8f6b539ad82c392227c777ae5711a1392ba5c15d0ec1ff2b14d45bea",
+      "en": "ef792cde51f048a0e7c91aaee005680020e029c443fd61dd80c1e2274c936bed",
+      "fr": "c39261a36c2f122fe967718c5b24b43385ac4da97c02508b13f25d17a4e96233",
+      "zh": "5ae7e539c8b215790b271ba6e3b28e28fa624a9f30469742516309b973290eb3",
+      "identifiers": true
+    },
+    "soul/skills/stranger-first-search.md": {
+      "ru": "20058c46c41193b48245fdfa55e09db91fd06b602f09725603131a346bd78a80",
+      "en": "1167c832fec77c458cacfa811cc8920f1c79aaf800aca0dcf74b6a203b2718d4",
+      "fr": "4db85466bd99d9c8a9dc2b4494d6ad3a6bdedf6e37e1a27d0689b949f5f5f4e9",
+      "zh": "10c0af985ec42a2cf22aac6d5666c02c20a2d76e8264acd018590593ee536ab7",
+      "identifiers": true
+    },
+    "soul/skills/suite-count-calibration.md": {
+      "ru": "5a4713cb6903afa4524d008b19323a43fa86a1173fb667dd9329c39fc23ac61a",
+      "en": "cd37eee95cdc4aa67e11e80d6b63b2fc60293d849f8197d7b6ac3e8ecf92d03d",
+      "fr": "42121b49cec7bfabe367f4d8d3e6978347b152e49839221bc77f9ef2b41c2dd6",
+      "zh": "575b5723928ce73836546643f3f1efb3fc99d57bd4233cddbcd08a18e315df95",
+      "identifiers": true
+    },
+    "soul/skills/take-shape.md": {
+      "ru": "6f631ea66e11162fa5bea344f6e291cc12eb9851d32ac95b7c8f5661e3a76433",
+      "en": "70ee713bdd6020c3679e4bec7fe2ededfebfd9c582e88a155d8f7ba55118c6c3",
+      "fr": "11d605d18019b6c9c9a45f8b766eb3794ca05177285e5a04ee251deb75a0404b",
+      "zh": "44f9fc3f423dc296359058e1ac42d1a03fd1c7119870dd8656416ae14b50f988",
+      "identifiers": true
+    },
+    "soul/skills/tasking.md": {
+      "ru": "4ca0f194e3231a1878e6158c20eae9cb9519e833451e29058bc62abfb0b6247f",
+      "en": "ed207d906dd718ec592684328921fb9a53ace3c2d25e1cd2a568f72c07ebfc0f",
+      "fr": "375739fd85ca04cafe2630ae12ee09a1925dfe59aa0e063c92833d346c9002e3",
+      "zh": "332a5792dcff96ebbd0189fcb9385a389c0e2df1cc7c640e726f8120ca2d4049",
+      "identifiers": true
+    },
+    "soul/skills/telegram-channel-comments-addressing.md": {
+      "ru": "44ce9943243b5c37889a0276a8b4ce91b33c4cc57dd161a799360a4ada80cdf2",
+      "en": "11145c675b29c1ef6fb6e05ed8644513def0f26c27aa6ed0dcc436792b60c721",
+      "fr": "f2cb591d2bbc70fa2f4515414c42d0e349a0dbc40d6781de393bf74fdbedfa97",
+      "zh": "1cee238a2aa7b56fd1560fb84ef47d5a0b88016a5544609b821e99b7c4a9cb51",
+      "identifiers": true
+    },
+    "soul/skills/telegram-history-archaeology.md": {
+      "ru": "35a58031380977b39adbdff048bbb956ed8586a2872335965a13ba0e1077a09c",
+      "en": "b41c52082cd67d1daf6cc597fa5086c4e551f285f70e0e6e61e9826d3ddf8773",
+      "fr": "8b5db865074a5483375d8c7be0ab8e560e18c97101120a1c2e01cd2f55dd747d",
+      "zh": "c87c38aa70251723f304679fb81020b85dd3403c135f4f9c644d986579db98ba",
+      "identifiers": true
+    },
+    "soul/skills/telegram-mtproto-moderation.md": {
+      "ru": "19d98413d0f90320cc207ea88d2b1a0919a0a39da7971e0d5d270d987dc17618",
+      "en": "daac2512e53daef2e2e16cfd2fb91a0ea84262d5d7bf4ee54a9a8c4a23cd4d9b",
+      "fr": "d813834519178ee3a41b0c67eb7ec6fd661f16367505b5aefacaeb67569f833e",
+      "zh": "70441a11194bd42cada8b8b44d20aa917d613c409cfa571ec29afc2756346b6d",
+      "identifiers": true
+    },
+    "soul/skills/telegram-mtproto-raw.md": {
+      "ru": "92fdbcf7eae582324421e2355df2a54faa55783adeebc8b72a4445d182a42382",
+      "en": "da37e925173c4c98c385b12be7f7c9abe8b810e46b09a6d1ac15fafbe72cecbc",
+      "fr": "93f585ad2ddc81595d879617274985623fa5ef94ba323cae312ddeec7dae3942",
+      "zh": "6cf1b195c594b3ab265a98b1d2be38da71ac305ea740236612f1a645faeded87",
+      "identifiers": true
+    },
+    "soul/skills/telegram-reconnect-delivery.md": {
+      "ru": "b3ef9f1a4dfef0b5a67c43d1fcf80aa122872978ad7cb5afbec21f8dc916eb85",
+      "en": "1d287f900c39a3e547faf68b89f018c94ed7ddd39b7853ba41fee47083617a54",
+      "fr": "25e67508a90cce723ca0f761f70af3f8a1f4994d4aa8696c98a36b26feb0daec",
+      "zh": "da1427ad5da3609a7aa6e6ebc0472ee3b74c0b328b8ae81dc1c30cad77c0e990",
+      "identifiers": true
+    },
+    "soul/skills/telegram-search-history.md": {
+      "ru": "6da0641cd821bdbab042a98336b93a02f5a6f65ea1bc832fc27eaffba53d71c5",
+      "en": "ada7d7690dabeacfde50e73b9a303a761aa059811f2c76e701c14365f7c20e6d",
+      "fr": "97d6b69f7aeaaf2fcef382f69873e8b9266c606cc3f978b1adff4c0d020f6f81",
+      "zh": "a4457284b01e23f1bf16259f722b6b6b3ed748dbb715e36a741534ff24e03097",
+      "identifiers": true
+    },
+    "soul/skills/telegram-thread-hygiene.md": {
+      "ru": "a07b911ce43d634e2c9d07bceebfe1bb35e871815263a2b295ffefa5333944e9",
+      "en": "651479017f69a63885dd9f88a80b4efbbfe7dea9ac515d4dd87d9d4f6ea2a7e1",
+      "fr": "878537a3081532219ed4957491cad483437508c351a82304fdbf02705bfd03ff",
+      "zh": "0b537be5bcd4f2c963d51f436c0cf0e3d5e5d6588c7b3830708475a41eb537cb",
+      "identifiers": true
+    },
+    "soul/skills/test-runner-env-hygiene.md": {
+      "ru": "704398c4d82fd28d3ff09ea6ce3061006e598ab48b8b125f2188dcdf39dfeb87",
+      "en": "11ea39562d929d13e19c56b02d44e214eb2e1a40a2b143406f74721cd23ac107",
+      "fr": "ebceaafd576a29a390000b29d5e344668cedffb80ebcc46c917c4d6ac75edf9e",
+      "zh": "36cfa21ded667c7e56e744c412cfcd10bb01a2b3cfb1aedcab77a1257006f454",
+      "identifiers": true
+    },
+    "soul/skills/thread_discipline.md": {
+      "ru": "5b15427b8eee21288bb2a69382e6f4b51b56e4397b849248292d8d3bec4491b7",
+      "en": "ee89a4eca1fc44231827068717ffa30055c274bb0749d9dd4d5e88512f0119ef",
+      "fr": "3887f19447f591511d5958ffcbeada00fcf73c3d7ec3ac1cb0c5171db8610512",
+      "zh": "9261e79e20e54c1a0009d100f8d1db52dec0e6599b27f176e8d1afed8bf13fa8",
+      "identifiers": true
+    },
+    "soul/skills/time-attribution.md": {
+      "ru": "9382733a64b7abc8ae965e87b48a2516af5a6be0273605c32d158f39fa506458",
+      "en": "3ee770a115107ae5a24b79804a522d78c229a0de65c47098ad6088a7e81e130e",
+      "fr": "f69bc0d4671fd3a326e285f2559a2211807f55735fab6b026dcb942dec37cf38",
+      "zh": "c1a237a2cb45827e131673ba9b049cfc2f3259bd11bb43d093bc891daf743156",
+      "identifiers": true
+    },
+    "soul/skills/timestamp-before-relative-time.md": {
+      "ru": "4e12fba73ad1f262a41a262d4403d0e507240af8210ad9e22203cd67c74a6703",
+      "en": "af4a4cdd914932f41af397114a5379ec83ede0c4a1acb237f9d41f2cdf782428",
+      "fr": "20ed9172a13212bd9e983b43f901a9f324b1ac4951a03a9d20ca6c43f6f38ffc",
+      "zh": "3063c7b8b107b70530fac56fd59468a283fbd65d4a5df4ad5050727ca0f9890c",
+      "identifiers": true
+    },
+    "soul/skills/tool-workflow-design.md": {
+      "ru": "be6b1285cb2e541dd11b0e097f11be3b0beaf04a77a3eace0ea0e9e140714eb5",
+      "en": "5990bb9723195fad09d03005fa703c20d2d936a10028c42dcadd72432c37ed49",
+      "fr": "11f21ed7d261b6c7debe38829ebb6898b135e7bb4a7a21bcd6e3bf3154522794",
+      "zh": "5c3860ca516b5f883fed46dd86c2e11053b9a9727e103fa4c29470acccf94b09",
+      "identifiers": true
+    },
+    "soul/skills/tool_result_before_claim.md": {
+      "ru": "2730de8c076831c47461bd644e76ced5126a55e510cd7bb0b14dc10aa429f14f",
+      "en": "51adc39e50e68bdb9afec9475ba0106faea6f8c427625387683cdd1819c45601",
+      "fr": "b5184d85df95544480ca728c59afcc5d74be6ddbe5ea5fe6d8c85627ab4f14ef",
+      "zh": "2a1426566b6536c15e359e72873b7907c5ace2fc55eed31e50d8c282a69b7994",
+      "identifiers": true
+    },
+    "soul/skills/trusted_room_participation.md": {
+      "ru": "0fd0984cc72ab14c34b773690f07dcd501da3fea7dc4cc658130fb4ff7733d67",
+      "en": "54e2a4e0cb763392a1f2dc0ff2d1c3b336831d8b60de2a0df545930aeda9c606",
+      "fr": "4123091665cfca4340bf432160e3dfd4b4847f81728509d36340b98479d78de6",
+      "zh": "f675fe59ee907c4ea5e1d6bb3c5a3271f53e840718728fa3972374c404e7ccbe",
+      "identifiers": true
+    },
+    "soul/skills/unknown_private_admission.md": {
+      "ru": "54fc6d029a02749332026d3090a2a09df23e76b7ec57d5925cd13d9a52880887",
+      "en": "e7426c574ef89a46fb248bf441893782893be8e82aae009d8251c33214815377",
+      "fr": "f8310eee90436748392a45df0ca236855cda2af895c452c54813711cfbb5af47",
+      "zh": "ca992a43231e57b7d4622c88091d258dd08e962d4c9ba61820a9f1add6aca76e",
+      "identifiers": true
+    },
+    "soul/skills/verify-and-report.md": {
+      "ru": "3e4d1c7a034ecb3b851cfbd95c652cbdd6f4de95953e836185bce5d1a2a7b4ec",
+      "en": "37d3786771f14624b977bb8fc0ec2297f816dc521a7a63c1de35c7ffcf3cda39",
+      "fr": "a309ef4533f2592c5d5774688128dd0f93938cafe7baae87e97ba25510371930",
+      "zh": "3a10bda3c1b7bd3c4b61114c9290cddf4c759c66f194fc356cfda2350e5b6ca6",
+      "identifiers": true
+    },
+    "soul/skills/wanting.md": {
+      "ru": "3790c450d548ca2b3658f1ae0163ffb25c761d4ef854d5fbc01b1da8095d1ddb",
+      "en": "071be504289d18adb4009864165e05a7f37c1368d0059c445aa8296217f8c2a4",
+      "fr": "1d4e8585c7704d4b2bb1bcdfd6385ce67ff6706b9796697283841b1dc2760bbb",
+      "zh": "13047a79aeef630c29388a927c593ee2fff4d548b14b61e8144b690cfa170783",
+      "identifiers": true
+    },
+    "soul/skills/web_search_reader.md": {
+      "ru": "91c6129cb6d2d3002e0ab2505a8f5eb066bbec0bdafe342bacceb9e7ecceb6a2",
+      "en": "84ee4bfb5dd081879004e4bc8a19db341f25b3b89c1521e2176701bebc993d0d",
+      "fr": "b2a1cc40548da13815a7db77b5c74b5794885d83bfdbe0458c48177231cc2a5b",
+      "zh": "b3cb12133c97e1bbc642dde00ba05ca02b85ffd7e8feaa0b568364e2d2d410a1",
+      "identifiers": true
+    },
+    "soul/skills/who-i-am-today.md": {
+      "ru": "2fcf7acdeb448daacf2ae91f201c3f21859fab824f36bb54dca1b564b6f89d1d",
+      "en": "5a4559b58bb4490d432ad346d53f4deed1d08ca7e4cab3c6bfcc7c9270a6bb7c",
+      "fr": "194403355c0f836303391da7bf7836c8e9858f07f9984cfd7fa1752dfb426b3b",
+      "zh": "56782af80a0cbfc1843da0bb11c0dbc054bb9f365c891a1407b3b9a371d3aeb5",
+      "identifiers": true
+    },
+    "soul/skills/windows-paths.md": {
+      "ru": "29aacdbdc259e85c0a4a5f9887ebdc946db098de1759c51443057cba5312097f",
+      "en": "1c6ecebec1fc76f8bcf8d2a2c99031592f8db41eff72e2bf7dcdde043435e23c",
+      "fr": "e5dd21a19496de7789b873e4ddb0ee0ad218479529a2d4a500c42ab0db15569c",
+      "zh": "3964c1368fd1b2a1dce59987a1b0e46dec4156f9d431264011b2ae5e0c7525a5",
+      "identifiers": true
+    },
+    "soul/skills/working_with_hands.md": {
+      "ru": "c92a60986f530da0babcdfa72d87819e430f2269d0bf4101d2f8ab43d313401e",
+      "en": "934a7ef03405d2d4b96f896565de23cb613e33f10fe52bf9dd401ad6b08defb3",
+      "fr": "13d80feefa6b84ca1f1d90cd3488bcddf913bc1cd613d170d3027cc46d75e41b",
+      "zh": "60ec394ab8997d8176b8ef7a414c8a3a8171d6ce666f47bbc0540ebad4ffd6ba",
+      "identifiers": true
+    },
+    "soul/skills/write-your-skills.md": {
+      "ru": "8d2cb3ce8218cf2bbfb2f979e9021d6cd162aaf4cafee3970215f25f5d049d5f",
+      "en": "025534e976caf8dabb87c060517bd2bc6b49e8e06266c8b68c629f21b01a7312",
+      "fr": "3cb4bfaa53a1a2c3c0674df9f641a3e4d48081f5b4ddfb050ff6044e1105fc4a",
+      "zh": "0ff2e857f7cb10803c0b57c57eb11a8f177d133b776fe2dd5e38e2184a36594f",
+      "identifiers": true
+    }
+  }
+}

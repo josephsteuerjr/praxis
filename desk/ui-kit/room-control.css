@@ -1,0 +1,10 @@
+.room-control{display:flex;align-items:center;gap:6px;flex:none}
+.room-control button{display:grid;place-items:center;box-sizing:border-box;width:32px;height:32px;cursor:pointer;background:transparent;color:inherit;border:1px solid currentColor;border-radius:9px;font:600 16px/1 system-ui}
+.room-control .room-panic{color:#d33c41}
+.room-control .room-snow[aria-pressed=true]{color:white;background:#2c6e98;border-color:#2c6e98}
+.room-control button:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+.room-control button:disabled{opacity:.5;cursor:default}
+.room-control span{font-size:12px}
+.room-locked::before{content:"❄";color:#3584ac}
+@media (pointer:coarse){.room-control button{width:42px;height:42px}}
+@media (max-width:780px){.room-control span{position:absolute;width:1px;height:1px;overflow:hidden}}

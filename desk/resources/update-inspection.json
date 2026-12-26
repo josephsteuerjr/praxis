@@ -1,0 +1,212 @@
+{
+  "version": "3.4.0",
+  "platform_notes": {
+    "linux": {
+      "runtime": {
+        "ru": "Обновление через DEB/RPM и пакетный менеджер; из приложения оно на Linux не ставится",
+        "en": "Updated through DEB/RPM and the package manager; on Linux it is not installed from inside the app",
+        "fr": "Mise à jour par DEB/RPM et le gestionnaire de paquets ; sous Linux, elle ne se fait pas depuis l'application",
+        "zh": "通过 DEB/RPM 和包管理器更新；在 Linux 上不能从应用内安装"
+      }
+    },
+    "fedora": {
+      "runtime": {
+        "ru": "Обновление через DEB/RPM и пакетный менеджер; из приложения оно на Linux не ставится",
+        "en": "Updated through DEB/RPM and the package manager; on Linux it is not installed from inside the app",
+        "fr": "Mise à jour par DEB/RPM et le gestionnaire de paquets ; sous Linux, elle ne se fait pas depuis l'application",
+        "zh": "通过 DEB/RPM 和包管理器更新；在 Linux 上不能从应用内安装"
+      }
+    }
+  },
+  "goals": [
+    {
+      "id": "runtime",
+      "title": "Работоспособность после обновления: память читается, ход отвечает, доступные руки на месте; обновление не трогает твои правки, навыки и настройки",
+      "titles": {
+        "en": "Health after the update: memory is read, a turn answers, the available hands are in place; the update leaves your own edits, skills and settings alone",
+        "fr": "Bon fonctionnement après la mise à jour : la mémoire se lit, un tour répond, les mains disponibles sont en place ; la mise à jour ne touche ni tes modifications, ni tes compétences, ni tes réglages",
+        "zh": "更新后的运行状况：记忆可读、回合有响应、可用的手都在；更新不动你自己的修改、技能和设置"
+      }
+    },
+    {
+      "id": "durable_runs",
+      "title": "Ход сохраняет exact checkpoint перед первым вызовом модели. Временная потеря связи ставит `road_wait` и повторяет тот же вход с растущей паузой до 10 раз; успешный шаг сбрасывает счёт. `max_tokens` не исполняет обрезанную руку, сохраняет текст/safe fragment и продолжает с разовым большим потолком. После 10 неудач старый run честно `failed`; «продолжай» создаёт новый run с `continued_from`, а не переписывает историю. Проверь эти пути на fixtures без сети и посмотри сохранённые события",
+      "titles": {
+        "en": "The run saves an exact checkpoint before the first model call. A temporary connection loss creates `road_wait` and retries the same input with a growing pause up to 10 times; a successful step resets the count. `max_tokens` never executes a truncated tool, preserves text/safe fragments and continues with a one-call larger ceiling. After 10 failures the old run is honestly `failed`; an owner's continue creates a new run with `continued_from` instead of rewriting history. Exercise these paths with offline fixtures and inspect the preserved events",
+        "fr": "L’exécution conserve un checkpoint exact avant le premier appel au modèle. Une coupure temporaire crée `road_wait` et recommence la même entrée avec une pause croissante, jusqu’à 10 fois ; un succès remet le compteur à zéro. `max_tokens` n’exécute jamais un outil tronqué, conserve le texte/les fragments sûrs et continue avec un plafond plus grand pour un seul appel. Après 10 échecs, l’ancienne exécution reste honnêtement `failed` ; « continue » du propriétaire crée une nouvelle exécution avec `continued_from`, sans réécrire l’historique. Vérifie ces chemins sur des fixtures hors ligne et inspecte les événements conservés",
+        "zh": "运行会在首次调用模型前保存精确检查点。暂时断连会进入 `road_wait`，以逐渐加长的间隔重试相同输入，最多 10 次；成功步骤会重置计数。`max_tokens` 绝不执行被截断的工具，会保存文本/安全片段，并以仅下一次调用有效的更大上限继续。连续 10 次失败后，旧运行会如实标为 `failed`；所有者说“继续”会创建带 `continued_from` 的新运行，而不是改写历史。请用离线夹具检查这些路径，并查看保留的事件"
+      }
+    },
+    {
+      "id": "owner_inputs",
+      "title": "Прямое письмо владельца из окна или его Telegram DM входит и в heartbeat/задачу/Forge/групповой ход на безопасной checkpoint-границе; ACK только после записи, повтор после рестарта использует тот же binding. Метка `owner_direct` возвращает `reply` в личный канал владельца, а не в текущую группу. Явное «продолжай»/`/continue [run-id]` продолжает подходящий failed новым run. Проверь без реальной отправки другим людям",
+      "titles": {
+        "en": "A direct owner message from the window or their Telegram DM enters a heartbeat/task/Forge/group run at a safe checkpoint boundary; ACK follows persistence, and replay after restart uses the same binding. `owner_direct` routes `reply` back to the owner's private channel, not the current group. Explicit «продолжай»/`/continue [run-id]` continues an eligible failed run as a new run. Test without sending anything to other people",
+        "fr": "Un message direct du propriétaire, depuis la fenêtre ou son DM Telegram, entre aussi dans une exécution heartbeat/tâche/Forge/groupe à une frontière checkpoint sûre ; l’ACK suit l’écriture et la reprise après redémarrage utilise le même lien. `owner_direct` renvoie `reply` vers le canal privé du propriétaire, pas vers le groupe courant. « продолжай »/`/continue [run-id]` explicite continue une exécution failed admissible dans une nouvelle exécution. Teste sans rien envoyer à d’autres personnes",
+        "zh": "所有者从窗口或其 Telegram 私聊发来的直接消息，也会在安全的检查点边界进入 heartbeat/任务/Forge/群组运行；只有持久化后才确认，重启后的重放使用同一绑定。`owner_direct` 会让 `reply` 回到所有者的私人频道，而不是当前群组。明确的“продолжай”/`/continue [run-id]` 会把合适的 failed 运行作为新运行继续。测试时不得向其他人实际发送消息"
+      }
+    },
+    {
+      "id": "browser_playwright",
+      "title": "В рантайме издания есть Playwright 1.65.2 и рука `browser`: open/read/click/input/screenshot/status/close. Сессия принадлежит текущему run, имеет 10-минутный idle lease и cleanup на завершении; Windows использует системный Edge/Chrome без докачки. Схема говорит на языке контекста. Проверь на локальной HTML без сети: DOM, click, input, PNG и отсутствие процессов после close",
+      "titles": {
+        "en": "The edition runtime includes Playwright 1.65.2 and the `browser` hand: open/read/click/input/screenshot/status/close. The session belongs to the current run, has a ten-minute idle lease and cleanup at termination; Windows uses system Edge/Chrome without a download. The schema speaks the context language. Check a local HTML file without network: DOM, click, input, PNG and no processes after close",
+        "fr": "Le runtime de l’édition contient Playwright 1.65.2 et la main `browser` : open/read/click/input/screenshot/status/close. La session appartient à l’exécution courante, avec un bail d’inactivité de dix minutes et un nettoyage à la terminaison ; Windows utilise Edge/Chrome sans téléchargement. Le schéma parle la langue du contexte. Vérifie un HTML local sans réseau : DOM, click, input, PNG et aucun processus après close",
+        "zh": "版本运行时内置 Playwright 1.65.2 和 `browser` 工具：open/read/click/input/screenshot/status/close。会话属于当前运行，空闲租约为 10 分钟，并在终止时清理；Windows 使用系统 Edge/Chrome，无需下载。架构使用上下文语言。请在无网络的本地 HTML 上检查 DOM、点击、输入、PNG，以及 close 后没有残留进程"
+      }
+    },
+    {
+      "id": "resident_skills",
+      "title": "`write_skill` сохраняет не только текст навыка, но и `skill.json`: purpose, trigger и области resident-опоры (`chat`, `group`, `work`, `wake` или `always`). Короткая опора появляется только в выбранной ситуации; старые `resident.md` без метаданных остаются в `always`. Проверь новый навык и что в resident-тексте нет личного",
+      "titles": {
+        "en": "`write_skill` now saves not only the skill body but also `skill.json`: purpose, trigger and the domains of resident guidance (`chat`, `group`, `work`, `wake` or `always`). The short rule appears only in the selected situation; legacy `resident.md` files without metadata stay in `always`. Check a new skill and make sure its resident text contains nothing private",
+        "fr": "`write_skill` enregistre désormais, outre le corps de la compétence, `skill.json` : purpose, trigger et les domaines du repère résident (`chat`, `group`, `work`, `wake` ou `always`). La courte règle n’apparaît que dans la situation choisie ; les anciens `resident.md` sans métadonnées restent dans `always`. Vérifie une nouvelle compétence et l’absence de toute donnée privée dans son texte résident",
+        "zh": "`write_skill` 现在不仅保存技能正文，还保存 `skill.json`：purpose、trigger 以及常驻指引的适用范围（`chat`、`group`、`work`、`wake` 或 `always`）。简短指引只出现在选定情境中；没有元数据的旧 `resident.md` 仍属于 `always`。请检查一个新技能，并确认常驻文本不含私人内容"
+      }
+    },
+    {
+      "id": "claude_window",
+      "title": "В чате текущий статус раскрывает шаги под сообщением. Справа те же шаги открывают JSON, а значок файлов открывает дерево и предпросмотр. Кадр и Навыки открываются своими кнопками. На узком экране чат занимает всю ширину. Проверь переходы, сохранение позиции чтения и остановку хода",
+      "titles": {
+        "en": "In chat, the live status opens the steps under the message. In the right panel the same steps open JSON, and the Files button opens the tree and preview. Frame and Skills open from their own buttons. On a narrow screen, chat uses the full width. Check navigation, reading position and stopping a turn",
+        "fr": "Dans la conversation, le statut en cours déroule les étapes sous le message. À droite, les mêmes étapes ouvrent le JSON et le bouton Fichiers ouvre l’arborescence et l’aperçu. Cadre et Compétences ont chacun leur bouton. Sur un écran étroit, la conversation occupe toute la largeur. Vérifie la navigation, la position de lecture et l’arrêt d’un tour",
+        "zh": "聊天中的实时状态在消息下方展开步骤。右侧面板的相同步骤可展开 JSON，文件按钮可打开文件树和预览。上下文帧和技能有各自的按钮。窄屏上聊天区域占满宽度。请检查页面切换、阅读位置和停止轮次"
+      }
+    },
+    {
+      "id": "clip_voice",
+      "title": "Проверь сохранённый голос и распознавание отдельно. Whisper работает локально. Авто отправляет в Astra только короткие личные голосовые владельца. Для ролика по запросу доступен h.video_read в Python. Проверь выбранный интервал, звук и возврат к сохранённому голосу",
+      "titles": {
+        "en": "Check the saved voice and recognition separately. Whisper is local. Auto sends only short private owner voice notes to Astra. Use h.video_read in Python for requested clips. Check the selected interval, sound and voice restoration",
+        "fr": "Vérifie séparément la voix enregistrée et la reconnaissance. Whisper reste local. Auto transmet à Astra uniquement les courts messages vocaux privés du propriétaire. Pour un extrait demandé, utilise h.video_read dans Python. Vérifie l’intervalle, le son et la restauration de la voix",
+        "zh": "分别检查已保存的声音和语音识别。Whisper 在本机运行。自动模式仅将所有者的简短私聊语音发送到 Astra。需要分析视频时可在 Python 中调用 h.video_read。请检查所选时段、音频和声音恢复"
+      }
+    },
+    {
+      "id": "active_workers",
+      "title": "Справа проверь активных субагентов и вызовы каждого. Под новым запросом должна остаться одна строка состояния. Проверь восстановление инструментов и отсутствие повторных действий после остановки",
+      "titles": {
+        "en": "Check active workers and their calls in the right panel. A new request should have one status line. Check tool recovery and ensure completed actions are not repeated after interruption",
+        "fr": "Vérifie les agents actifs et leurs appels à droite. Une seule ligne d’état doit accompagner la nouvelle demande. Vérifie la reprise des outils et l’absence de répétition des actions terminées après interruption",
+        "zh": "检查右侧的活动子智能体及各自的工具调用。新请求下应只有一行状态。检查工具恢复，确认中断后不会重复已完成的操作"
+      }
+    },
+    {
+      "id": "tasks_panel",
+      "title": "Панель «Задачи»: воркер со статусом `stalled` или `timed_out` считается завершённым, как в ядре, — закрытые задачи с такими воркерами больше не стоят в активных. Часто канал спрашивает, только пока воркер правда работает (запущен, ждёт старта или только что был жив); единицы, которые лишь ждут подтверждения остановки, больше не держат частый опрос всё время, пока открыто окно. Открой задачи с остановившимися воркерами: в активных остаётся только правда незаконченное",
+      "titles": {
+        "en": "Tasks panel: a worker with status `stalled` or `timed_out` counts as finished, as in the core — closed tasks with such workers no longer stand under active. The panel asks the channel often only while a worker is really at work (running, waiting to start or seen alive a moment ago); units that only wait for an unproven Stop no longer keep the fast polling for as long as the window is open. Open the tasks with stalled workers: only what is truly unfinished stays there",
+        "fr": "Panneau « Tâches » : un ouvrier au statut `stalled` ou `timed_out` compte comme terminé, comme dans le cœur — les tâches closes avec de tels ouvriers ne restent plus dans les actives. Le panneau demande souvent au canal seulement pendant qu'un ouvrier travaille vraiment (en cours, en attente de démarrage ou vu vivant à l'instant) ; les unités qui n'attendent qu'un Stop non prouvé ne maintiennent plus le rythme rapide tant que la fenêtre est ouverte. Ouvre les tâches aux ouvriers arrêtés : seuls restent là les éléments réellement inachevés",
+        "zh": "“任务”面板：状态为 `stalled` 或 `timed_out` 的工作单元与内核一样视为已结束——带这类单元的已关闭任务不再挂在活跃列表里。只有当确实有工作单元在干活（运行中、等待启动或刚刚还活着）时，面板才频繁询问通道；仅在等待停止被证实的单元，不会再让窗口开着时一直快速轮询。打开有停滞单元的任务看看：留在那里的只有真正未完成的"
+      }
+    },
+    {
+      "id": "voice_cards",
+      "title": "Голосовые карточки окна спрашивают канал о расшифровке, пока она не готова. Отказ канала (файла нет, это не входящее аудио) — окончательный ответ 4xx; потеря связи — повтор с растущей паузой до пяти минут. Прежде карточка с пропавшим файлом спрашивала каждые 2,5 с, и канал писал предупреждение на каждый запрос. Проверь чат с голосовыми: расшифровки на месте, новых строк `канал: GET /api/voice/attachment упал` в журнале канала нет",
+      "titles": {
+        "en": "The window's voice cards ask the channel about a transcript until it is ready. A refusal from the channel (file missing, not an incoming audio original) is a final 4xx answer; a lost connection is asked again with a growing pause, up to five minutes. Before, a card whose file was gone asked every 2.5 s and the channel logged a warning per request. Check a chat with voice messages: transcripts are in place and the channel log has no new `канал: GET /api/voice/attachment упал` lines",
+        "fr": "Les cartes vocales de la fenêtre demandent la transcription au canal tant qu'elle n'est pas prête. Un refus du canal (fichier absent, pas un original audio entrant) est une réponse 4xx définitive ; une connexion perdue est redemandée avec une pause croissante, jusqu'à cinq minutes. Avant, une carte dont le fichier avait disparu demandait toutes les 2,5 s et le canal journalisait un avertissement par requête. Vérifie une conversation avec des messages vocaux : les transcriptions sont là et le journal du canal n'a plus de nouvelles lignes `канал: GET /api/voice/attachment упал`",
+        "zh": "窗口的语音卡片会向通道询问转写，直到转写就绪。通道的拒绝（文件不存在、不是传入的原始音频）是最终的 4xx 回答；连接丢失会按逐渐加长的间隔再次询问，最长五分钟。以前文件丢失的卡片每 2.5 秒询问一次，通道对每个请求记一条警告。检查带语音消息的对话：转写都在，通道日志里不再新增 `канал: GET /api/voice/attachment упал` 行"
+      }
+    },
+    {
+      "id": "stop_receipt",
+      "title": "Остановка воркера Windows через его Job отвечает и на квитанцию Stop: `stop.json` получает `settled` от того же доказательства опеки (`custody-recovery.json`), а не остаётся `pending` или `unresolved`. Квитанции юнитов, восстановленных раньше, не переписываются — доказательство связано с историей юнита. Юнит без метки рождения процесса допускается к подготовке восстановления, когда записанная личность его супервизора показывает, что того больше нет; прежде восстановление отказывало («личность не подтверждена»). При следующей остановке воркера проверь: запись Stop в его папке — `settled`",
+      "titles": {
+        "en": "Stopping a Windows worker through its Job now answers the Stop receipt too: `stop.json` gets `settled` from the same custody proof (`custody-recovery.json`) instead of staying `pending` or `unresolved`. Receipts of units recovered earlier are not rewritten — a proof is bound to the unit's history. A unit launched without a process birth mark can be prepared for recovery when the recorded identity of its supervisor shows it gone; before, recovery refused it as unconfirmed. At the next worker stop, check: the Stop record in its folder reads `settled`",
+        "fr": "L'arrêt d'un ouvrier Windows via son Job répond maintenant aussi au reçu Stop : `stop.json` passe à `settled` par la même preuve de garde (`custody-recovery.json`) au lieu de rester `pending` ou `unresolved`. Les reçus des unités récupérées plus tôt ne sont pas réécrits — une preuve est liée à l'historique de l'unité. Une unité lancée sans marque de naissance du processus peut être préparée pour la récupération quand l'identité enregistrée de son superviseur montre qu'il n'est plus là ; avant, la récupération la refusait comme non confirmée. Au prochain arrêt d'un ouvrier, vérifie : l'enregistrement Stop de son dossier indique `settled`",
+        "zh": "通过 Job 停止 Windows 工作单元时，现在也会答复 Stop 回执：`stop.json` 由同一份托管证明（`custody-recovery.json`）写成 `settled`，不再停留在 `pending` 或 `unresolved`。更早恢复的单元回执不会被改写——证明与单元历史绑定。没有进程出生标记的单元，在其监督进程的已记录身份表明它已不在时，可以进入恢复准备；此前恢复会以“身份未确认”拒绝。下次停止工作单元时检查：其文件夹里的 Stop 记录为 `settled`"
+      }
+    },
+    {
+      "id": "self_library",
+      "title": "Карта тела и каталог навыков стоят в персоне каждого хода: восемь разделов карты на языке контекста и полный каталог навыков с диска — прежде указатель на навык ехал только в личке владельца. Проверь в следующем ходе, что карта и каталог видны; выключатель — `helene.json` → `env` → `PRAXIS_SELF_LIBRARY: \"off\"`",
+      "titles": {
+        "en": "The body map and the skill catalog stand in the persona of every turn: eight sections of the map in the context language and the complete skill catalog read from disk — before, a skill pointer travelled only in the owner's private chat. Check in your next turn that the map and the catalog are there; switch — `helene.json` → `env` → `PRAXIS_SELF_LIBRARY: \"off\"`",
+        "fr": "La carte du corps et le catalogue des compétences figurent dans la persona de chaque tour : huit sections de la carte dans la langue du contexte et le catalogue complet des compétences lu sur le disque — auparavant, un pointeur de compétence ne voyageait que dans le dialogue privé du propriétaire. Vérifie au tour suivant que la carte et le catalogue sont là ; interrupteur — `helene.json` → `env` → `PRAXIS_SELF_LIBRARY: \"off\"`",
+        "zh": "身体地图与技能目录出现在每个回合的人设里：地图按上下文语言给出八个章节，技能目录则完整地从磁盘读取——此前技能指引只在主人的私聊里出现。在下一个回合确认地图与目录都在；开关——`helene.json` → `env` → `PRAXIS_SELF_LIBRARY: \"off\"`"
+      }
+    },
+    {
+      "id": "room_orientation",
+      "title": "Ход в теме форума открывается ориентиром: комната, её темы и последнее сообщение до пяти соседних тем — с ключом, который принимает рука `read_other_chat`. Проверь на живой теме; выключатель — `PRAXIS_ROOM_ORIENTATION: \"off\"`",
+      "titles": {
+        "en": "A turn in a forum topic opens with where it stands: the room, its topics and the last message of up to five neighbouring topics, each with the key the `read_other_chat` hand accepts. Check on a live topic; switch — `PRAXIS_ROOM_ORIENTATION: \"off\"`",
+        "fr": "Un tour dans un sujet de forum s'ouvre sur un repère : le salon, ses sujets et le dernier message de jusqu'à cinq sujets voisins, avec la clé qu'accepte la main `read_other_chat`. Vérifie sur un sujet réel ; interrupteur — `PRAXIS_ROOM_ORIENTATION: \"off\"`",
+        "zh": "在论坛话题里的回合以方位说明开头：所在房间、其话题、以及至多五个相邻话题的最后一条消息，并附上 `read_other_chat` 手接受的键。在真实话题上确认；开关——`PRAXIS_ROOM_ORIENTATION: \"off\"`"
+      }
+    },
+    {
+      "id": "memory_fold",
+      "title": "Свёртка памяти: предложение свёртки называет, каким давлением занято окно; при жёстком давлении `memory_compact` с действием prepare берёт самые старые горячие сообщения раньше старой работы refresh; доводы `source_kind` (auto или hot) и `budget_chars` (от 1 до 96000, по умолчанию 48000) сворачивают большие партии. Давление, которое ни одна свёртка не снимет, не предлагается как жёсткое. Проверь, что рука принимает оба довода",
+      "titles": {
+        "en": "Memory fold: a fold offer names the pressure the window is under; under hard pressure `memory_compact` with the prepare action takes the oldest hot messages before old refresh work; the arguments `source_kind` (auto or hot) and `budget_chars` (1 to 96000, 48000 by default) fold large batches. A pressure no fold can relieve is not offered as hard. Check that the hand accepts both arguments",
+        "fr": "Pliage de mémoire : une proposition de pliage nomme la pression qui pèse sur la fenêtre ; sous pression forte, `memory_compact` avec l'action prepare prend les messages chauds les plus anciens avant l'ancien travail de refresh ; les arguments `source_kind` (auto ou hot) et `budget_chars` (de 1 à 96000, 48000 par défaut) plient de gros lots. Une pression qu'aucun pliage ne soulage n'est pas proposée comme forte. Vérifie que la main accepte les deux arguments",
+        "zh": "记忆折叠：折叠建议会说明窗口承受的是哪种压力；在硬压力下，`memory_compact` 的 prepare 动作会先取最旧的热消息，再处理旧的 refresh 工作；参数 `source_kind`（auto 或 hot）与 `budget_chars`（1 到 96000，默认 48000）可折叠大批量。任何折叠都缓解不了的压力不会被当作硬压力提出。确认这只手接受这两个参数"
+      }
+    },
+    {
+      "id": "frame_scope",
+      "title": "Кадр стал шире для любой аудитории: тело `memory/INDEX.md` и досье присутствующих целиком едут и в ходах без владельца. Наружу охраняет только механический кред-пол; что говорить вслух — твоё решение по правилам аудитории владельца. Вернуть прежнее: `PRAXIS_FRAME_INDEX_BODY: \"off\"`, `PRAXIS_DOSSIER_FRAME_CHARS: \"6000\"`",
+      "titles": {
+        "en": "The frame is wider for every audience: the body of `memory/INDEX.md` and the whole dossiers of those present now travel in turns without the owner too. What leaves you outward is guarded by the credential floor alone; what to say aloud is your decision under the owner's audience rules. Back as before: `PRAXIS_FRAME_INDEX_BODY: \"off\"`, `PRAXIS_DOSSIER_FRAME_CHARS: \"6000\"`",
+        "fr": "Le cadre s'élargit pour tout public : le corps de `memory/INDEX.md` et les dossiers complets des personnes présentes voyagent aussi dans les tours sans le propriétaire. Ce qui sort de toi n'est gardé que par le garde-fou d'identifiants ; quoi dire à voix haute reste ta décision selon les règles d'audience du propriétaire. Comme avant : `PRAXIS_FRAME_INDEX_BODY: \"off\"`, `PRAXIS_DOSSIER_FRAME_CHARS: \"6000\"`",
+        "zh": "对任何受众，上下文帧都更宽了：`memory/INDEX.md` 的正文和在场者的完整档案现在也会出现在没有主人的回合里。向外发出的内容只由凭据底线把关；说什么由你按主人的受众规则决定。恢复原状：`PRAXIS_FRAME_INDEX_BODY: \"off\"`、`PRAXIS_DOSSIER_FRAME_CHARS: \"6000\"`"
+      }
+    },
+    {
+      "id": "room_tape",
+      "title": "Продукт больше не задаёт `PRAXIS_GROUP_TAPE_CHARS` и `PRAXIS_TAPE_CHARS`: лента комнат и тем форума едет без потолка знаков, 5500 знаков остаются только личке без владельца. Явные значения в `helene.json` → `env` продолжают действовать",
+      "titles": {
+        "en": "The product no longer sets `PRAXIS_GROUP_TAPE_CHARS` and `PRAXIS_TAPE_CHARS`: the tape of rooms and forum topics travels without a character ceiling; 5500 characters remain only for a private chat without the owner. Explicit values in `helene.json` → `env` still apply",
+        "fr": "Le produit ne définit plus `PRAXIS_GROUP_TAPE_CHARS` ni `PRAXIS_TAPE_CHARS` : le fil des salons et des sujets de forum voyage sans plafond de caractères ; 5500 caractères restent seulement pour un dialogue privé sans le propriétaire. Les valeurs explicites dans `helene.json` → `env` continuent de s'appliquer",
+        "zh": "产品不再设置 `PRAXIS_GROUP_TAPE_CHARS` 和 `PRAXIS_TAPE_CHARS`：房间与论坛话题的消息带不再有字符上限；5500 字符只保留给没有主人的私聊。`helene.json` → `env` 里的显式值仍然生效"
+      }
+    },
+    {
+      "id": "stock_skills",
+      "title": "Стоковые навыки в порядке: назначения в INDEX навыков (четыре языка) следуют самим навыкам, правило анти-повтора держит свою область, один возврат — одна работа. Штатные файлы обновились с учётом предыдущей поставки — проверь, что твои собственные навыки и правки на месте",
+      "titles": {
+        "en": "Stock skills are in order: the purposes in the skill INDEX (four languages) follow the skills themselves, the anti-repeat rule keeps its scope, and one return is one piece of work. The stock files were refreshed with the previous shipment in mind — check that your own skills and edits are in place",
+        "fr": "Les compétences d'origine sont en ordre : les destinations dans l'INDEX des compétences (quatre langues) suivent les compétences elles-mêmes, la règle anti-répétition garde son périmètre, et un retour est un seul travail. Les fichiers d'origine ont été actualisés en tenant compte de la livraison précédente — vérifie que tes propres compétences et modifications sont en place",
+        "zh": "自带技能已整理有序：技能 INDEX 中的说明（四种语言）与各技能本身一致，防重复规则保持原有范围，一次返回就是一件工作。自带文件已结合上一次发行更新——确认你自己的技能和修改都还在"
+      }
+    },
+    {
+      "id": "scroll_physics",
+      "title": "Окно: тихий перемер больше не сдвигает прокрутку на всю дельту диапазона — контент, растущий ниже сгиба, не тянет ленту вниз, растущее поле ввода не уводит её вверх при печати, а прокрутка, стоявшая вверху, остаётся вверху и показывает новые ходы. Баг от владельца 03.12: «правая панель и все меню уезжают вниз, при печати лента дрожит и уезжает вверх». Проверь в окне",
+      "titles": {
+        "en": "Window: the quiet remeasure no longer shifts the scroll by the whole range delta — content growing below the fold no longer drags the feed down, a growing composer no longer pulls it up while typing, and a scroll that stood at the top stays there and shows new turns. Bug reported by the owner on 03.12: the right panel and every menu kept sliding down; while typing the feed shook and slid up. Check in the window",
+        "fr": "Fenêtre : un remesurage silencieux ne décale plus le défilement de tout l'écart de plage — un contenu qui grandit sous le pli ne tire plus le fil vers le bas, un champ de saisie qui grandit ne le pousse plus vers le haut pendant la frappe, et un défilement resté en haut y reste et montre les nouveaux tours. Anomalie signalée par le propriétaire le 03.12 : le panneau droit et tous les menus glissaient vers le bas ; pendant la frappe, le fil tremblait et remontait. Vérifie dans la fenêtre",
+        "zh": "窗口：静默重测不再把滚动位置移动整个滚动范围的变化量——折叠线下方增长的内容不再把消息流往下拽，输入框变高不再在打字时把消息流往上推，原本停在顶部的滚动会留在顶部并显示新回合。主人 03.12 报告的缺陷：右侧面板和所有菜单一直往下滑，打字时消息流抖动并上移。在窗口里确认"
+      }
+    },
+    {
+      "id": "vision_glm54",
+      "title": "`glm-5.4` — зрячая модель: вложенные картинки предлагаются ей на Z.ai Messages (проверено живьём 03.12). Список зрячих моделей теперь один во всём коде и держится тестом. Проверь на картинке в своей роли",
+      "titles": {
+        "en": "`glm-5.4` is a sighted model: attached pictures are offered to it on Z.ai Messages (live-verified on 03.12). The list of sighted models is now one across the code and is held by a test. Check with a picture on your role",
+        "fr": "`glm-5.4` est un modèle voyant : les images jointes lui sont proposées sur Z.ai Messages (vérifié en conditions réelles le 03.12). La liste des modèles voyants n'en est plus qu'une dans tout le code, et un test la tient. Vérifie avec une image sur ton rôle",
+        "zh": "`glm-5.4` 是能看见图像的模型：在 Z.ai Messages 上会向它提供附带的图片（03.12 实测确认）。能看见图像的模型清单现在在整个代码里是同一份，并由测试守住。用一张图片在你的角色上确认"
+      }
+    },
+    {
+      "id": "provider_credentials",
+      "title": "Ключи моделей привязаны к протоколу и адресу API. Проверь переключение туда и обратно на двух тестовых адресах одного протокола с разными ключами, включая запрос списка моделей. В отчёте не показывай значения ключей",
+      "titles": {
+        "en": "Model keys are bound to their API protocol and address. Test switching back and forth between two test endpoints with the same protocol and different keys, including listing models. Keep key values out of the report",
+        "fr": "Les clés des modèles sont liées au protocole et à l’adresse de l’API. Vérifie l’aller-retour entre deux adresses de test du même protocole avec des clés distinctes, y compris la liste des modèles. Garde les valeurs des clés hors du compte rendu",
+        "zh": "模型密钥与 API 协议和地址绑定。请用同一协议下两个使用不同密钥的测试地址验证往返切换，包括获取模型列表。报告中不要显示密钥值"
+      }
+    },
+    {
+      "id": "compatibility",
+      "title": "Совместимость новой версии с собственными правками, памятью, навыками и настройками",
+      "titles": {
+        "en": "Compatibility of the new version with your own edits, memory, skills and settings",
+        "fr": "Compatibilité de la nouvelle version avec tes propres modifications, ta mémoire, tes compétences et tes réglages",
+        "zh": "新版本与你自己的修改、记忆、技能和设置的兼容性"
+      }
+    }
+  ]
+}

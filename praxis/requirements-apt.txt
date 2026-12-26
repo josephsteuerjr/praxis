@@ -1,0 +1,37 @@
+# Explicit security dependencies; minimum versions are checked during the image build.
+ca-certificates
+libbrotli1
+
+# Runtime utilities already used by Praxis.
+git
+libcairo2
+chromium
+
+# Headless Office editing/conversion without Base, Math, report-builder or GUI extras.
+libreoffice-writer-nogui
+libreoffice-calc-nogui
+libreoffice-impress-nogui
+
+# Cyrillic/Unicode coverage and metric-compatible substitutes for common MS fonts.
+# These are freely redistributable and require no msttcorefonts EULA prompt.
+fonts-dejavu-core
+fonts-liberation
+fonts-noto-core
+fonts-noto-color-emoji
+fonts-crosextra-carlito
+fonts-crosextra-caladea
+
+# Рабочий набор shell (09.11): поиск, json, сеть, архивы, патчи, сборка, диагностика, медиа.
+ripgrep
+jq
+curl
+wget
+unzip
+zip
+patch
+file
+tree
+lsof
+sqlite3
+ffmpeg
+make
