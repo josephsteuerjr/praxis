@@ -1,0 +1,104 @@
+{
+  "assets": {
+    "Helene-3.7.1-source.zip": {
+      "size": 76597291,
+      "sha256": "7416f66c2a7be6079aa1138203bd6a225c9b8cf6e3406956a16b1b353269edfa"
+    },
+    "Helene-3.7.1.zip": {
+      "size": 609452715,
+      "sha256": "e0f62fe84d0f75970d62613ffe379983334fe7e67880e5577bac769feef1197f"
+    },
+    "Helene-3.7.1-linux-x86_64.zip": {
+      "size": 955871616,
+      "sha256": "63c0762f961df05cbbac8a81df793b817fb51e27aff5150f49802a8dd2555dd2"
+    },
+    "Helene-3.7.1-fedora-x86_64.zip": {
+      "size": 958901078,
+      "sha256": "1ec6aa8a9d7d115248571f3571458eb3813360bacf8b0785142998f0b023e93f"
+    },
+    "Helene-3.7.1-server-linux-arm64.zip": {
+      "size": 21118655,
+      "sha256": "321a1beaa11a1ba14004444c0646288621e138325a06cd044459fc5fc8914025"
+    },
+    "Helene-3.7.1-macos-arm64.zip": {
+      "size": 352071179,
+      "sha256": "7bb038e597d8e4b3857f4780d8653cf75094792bca6668a3d9f6d056c1aa30e1"
+    },
+    "Helene-3.7.1-macos-x86_64.zip": {
+      "size": 353262069,
+      "sha256": "c3387ac8673ba637795c902ef9fa26dfcba1c5cf016c7e6495e5399bbc5f4dca"
+    },
+    "Helene-3.7.1-fedora-x86_64.zip.sha256": {
+      "size": 97,
+      "sha256": "1656f7ff7e923ff666eb29bb3e4d42c9cbbe7841bf49a7c33d636038481de280"
+    },
+    "Helene-3.7.1-linux-x86_64.zip.sha256": {
+      "size": 96,
+      "sha256": "90d218a8d1ade2eb0d694350e7684614d6cee6082a30ed8b5e1646fe4fe7246c"
+    },
+    "Helene-3.7.1-macos-arm64.zip.sha256": {
+      "size": 95,
+      "sha256": "128c60c219fba9d7008d16153dc4fc99f6da98f6936bd008ec6bc8c756ee5470"
+    },
+    "Helene-3.7.1-macos-x86_64.zip.sha256": {
+      "size": 96,
+      "sha256": "b86db0eccfdc62f31212a52318f59ff6e754b0fd0e1eb0ede0874ba8774695d2"
+    },
+    "Helene-3.7.1-server-linux-arm64.zip.sha256": {
+      "size": 102,
+      "sha256": "37d82a1767451f3c2d8594de1a8827236f972181b6e69b2b82cd0c302a47c5c7"
+    },
+    "Helene-3.7.1-source.zip.sha256": {
+      "size": 90,
+      "sha256": "8ceb6c0bad87c8ee30f6beab5ef27cf20fb9b2ff18651780f5af090071f91233"
+    },
+    "Helene-3.7.1.zip.sha256": {
+      "size": 83,
+      "sha256": "1c01825c5243fa27dc92d51da4d3f5c08bf35fcf90ba7d1c0871a87c22cf89df"
+    },
+    "SHA256SUMS": {
+      "size": 659,
+      "sha256": "9a912de23757b070480e16b3c44cfe3d18298e0f5d0aa0292a223366119c2ba9"
+    }
+  },
+  "inputs": {
+    "windows-x86_64": {
+      "id": 17937046172,
+      "bytes": 686067151,
+      "sha256": "76eab32d8db9bcf675662ed90404e42e8fb6cd4e6804a12332d477caa9713861",
+      "asset": "Helene-3.7.1.zip"
+    },
+    "debian-x86_64": {
+      "id": 17936965924,
+      "bytes": 1032485952,
+      "sha256": "250302346a43417263fa977e2558372711cc9f28812a1b1083778196ec01ffdb",
+      "asset": "Helene-3.7.1-linux-x86_64.zip"
+    },
+    "fedora-x86_64": {
+      "id": 17936687674,
+      "bytes": 1035515417,
+      "sha256": "a877724284e3b4a7027299f721666b5816a8317023ea1d566e74a183f042000d",
+      "asset": "Helene-3.7.1-fedora-x86_64.zip"
+    },
+    "server-linux-arm64": {
+      "id": 17935389264,
+      "bytes": 97733039,
+      "sha256": "a2e82c754bd9165e9051fe05bdf240d9fc197a97b56a77d1b75c6ea5a7555c2e",
+      "asset": "Helene-3.7.1-server-linux-arm64.zip"
+    },
+    "macos-arm64": {
+      "id": 17937850469,
+      "bytes": 428685483,
+      "sha256": "c5834b7bd4dbb06c8de89287ab032e0dfc8d2034029ad6c23a008f9c0ee6f592",
+      "asset": "Helene-3.7.1-macos-arm64.zip"
+    },
+    "macos-x86_64": {
+      "id": 17937401234,
+      "bytes": 429876385,
+      "sha256": "a2a1a44e77471c77ebb137c53bf99f2cc105978178e8e27337774104043c9c05",
+      "asset": "Helene-3.7.1-macos-x86_64.zip"
+    }
+  },
+  "body": "b49e920d7f8ed14dfd5ff794dddf3b01edb8b665cd05e19b988175e00a14ec4a",
+  "commit": "dc4835ab74ca97c999b86887ca2ff729966ddc2f"
+}
