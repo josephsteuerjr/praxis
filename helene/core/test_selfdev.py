@@ -162,11 +162,16 @@ class SelfdevFlow(unittest.TestCase):
         self.assertIn(f'proposal(action="submit", id="{pid}"', msg)
         self.assertNotIn("VALUE = 2", (self.repo / "core.py").read_text(encoding="utf-8"))
 
-        # Повторный submit того же id перепрогоняет гейт и мёржит на вердикте.
+        # A second caller's green summary is not an execution receipt.
         with mock.patch.object(selfdev, "run_tests",
                                return_value={"ok": True, "status": "passed", "blocking": False,
                                              "summary": "1 тестов, зелёные"}):
             msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
+        self.assertEqual(msg.submission_status, 'refused')
+        self.assertEqual(selfdev.get(pid)['status'], 'proposed')
+        self.assertNotIn('VALUE = 2', (self.repo / 'core.py').read_text(encoding='utf-8'))
+        # Neither mock above started a gate. The first real one can now run.
+        msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         item = selfdev.get(pid)
         self.assertEqual(item["status"], "merged")
         self.assertIn("тесты зелёные", msg)

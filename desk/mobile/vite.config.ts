@@ -1,11 +1,11 @@
 import { defineConfig } from "vite";
-import { devOverride } from "../ui-kit/vite-dev";
+import { devOverride, programShell } from "../ui-kit/vite-dev";
 
 // Compatibility shell for /m/ bookmarks. The bot provides the current entry.
 export default defineConfig({
   base: "/m/",
   clearScreen: false,
-  plugins: [devOverride()],
+  plugins: [devOverride(), programShell()],
   server: {
     port: 5175,
     strictPort: true,

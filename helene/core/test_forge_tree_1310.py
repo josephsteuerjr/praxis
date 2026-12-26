@@ -16,6 +16,8 @@ import forge_worker
 
 class WorkerTree(unittest.TestCase):
     def setUp(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(mock.patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

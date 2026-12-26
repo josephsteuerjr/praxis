@@ -93,10 +93,22 @@ def enabled(ctx) -> bool:
 
 
 @contextmanager
-def bind(*, system, ctx, dynamic):
+def bind(*, system, ctx, dynamic, frozen_k=None):
     # Retain current context for revalidation at EACH call; nested/off turns must
     # mask the outer binding. No source reads or copying in the default path.
-    value = (system, ctx, dynamic) if enabled(ctx) else None
+    value = None
+    if enabled(ctx):
+        # Voice supplies its actual K. Standalone clients bind a single K too;
+        # a failed read still takes the explicit live fallback in select().
+        if frozen_k is None:
+            try:
+                soul = frame_shadow._read(frame_shadow.BASE / 'soul' / 'SOUL.md')
+                voice = frame_shadow._read(frame_shadow.BASE / 'soul' / 'VOICE.md')
+                frozen_k = (soul, voice, frame_shadow._zone_k(soul=soul, voice=voice, ctx=ctx),
+                            frame_shadow.owner_locator(ctx, frame_shadow.BASE / 'soul' / 'skills'))
+            except (OSError, ValueError, KeyError):
+                frozen_k = None
+        value = (system, ctx, dynamic, frozen_k)
     token = _BOUND.set(value)
     coverage_token = _COVERAGE.set(None)
     try:
@@ -123,11 +135,11 @@ def select(*, system, messages, tools):
                'status': 'fallback', 'resume_variant': 'live'}
     # Ordinary DM and root-group frames are reciprocal with KEAT selection:
     # neither may produce a mixed request (new system plus legacy tape).
-    _, bound_ctx, _ = bound
+    _, bound_ctx, _, _ = bound
     if _ordinary_dm(bound_ctx) or _root_group(bound_ctx):
         receipt['keat_required'] = True
     try:
-        _, ctx, dynamic = bound
+        _, ctx, dynamic, frozen_k = bound
         if not isinstance(dynamic, str):
             raise ValueError('unsupported transport')
         # Reuse the measure envelope's fresh source selector, never prepare(),
@@ -138,12 +150,17 @@ def select(*, system, messages, tools):
         voice = frame_shadow._read(frame_shadow.BASE / 'soul' / 'VOICE.md')
         if not soul.strip() or not voice.strip():
             raise ValueError('missing constitution')
-        expected_k = frame_shadow._zone_k(soul=soul, voice=voice, ctx=ctx)
+        if frozen_k is None or (soul, voice) != frozen_k[:2]:
+            raise ValueError('constitution changed before assembly')
+        expected_k = frozen_k[2]
         coverage = {}
         candidate = frame_measure.assemble(
             ctx=copy.deepcopy(ctx), live_sections=[], messages=[], coverage=coverage,
-            tools=copy.deepcopy(tools if tools is not None else []))
-        if not candidate['system'].startswith(expected_k + frame_shadow.separator('E')):
+            tools=copy.deepcopy(tools if tools is not None else []), k=expected_k,
+            owner_skills=frozen_k[3])
+        if (not candidate['system'].startswith(expected_k + frame_shadow.separator('E'))
+                or soul != frame_shadow._read(frame_shadow.BASE / 'soul' / 'SOUL.md')
+                or voice != frame_shadow._read(frame_shadow.BASE / 'soul' / 'VOICE.md')):
             raise ValueError('constitution changed during assembly')
         selected = candidate['system'] + dynamic + frame_language.text('frame.live_canary')
         if not isinstance(selected, str) or not selected.strip():

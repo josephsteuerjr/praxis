@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 
 #: Интерпретатор прогона, безопасный для shell-строки проверки.
@@ -24,8 +25,13 @@ import forge_verify
 
 class CompleteForgeCase(unittest.TestCase):
     def setUp(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(mock.patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
+        # Build farms can place TEMP in a checkout: discovery of this non-Git
+        # fixture must not accidentally enumerate the outer repository.
+        self.enterContext(mock.patch.dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.base)))
         self.project = self.base / "project"
         self.project.mkdir()
         (self.project / "app.py").write_text(
@@ -191,8 +197,8 @@ class CompleteForgeCase(unittest.TestCase):
         with mock.patch.object(forge, "agent", return_value="spawned pid 42") as spawn:
             result = forge.swarm(task_id, "start")
             first = forge_swarm.load(forge._task_dir(task_id))['nodes'][0]
-            self.assertIn('[pending]', result)
-            self.assertEqual(first['status'], 'pending')
+            self.assertIn('[admission_failed]', result)
+            self.assertEqual(first['status'], 'admission_failed')
             self.assertEqual(first['agent_id'], '')
             self.assertIn('spawned pid 42', first['error'])
             reserved = first['reserved_agent_id']

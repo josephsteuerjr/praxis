@@ -141,17 +141,16 @@ EN: dict[str, dict] = {
               "limit": "how many entries to list"},
     },
     "write_skill": {
-        "d": ("Create or deliberately rewrite a skill and its place in your work. Read the "
-              "previous body in full before rewriting it. purpose says what the skill is for; "
-              "trigger says when to open it BEFORE acting and what skipping it costs; domains "
-              "select where short resident guidance appears: chat/group/work/wake or always; "
-              "resident is that short guidance, or '' to remove residency. A resident needs at "
-              "least one domain; an empty one needs []. from_note is the source note id or ''."),
+        "d": ("Create or edit a skill. For a new skill, provide name, content, purpose and trigger. "
+              "For edits, provide name and only the fields to change. Read the entire body before "
+              "replacing content. To add resident guidance, set resident and domains "
+              "(chat/group/work/wake or always alone). You can then change domains alone. "
+              "Either resident='' or domains=[] deletes the resident guidance."),
         "p": {"name": "skill name and address",
               "content": "complete Markdown body of the skill",
               "purpose": "one line: the useful result this skill provides",
               "trigger": "one line without |: when to open before acting and what skipping costs",
-              "domains": "residency situations; [] when resident=''",
+              "domains": "when to show resident; [] deletes the resident guidance",
               "resident": "short resident guidance; '' removes residency",
               "from_note": "id of the source note, or '' when there is none"},
     },
@@ -314,7 +313,7 @@ EN: dict[str, dict] = {
     "my_agenda": {"d": "What you have set yourself for a deadline — your intentions, not a backlog."},
     "unschedule": {"d": "Drop a scheduled intention by id.",
                    "p": {"task_id": "id of the intention to drop"}},
-    "memory_compact": {'d': 'In THIS turn: prepare gives exact complete bounded sources and selection. Read them, author your own recap, then fold(selection,text). Originals and unselected tail remain. No auxiliary generation or hard-threshold bypass. list/read inspect; rewrite preserves prior text. read returns one exact page with sha256, next_start_char and eof; continue with start_char=next_start_char and expected_sha256=sha256. A version_conflict requires restarting at 0. Episodic memory only, not tool history.', 'p': {'action': 'prepare | fold | list | read | rewrite | refold | status | stop', 'place': 'chat_id/place; empty = current chat; refold accepts all', 'compact_id': 'compact id (cmp-…) for read/rewrite', 'text': 'Your own recap for fold/rewrite; no helper authors it', 'tier': 'compact tier: 1 over messages, higher over compacts', 'since': 'ISO date: only compacts ending no earlier than it', 'limit': 'prepare source count (auto up to 100, hot up to 500; default 50), rows to show (list) or reissue (refold)', 'source_kind': 'prepare only: under hard pressure auto takes the hot prefix before old refresh work; soft pressure keeps refresh first. An explicit compact_id keeps its exact target. hot takes the provable old hot prefix, keeps the latest message and skips refresh and tiers', 'budget_chars': 'prepare only: budget for complete JSON sources, default 48000; up to 96000 explicitly. One source (two for tiers) may exceed it and is never clipped', 'selection': 'Exact selection returned by prepare, required for fold', 'start_char': 'read only: exact Unicode character offset; use next_start_char', 'expected_sha256': 'read only: sha256 from the first page; required for continuation'}},
+    "memory_compact": {'d': 'In THIS turn: prepare provides exact complete bounded sources and selection. Read them, author your own recap, then fold(selection,text). Originals and unselected tail remain. No auxiliary generation or hard-threshold bypass. list/read inspect; rewrite preserves prior text. read returns one exact page with sha256, next_start_char and eof; continue with start_char=next_start_char and expected_sha256=sha256. A version_conflict requires restarting at 0. Episodic memory only, not tool history. Legacy refold remains in the schema but refuses background authorship; use prepare/fold. accept rechecks the offer against its saved keep target. If previous_compact is present, read it with the new sources and write one combined recap. previous_compact_exceeds_tool_view returns no selection.', 'p': {'action': 'prepare | accept | fold | list | read | rewrite | refold | status | stop', 'place': 'chat_id/place; empty = current chat; refold accepts all', 'compact_id': 'compact id (cmp-…) for read/rewrite', 'text': 'Your own recap for fold/rewrite; no helper authors it', 'tier': 'compact tier: 1 over messages, higher over compacts', 'since': 'ISO date: only compacts ending no earlier than it', 'limit': 'Source count: prepare defaults to 50 (auto up to 100, hot up to 500). accept defaults to the full offered batch within budget; explicit limit up to 100. Also the list size.', 'source_kind': 'prepare only: under hard pressure auto takes the hot prefix before old refresh work; soft pressure keeps refresh first. An explicit compact_id keeps its exact target. hot takes the provable old hot prefix, keeps the latest message and skips refresh and tiers', 'budget_chars': 'prepare/accept: budget for JSON sources including previous_compact, default 48000, up to 96000. One new source (two for tiers) may exceed it without clipping.', 'selection': 'Exact selection from prepare or accept, required for fold.', 'start_char': 'read only: exact Unicode character offset; use next_start_char', 'expected_sha256': 'read only: sha256 from the first page; required for continuation'}},
     "manage_loop": {
         "d": ("Your tool on voluntary marks of attention. A thread exists only because you "
               "decided to come back to something; it is not a task, not a transport retry, "
@@ -500,14 +499,14 @@ EN: dict[str, dict] = {
               "task_id": "the task to act on",
               "goal": "what this task is for",
               "isolation": "auto | worktree | direct",
-              "max_active_workers": "start: task-wide concurrent agents (default 16, maximum 64); one shared-root mutating worker, other workers durably queued",
+              "max_active_workers": "start: optional task-wide limit; memory-based admission and one writer per shared root",
               "success_criteria": "start: readiness criteria (advisory)",
               "verify_commands": "start: check commands, not auto-run",
               "title": "finish: what the change does",
               "review": "finish: your own verdict on your diff",
               "checked": "finish: what you actually checked",
               "submit": "finish: submit it as a proposal",
-              "reviewer": "finish: optional critic evidence, not completion permission"},
+              "reviewer": "finish: informal reviewer note, not a verified verdict"},
     },
     "coding_run": {"p": {"task_id": "the coding task",
                          "command": "command to run in the foreground",
@@ -544,14 +543,14 @@ EN: dict[str, dict] = {
                             "timeout": "seconds per command",
                             "tail": "how many trailing output lines to return"}},
     "coding_swarm": {"p": {"task_id": "the coding task",
-                           "action": "plan | start | tick | status | signal | mailbox | compare | rework | checkpoint",
+                           "action": "cast | plan | start | tick | status | signal | mailbox | compare | rework | checkpoint | spawn | send | cancel | view | read",
                            "plan": "JSON nodes [{id, role, phase, brief, deps, owns, success_criteria}]; checkpoint object needs next_action",
                            "result_sha256": "rework: current exact result SHA; message gives correction brief for a NEW linked unit",
                            "node_id": "the node to act on",
                            "kind": "finding | question | blocker | contract | result | claim | release",
                            "message": "the signal text",
                            "files": "files this signal is about",
-                           "max_parallel": "DAG agent slots (default 8, maximum 32); independent of task slots and one shared-root writer"}},
+                           "max_parallel": "optional concurrent node limit; independent of task slots and one shared-root writer"}},
     "coding_learn": {"p": {"task_id": "the coding task",
                            "action": "recall | record",
                            "query": "recall: what to look for",
@@ -666,7 +665,7 @@ BASE_SHA: dict[str, str] = {
 
     "manage_loop": "fec3c953",
     "manage_notes": "f01e8839",
-    "memory_compact": "b570b5bd",
+    "memory_compact": "a0fcf9d5",
     "manage_perception": "50b390c8",
     "manage_room": "0c663583",
     "my_agenda": "7219f5cf",
@@ -698,7 +697,7 @@ BASE_SHA: dict[str, str] = {
 
     "web_find": "d02d3acb",
     "web_read": "fbc59a06",
-    "write_skill": "1687c868",
+    "write_skill": "da13caff",
     "call": "1ca2c2e8",
     "describe": "5b73992b",
     "clear_owner_marks": "a0d26309",

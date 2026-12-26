@@ -1,14 +1,22 @@
 """Startup evidence is separate from the inbox reader's readiness heartbeat."""
 from pathlib import Path
 import os
+import logging
+import subprocess
 import time
 
 from .package_notice import read, write
 
 
-def phase(tree, name):
+def phase(tree, name, *, selected_code=None):
     write(Path(tree) / 'memory/.state/runner-startup.json',
           {'pid': os.getpid(), 'phase': name, 'at': time.time()})
+    if name in ('code', 'ready') and os.environ.get('HELENE_CONFIG'):
+        from . import proposal_recovery
+        try:
+            proposal_recovery.observe_code(tree, name, os.environ['HELENE_CONFIG'], selected_code=selected_code)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            logging.getLogger(__name__).warning('proposal recovery unavailable: %s', exc)
 
 
 def observe(tree, pid):

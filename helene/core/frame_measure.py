@@ -93,7 +93,7 @@ def enabled(ctx) -> bool:
 
 
 @contextmanager
-def bind(*, system, ctx, live_sections):
+def bind(*, system, ctx, live_sections, k=None):
     """Scope one voice turn, resetting even on nested turns or model failures.
 
     Setup is observational too: a copying/selection failure must not stop a turn.
@@ -103,7 +103,8 @@ def bind(*, system, ctx, live_sections):
     try:
         if enabled(ctx):
             sections = live_sections() if callable(live_sections) else live_sections
-            value = (system, copy.deepcopy(ctx), copy.deepcopy(sections))
+            value = (system, copy.deepcopy(ctx), copy.deepcopy(sections),
+                     frame_shadow._zone_k(ctx=ctx) if k is None else k)
     except Exception:
         pass
     token = _BOUND.set(value)
@@ -114,8 +115,8 @@ def bind(*, system, ctx, live_sections):
 
 
 @frame_language.pinned
-def assemble(*, ctx, live_sections, messages, tools, coverage=None) -> dict:
-    """Build a complete, private in-memory measurement envelope from fresh sources.
+def assemble(*, ctx, live_sections, messages, tools, coverage=None, k=None, owner_skills=None) -> dict:
+    """Build a private measurement envelope with turn-bound K and freshly read E.
 
     No prepare/capture: those write frozen epochs and shadow bodies to disk. This
     fresh-E candidate does neither. Private source selection uses the same narrow
@@ -124,6 +125,7 @@ def assemble(*, ctx, live_sections, messages, tools, coverage=None) -> dict:
     """
     now = datetime.now(timezone.utc)
     payload = frame_shadow._live_payload(live_sections)
+    payload['owner_skills'] = owner_skills
     audience = frame_shadow._audience(ctx)
     e = frame_shadow._zone_e_current(tools, ctx=ctx, now=now,
                                      audience=audience, payload=payload, coverage=coverage)
@@ -134,7 +136,7 @@ def assemble(*, ctx, live_sections, messages, tools, coverage=None) -> dict:
     recap = (frame_shadow.separator('A')
              + frame_language.text('frame.live_recap')
              + payload['recap']) if payload['recap'] else ''
-    system = (frame_shadow._zone_k(ctx=ctx) + frame_shadow.separator('E') + e
+    system = ((frame_shadow._zone_k(ctx=ctx) if k is None else k) + frame_shadow.separator('E') + e
               + recap + frame_shadow.separator('T') + machine)
     return {'system': system, 'messages': messages, 'tools': tools}
 
@@ -153,11 +155,11 @@ def measure(*, system, messages, tools) -> dict | None:
     actual = Sample(call, {'system': system, 'messages': messages,
                            'tools': tools if tools is not None else []})
     try:
-        _, ctx, sections = bound
+        _, ctx, sections, k = bound
         candidate = assemble(ctx=copy.deepcopy(ctx),
                              live_sections=copy.deepcopy(sections),
                              messages=copy.deepcopy(messages),
-                             tools=copy.deepcopy(tools if tools is not None else []))
+                             tools=copy.deepcopy(tools if tools is not None else []), k=k)
         out = compare(actual=actual, candidate=Sample(call, candidate))
         out['status'] = 'measured'
     except Exception:

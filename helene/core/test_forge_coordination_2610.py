@@ -19,6 +19,8 @@ import forge_swarm
 
 class Coordination(unittest.TestCase):
     def setUp(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(mock.patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         self.tmp = tempfile.TemporaryDirectory(prefix="forge-core-fixture-", dir=Path(__file__).parent)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -403,9 +405,11 @@ class Coordination(unittest.TestCase):
         self.assertEqual(view["next_action"], "verify repaired candidate")
         self.assertEqual(view["success_criteria"], ["real consumer"])
         self.assertEqual(len(list((self.directory / "coordinator-checkpoints").glob("*.json"))), 2)
-        with self.assertRaises(ValueError): forge._worker_slots(65)
+        self.assertEqual(forge._worker_slots(65), 65)
+        for invalid in (True, 0, -1, '8'):
+            with self.assertRaises(ValueError): forge._worker_slots(invalid)
         plan = forge_swarm.create(self.directory, [{"brief": "read", "role": "scout"}], max_parallel=100)
-        self.assertEqual(plan["max_parallel"], 32)
+        self.assertEqual(plan["max_parallel"], 100)
 
     def test_resume_creates_new_bound_unit_and_preserves_prior_result(self):
         d = self.unit(result={"status": "stopped", "result": "partial"})

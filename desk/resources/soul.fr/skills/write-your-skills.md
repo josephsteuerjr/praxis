@@ -9,7 +9,10 @@ Je n’écris pas pour augmenter le nombre de règles : il faut changer un acte 
 `write_skill(name, content, purpose, trigger, domains, resident, from_note)`
 enregistre la compétence dans `soul/skills/<slug>.md` et ses métadonnées dans
 `<slug>/skill.json`. `slug` est une adresse stable ; un nom latin court convient
-aux différentes plateformes. Tous les paramètres sont obligatoires :
+aux différentes plateformes. À la création, je fournis `name`, `content`, `purpose`
+et `trigger`. Pour une modification, j’indique `name` et les seuls champs à changer.
+Pour ajouter des métadonnées à une ancienne compétence qui n’en a pas, je fournis
+`purpose` et `trigger`.
 
 - `purpose` : le résultat utile apporté par la compétence ;
 - `trigger` : quand l’ouvrir AVANT la première action et ce que coûte l’oubli
@@ -25,7 +28,12 @@ Après l’appel, je vérifie le fichier, `skill.json` et le déclencheur dans
 Un ancien `resident.md` sans métadonnées reste dans `always` ; une mise à jour
 ne réécrit pas les fichiers personnels d’elle-même.
 
-Un nouvel appel à `write_skill` remplace tout le fichier. Je lis d’abord
+Pour modifier le contexte d’affichage, il suffit de `write_skill(name="sample", domains=["wake"])`.
+`resident=''` ou `domains=[]` supprime la consigne résidente mais garde la compétence.
+Pour rétablir la consigne, je fournis `resident` et `domains`. J’en exclus les données
+privées : dans la situation choisie, tout le monde peut la voir.
+
+Seul `content` fourni explicitement remplace tout le fichier. Je lis d’abord
 l’ancien texte et préserve le nécessaire au retour. Pour une petite correction
 du seul corps, `edit(action="replace")` risque moins de toucher le reste ;
 purpose, trigger, domains et resident passent par `write_skill` pour éviter

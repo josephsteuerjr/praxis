@@ -16,7 +16,6 @@ import threading
 import time
 import uuid
 from pathlib import Path
-import addressed_replies
 
 BASE = Path(os.environ.get("PRAXIS_BASE") or Path(__file__).resolve().parent)
 _LOCK = threading.RLock()
@@ -154,13 +153,9 @@ def pending(now=None):
                         continue
                     q["retry_at"] = r.get("retry_at", float("inf"))
                     q["blocked"] = r["event"] == "blocked"
-    # A repair can finish after a later ordinary reply. Its old trigger then
-    # owns no new voice pass, even after restart; retain the parked evidence.
-    for rid, request in list(requests.items()):
-        if addressed_replies.covered(request["chat"], request["wake"].get("mid")):
-            note("covered_by_reply", request=request,
-                 observed_message_id=request["wake"].get("mid"))
-            requests.pop(rid)
+    # Hélène's reply receipts prove membership in one specific run, not
+    # account-wide coverage. A parked row has no run/account binding. Honor
+    # recorded closures above, never infer one from matching chat/message IDs.
     return [r for r in requests.values() if not r.get("blocked")
             and float(r.get("retry_at", 0)) <= now]
 
@@ -304,6 +299,7 @@ _HINT_LOCK = threading.Lock()
 _HINTS = {}
 _COOLDOWN = {}
 _EARLY = "PRAXIS_EPOCH_ARCHIVE_EARLY"
+EARLY_REPAIR = "PRAXIS_EPOCH_EARLY_REPAIR"
 
 
 def _pressure(capacity):
@@ -311,14 +307,16 @@ def _pressure(capacity):
     return cap > 0 and 5 * capacity.get("chars", 0) >= 4 * cap
 
 
-def _early_enabled():
-    # The existing maintenance policy owns both paths. An explicit off wins.
-    return os.getenv(_EARLY, "1") == "1" and enabled()
+def early_repair_enabled():
+    # Neither the default 80% recommendation nor permission to repair a
+    # refused wake authorizes a paid recap while the tape still fits.
+    return (os.getenv(EARLY_REPAIR) == "1" and os.getenv(_EARLY, "1") == "1"
+            and enabled())
 
 
 def offer_archive_check(chat, selected):
     if (not selected.get("complete") or not selected.get("capacity", {}).get("within")
-            or not _pressure(selected["capacity"]) or not _early_enabled()):
+            or not _pressure(selected["capacity"]) or not early_repair_enabled()):
         return
     with _HINT_LOCK:
         if _COOLDOWN.get(str(chat), 0) > time.monotonic():
@@ -339,7 +337,7 @@ def next_archive_check(chat=None):
 
 def offer_saved_archive_check(chat):
     """Desktop idle worker: consider a saved epoch, never rebuild one on ingress."""
-    if not _early_enabled():
+    if not early_repair_enabled():
         return
     import frame_epoch
     chat = str(chat)
@@ -358,7 +356,7 @@ def _saved_archive(hint, *, early=True, tape=None):
     import frame_epoch
     import telegram_routes
     chat, n, scope = hint
-    if not (_early_enabled() if early else enabled()) or not frame_epoch.room_enabled(chat):
+    if not (early_repair_enabled() if early else enabled()) or not frame_epoch.room_enabled(chat):
         return None
     t = tape if tape is not None else (frame_epoch.load(chat) or {}).get("tape") or {}
     if (t.get("v") != 4 or t.get("n") != n or not scope or t.get("scope") != scope
@@ -376,7 +374,9 @@ def _saved_archive(hint, *, early=True, tape=None):
                 for k in ("line", "role_line")) + len(t["summary"])
     cap = frame_epoch.max_chars()
     capacity = dict(cap=cap, chars=chars, within=chars <= cap)
-    if not _pressure(capacity):
+    # Recheck both thresholds after the model call: an increased cap can
+    # make emergency maintenance unnecessary without falling below 80%.
+    if not _pressure(capacity) or capacity["within"] != early:
         return None
     return dict(t, chat=chat, capacity=capacity, complete=True)
 
@@ -389,6 +389,8 @@ def _large_archive(selected):
 
 def _archive_batch(selected, prepared, request, *, hint=None):
     import archive_repair
+    if hint is not None and request["id"].startswith("early-") and not early_repair_enabled():
+        return {"state": "retry", "reason": "archive_changed"}
     recap = _recap(prepared)
     if hint is not None:
         fresh = _saved_archive(hint, early=request["id"].startswith("early-"))
@@ -507,7 +509,7 @@ def _hot_batch(selected, request, *, hint=None):
         if not prepared.get("ok") or not prepared.get("sources") or prepared.get("kind") == "tier":
             continue
         if hint is not None:
-            if not _represented(selected, prepared):
+            if not _represented(selected, prepared) or not early_repair_enabled():
                 continue
             request = {"chat": hint[0], "id": "early-" + prepared["selection"]}
         recap = _recap(prepared)

@@ -3,7 +3,7 @@ import { el } from "./dom";
 import "./matrix-preview.css";
 
 type MatrixAccount = { server: string; mxid: string; device: string; updated: number };
-export type MatrixStatus = { accounts: MatrixAccount[] };
+export type MatrixStatus = { accounts: MatrixAccount[]; mode?: string; recent?: boolean; held?: number };
 
 // Display only. The method switch changes copy, never configuration or authority.
 // The phone has no access to the owner's account endpoint.
@@ -20,7 +20,7 @@ export function matrixPreview(read?: () => Promise<MatrixStatus>): HTMLElement {
     row.append(el("dt", "", label), el("dd", "", value));
     return row;
   }
-  if (read) void read().then(({ accounts: rows }) => {
+  if (read) void read().then(({ accounts: rows, mode, recent, held }) => {
     const entries = rows.map(row => {
       const item = el("dl", "mx-grid");
       item.append(pair(t("matrix.identity"), row.mxid), pair(t("matrix.server"), row.server),
@@ -30,6 +30,12 @@ export function matrixPreview(read?: () => Promise<MatrixStatus>): HTMLElement {
     });
     if (entries.length) accounts.replaceChildren(...entries);
     else accounts.append(el("p", "field-hint", t("matrix.empty")));
+    if (mode === "pilot") {
+      heading.append(el("span", "mx-tag", t("matrix.pilot")));
+      heading.after(el("p", "field-hint", t("matrix.pilot.scope")));
+      if (!recent) accounts.before(el("p", "field-hint", t("matrix.pilot.check")));
+    }
+    if (held) accounts.after(el("p", "field-hint", t("matrix.pilot.held", { count: String(held) })));
   }).catch(() => accounts.replaceChildren(el("p", "field-hint", t("matrix.unknown"))));
 
   const setup = el("details", "mx-setup");
@@ -62,6 +68,7 @@ export function matrixPreview(read?: () => Promise<MatrixStatus>): HTMLElement {
   setup.append(title, fields, el("div", "mx-caption", t("matrix.method")), methods, hint,
                el("div", "mx-caption", t("matrix.verification")),
                el("p", "field-hint", t("matrix.unverified") + " " + t("matrix.locked")), connect);
+  if (read) title.after(el("p", "field-hint", t("matrix.pilot.config")));
   box.append(setup);
   return box;
 }

@@ -236,6 +236,27 @@ def raisable(base_dir: Path) -> list[Agent]:
     return [a for a in roster(base_dir) if a.enabled and not a.conflict]
 
 
+def update_roster(root):
+    """Migration checks the base and every eligible peer, except verified returns.
+
+    These profiles still own data. Do not filter them out of discovery, backup,
+    or the window's roster. A normal pause or missing channel is NOT a return.
+    """
+    active, held = [], {}
+    primary = find(root, BASE_ID)
+    for agent in [primary, *(a for a in raisable(root) if a.id != BASE_ID)]:
+        folder = Path(root) if agent.id == BASE_ID else Path(root) / ROSTER_DIR / agent.id
+        path = folder / CONFIG_NAME
+        cfg = read_config(path)
+        if cfg.get('return_pending'):
+            from .server_return import pending_marker
+            held[agent.id] = {'id': pending_marker(path, cfg, root),
+                              'tree': str(agent.tree.resolve(strict=True))}
+        else:
+            active.append(agent)
+    return active, held
+
+
 def slug(name: str, taken: set[str] | None = None) -> str:
     """Имя владельца → id папки. Кириллица переводится, а не выбрасывается.
 

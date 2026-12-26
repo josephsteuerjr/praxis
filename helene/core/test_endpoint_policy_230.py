@@ -36,8 +36,9 @@ class EndpointPolicy(unittest.TestCase):
         self.enterContext(mock.patch.object(llm, '_config', return_value=self.cfg))
         self.catalog = {'reasoning_efforts': ['low', 'medium', 'high', 'max', 'ultra'],
                         'default_reasoning_effort': 'high'}
-        self.enterContext(mock.patch.object(llm, '_MODEL_DETAILS', {'embedded': {
-            'expires': llm._time.time() + 60, 'endpoint': llm._endpoint_key('embedded'),
+        self.enterContext(mock.patch.object(llm, '_MODELS_CACHE', {'embedded': {
+            'expires': llm._time.time() + 60,
+            'binding': llm._catalog_binding('embedded', self.cfg['frameworks']['embedded']),
             'models': {'synthetic-model': self.catalog}}}))
         self.seen = []
 

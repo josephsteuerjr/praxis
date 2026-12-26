@@ -5218,6 +5218,7 @@ async def _run_pass(chat_id: str) -> None:
             principal_id=(meta.get("sender_id") if is_dm else
                           wake.sender_id if wake.addressed else agent.PRAXIS_SELF_PRINCIPAL),
             origin_message_id=(meta.get("origin_message_id") if is_dm else wake.message_id),
+            telegram_group_source='' if is_dm else 'telegram',
             # ⚠ В группе это поле оставалось ПУСТЫМ, хотя текст обращения лежит рядом, в
             # снимке пробуждения. Из-за пустоты поиск по её памяти звался всем контекстом
             # комнаты целиком: замер 26.07 — 40104 символа вместо 170, 21.2с вместо 3.8с,

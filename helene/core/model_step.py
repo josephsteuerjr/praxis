@@ -34,11 +34,11 @@ def _error(error):
             ('code', 'slot', 'resets_at', 'attempts', 'synthetic')}
     if isinstance(error, llm.EmptyResponseError) and getattr(error, "_empty_frame", None) is not None:
         value["empty_frame"] = asdict(error._empty_frame)
-    if isinstance(error, llm.TornStreamError):
-        value['partial'] = asdict(error.partial) if error.partial is not None else None
+    if isinstance(error, (llm.TornStreamError, llm.RelayTerminalError)) and error.partial is not None:
+        value['partial'] = asdict(error.partial)
     if isinstance(error, llm.RunawayGenerationError):value['metrics'] = error.metrics
     value['edition'] = {key: getattr(error, key) for key in
-        ('service_tier_attempted', 'service_tier_requested', 'service_tier_actual')
+        ('service_tier_attempted', 'service_tier_requested', 'service_tier_actual', 'request_cache')
         if hasattr(error, key)}
     status = getattr(error, 'status_code', None)
     if type(status) is int:value['status_code'] = status
@@ -50,7 +50,7 @@ def _raise(value):
         _raise_adapter(value)
     except Exception as error:
         for key, observed in (value.get('edition') or {}).items():
-            if key in {'service_tier_attempted', 'service_tier_requested', 'service_tier_actual'}:
+            if key in {'service_tier_attempted', 'service_tier_requested', 'service_tier_actual', 'request_cache'}:
                 setattr(error, key, observed)
         raise
 
@@ -61,7 +61,10 @@ def _raise_adapter(value):
     terminal = value.get('terminal')
     if terminal is not None:
         cls = llm._RELAY_TERMINAL_CLASSES.get(terminal.get('code'), llm.RelayTerminalError)
-        raise cls(message, **terminal)
+        error = cls(message, **terminal)
+        if value.get('partial') is not None:
+            error.partial = llm.LLMResponse(**value['partial'])
+        raise error
     if name in ('TornStreamError', 'SpeedStreamRejected'):
         partial = value.get('partial')
         raise getattr(llm, name)(message, partial=llm.LLMResponse(**partial) if partial else None)

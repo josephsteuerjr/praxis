@@ -436,3 +436,22 @@ console.log('Explicit Forge disclosures survive reload and corrupt observations 
   assert.deepEqual([...fresh.delays.values()],[10],'a task without workers yet keeps the busy rate');fresh.panel.stop();
 }
 console.log('Forge panel cadence follows work in progress, not unfinished units PASS');
+
+{
+  const t=stand({compact:true,controls:true}), team=t.state.tasks[0], row=team.agents[0];
+  team.team={pending:['report'],awaiting:['spec'],max_parallel:2,stops:[]};
+  row.node_id='edit';row.mesh={id:'edit',parent:'lead',deps:['spec'],wait:{mode:'any',targets:['first','second']}};
+  team.finish={state:'pending'};
+  t.panel.start();await tick();const {unit}=await open(t);
+  assert.match(t.root.textContent,/Ещё не запущены: report/);
+  assert.match(t.root.textContent,/Ожидание решения: spec/);
+  assert.match(t.root.textContent,/Завершение ещё не подтверждено/);
+  assert.match(unit.textContent,/Получил задание от lead.*Ждёт первый ответ: first, second/);
+  await find(unit,'Остановить ветку').click();await tick();
+  assert.equal(t.calls.find(c=>c.body).body.agent_id,'agent-fixture','the control uses the actual attempt, not its logical node');
+  row.mesh={...row.mesh,wait:null,stop_pending:true};
+  team.finish={state:'merged',merge_sha:'a'.repeat(40)};
+  await t.panel.refresh();await tick();
+  assert.match(t.root.textContent,/Слияние: a{40}/);assert.match(unit.textContent,/Остановка ветки не подтверждена/);
+  assert.doesNotMatch(unit.textContent,/Ждёт первый ответ/);assert.equal(unit.open,true);t.panel.stop();
+}

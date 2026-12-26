@@ -32,6 +32,15 @@ def status(tree,account,room,mid):
         return db.execute('SELECT revision,pending FROM changes WHERE account=? AND peer=? AND mid=?',
                   (account,room.partition('__topic__')[0],str(mid))).fetchone()
 
+def peer_status(tree, account, room):
+    """One consistent observation for a group tape, not one connection per row."""
+    if not path(tree).is_file():
+        return {}
+    with _db(tree) as db:
+        return {mid: (revision, pending) for mid, revision, pending in db.execute(
+            'SELECT mid,revision,pending FROM changes WHERE account=? AND peer=?',
+            (account, room.partition('__topic__')[0]))}
+
 def complete(tree,account,room,mid,revision):
     with _db(tree) as db:
         if revision == 0:

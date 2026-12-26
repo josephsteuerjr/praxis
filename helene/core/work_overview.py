@@ -83,10 +83,11 @@ class _Files:
     """Bounded, explicit reads. Do not follow symlinks or Windows junctions.
     Paths, invalid keys and exception messages can contain private text.
     """
-    def __init__(self, base):
+    def __init__(self, base, *, entry_budget=None):
         self.base = Path(base)
         self.problems = Counter()
         self.remaining = 512 * 1024 * 1024
+        self.entry_budget = entry_budget
 
     def charge(self, size):
         if size > min(self.remaining, MAX_BYTES):
@@ -115,14 +116,16 @@ class _Files:
                 raise ValueError("not a file")
         return path
 
-    def ids(self, path, pattern, source, *, required=False):
+    def ids(self, path, pattern, source, *, required=False, max_entries=MAX_ENTRIES):
         try:
             result = []
             with os.scandir(self.safe(path, directory=True)) as entries:
                 for i, entry in enumerate(entries):
-                    if i >= MAX_ENTRIES:
+                    if i >= max_entries or self.entry_budget == 0:
                         self.warn(source, "overflow")
                         return []
+                    if self.entry_budget is not None:
+                        self.entry_budget -= 1
                     if _matches(pattern, entry.name):
                         result.append(entry.name)
             return sorted(result)
@@ -163,7 +166,7 @@ class _Files:
                 if start:
                     raise ValueError("frontmatter")
                 data = _pairs((k.strip(), _json(v)) for k, _, v in
-                              (line.partition(":") for line in header.splitlines() if line.strip()))
+                              (line.partition(":") for line in header.split('\n') if line.strip()))
             elif form == "events":
                 data = [_json(line) for line in raw.splitlines() if line.strip()]
             else:
@@ -187,6 +190,7 @@ def _unit_outcome(category, task, uid, req, receipt):
     status = receipt.get("status")
     if (status not in TERMINAL[category] or req.get("status") == "queued"
             or receipt.get("id", uid) != uid or receipt.get("task_id", task) != task
+            or (category == "agents" and receipt.get("agent_id", uid) != uid)
             or (req.get("generation") and receipt.get("generation") != req["generation"])):
         return "unknown"
     if category == "processes" and req.get("remote"):
@@ -205,7 +209,7 @@ def _unit_outcome(category, task, uid, req, receipt):
     return status
 
 
-def _units(fs, task, category, *, linked=False):
+def _units(fs, task, category, *, linked=False, metadata_only=False):
     base = FORGE / task / category
     result = []
     for uid in fs.ids(base, UNIT[category] + r"-[0-9a-f]{8}", category):
@@ -236,6 +240,11 @@ def _units(fs, task, category, *, linked=False):
                 if isinstance(candidate, str) and candidate in LIVE:
                     state = candidate
         entry = {"id": uid, "task": task, "state": state}
+        if metadata_only:
+            # Only the observed status; validating the raw logs belongs to
+            # the explicit receipt reader, never to the agenda census.
+            result.append(entry)
+            continue
         if category == "agents" and linked and receipt:
             fact = work_receipts.recover(fs.base, task, uid, read_limit=fs.charge)
             outcome = Outcome.read(fact)
@@ -262,7 +271,7 @@ def _units(fs, task, category, *, linked=False):
     return result
 
 
-def _reviews(fs, tid, tasks):
+def _reviews(fs, tid, tasks, *, metadata_only=False):
     """Only collapse independently corroborated child links. A critic result
     is not the author's decision. A test result is not release qualification.
     """
@@ -272,6 +281,7 @@ def _reviews(fs, tid, tasks):
         record = fs.load(where / "record.json", "reviews", required=True) or {}
         sha = record.get("subject_sha256")
         if (record.get("id") != rid or record.get("task_id") != tid or
+                (metadata_only and record.get("schema") != 1) or
                 record.get("kind") != "review" or not _matches(HASH, sha)):
             fs.warn("reviews", "identity")
             continue
@@ -312,15 +322,22 @@ def _reviews(fs, tid, tasks):
                 entry["review_task"] = reviewer
             else:
                 fs.warn("reviews", "unlinked")
-        stand = _mapping(record.get("verification")).get("task_id")
+        plan = _mapping(record.get("verification"))
+        stand = plan.get("task_id")
         if stand:
             child = tasks.get(stand, {}) if _matches(TASK, stand) else {}
             if (stand != tid and child.get("coordinator_task_id") == tid
-                    and child.get("coordinator_review_id") == rid):
+                    and child.get("coordinator_review_id") == rid
+                    and (not metadata_only or (plan.get("schema") == 1 and plan.get("root")
+                         and plan["root"] == child.get("root") and not child.get("self_review")
+                         and _matches(HASH, plan.get("candidate_sha256"))))):
                 entry["verify_task"] = stand
             else:
                 fs.warn("verify", "unlinked")
         rows.append(entry)
+    if metadata_only:
+        # A live agenda must not walk frozen trees or probe critic custody.
+        return rows
     # Facts by ID remain useful even when no unique revision order exists.
     for entry in rows:
         if not entry.get("review_task"):
@@ -342,9 +359,11 @@ def _reviews(fs, tid, tasks):
     return rows
 
 
-def _tasks(fs):
+def _tasks(fs, *, inventory=False):
     tasks = {}
-    for tid in fs.ids(FORGE, TASK, "forge", required=True):
+    for tid in fs.ids(FORGE, TASK, "forge", required=not inventory):
+        if inventory:
+            tasks[tid] = {"status": "unknown"}
         data = fs.load(FORGE / tid / "task.json", "forge", required=True)
         if data is None:
             continue
@@ -356,10 +375,14 @@ def _tasks(fs):
             "status", "priority", "proposal_id", "coordinator_task_id",
             "coordinator_review_id", "self_review") if k in data}
         tasks[tid]["linked"] = bool(data.get("linked_work"))
+        if inventory:
+            tasks[tid].update(root=data.get("root"), finish_unknowns=bool(data.get("finish_unknowns")),
+                              at=_stamp(data.get("updated")) or _stamp(data.get("created")))
     return tasks
 
 
 PHASES = {
+    "reporting": (7, ""),
     "ready": (10, "Есть результат по принятой работе. Нужен разбор перед выбором следующего шага."),
     "active": (15, "Работа принята. Видимая фаза не доказывает, что процесс запущен."),
     "waiting": (48, "Зафиксировано ожидание. Новый запуск не следует из таймера."),
@@ -394,6 +417,9 @@ def _lifecycle(fs, rows):
             by_root[root] = {"phase": "uncertain"}
         else:
             by_root[root] = {"phase": phase, "revision": revision, "pending_count": count,
+                             **({"report": row.get("report_state"), "decision": row.get("report_revision")}
+                                if phase == "reporting" else {}),
+                             **({"return_barrier": row["return_barrier"]} if row.get("return_barrier") else {}),
                              "reserved": bool(row.get("reserved_run")),
                              "delivery": row.get("delivery_state", ""),
                              "condition": "pending" if row.get("condition_state") == "pending" else "",
@@ -410,6 +436,8 @@ def _forge_state(life, fence, units, reviews, has_checkpoint, task_status, incom
     phase = life.get("phase")
     if fence in ("pause", "stop"):
         return 50, fence, "Остановка Forge." if fence == "stop" else "Пауза Forge."
+    if phase == "reporting":
+        return 7, phase, frame_language.text("work.linked.reporting")
     if phase == "uncertain" and life.get("delivery") == "retryable":
         return 7, phase, "Ответ не получен. Для новой попытки выбери continue."
     if phase == "uncertain" and life.get("delivery") == "needs_reconciliation":
@@ -551,17 +579,13 @@ def private_overview(base, ctx):
     return "\n" + render(report, decisions=decisions) + "\n"
 
 
-def _forge(fs, life, items, counts, proposals):
-    tasks = _tasks(fs)
-    counts["forge"] = dict(Counter(t["status"] for t in tasks.values()))
-    active = {tid for tid, t in tasks.items() if t["status"] == "active"}
-    roots = active | {tid for tid, t in tasks.items() if t["status"] == "submitted"} | set(life)
+def _families(fs, tasks, roots, life, *, metadata_only=False):
     by_root, incomplete = {}, set()
     # A child created on a different task must have exactly one parent.
     parents = defaultdict(list)
     for tid in sorted(roots):
         before = sum(fs.problems.values())
-        by_root[tid] = _reviews(fs, tid, tasks)
+        by_root[tid] = _reviews(fs, tid, tasks, metadata_only=metadata_only)
         if sum(fs.problems.values()) != before:
             incomplete.add(tid)
         for review in by_root[tid]:
@@ -577,6 +601,15 @@ def _forge(fs, life, items, counts, proposals):
         else:
             fs.warn("forge", "ambiguous")
             incomplete.update([child, *refs])
+    return by_root, joins, children, incomplete
+
+
+def _forge(fs, life, items, counts, proposals):
+    tasks = _tasks(fs)
+    counts["forge"] = dict(Counter(t["status"] for t in tasks.values()))
+    active = {tid for tid, t in tasks.items() if t["status"] == "active"}
+    roots = active | {tid for tid, t in tasks.items() if t["status"] == "submitted"} | set(life)
+    by_root, joins, children, incomplete = _families(fs, tasks, roots, life)
     counts["forge_joined_active"] = len(active & children)
     counts["forge_roots"] = len(roots - children)
     for tid in sorted(roots - children):
@@ -674,6 +707,8 @@ def _work_store(fs, now, items, counts):
     runs = {}
     frozen = set()
     for wid in fs.ids(Path("work/tasks"), CARD, "cards", required=True):
+        if re.fullmatch(r'case-[0-9a-f]{32}', wid):
+            continue  # Room-local commitments have their own scoped reader.
         card = fs.load(Path("work/tasks") / wid / "TASK.md", "cards", "header", required=True)
         if not card:
             continue
@@ -801,7 +836,7 @@ def _work_store(fs, now, items, counts):
                            ["work/tasks"]))
 
 
-def _signals(fs, now, items, counts):
+def _signals(fs, now, items, counts, *, inventory=False):
     ledger = fs.load(".state/telegram_followups.json", "followups", required=True) or {}
     entries = ledger.get("items", [])
     if not isinstance(entries, list):
@@ -837,7 +872,9 @@ def _signals(fs, now, items, counts):
     mail = fs.load("mailbox.json", "mail", required=True) or {}
     counts["mail"] = {k: sum(_mapping(m).get("status") == k for m in mail.values())
                       for k in ("new", "drafted", "approved", "send_unknown")}
-    if counts["mail"]["send_unknown"]:
+    if inventory:
+        counts['mail']['sending'] = sum(_mapping(m).get('status') == 'sending' for m in mail.values())
+    if counts["mail"]["send_unknown"] or counts['mail'].get('sending'):
         items.append(_item(8, "mail", "mail", "uncertain",
                            "В почте есть отправки с неизвестным исходом. Нужна сверка.",
                            ["mailbox.json"]))

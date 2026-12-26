@@ -75,7 +75,7 @@ def result_status(request,result,scope=None):
 
 def _read(path):
     try:
-        value=json.loads(path.read_text());return value if isinstance(value,dict) else {}
+        value=json.loads(path.read_text(encoding="utf-8"));return value if isinstance(value,dict) else {}
     except (OSError,ValueError):return {}
 
 def _owner_snapshot(forge,directory,request):
@@ -83,7 +83,10 @@ def _owner_snapshot(forge,directory,request):
     if tid!=directory.parent.parent.name:return None
     owner=forge.get(tid) or {}
     scope=str(owner.get('scope') or 'self')
-    if (not owner or owner.get('id') not in (None,tid) or request.get('root')!=owner.get('root')
+    if (not owner or owner.get('id') != tid or request.get('id') != directory.name
+            or not owner.get('root') or request.get('root')!=owner.get('root')
+            or (request.get('device_id') or '') != (owner.get('device_id') or '')
+            or (request.get('root_binding') or {}) != (owner.get('root_binding') or {})
             or (request.get('scope') and request['scope']!=scope)):return None
     if scope not in {'host','windows'} and any((directory/'remote-checks').glob('*/request.json')):return None
     return {**request,'id':tid,'scope':scope}

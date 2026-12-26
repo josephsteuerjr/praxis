@@ -5,7 +5,8 @@ receipt. Only the core's checkpoint-before-ACK boundary retires admitted input.
 There is one runner consumer and the existing transport receiver; no scheduler
 or second Telegram client is introduced.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 import datetime as dt
 import hashlib
@@ -19,6 +20,7 @@ import time
 import uuid
 
 import owner_stop
+import queue_scan
 
 log = logging.getLogger("helene.telegram-inputs")
 SCHEMA = "helene.telegram-pending.v1"
@@ -27,6 +29,8 @@ BYTE_LIMIT = 512 * 1024
 RECORD_LIMIT = 256 * 1024
 ROOM = re.compile(r"-?\d+(?:__topic__\d+)?\Z")
 PRINCIPAL = re.compile(r"[1-9]\d*\Z")
+NIGHT_POLICY = ContextVar('telegram_night_policy', default=None)
+NIGHT_NOMINEE = ContextVar('telegram_night_nominee', default=None)
 
 
 def identity(record):
@@ -100,7 +104,7 @@ class PendingInputs:
         self.root = self.tree / "memory/.state/telegram-input-pending"
         self.lock = threading.RLock()
         self.items = {}
-        self.cursor = 0
+        self.cursors = {}  # independent global maintenance and room selection scans
         self.last_tick = 0.0
         for path in sorted(self.root.glob("*.json")):
             raw = path.read_bytes()
@@ -150,7 +154,8 @@ class PendingInputs:
             value = self.items.get(key)
             return deepcopy(value) if value is not None else None
 
-    def capture(self, row, *, room, sender_id, owner_id, is_dm, title, input_text):
+    def capture(self, row, *, room, sender_id, owner_id, is_dm, title, input_text,
+                telegram_group=False):
         """Called under Rooms' source-ID decision, BEFORE its archive write."""
         with owner_stop.LOCK:
             if owner_stop.paused():
@@ -160,6 +165,7 @@ class PendingInputs:
                 "message_id": str(row.get("source_message_id") or ""),
                 "sender_id": str(sender_id), "owner_id": str(owner_id),
                 "is_dm": bool(is_dm), "title": str(title),
+                "telegram_group": bool(telegram_group),
                 "input_text": str(input_text), "row": deepcopy(row),
                 "nonce": uuid.uuid4().hex, "created_at": time.time(),
                 "published": False, "run_id": "", "run_path": "",
@@ -235,9 +241,14 @@ class PendingInputs:
             self.published(identity(value), value["nonce"])
 
     def batch(self, *, room=None, principal=None, run_id=None, rotate=False):
+        def order(value):
+            return value['created_at'], identity(value)
+
+        def weight(value):
+            return len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
+
         with self.lock:
-            values = sorted(self.items.values(),
-                            key=lambda v: (v["created_at"], identity(v)))
+            values = sorted(self.items.values(), key=order)
             if room is not None:
                 values = [v for v in values if v["room"] == str(room)]
             if principal is not None:
@@ -246,14 +257,22 @@ class PendingInputs:
                 values = [v for v in values if v["run_id"] in ("", str(run_id))]
                 values.sort(key=lambda v: (v["run_id"] != str(run_id),
                                            v["created_at"], identity(v)))
-            elif rotate and values:
-                start = self.cursor % len(values)
-                values = values[start:] + values[:start]
-                self.cursor += min(LIMIT, len(values))
+            elif rotate:
+                if room is None and self.cursors:
+                    # ACKs also happen outside select(), e.g. on run recovery.
+                    live = {v['room'] for v in values}
+                    self.cursors = {k: v for k, v in self.cursors.items()
+                                    if k[0] is None or k[0] in live}
+                scope = (room, principal)
+                batch, cursor = queue_scan.page(values, self.cursors.pop(scope, None), LIMIT,
+                    key=order, byte_limit=BYTE_LIMIT, weight=weight)
+                if cursor is not None:
+                    self.cursors[scope] = cursor
+                return [deepcopy(v) for v in batch if not self._retire_frozen(v)]
             result, size = [], 0
             for value in values:
                 if self._retire_frozen(value): continue
-                count = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+                count = weight(value)
                 if result and size + count > BYTE_LIMIT:
                     break
                 result.append(deepcopy(value))
@@ -264,8 +283,8 @@ class PendingInputs:
 
     def bind(self, prepared, current, *, late=False, owner_direct=False):
         old = prepared["record"]
-        if self._retire_frozen(old):
-            raise ValueError("Frozen before binding")
+        if self._retire_frozen(old) or not self.current_input(old):
+            raise ValueError("Frozen or superseded before binding")
         with self.lock:
             value = self.items.get(identity(old))
             if value is None or value["nonce"] != old["nonce"]:
@@ -309,17 +328,51 @@ class PendingInputs:
             self.path(key).unlink(missing_ok=True)
             self.items.pop(key, None)
 
+    def current_input(self, value):
+        """Revision identity is independent of group-folding eligibility.
+
+        Edits don't create wakes. A completed revision replaces the original
+        in room history; a pending one holds admission until recovery finishes.
+        Already bound messages remain the run checkpoint's responsibility.
+        """
+        from deskd import telegram_revisions
+        state = telegram_revisions.status(self.tree, value['row'].get('telegram_account', ''),
+                                          value['room'], value['message_id'])
+        if state is None or state == (0, 0):
+            return True
+        if not state[1] and not value.get('run_id'):
+            with self.lock:
+                key = identity(value)
+                live = self.items.get(key)
+                if live and not live.get('run_id') and live['nonce'] == value['nonce']:
+                    self.path(key).unlink(missing_ok=True)
+                    self.items.pop(key, None)
+        return False
+
     def discard_unbound(self):
         """Resume explicitly retires old automatic wakes, not existing runs."""
         with self.lock:
+            self.cursors.clear()
             for key, value in list(self.items.items()):
                 if not value["run_id"]:
                     self.path(key).unlink(missing_ok=True)
                     self.items.pop(key, None)
 
 
-def permitted(bot, record):
+def permitted(bot, record, *, reconcile_only=False):
     # Changing the local Telegram owner must not inherit an old owner's inputs.
+    account = record['row'].get('telegram_account', '')
+    if account != getattr(getattr(bot, 'rooms', None), 'account', ''):
+        return False
+    # The room queue is a hint; the saved sender and audience decide whether
+    # this exact input may use a borrowed night turn, including late inputs.
+    policy = NIGHT_POLICY.get()
+    if policy in ('owner', 'dm') and not record['is_dm']:
+        return False
+    if policy == 'owner' and not (record['room'] == record['sender_id'] == record['owner_id']):
+        return False
+    if not reconcile_only and not bot.inputs.current_input(record):
+        return False
     return (str(bot.owner_id) == record["owner_id"]
             and bot.is_allowed(record["sender_id"]))
 
@@ -360,7 +413,18 @@ def select(runner, room):
     """Choose ready IDs, not whichever sender/row most recently changed RAM."""
     owner_stop.require_admission()
     ready, principal = [], None
-    for record in runner._bot.inputs.batch(room=room, rotate=True):
+    store = runner._bot.inputs
+    if NIGHT_POLICY.get() == 'ask':
+        # Only the exact nominated original can start this turn. Normal late
+        # inputs still use collect() and its durable checkpoint/ACK boundary.
+        nominee = NIGHT_NOMINEE.get()
+        if (not nominee or nominee['room'] != room or store.get(identity(nominee)) != nominee
+                or store._retire_frozen(nominee)):
+            return []
+        records = (nominee,)
+    else:
+        records = store.batch(room=room, rotate=True)
+    for record in records:
         if record["run_id"] or not record["published"] or not permitted(runner._bot, record):
             continue
         if principal is not None and record["sender_id"] != principal:
@@ -385,28 +449,35 @@ def activation(runner, batch):
             if not permitted(runner._bot, item["record"]):
                 raise ValueError("Telegram sender policy changed before activation")
             runner._bot.inputs.bind(item, current)
-    with runner._continuity.activation(before):
+    records = [item['record'] for item in batch]
+    source = (runner._continuity.telegram_input(*records)
+              if records and records[0]['row'].get('telegram_account') else nullcontext())
+    with runner._continuity.activation(before), source:
         yield
 
 
-def collect(runner, current, messages, *, source_room=None, owner_direct=False):
+def collect(runner, current, messages, *, source_room=None, owner_direct=False, bound_only=False):
     """The existing core hook checkpoints returned additions before calling ACK."""
     if current is None or runner._bot is None:
         return [], lambda: None
     room = str(source_room if source_room is not None else current.delivery_chat_id or "")
-    principal = str(current.principal_id or "")
     store = runner._bot.inputs
     if owner_stop.paused():
         return [], lambda: None
     ready, additions = [], []
     late_taken = False
     for record in store.batch(room=room, run_id=current.run_id):
+        bound = record['run_id'] == current.run_id
         if not record["published"] or not permitted(runner._bot, record):
+            if bound:
+                from telegram_retry import DeliveryCancelled
+                raise DeliveryCancelled('Bound Telegram input changed before checkpoint')
             continue
-        if record["run_id"] == current.run_id and included(record, messages):
+        if bound and included(record, messages):
             ready.append(record)  # Exact checkpoint replay: do not recognize again.
             continue
-        bound = record["run_id"] == current.run_id
+        if bound_only and not bound:
+            continue  # finish an earlier handoff; fresh owner DMs wait for their own turn
         # Late media belongs to a normal media-aware pass, not a text marker.
         # It remains durably pending and cannot be covered by later text IDs.
         media = bool(record['row'].get('media_kind') or record['row'].get('media_source')
@@ -422,6 +493,13 @@ def collect(runner, current, messages, *, source_room=None, owner_direct=False):
                     "A bound Telegram original is not recoverable yet")
             continue  # Independent failed input cannot veto ready text/voice.
         if not bound:
+            if record['row'].get('telegram_account'):
+                # Do not strand fresh input in a run whose checkpoint has
+                # already lost its source (even after the FIFO was ACKed).
+                import telegram_recovery
+                guard = telegram_recovery.live_guard(runner._bot, current.run_id)
+                if guard is not None:
+                    guard()
             with owner_stop.LOCK:
                 owner_stop.require_admission()
                 if not permitted(runner._bot, record):
@@ -443,7 +521,21 @@ def collect(runner, current, messages, *, source_room=None, owner_direct=False):
         if observation is not None and not media:
             observation.stage([message], [record['message_id']])
 
+    # The original batch belongs to the immutable authority snapshot. Late
+    # inputs must survive ACK too: journal only their exact source, not text.
+    for record in ready:
+        if record.get('late') and record['row'].get('telegram_account'):
+            import telegram_recovery
+            telegram_recovery.record_late(runner._agent, current, record)
+
+    def check_ready():
+        if not all(permitted(runner._bot, record) for record in ready):
+            from telegram_retry import DeliveryCancelled
+            raise DeliveryCancelled('Telegram input changed during collection')
+
+    check_ready()
     def acknowledge():
+        check_ready()
         for record in ready:
             store.ack(identity(record), record["nonce"], current.run_id)
     return additions, acknowledge
@@ -466,7 +558,7 @@ def reconcile(runner, records):
     evidence = {}
     for record in records:
         run_id = record["run_id"]
-        if not run_id or not permitted(runner._bot, record):
+        if not run_id or not permitted(runner._bot, record, reconcile_only=True):
             continue
         try:
             if run_id not in evidence:

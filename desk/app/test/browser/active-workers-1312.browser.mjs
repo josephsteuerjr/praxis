@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ready, close, extendFixture } from './fixtures/ui-session-server.mjs';
+import { ready, close, extendFixture } from '../fixtures/ui-session-server.mjs';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE
   ? pathToFileURL(resolve(process.env.PLAYWRIGHT_MODULE)).href : 'playwright');
 const out = resolve(process.argv[2]);

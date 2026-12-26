@@ -7,7 +7,10 @@
 
 `write_skill(name, content, purpose, trigger, domains, resident, from_note)`
 将技能保存到 `soul/skills/<slug>.md`，将元数据保存到 `<slug>/skill.json`。
-`slug` 是稳定地址，简短拉丁字母名称便于跨平台使用。所有参数均为必填：
+`slug` 是稳定地址，简短拉丁字母名称便于跨平台使用。
+新建技能时需要 `name`、`content`、`purpose` 和 `trigger`。
+修改时只提供 `name` 和要更改的字段。为没有元数据的旧技能添加元数据时，
+提供 `purpose` 和 `trigger`。
 
 - `purpose`：技能提供的有用结果；
 - `trigger`：何时在第一次操作前打开，以及不读会漏掉什么；占一行，
@@ -21,7 +24,12 @@
 目录不能代替正文阅读。没有元数据的旧 `resident.md` 仍属于 `always`；
 更新不会自行改写个人文件。
 
-再次调用 `write_skill` 会替换整个文件。先阅读旧文本，保留恢复所需内容。
+只修改显示范围时，使用 `write_skill(name="sample", domains=["wake"])` 即可。
+`resident=''` 或 `domains=[]` 会删除常驻指引，保留技能本身。
+恢复指引时同时提供 `resident` 和 `domains`。在选定的情境中，所有受众
+都能看到这条指引，因此不在其中写入隐私信息。
+
+仅当显式提供 `content` 时才替换整个技能文件。先阅读旧文本，保留恢复所需内容。
 只改正文的小改动可用 `edit(action="replace")`；用途、触发条件、域和常驻设置
 通过 `write_skill` 修改，避免元数据不一致。不假设 Git 快照成功，通过 `shell`
 检查历史和实际结果。仓库存在不代表所需文件已受版本管理。

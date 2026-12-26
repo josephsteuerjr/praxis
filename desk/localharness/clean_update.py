@@ -484,6 +484,7 @@ def finish(old,new,note,*,stopped=lambda:False):
                 cleanup_errors=leftovers)
     try:note['shortcuts']=migration_lifecycle.install_shortcuts(new,desktop_only=True)
     except (OSError,RuntimeError) as exc:note['cleanup_errors'].append(str(exc))
+    if note['cleanup_errors']:note['state']='retirement_incomplete'
     write(new/'python-migration.json',note)
     return note
 
@@ -506,13 +507,33 @@ def run(args,value,report,stopped):
     if current.get('id')!=value['note']['id']:raise ValueError('Clean candidate startup identity changed')
     def completed(note):
         value['note']=note;value.pop('_relocation_started',None);write(prepared_install_path(new),value)
-        report('completed',installed_root=str(new),new_ready_observed_at=time.time())
-        _job_report(args,'completed',result={'installed_root':str(new),'effect':'committed','clean_switch':True})
+        result=outcome(note)
+        report('completed',new_ready_observed_at=time.time(),**result)
+        _job_report(args,'completed',result=result)
         return 0
+    def outcome(note):
+        return {'installed_root':str(new),'effect':'committed','clean_switch':True,
+                'startup_receipt':note['id'],'cleanup_state':note['state'],
+                'cleanup_errors':list(note.get('cleanup_errors') or []),
+                'old_folder_removed':(note.get('retirement') or {}).get('old_folder_removed')}
+    def retire(note):
+        try:
+            return finish(old,new,note,stopped=stopped)
+        except (OSError,ValueError,RuntimeError) as exc:
+            # The committed app owns the data. Preserve the retry cursor (the
+            # old programme may be only half removed), not a rollback promise.
+            current=read(new/'python-migration.json')
+            if current.get('id')==note['id'] and current.get('startup_proof'):
+                current['cleanup_errors']=[type(exc).__name__+': '+str(exc)]
+                write(new/'python-migration.json',current)
+                result=outcome(current)
+                report('failed',error=str(exc),**result)
+                _job_report(args,'attention',error=str(exc),result=result)
+            raise
     # A retried helper must never stop a committed NEW owner or move its data
     # back into a partially/already retired OLD folder. Resume cleanup only.
     if current.get('startup_proof') and current.get('state') in ('new_app_started','retiring_old','retirement_incomplete','completed'):
-        if current['state']!='completed':current=finish(old,new,current,stopped=stopped)
+        if current['state']!='completed':current=retire(current)
         return completed(current)
     if current.get('state') in ('retiring_old','completed'):
         raise ValueError('Committed clean update is missing its startup acknowledgement')
@@ -551,7 +572,7 @@ def run(args,value,report,stopped):
             failed=dict(value['note'],state='failed_before_retirement');write(new/'python-migration.json',failed)
         raise
     report('retiring_old',label='Удаляем прежнюю программу')
-    return completed(finish(old,new,note,stopped=stopped))
+    return completed(retire(note))
 
 
 def start_retirement(program,*,owner=None):

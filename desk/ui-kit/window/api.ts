@@ -148,7 +148,9 @@ async function discover() {
   if(!discovery)discovery=(async()=>{
     const result=await shell<{ok:boolean;base?:string;message?:string}>("server_transfer",{action:"locate",request:"{}"});
     if(!result.ok||!result.base)throw new Error(result.message||uiText("ui.ui.kit.window.api.37b903f431"));
+    const changed = cfg.base !== result.base;
     cfg.base=result.base;originVerified=true;
+    if (changed) window.dispatchEvent(new Event('frame-server-changed'));
   })().finally(()=>{discovery=null;});
   return discovery;
 }

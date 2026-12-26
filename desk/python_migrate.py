@@ -191,26 +191,35 @@ def finish_retirement(old, package, new, note, progress):
 
 
 def retained_startup(new,note):
-    from localharness import owner_stop
+    from localharness import agents,owner_stop
     proof=note.get('startup_proof') or {}
     if proof.get('stopped'):
         if not owner_stop.stopped():raise ValueError('Owner Stop changed; inspect current application before retirement')
-    elif proof.get('remote'):
+        return
+    active, held = agents.update_roster(new)
+    if (not active or proof.get('pending_returns', {}) != held
+            or proof.get('id', agents.BASE_ID) != active[0].id):
+        raise ValueError('Migration profile changed; old files retained')
+    primary = active[0]
+    if proof.get('remote'):
         from localharness.python_controller import Controller
-        Controller(new,lambda *args:None).readiness()
+        if agents.read_config(primary.config).get('mode') != 'remote':
+            raise ValueError('Remote profile changed; old files retained')
+        Controller(new,lambda *args:None).readiness(agent=primary)
     else:
         # A stored PID is not fresh startup proof. Query the current identified
         # channel without launching anything or signalling any process.
-        from localharness.essential_backup import load
         from localharness.python_updates import request_json
         from localharness.desktop_supervisor import _token
-        cfg=load(new/'helene.json');port=int(cfg.get('port') or 8094)
+        port=primary.port
         who=request_json(f'http://127.0.0.1:{port}/api/who')
-        if who.get('product')!='Hélène' or Path(who.get('root','')).resolve()!=new:
+        if who.get('product')!='Hélène' or Path(who.get('root','')).resolve()!=primary.config.parent.resolve():
             raise ValueError('Current new application identity is unconfirmed; old files retained')
         import urllib.parse
-        home=request_json(f'http://127.0.0.1:{port}/api/home?key='+urllib.parse.quote(_token(Path(cfg['tree']))))
-        if Path(home.get('tree','')).resolve() not in [Path(p).resolve() for p in note['data_paths']]:
+        if primary.tree.resolve() not in [Path(p).resolve() for p in note['data_paths']]:
+            raise ValueError('Current application data differs; old files retained')
+        home=request_json(f'http://127.0.0.1:{port}/api/home?key='+urllib.parse.quote(_token(primary.tree)))
+        if Path(home.get('tree','')).resolve() != primary.tree.resolve():
             raise ValueError('Current application data differs; old files retained')
 
 

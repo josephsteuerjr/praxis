@@ -251,9 +251,14 @@ class HandSurface(unittest.TestCase):
                 mock.patch.object(agent.tool_report, 'note'), \
                 mock.patch.object(agent, '_active_chat', return_value=ROOM):
             agent.tool_memory_compact('prepare', place=ROOM)
-            prepare.assert_called_once_with(ROOM, limit=50, compact_id='', source_kind='auto', budget_chars=48000)
+            prepare.assert_called_once_with(ROOM, limit=50, compact_id='', source_kind='auto', budget_chars=48000,
+                                            view_chars=agent._tool_inline_chars())
             agent.tool_memory_compact('prepare', place=ROOM, limit=3, source_kind='hot', budget_chars=96000)
-            prepare.assert_called_with(ROOM, limit=3, compact_id='', source_kind='hot', budget_chars=96000)
+            prepare.assert_called_with(ROOM, limit=3, compact_id='', source_kind='hot', budget_chars=96000,
+                                       view_chars=agent._tool_inline_chars())
+            agent.tool_memory_compact('accept', place=ROOM)
+            prepare.assert_called_with(ROOM, limit=0, compact_id='', source_kind='offer', budget_chars=48000,
+                                       view_chars=agent._tool_inline_chars())
 
 
 if __name__ == '__main__':

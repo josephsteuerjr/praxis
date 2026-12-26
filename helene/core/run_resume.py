@@ -317,7 +317,7 @@ class ResumePlan:
     schema: str = PLAN_SCHEMA
     # In-process proof for the continuation callback, not a durable plan field
     # or a list of calls to dispatch. Includes acceptances from nested hands.
-    hourly_closing_words: tuple[tuple[str, dict[str, str]], ...] = field(default=(), repr=False)
+    closing_words: tuple[tuple[str, dict[str, str]], ...] = field(default=(), repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -824,6 +824,19 @@ def is_hourly_self_run(context: RunContext | None) -> bool:
             and _run_has_no_addressee_context(context))
 
 
+def is_case_return(context: RunContext | None) -> bool:
+    """Classify the private window, not its authority or the outcome of its case.
+
+    Continuity verifies the actual reservation/decision and local owner on resume.
+    These windows share the hourly batch proof, never pulse or alarm state.
+    """
+    import work_cases
+    return (context is not None and context.kind == 'task_window' and context.scope == 'owner'
+            and _run_has_no_addressee_context(context) and not context.hourly_pulse_id
+            and not context.forge_task_id and not context.work_alarm_id
+            and work_cases.private_return(context.work_id) and context.goal == 'case:' + context.work_id)
+
+
 _HOURLY_CLOSING_TOOLS = frozenset({"end_turn", "task_control"})
 _HOURLY_BRIDGE_TOOLS = frozenset({"python", "run_command", "shell", "coding_run"})
 
@@ -1126,6 +1139,79 @@ def _checkpoint_after_her_word(checkpoint: dict, wake: dict | None = None,
         # task_control won if both closing hands were called in this batch.
         state.update(finished=False, finish_note="")
     return {**checkpoint, "work_loop": state}
+
+
+def _inbox_error(cause: str) -> ResumeEvidenceError:
+    return ResumeEvidenceError(frame_language.text("helper.run_resume.inbox_rejected", cause=cause))
+
+
+_INBOX_EFFECT_EVENTS = TOOL_OUTCOME_KINDS | {
+    "tool_started", "hand_requested", "outbound_guard_input", "outbound_guard_result",
+}
+
+
+def _text_only(content: object) -> bool:
+    return isinstance(content, str) or (
+        isinstance(content, list) and bool(content) and all(
+            isinstance(block, dict) and set(block) == {"type", "text"}
+            and block["type"] == "text" and isinstance(block["text"], str)
+            for block in content))
+
+
+def _with_interrupted_inbox(checkpoint: dict, model_input: dict) -> dict:
+    """Recover only appended chat text, never the provider projection or its state.
+
+    A plain user message marks inbox traffic. Structured wake notes alone
+    have a separate replay path. A note or an assistant response can also
+    follow a new address before the interrupted request.
+    """
+    if any(row.get("signed_thinking_omitted") is True for row in (checkpoint, model_input)):
+        raise _inbox_error("signed_thinking_omitted")
+    tape = model_input.get("keat_economy_legacy_messages", model_input["messages"])
+    original = checkpoint["messages"]
+    if not isinstance(tape, list) or tape[:len(original)] != original:
+        raise _inbox_error("history_prefix")
+    extra = tape[len(original):]
+    if any(not isinstance(row, dict) or set(row) != {"role", "content"}
+           or row["role"] not in ("user", "assistant") or not _text_only(row["content"])
+           for row in extra):
+        raise _inbox_error("non_text_history")
+    if not any(row["role"] == "user" and isinstance(row["content"], str) for row in extra):
+        return checkpoint
+    return dict(checkpoint, messages=original + copy.deepcopy(extra))
+
+
+def _owner_followup_checkpoint(checkpoint: dict, previous: dict | None,
+                               model_input: dict, model_output: dict) -> bool:
+    """The desktop drain checkpoints a late batch *before* ACK and next input.
+
+    A bare end_turn can then be the last model event. Unlike a work-loop
+    note this boundary spends no continuation and clears only closure.
+    Require the exact prior answer and plain new user rows, no new routes.
+    """
+    if not previous or model_output.get("stop_reason") != "end_turn":
+        return False
+    tape = model_input.get("keat_economy_legacy_messages", model_input["messages"])
+    state = previous.get("work_loop")
+    if (not isinstance(state, dict) or state.get("schema") != "praxis.work-loop-state.v1"
+            or checkpoint.get("work_loop") != dict(state, control=None, finished=False, finish_note="")
+            or checkpoint["iteration"] != previous["iteration"] + 1
+            or any(row.get("signed_thinking_omitted") for row in (previous, model_input, model_output, checkpoint))
+            or any(checkpoint.get(k) != previous.get(k) for k in (
+                "schema", "tools", "tool_catalog", "catalog", "tool_profile", "system", "outbound"))
+            or model_input["tools"] != previous["tools"] or tape != previous["messages"]
+            or model_input.get("frame_v6_live_system", model_input["system"]) != previous["system"]):
+        return False
+    blocks = model_output["blocks"] or [{"type": "text", "text": model_output["text"]}]
+    assistant = {"role": "assistant", "content": blocks}
+    if "provider_continuation" in model_output:
+        assistant["provider_continuation"] = model_output["provider_continuation"]
+    messages = checkpoint["messages"]
+    batch = messages[len(tape) + 1:]
+    return (bool(batch) and _text_only(blocks) and messages[:len(tape) + 1] == tape + [assistant]
+            and all(isinstance(row, dict) and set(row) == {"role", "content"}
+                    and row["role"] == "user" and isinstance(row["content"], str)
+                    for row in batch))
 
 
 def _checkpoint_for_media_ids(checkpoint: dict, queue_ids: Sequence[str]) -> dict:
@@ -1460,7 +1546,7 @@ def validate_offering_pair(checkpoint: dict | None, model_input: dict) -> None:
 
 def resume_tool_intent(name: str, raw_input: dict, offered: frozenset[str],
                        catalog: dict | None, *, state: ToolState,
-                       hourly_run: bool, recorded_refusal: bool = False,
+                       hourly_run: bool, case_run: bool = False, recorded_refusal: bool = False,
                        ) -> tuple[str, dict, bool]:
     """Reconstruct the dispatch identity from the saved model block."""
     if name != "call":
@@ -1489,14 +1575,15 @@ def resume_tool_intent(name: str, raw_input: dict, offered: frozenset[str],
         )
         if refusal:
             return name, tool_offerings.dispatch_input(name, raw_input), False
-    hourly_closing = hourly_run and inner in _HOURLY_CLOSING_TOOLS
+    wrapped_closing = (hourly_run or case_run) and inner in _HOURLY_CLOSING_TOOLS
     if inner == "coding_review" and state != "completed":
         raise ResumeEvidenceError("unsettled wrapped coding_review requires explicit recovery")
-    if hourly_closing and state != "completed":
+    if wrapped_closing and state != "completed":
         raise ResumeEvidenceError(
+            "case_unconfirmed_closing_hand" if case_run else
             "wrapped hourly closing intent has no completed hand. Resume requires an accepted ResultRef"
         )
-    return inner, tool_offerings.dispatch_input(inner, args), hourly_closing
+    return inner, tool_offerings.dispatch_input(inner, args), wrapped_closing
 
 
 def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: dict,
@@ -1504,7 +1591,7 @@ def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: d
                            outstanding: dict[str, dict], *,
                            max_result_bytes: int,
                            outbound_roots: Sequence[str | os.PathLike[str]],
-                           hourly_run: bool = False,
+                           hourly_run: bool = False, case_run: bool = False,
                            budget: _EvidenceBudget | None = None,
                            ) -> tuple[tuple[ToolCallResume, ...],
                                       tuple[OutboundDescriptor, ...]]:
@@ -1546,7 +1633,7 @@ def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: d
                             and not started.get("idempotency_key"))
         name, call_input, wrapped = resume_tool_intent(
             name, raw_input, offered_tools, catalog, state=state,
-            hourly_run=hourly_run, recorded_refusal=recorded_refusal,
+            hourly_run=hourly_run, case_run=case_run, recorded_refusal=recorded_refusal,
         )
         if not starts:
             plans.append(ToolCallResume(
@@ -1601,7 +1688,7 @@ def _tool_calls_for_output(manager: RunManagerReader, run_id: str, output_row: d
             raise ResumeEvidenceError("pointer refusal has no inert ResultRef")
         closing_word = (
             accepted_closing_word(name, call_input, metadata)
-            if hourly_run else None
+            if hourly_run or case_run else None
         )
         closing_refused = False
         if wrapped and closing_word is None:
@@ -1771,13 +1858,14 @@ def _hourly_batch_closing_words(
     return ordered
 
 
-def prove_live_hourly_batch(
+def prove_live_closing_batch(
     manager: RunManagerReader, plan: ResumePlan, *,
     outbound_roots: Sequence[str | os.PathLike[str]],
 ) -> tuple[tuple[str, dict[str, str]], ...]:
     """Re-prove the exact batch after pending hands ran under the resume lease."""
-    if not is_hourly_self_run(plan.context):
-        raise ResumeEvidenceError("live closing proof is only for an hourly run")
+    case_run = is_case_return(plan.context)
+    if not (case_run or is_hourly_self_run(plan.context)):
+        raise ResumeEvidenceError("invalid_private_closing_context")
     budget = _EvidenceBudget(DEFAULT_MAX_EVIDENCE_BYTES,
                              time.monotonic() + DEFAULT_MAX_PLANNING_SECONDS)
     run_id = plan.run_id
@@ -1804,7 +1892,7 @@ def prove_live_hourly_batch(
     calls, outbound = _tool_calls_for_output(
         manager, run_id, output_row, model_output, events, model_input,
         outstanding, max_result_bytes=max_result_bytes, outbound_roots=outbound_roots,
-        hourly_run=True, budget=budget)
+        hourly_run=not case_run, case_run=case_run, budget=budget)
     if outstanding or any(call.state != "completed" for call in calls):
         raise ResumeEvidenceError("live hourly batch did not finish all planned hands")
     words = _hourly_batch_closing_words(
@@ -1813,6 +1901,8 @@ def prove_live_hourly_batch(
     after = manager.manifest(run_id)
     if any(after.get(key) != before.get(key) for key in ("status", "revision", "event_seq")):
         raise ResumeEvidenceError("run changed during live hourly closing proof")
+    if case_run and outbound and words:
+        raise ResumeEvidenceError('case_closing_with_outbound')
     return () if outbound else words
 
 
@@ -2030,7 +2120,11 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 "run is blocked without a transport-owned recovery intent",
                 manifest=manifest, context=context,
             )
+        case_run = is_case_return(context)
         her_wait = _her_word_wait(pause_row) if status == "paused" else None
+        if case_run and her_wait is not None:
+            # Only the case itself owns a deferred return; task_control accepts done only.
+            raise ResumeEvidenceError('case_invalid_wait')
         road_wait = _road_wait(pause_row) if status == "paused" else None
         if her_wait is not None:
             # ⚠ ЗДЕСЬ КОНЧАЛАСЬ ЕЁ РАБОТА. Пауза, поставленная её же словом «жду», не
@@ -2079,6 +2173,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
 
         checkpoint_for_proof = checkpoint
         hourly_closing = is_hourly_self_run(context)
+        private_closing = hourly_closing or case_run
         if her_wait is not None:
             # Её «жду» дождалось срока. Продолжать надо РАБОТУ, а не доставлять последнюю
             # реплику: ниже её ждал бы `authored_output` — «текст готов, осталось отдать»,
@@ -2171,6 +2266,15 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                     max_result_bytes=max_result_bytes, budget=budget,
                 ))
                 validate_offering_pair(checkpoint, interrupted_input)
+                if (latest_input["kind"] == "model_input_fallback"
+                        and interrupted_input.get("reason") != "keat_final_revocation"):
+                    raise _inbox_error("fallback_reason")
+                if context.kind == "chat_turn":
+                    if (latest_input["seq"] <= latest_checkpoint["seq"] or any(
+                            row["kind"] in _INBOX_EFFECT_EVENTS
+                            for row in events[latest_checkpoint["seq"]:])):
+                        raise _inbox_error("checkpoint_boundary")
+                    checkpoint = _with_interrupted_inbox(checkpoint, interrupted_input)
             outbound = restore_outbound_descriptors(
                 checkpoint, run_id=run_id, allowed_roots=outbound_roots,
                 budget=budget,
@@ -2250,7 +2354,12 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                         previous_checkpoint = _checkpoint_after_her_word(
                             previous_checkpoint, _her_word_wait(wait), wait["at"], hourly=hourly_closing)
                 continued = _continued_note_checkpoint(checkpoint, previous_checkpoint, model_input, model_output)
-                if not continued:
+                followup = (context.kind == "chat_turn" and context.scope == "owner"
+                            and previous_checkpoint is not None
+                            and _owner_followup_checkpoint(checkpoint, previous_checkpoint, model_input, model_output)
+                            and not any(row["kind"] in _INBOX_EFFECT_EVENTS
+                                        for row in events[checkpoints[-2]["seq"]:]))
+                if not continued and not followup:
                     raise ResumeEvidenceError("checkpoint appears after a terminal model output")
                 if outstanding:
                     raise ResumeEvidenceError("continued model output coexists with outstanding tools")
@@ -2259,6 +2368,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 )
                 return _base_plan(
                     run_id, "continue_checkpoint", status,
+                    frame_language.text("helper.run_resume.inbox_continue") if followup else
                     "continue from the checkpoint of the authored work-loop note",
                     manifest=manifest, context=context, auto_resume=True,
                     checkpoint=checkpoint, outbound=outbound,
@@ -2312,7 +2422,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                     checkpoint=checkpoint, outbound=outbound,
                 )
             checkpoint_control = _checkpoint_control(checkpoint)
-            if hourly_closing and (checkpoint_control or _checkpoint_end_turn(checkpoint)):
+            if private_closing and (checkpoint_control or _checkpoint_end_turn(checkpoint)):
                 # The hourly tool loop exits immediately once a closing batch is
                 # checkpointed. A later model output cannot certify that word.
                 raise ResumeEvidenceError("terminal model output follows an unconsumed hourly closing word")
@@ -2366,7 +2476,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
             manager, run_id, latest_output, model_output, events,
             model_input, outstanding,
             max_result_bytes=max_result_bytes, outbound_roots=outbound_roots,
-            hourly_run=hourly_closing,
+            hourly_run=hourly_closing, case_run=case_run,
             budget=budget,
         )
         has_wrapped_refusal = any(call.closing_refused for call in tool_calls)
@@ -2376,7 +2486,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
         checkpoint_covers_batch = checkpoint_seq > output_seq
         if checkpoint_covers_batch and outstanding:
             raise ResumeEvidenceError("post-response checkpoint has outstanding tools")
-        hourly_words = ()
+        closing_words = ()
         if hourly_closing and checkpoint_covers_batch and not consumed_wait_row:
             # Hélène writes a new checkpoint before the next provider request.
             # A crash in that gap can leave an already consumed wait behind it.
@@ -2410,26 +2520,31 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                     raise ResumeEvidenceError("hourly wait does not match the pre-call checkpoint")
                 checkpoint_for_proof = original
                 consumed_wait_row = wait
-        if hourly_closing:
-            hourly_words = _hourly_batch_closing_words(
+        if private_closing:
+            closing_words = _hourly_batch_closing_words(
                 manager, run_id, output_seq,
                 checkpoint_seq if checkpoint_covers_batch else pause_row["seq"],
                 events, tool_calls,
                 checkpoint=checkpoint_for_proof if checkpoint_covers_batch else None,
                 max_result_bytes=max_result_bytes, budget=budget,
             )
+            if case_run and closing_words:
+                if checkpoint_outbound or result_outbound:
+                    raise ResumeEvidenceError('case_closing_with_outbound')
+                if any(name == 'task_control' and word['action'] != 'done' for name, word in closing_words):
+                    raise ResumeEvidenceError('case_invalid_control')
         if checkpoint_covers_batch:
             outbound = _merge_result_outbound(
                 checkpoint_outbound, result_outbound,
                 checkpoint_includes_results=True,
             )
-            if (hourly_closing and not outbound
+            if (private_closing and not outbound
                     and (_checkpoint_control(checkpoint) or _checkpoint_end_turn(checkpoint))):
                 # Both closing hands persist their accepted state in the checkpoint.
                 # Claim the exact cursor before landing it, without a model or hand.
                 return _base_plan(
                     run_id, "checkpoint_control", status,
-                    "land the exact hourly closing word after process recovery",
+                    "case_closing" if case_run else "land the exact hourly closing word after process recovery",
                     manifest=manifest, context=context, auto_resume=True,
                     checkpoint=checkpoint,
                 )
@@ -2471,7 +2586,7 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
             manifest=manifest, context=context, auto_resume=True,
             model_input=model_input, model_output=model_output,
             checkpoint=checkpoint, outbound=outbound, tool_calls=tool_calls,
-            hourly_closing_words=hourly_words if not outbound else (),
+            closing_words=closing_words if not outbound else (),
         )
     except ResumeEvidenceError as exc:
         return _base_plan(

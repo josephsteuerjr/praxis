@@ -29,13 +29,25 @@ from continuity import Continuity  # noqa: E402
 
 def _item(queue_id: str, path: str = "/tmp/file.pdf", caption: str = ""):
     return types.SimpleNamespace(queue_id=queue_id, path=path, caption=caption,
-                                 kind="document", target_chat_id="", voice_note=False)
+                                 kind="document", target_chat_id="window-abcdef12", voice_note=False,
+                                 run_id='run-1', scope='owner')
 
 
 class _Spool:
     def __init__(self, items):
         self.items = list(items)
         self.discarded: list[str] = []
+        self.failed = []
+
+    def ready(self, key):
+        return True
+
+    def note_pending(self, key, reason):
+        pass
+
+    def fail(self, key, *, reason):
+        self.failed.append(key)
+        self.items = [i for i in self.items if i.queue_id != key]
 
     def pending(self):
         return tuple(self.items)
@@ -49,6 +61,8 @@ class _Spool:
 class _Agent:
     """Ровно та поверхность ядра, которую трогает разбираемая функция."""
 
+    DirectSendRefusal = type('Refusal', (str,), {})
+
     def __init__(self, plans, spool, policy="retry"):
         self.plans = plans
         self.spool = spool
@@ -59,14 +73,17 @@ class _Agent:
     def run_pending_media_deliveries(self, *, limit=20):
         return self.plans
 
-    def run_delivery_media_retry_policy(self, run_id, queue_id):
-        return self.policy
+    def _delivery_evidence(self, run_id):
+        return dict(delivery_chat_id='window-abcdef12', expected_media_queue_ids=['q-1'],
+                    started_media_queue_ids=[], legacy_media_ambiguous=False,
+                    refused_media_queue_ids=['q-1'] if self.policy == 'drop' else [],
+                    media_message_ids={'q-1': 'helene-' + 'a'*24} if self.policy == 'ack' else {})
 
     def _media_spool(self):
         return self.spool
 
     def _runs(self):
-        ctx = types.SimpleNamespace(delivery_chat_id="window-abcdef12")
+        ctx = types.SimpleNamespace(delivery_chat_id="window-abcdef12", scope='owner')
         return types.SimpleNamespace(
             context=lambda run_id: ctx,
             manifest=lambda run_id: {"status": "running", "control": {}},
@@ -111,7 +128,7 @@ class TheQueueIsDrainedAtAll(unittest.TestCase):
         spool = _Spool([_item("q-1")])
         agent = _Agent(PLAN, spool)
         sent = []
-        out = _adapter(agent, lambda item, room: sent.append((item.queue_id, room)) or "msg-77")
+        out = _adapter(agent, lambda item, room, **kw: sent.append((item.queue_id, room)) or 'helene-' + 'a'*24)
         self.assertEqual(out.deliver_pending_media(), 1)
         self.assertEqual(sent, [("q-1", "window-abcdef12")])
         self.assertEqual(spool.discarded, ["q-1"])
@@ -128,7 +145,7 @@ class AFailedSendKeepsTheDebt(unittest.TestCase):
         spool = _Spool([_item("q-1")])
         agent = _Agent(PLAN, spool)
 
-        def boom(item, room):
+        def boom(item, room, **kwargs):
             raise OSError("канал не ответил")
 
         with self.assertLogs("helene.continuity", level="ERROR"):
@@ -149,7 +166,8 @@ class AnAlreadyAnsweredFileIsNotSentTwice(unittest.TestCase):
                 out = _adapter(agent, lambda item, room: sent.append(item.queue_id) or "x")
                 self.assertEqual(out.deliver_pending_media(), 0)
                 self.assertEqual(sent, [], "файл ушёл второй раз")
-                self.assertEqual(spool.discarded, ["q-1"], "долг не погашен — прогон вечен")
+                self.assertEqual(spool.discarded, ['q-1'] if policy == 'ack' else [])
+                self.assertEqual(spool.failed, ['q-1'] if policy == 'drop' else [])
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ready, close, extendFixture } from './fixtures/ui-session-server.mjs';
+import { ready, close, extendFixture } from '../fixtures/ui-session-server.mjs';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE
   ? pathToFileURL(resolve(process.env.PLAYWRIGHT_MODULE)).href : 'playwright');
@@ -306,7 +306,8 @@ try {
   await page.locator('#rail-bottom [data-view="settings"]').click();
   await page.locator('.settings-system-links').waitFor();
   const systemViews = await page.locator('.settings-system-link').evaluateAll(nodes => nodes.map(node => node.dataset.view));
-  assert.deepEqual(systemViews, ['anatomy', 'plans', 'wakes', 'journal', 'learn', 'now']);
+  assert.deepEqual(systemViews, ['anatomy', 'wakes', 'journal', 'learn', 'now']);
+  assert.equal(await page.locator('#rail-nav [data-view="plans"]').getAttribute('aria-label'), 'Дела');
   const firstSettingsTab = page.locator('.settings-tab').first();
   await firstSettingsTab.focus();
   await page.keyboard.press('ArrowRight');
@@ -352,10 +353,10 @@ try {
   await page.screenshot({ path: resolve(output, 'desktop-settings-dark.png') });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
   checks.push('settings_reference_columns_density_and_dark');
-  const systemTitles = { anatomy: 'Система', plans: 'Задачи', wakes: 'Пробуждения', journal: 'Журнал', learn: 'Онбординг', now: 'Сейчас' };
+  const systemTitles = { anatomy: 'Система', plans: 'Дела', wakes: 'Пробуждения', journal: 'Журнал', learn: 'Онбординг', now: 'Сейчас' };
   for (const [view, title] of Object.entries(systemTitles)) {
     if (view !== 'anatomy' && !await page.locator('.settings-system-links').evaluate(node => node.open)) await page.locator('.settings-nav-heading').click();
-    const selector = view === 'anatomy' ? `.top-tools [data-view="${view}"]` : `.settings-system-link[data-view="${view}"]`;
+    const selector = view === 'plans' ? '#rail-nav [data-view=plans]' : view === 'anatomy' ? `.top-tools [data-view="${view}"]` : `.settings-system-link[data-view="${view}"]`;
     await page.locator(selector).click();
     assert.equal(await page.locator('#main').getAttribute('data-view'), view);
     assert.equal(await page.locator('#head-title').textContent(), title);

@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from deskd import state_words
+from deskd import agenda as schedule, own_hours, state_words
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -1383,11 +1383,14 @@ def pulse(n: int = 300) -> dict:
     day_rows = [r for r in tail_jsonl(
         tree() / "memory" / ".state" / "llm_calls.jsonl", 20_000)
         if _num(r.get("ts")) >= now - 86_400]
+    from deskd.spend import cache_counts, measured
     def _share(rows_):
-        fresh = sum(_whole(r.get("in")) for r in rows_)
-        cached = sum(_whole(r.get("cached")) for r in rows_)
-        total = fresh + cached
-        return round(100 * cached / total) if total else None
+        pairs = [cache_counts(measured(r)) for r in rows_]
+        # This compact label has no coverage legend. Show only complete ratios.
+        if any(pair is None for pair in pairs):
+            return None
+        total = sum(i for i, _ in pairs)
+        return round(100 * sum(k for _, k in pairs) / total) if total else None
     recent = [r for r in day_rows if _num(r.get("ts")) >= now - 900]
     hours = round((now - _num(day_rows[0].get("ts"), now)) / 3600) if day_rows else 0
     return {"last": last, "by_run": by_run, "rows": rows[-40:],
@@ -1416,7 +1419,9 @@ def board() -> dict:
     tasks_dir = base / "tasks"
     if tasks_dir.is_dir():
         try:
-            dirs = sorted(tasks_dir.iterdir(), key=lambda p: p.stat().st_mtime,
+            # Local cases are only projected by work_status with an owner binding.
+            dirs = sorted((p for p in tasks_dir.iterdir() if not re.fullmatch(r'case-[a-f0-9]{32}', p.name)),
+                          key=lambda p: p.stat().st_mtime,
                           reverse=True)
         except OSError:
             dirs = []
@@ -1433,21 +1438,8 @@ def board() -> dict:
     return {"board": text, "tasks": tasks}
 
 
-def agenda() -> dict:
-    """memory/tasks.json — её намеченное: будильники, окна, отложенные доставки."""
-    try:
-        items = json.loads((tree() / "memory" / "tasks.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"active": [], "total": 0}
-    if not isinstance(items, list):
-        return {"active": [], "total": 0}
-    active = [row for row in items if isinstance(row, dict)
-              and str(row.get("status") or "") not in
-              {"done", "cancelled", "canceled", "failed", "expired", "delivered"}]
-    active.sort(key=lambda r: str(r.get("created") or ""), reverse=True)
-    fields = ("id", "kind", "goal", "target", "when", "recur", "status", "created")
-    return {"active": [{k: row.get(k) for k in fields} for row in active[:120]],
-            "total": len(items)}
+def agenda(*, summary: bool = False) -> dict:
+    return schedule.snapshot(tree() / 'memory' / 'tasks.json', summary=summary)
 
 
 def _taskmd_frontmatter(path: Path) -> dict:
@@ -1836,6 +1828,50 @@ def chats() -> list[dict]:
         if peer not in best or row["mtime_ns"] > best[peer]["mtime_ns"]:
             best[peer] = row
     return sorted(best.values(), key=lambda r: -r["mtime_ns"])
+
+
+@lru_cache(maxsize=4)
+def _recent_hour_ids(state, pulse_version, turns_version):
+    """Hints only. A ledger row never proves that the run was an own hour."""
+    rows = _load_json(state / 'social_pulse.json').get('runs') if pulse_version else None
+    ids = [r.get('window_run_id') for r in rows[-256:] if isinstance(r, dict)] if isinstance(rows, list) else []
+    if turns_version:
+        ids.extend(r.get('run_id') for r in tail_jsonl(state / 'turns.jsonl', 4000)
+                   if r.get('kind') == 'task_window')
+    return frozenset(sorted({v for v in ids if isinstance(v, str) and _RUN_ID_RE.fullmatch(v)})[-600:])
+
+
+def window_timeline(n: int = 200, hour_limit: int | None = None, *, fast: bool = False) -> list[dict]:
+    """Independent tails; no projection becomes an input or a delivery."""
+    messages = chat_tail(rooms.ROOM_DEFAULT, n)
+    base = tree()
+    recent = None
+    if fast:
+        recent = frozenset()
+        state = base / 'memory/.state'
+        def stamp(file):
+            try:
+                return own_hours._stamp(file, directory=False)
+            except OSError:
+                return None
+        try:
+            own_hours._stamp(state.parent)
+            own_hours._stamp(state)
+            recent = _recent_hour_ids(state, stamp(state / 'social_pulse.json'), stamp(state / 'turns.jsonl'))
+        except (OSError, RecursionError):
+            pass  # existing indexed hours still have independent manifest evidence
+    hours = own_hours.page(base, n if hour_limit is None else hour_limit, recent=recent)['rows']
+    seen = {m.get('source_id') for m in messages if m.get('system') is True
+            and m.get('kind') == 'own_hour' and isinstance(m.get('source_id'), str)}
+    notices = [(own_hours.instant(h['timestamp']), h) for h in reversed(hours) if h['source_id'] not in seen]
+    # Keep the original message order and count, even with missing timestamps.
+    merged = []
+    for message in messages:
+        moment = own_hours.instant(message.get('timestamp'))
+        while notices and moment is not None and notices[-1][0] <= moment:
+            merged.append(notices.pop()[1])
+        merged.append(message)
+    return merged + [row for _, row in reversed(notices)]
 
 
 def chat_tail(peer_id: str, n: int = 200) -> list[dict]:
@@ -2254,8 +2290,6 @@ def safe_read_md(rel: str) -> dict:
 #  Единая модель состояния: одна фраза человеку и одно действие рядом.
 # ---------------------------------------------------------------------------
 
-_SLEEP_KINDS = {"wake", "window"}
-
 # Единственный порог живости раннера на весь продукт. Раньше их было два:
 # state() считала живой квитанцию свежее 45 с (поле `at`), а deskapp._say —
 # свежее 48 ЧАСОВ (mtime файла). Из-за расхождения окно писало «Не запущен» и
@@ -2559,6 +2593,7 @@ def state() -> dict:
             "mode": _mode_state_safe(),
             "desk": desk_build(),
             "next_wake": None,
+            "agenda_source": "error",
             "alarms": [{"kind": "reader_failed",
                         "text": "состояние агента не прочиталось — "
                                 "подробности в helene.log", 'display_text': state_words.make('alarm.reader_state')}],
@@ -2639,20 +2674,8 @@ def _state_impl() -> dict:
             and port == product.get("relay_port")
     else:   # конфига рядом нет (сервер) — по дому реле, который создаёт оболочка
         relay_used = _url_is_local(base_url) and relay_home.is_dir()
-    next_wake = None
-    for row in agenda().get("active", []):
-        if str(row.get("kind") or "") not in _SLEEP_KINDS:
-            continue
-        when = str(row.get("when") or "")
-        try:
-            stamp = _dt.datetime.fromisoformat(when.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if stamp.tzinfo is None:
-            # Legacy tasks.parse_when uses local wall time for naive dates.
-            stamp = stamp.astimezone()
-        if stamp.timestamp() > now and (next_wake is None or stamp < next_wake):
-            next_wake = stamp
+    plans = agenda(summary=True)
+    next_wake = _dt.datetime.fromisoformat(plans['next_wake']) if plans['next_wake'] else None
     transports = list(anatomy.get("transports") or [])
     # 25.09 (C.4): эндпойнт основной ноги закрыт лимитом подписки — движок пишет
     # `memory/.state/quota.json` (llm._hold_endpoint) с часом восстановления словами.
@@ -2738,7 +2761,8 @@ def _state_impl() -> dict:
         # Ходит по обоим каналам сразу, потому что /api/state есть и в HTTP, и
         # в диспетчере трубы (окно ходит именно трубой).
         "mode": mode_state(),
-        "next_wake": next_wake.isoformat() if next_wake else None,
+        "next_wake": plans['next_wake'],
+        "agenda_source": plans['source'],
         "alarms": health().get("alarms", []),
         # Ревью 26.09 (W4 S2): полоса сна во вкладке знакомства рисуется по НАСТОЯЩИМ ручкам
         # движка, а не жёсткими 4–6; у чужого харнесса ручек нет — и полосы нет.

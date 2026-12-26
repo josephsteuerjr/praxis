@@ -104,7 +104,8 @@ class FastMode(unittest.TestCase):
         self.stack.enter_context(patch.object(llm,'_brain_note'))
         self.stack.enter_context(patch.object(llm,'_journal'))
         self.stack.enter_context(patch.object(llm,'_call_trace'))
-        llm._MODEL_DETAILS.clear()
+        self.stack.enter_context(patch.object(llm,'_MODELS_CACHE',{}))
+        self.cfg['frameworks']['relay']['api_mode']='chat_completions'
     def call(self, role='voice', mode='chat_completions', **kwargs):
         self.cfg['frameworks']['relay']['api_mode']=mode
         return llm.chat(role,messages=[{'role':'user','content':'controlled request'}],**kwargs)
@@ -184,13 +185,15 @@ class FastMode(unittest.TestCase):
                 self.call(**({'reasoning_effort':'none'} if framework=='relay' else {}))
         self.assertEqual(self.server.received,[])
     def test_model_catalog_efforts_validate_without_downshift(self):
-        llm._MODEL_DETAILS['relay']={'expires':llm._time.time()+60,'endpoint':llm._endpoint_key('relay'),
+        llm._MODELS_CACHE['relay']={'expires':llm._time.time()+60,
+            'binding':llm._catalog_binding('relay',self.cfg['frameworks']['relay']),
             'models':{'gpt-6.1-sol':{'reasoning_efforts':['medium','high']}}}
         self.cfg['roles']['voice']['reasoning_effort']='low'
         with self.assertRaises(llm.UnsupportedReasoningEffort):self.call()
         self.assertFalse(self.server.received)
     def test_advertised_ultra_is_emitted_and_unknown_future_effort_is_refused(self):
-        llm._MODEL_DETAILS['relay']={'expires':llm._time.time()+60,'endpoint':llm._endpoint_key('relay'),
+        llm._MODELS_CACHE['relay']={'expires':llm._time.time()+60,
+            'binding':llm._catalog_binding('relay',self.cfg['frameworks']['relay']),
             'models':{'gpt-6.1-sol':{'reasoning_efforts':['high','ultra','mega']}}}
         self.cfg['roles']['voice']['reasoning_effort']='ultra';self.call()
         self.assertEqual(self.server.received[-1][1]['reasoning_effort'],'ultra')
@@ -198,13 +201,15 @@ class FastMode(unittest.TestCase):
         with self.assertRaises(llm.UnsupportedReasoningEffort):self.call()
         self.assertEqual(len(self.server.received),1)
     def test_known_model_without_fast_tier_refuses_before_wire(self):
-        llm._MODEL_DETAILS['relay']={'expires':llm._time.time()+60,'endpoint':llm._endpoint_key('relay'),
+        llm._MODELS_CACHE['relay']={'expires':llm._time.time()+60,
+            'binding':llm._catalog_binding('relay',self.cfg['frameworks']['relay']),
             'models':{'gpt-6.1-sol':{'service_tiers':[],'additional_speed_tiers':[]}}}
         with self.assertRaisesRegex(ValueError,'unavailable'):self.call()
         self.assertFalse(self.server.received)
     def test_explicit_empty_tier_capability_overrides_additional_alias(self):
         card={'service_tiers':[],'additional_speed_tiers':['fast']}
-        llm._MODEL_DETAILS['relay']={'expires':llm._time.time()+60,'endpoint':llm._endpoint_key('relay'),
+        llm._MODELS_CACHE['relay']={'expires':llm._time.time()+60,
+            'binding':llm._catalog_binding('relay',self.cfg['frameworks']['relay']),
             'models':{'gpt-6.1-sol':card}}
         with self.assertRaisesRegex(ValueError,'unavailable'):self.call()
         self.assertFalse(self.server.received)

@@ -1,6 +1,9 @@
 """Run the real filesystem writer without importing a live agent or providers."""
 import ast
+import hashlib
+import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -20,7 +23,8 @@ def writers(directory):
         '_read':lambda path:path.read_text(encoding='utf-8') if path.exists() else '',
         '_slug':lambda value:'sample',
         '_reindex':lambda path:calls.append(('index',path)),
-        'selfgit':SimpleNamespace(snapshot=lambda reason:'fixture-sha'),
+        'subprocess':subprocess,
+        'selfgit':SimpleNamespace(snapshot_paths=lambda paths,reason:'fixture-sha',tracked_paths=set),
         'immune':SimpleNamespace(enqueue=lambda *args:None),
         'lessons':SimpleNamespace(accept=lambda note,slug:calls.append(('origin',note,slug))),
         'log':SimpleNamespace(info=lambda *args:None,debug=lambda *args,**kwargs:None)}
@@ -45,7 +49,17 @@ class SkillIndexLanguage(unittest.TestCase):
                     expected=frame_language.text('skills.write_result',name=name,slug='sample',
                                                  origin=origin,residency=residency)
                     heading=frame_language.text('skills.written_heading')
-                self.assertEqual(result,expected)
+                caption,raw=result.rsplit('\n',1)
+                self.assertEqual(caption,expected)
+                receipt=json.loads(raw)
+                self.assertEqual(receipt['domains'],['work','wake'])
+                self.assertEqual(receipt['snapshot'],'fixture-sha')
+                self.assertEqual({row['path'] for row in receipt['files']},
+                    {'soul/skills/'+path for path in ('sample.md','sample/skill.json','sample/resident.md','INDEX.md')})
+                for row in receipt['files']:
+                    path=directory/row['path'].removeprefix('soul/skills/')
+                    self.assertIsNone(row['before_sha256'])
+                    self.assertEqual(row['after_sha256'],hashlib.sha256(path.read_bytes()).hexdigest())
                 self.assertEqual((directory/'sample.md').read_text(encoding='utf-8'),body+'\n')
                 index=(directory/'INDEX.md').read_text(encoding='utf-8')
                 self.assertIn(heading,index)
@@ -144,8 +158,8 @@ class SkillJournal(unittest.TestCase):
                 raise OSError("fixture disk full")
             return publish(path, value)
         with patch.object(self.writer, '_publish', side_effect=fail_index):
-            with self.assertRaises(OSError):
-                self.save("changed")
+            result = self.save("changed")
+            self.assertEqual(result,frame_language.text('skills.write_failed',error_type='OSError'))
         self.assertEqual(self.published, self.snapshot())
         self.assertFalse(self.journal.exists())
         self.save("retry")

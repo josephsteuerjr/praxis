@@ -169,10 +169,12 @@ class CompactReadPages(PageAssertions, unittest.TestCase):
             rewrite.assert_not_called()
         with mock.patch.object(ml, "prepare_authored_fold", return_value={"ok": True}) as prepare:
             self.assertEqual(json.loads(agent.tool_memory_compact("prepare", ROOM)), {"ok": True})
-            prepare.assert_called_once_with(ROOM, limit=50, compact_id="", source_kind="auto", budget_chars=48000)
+            prepare.assert_called_once_with(ROOM, limit=50, compact_id="", source_kind="auto", budget_chars=48000,
+                                            view_chars=agent._tool_inline_chars())
             prepare.reset_mock()
             agent.tool_memory_compact("prepare", ROOM, source_kind="hot", budget_chars=96000, limit=500)
-            prepare.assert_called_once_with(ROOM, limit=500, compact_id="", source_kind="hot", budget_chars=96000)
+            prepare.assert_called_once_with(ROOM, limit=500, compact_id="", source_kind="hot", budget_chars=96000,
+                                            view_chars=agent._tool_inline_chars())
 
     def test_schema_and_english_description_explain_the_same_cursor(self):
         tool = agent.MEMORY_COMPACT_TOOL

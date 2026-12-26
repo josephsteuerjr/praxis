@@ -10,6 +10,8 @@ from core import subagents
 
 class SwarmTerminal(unittest.TestCase):
     def test_real_tick_retains_partial_and_waits_for_exact_acceptance(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp);project=base/'project';project.mkdir()
             with patch.object(forge,'BASE',base),patch.object(forge,'STATE_DIR',base/'memory/.forge'), \

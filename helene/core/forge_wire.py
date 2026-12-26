@@ -101,7 +101,7 @@ def check_usage(policy, usage, wire):
         raise BudgetError('observed use contradicts review budget')
 
 
-def _body(llm, p, system, messages, tools):
+def _body(llm, p, system, messages, tools, *, layout=None):
     if p["method"] == EDITION_METHOD:
         return dict(model=p["model"], system=system, messages=messages, tools=tools)
     # Reuse R16 lowering: includes strict schemas and serialized argument strings.
@@ -111,15 +111,8 @@ def _body(llm, p, system, messages, tools):
             continue
         if not isinstance(blocks, list) or any(b['type'] not in ('text','tool_use','tool_result') for b in blocks):
             raise BudgetError('text critic only; unknown replay cost')
-    lowered = llm.messages_to_openai(messages)
-    text = llm.system_text(system)
-    if text:
-        lowered.insert(0, {'role':'system', 'content':text})
-    kw = dict(model=p['model'], messages=lowered, stream=True, stream_options={'include_usage':True})
-    schemas = llm.tools_to_openai(tools)
-    if schemas:
-        kw['tools'] = schemas
-    return kw
+    return llm.openai_request_body(p['model'], system=system, messages=messages, tools=tools,
+                                   layout=layout or llm.openai_cache_layout())[0]
 
 
 def _bound(p, kw):
@@ -134,10 +127,11 @@ def fits(llm, policy, system, messages, tools):
     return _bound(policy, kw) + policy['extra_bytes'] + policy['reserve'] <= min(REVIEW_LIMIT, policy['limit'])
 
 
-def _verify(llm, p, kw, original):
+def _verify(llm, p, kw, original, *, layout=None):
     if _json(original['policy']) != _json(p):
         raise BudgetError('review input policy changed')
-    base = _body(llm, p, original['system'], original['messages'], original['tools'])
+    layout = 'legacy' if p['method'] == EDITION_METHOD else (layout or llm.openai_cache_layout())
+    base = _body(llm, p, original['system'], original['messages'], original['tools'], layout=layout)
     field = 'max_tokens' if 'max_tokens' in kw else 'max_completion_tokens'
     base[field] = p['reserve']
     if p['method'] == EDITION_METHOD:
@@ -152,8 +146,11 @@ def _verify(llm, p, kw, original):
     bound = _bound(p, kw)
     if bound > _bound(p, base) + p['extra_bytes'] or bound + p['reserve'] > min(REVIEW_LIMIT, p['limit']):
         raise BudgetError('review envelope exceeds configured allowance')
-    return dict(limit=p['limit'], reserve=p['reserve'], input_bound=bound,
-                policy_sha256=_sha(_json(p)), input_sha256=_sha(_json(original)))
+    facts = dict(limit=p['limit'], reserve=p['reserve'], input_bound=bound,
+                 policy_sha256=_sha(_json(p)), input_sha256=_sha(_json(original)))
+    if layout == 'split-v1' and isinstance(original['system'], list):
+        facts['cache_layout'] = layout
+    return facts
 
 
 class Probe:
@@ -223,6 +220,9 @@ def check_receipt(directory, policy, observation, original_input, *, raw=None):
     else:
         raw = forge_runtime.read_payload_full(directory, ref)
     kw = json.loads(raw, object_pairs_hook=_unique)
-    facts = _verify(llm, policy, kw, original_input)
+    layout = receipt.get('cache_layout', 'legacy')
+    if layout not in ('legacy', llm.OPENAI_CACHE_SPLIT):
+        raise BudgetError('unknown review wire layout')
+    facts = _verify(llm, policy, kw, original_input, layout=layout)
     if raw != _json(kw) or _json(receipt) != _json(dict(facts, request_ref=ref)):
         raise BudgetError('review wire does not match input')

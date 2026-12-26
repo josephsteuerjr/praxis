@@ -83,7 +83,7 @@ def call_with_stop(work, on_stop, poll_sec: float = POLL_SEC,
                     on_abandon(worker.ident)
                 except Exception:
                     log.exception("on_abandon не отработал — призрак сможет отравить канал")
-            log.warning("вызов модели брошен: ход остановлен владельцем, сеть больше не ждётся")
+            log.warning("вызов модели брошен (%s), сеть больше не ждётся", type(stop).__name__)
             raise stop
     if "error" in box:
         raise box["error"]

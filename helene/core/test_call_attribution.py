@@ -22,6 +22,8 @@ def origin():
 
 class WorkerAttributionTests(unittest.TestCase):
     def setUp(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(mock.patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         self.base=tempfile.TemporaryDirectory();self.addCleanup(self.base.cleanup)
         for name,value in [('BASE',Path(self.base.name)),('STATE_DIR',Path(self.base.name)/'memory/.forge'),
                            ('TASKS_DIR',Path(self.base.name)/'memory/.forge/tasks')]:

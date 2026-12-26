@@ -29,7 +29,6 @@ class StateLanguages(unittest.TestCase):
         self.enterContext(patch.object(readers,'product_config',side_effect=lambda:copy.deepcopy(self.product)))
         self.enterContext(patch.object(readers,'reader_status',side_effect=lambda *args:copy.deepcopy(self.runner)))
         self.enterContext(patch.object(readers,'_key_present',side_effect=lambda *args:self.key))
-        self.enterContext(patch.object(readers,'agenda',side_effect=lambda:{'active':copy.deepcopy(self.agenda)}))
         for name,result in [('mode_state',{}),('health',{'alarms':[]}),('desk_build',{}),('runner_activity',None)]:
             self.enterContext(patch.object(readers,name,return_value=result))
 
@@ -37,6 +36,7 @@ class StateLanguages(unittest.TestCase):
         path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(value,ensure_ascii=False),encoding='utf8')
 
     def read(self):
+        self.write(self.tree/'memory/tasks.json',self.agenda)
         self.write(self.state/'anatomy.json',{'agent_name':RAW,'owner_name':RAW,'model':{'model':self.model}})
         self.write(self.tree/'memory/llm.json',{'roles':{'voice':self.voice},'frameworks':self.framework})
         before={p.relative_to(self.tree):p.read_bytes() for p in self.tree.rglob('*') if p.is_file()}
@@ -75,7 +75,7 @@ class StateLanguages(unittest.TestCase):
         self.runner.update(busy=True,run='sleep');self.assertEqual(self.read()['display_phrase'],state_words.make('sleeping'))
         self.runner['run']='real-run';self.assertEqual(self.read()['display_phrase'],state_words.make('thinking'))
         self.runner.update(busy=False,run='');wake=dt.datetime.now(dt.timezone.utc)+dt.timedelta(hours=2)
-        self.agenda=[{'kind':'wake','when':wake.isoformat()}]
+        self.agenda=[{'id':'abc12345','kind':'wake','status':'pending','when':wake.isoformat()}]
         self.assertEqual(self.read()['display_phrase'],state_words.make('wake_wait',at=wake.timestamp()))
 
     def test_error_hint_ownership_is_attached_at_existing_predicate_and_not_to_raw_message(self):

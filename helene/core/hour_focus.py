@@ -39,6 +39,8 @@ def _capture(task_id, checkpoint):
     card_rev = None
     if work_id:
         import work_store
+        if work_store.is_case_id(work_id):
+            return None  # A local conversation, never a free-standing hourly selection.
         card = work_store.card(work_id)
         if not card or card.get("id") != work_id or card.get("status") != "running":
             return None

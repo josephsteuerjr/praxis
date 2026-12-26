@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,17 @@ ROOM_LEGACY = "pult"
 _LOCK = threading.Lock()
 
 
+def owner_stamp(config_path: Path) -> str:
+    """The same local identity for the runner's receipts and the window's reads."""
+    raw = config_path.read_bytes()
+    encoding = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+    cfg = json.loads(raw.decode(encoding), object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('owner', {}), dict):
+        raise ValueError('Invalid local owner configuration')
+    identity = {'installation': str(config_path.resolve()), 'owner': cfg.get('owner') or {}}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 class RoomError(Exception):
     """Отказ словами; `status` — HTTP-код для канала (404 нет, 409 нельзя)."""
 
@@ -56,6 +68,60 @@ def is_room(key: str) -> bool:
     """Ключ комнаты окна (по умолчанию или новой)? Telegram-ключи — нет."""
     key = str(key or "")
     return key == ROOM_DEFAULT or bool(ROOM_PATTERN.match(key))
+
+
+def delivery_id(key: str) -> str:
+    return 'helene-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]
+
+
+def report_entry(row, room, key, text):
+    """Exact archived text receipt; never infer delivery from a similar reply."""
+    if (row.get('delivery_key') != key or row.get('message_id') != delivery_id(key)
+            or row.get('text') != text or row.get('outgoing') is not True
+            or row.get('media_path', '') != '' or row.get('media_kind', '') != '' or row.get('system')
+            or row.get('source_audience') != {'chat': room, 'is_dm': True, 'owner': True}
+            or row['source_audience']['owner'] is not True or row['source_audience']['is_dm'] is not True):
+        return False
+    try:
+        stamp = row['timestamp']
+        return (isinstance(stamp, str) and len(stamp) <= 48 and 'T' in stamp
+                and dt.datetime.fromisoformat(stamp).tzinfo is not None)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('Duplicate JSON field')
+    return obj
+
+
+def _invalid_number(_):
+    raise ValueError('Invalid JSON number')
+
+
+def inspect_report(lines, room, key, text):
+    """One exact owner text receipt in a complete binary JSONL stream, or none.
+
+    The read-only channel and the writer must agree. A tolerant history reader
+    may skip a damaged line, but cannot prove uniqueness or absence this way.
+    The caller checks archive identity and holds any required writer lock.
+    """
+    mid, found = delivery_id(key), None
+    for line in lines:
+        if not line.endswith(b'\n'):
+            raise ValueError('Unfinished report archive line')
+        if not line.strip():
+            continue
+        entry = json.loads(line.decode('utf-8'), object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
+        if not isinstance(entry, dict):
+            raise ValueError('Invalid report archive line')
+        if entry.get('message_id') == mid or entry.get('delivery_key') == key:
+            if found is not None or not report_entry(entry, room, key, text):
+                return 'conflict', None
+            found = entry
+    return ('match', found) if found is not None else ('absent', None)
 
 
 def registry_path(tree: Path) -> Path:

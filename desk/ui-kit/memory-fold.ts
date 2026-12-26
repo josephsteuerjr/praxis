@@ -8,6 +8,7 @@ export interface FoldState {
   operation?: { state: "queued" | "starting" | "running" | "interrupted" | "unconfirmed"; note: string } | null;
   paused?: boolean;
   delivery?: { state: string; retry_at: number; retries: number; at: number } | null;
+  offer_state?: "present" | "absent" | "unavailable";
   offer: Record<string, unknown> | null;
   pending: { id?: string; at?: string } | null;
   receipt: { state?: string; note?: string; folded?: number; at?: string } | null;
@@ -58,6 +59,7 @@ export function foldWords(st: FoldState, now = Date.now()) {
     note = st.offer.hard ? uiText("ui.ui.kit.memory.fold.a41a6dcab2")
       : uiText("ui.ui.kit.memory.fold.2b05153071");
   }
+  if (st.offer_state === "unavailable") note = [note, uiText("work.offers")].filter(Boolean).join(" ");
   return { counter, quantity: st.hot === null ? "" : number(st.hot) + " " + noun, explanation: parts.join(" "), note, state,
     canFold: false };
 }

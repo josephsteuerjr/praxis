@@ -50,7 +50,12 @@ def _status_code(error: BaseException) -> int:
 def classify_model_error(error: BaseException) -> ModelFailure:
     name = type(error).__name__
     status = _status_code(error)
-    if status >= 500 or status in _TRANSIENT_STATUSES or name in _TRANSIENT_NAMES:
+    if (getattr(error, 'generation_started', False) is True
+            or getattr(error, '_primary_generation_started', False) is True):
+        # A road-wait replays the original checkpoint, including its tools.
+        # Do not turn evidence of generation back into a transport retry.
+        disposition = 'unknown'
+    elif status >= 500 or status in _TRANSIENT_STATUSES or name in _TRANSIENT_NAMES:
         disposition = "transient"
     elif name in _PERMANENT_NAMES or 400 <= status < 500:
         disposition = "permanent"

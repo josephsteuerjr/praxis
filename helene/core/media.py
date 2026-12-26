@@ -1052,6 +1052,7 @@ class MediaSpool:
             raise ValueError("terminal outbox state required")
         current = time.time() if now is None else float(now)
         terminal = dict(record)
+        terminal.pop("media_reason", None)
         terminal["state"] = state
         terminal["updated_at"] = current
         terminal["result"] = {
@@ -1967,6 +1968,15 @@ class MediaSpool:
                     self._claimed.add(item.queue_id)
                     return item
             return None
+
+    def note_pending(self, queue_id: str, reason: str) -> None:
+        """Describe a hold for the reader. Never authorize a retry from this hint."""
+        with self._lock, self._ledger_guard():
+            record = self._read_record_locked(self._record_path(queue_id))
+            if record['state'] != 'pending':
+                raise MediaValidationError('outbound item is no longer pending')
+            if record.get('media_reason') != reason:
+                self._write_record_locked(dict(record, media_reason=reason, updated_at=time.time()))
 
     def discard(self, queue_id: str, *, receipt: dict | None = None) -> bool:
         """Acknowledge a sender receipt with a durable delivered tombstone."""

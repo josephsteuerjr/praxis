@@ -288,6 +288,9 @@ class Rooms:
         self._record_lock = threading.RLock()
         self.account = ""
         self.pending_inputs = None
+        if hasattr(memory_life, 'botapi_archive_guard'):
+            from localharness.group_tape import archive_guard
+            memory_life.botapi_archive_guard = lambda account, wake: archive_guard(self, account, wake)
 
     def describe(self, chat_id: str, *, title: str, is_dm: bool,
                  size: int | None = None,
@@ -676,29 +679,28 @@ def _placeholder(message: dict) -> str:
 
 
 def _chunks(text: str, limit: int = _MSG_LIMIT) -> list[str]:
-    """Резка длинного текста по абзацам, затем по строкам, затем жёстко."""
+    """Direct replies: preserve all separators and count astral characters twice."""
     body = str(text or "")
-    if len(body) <= limit:
+    if len(body.encode('utf-16-le')) <= 2 * limit:
         return [body]
-    out: list[str] = []
-    current = ""
-    for para in body.split("\n\n"):
-        candidate = (current + "\n\n" + para) if current else para
-        if len(candidate) <= limit:
-            current = candidate
-            continue
-        if current:
-            out.append(current)
-            current = ""
-        while len(para) > limit:
-            cut = para.rfind("\n", 0, limit)
-            cut = cut if cut > limit // 2 else limit
-            out.append(para[:cut])
-            para = para[cut:].lstrip("\n")
-        current = para
-    if current:
-        out.append(current)
-    return out
+    try:
+        from telegram_text import split_text
+    except ModuleNotFoundError as exc:
+        if exc.name != 'telegram_text':
+            raise
+        # A retained pre-splitter core or standalone transport lacks the
+        # Markdown-aware planner. Still preserve bytes and UTF-16 bounds.
+        parts, start, used = [], 0, 0
+        for index, char in enumerate(body):
+            width = 2 if ord(char) > 0xffff else 1
+            if width > limit:
+                raise ValueError('one character exceeds the Telegram text limit')
+            if used + width > limit:
+                parts.append(body[start:index])
+                start, used = index, 0
+            used += width
+        return [*parts, body[start:]]
+    return list(split_text(body, limit))
 
 
 def peer_thread(conversation_id: str) -> tuple[str, int | None]:
@@ -722,8 +724,14 @@ class _QuoteRejected(ValueError):
 
 
 class BotTransport:
+    @staticmethod
+    def media_identity(tg):
+        fields = ['owner_id', 'mode', 'bot_token', 'api_id', 'api_hash']
+        return hashlib.sha256(json.dumps([str(tg.get(k) or '').strip() for k in fields]).encode()).hexdigest()
+
     def __init__(self, agent_mod, tree: Path, memory_life, cfg: dict):
         tg = dict(cfg.get("telegram") or {})
+        self.media_account = self.media_identity(tg)
         self.agent = agent_mod
         self._cfg = cfg
         self.tree = Path(tree)
@@ -815,9 +823,10 @@ class BotTransport:
             raise RuntimeError("Telegram did not confirm its own profile")
         self.me = dict(profile)
         from deskd import freeze
-        freeze.bind(self.tree, profile["id"])
-        self.rooms.account = str(profile["id"])
-        self.rooms.recover_revisions()
+        with self.rooms._record_lock:
+            freeze.bind(self.tree, profile["id"])
+            self.rooms.account = str(profile["id"])
+            self.rooms.recover_revisions()
         self.username = str(profile.get("username") or "")
         self._last_profile_ok = time.monotonic()
 
@@ -921,13 +930,59 @@ class BotTransport:
         return ("Твой Telegram-аккаунт (подтверждён транспортом): "
                 + "; ".join(parts) + ".") if parts else ""
 
+    def has_pending_turn(self) -> bool:
+        with self._queue_lock:
+            return bool(self._pending)
+
     def pop_pending(self) -> str | None:
         with self._queue_lock:
             if not self._pending:
                 return None
             chat_id = self._pending.popleft()
             self._pending_set.discard(chat_id)
+            getattr(self, '_arrival', {}).pop(chat_id, None)
             return chat_id
+
+    def night_candidate(self, considered):
+        """Peek only. No model work, I/O or changes of rank under the lock."""
+        with self._queue_lock:
+            return next(((k, t) for k, t in getattr(self, '_arrival', {}).items()
+                         if (k, t) not in considered), None)
+
+    def take_slice(self, *, night=None, nomination=None):
+        """Reserve one DM, one priority head and the oldest room, without repeats.
+
+        The lock only covers selection. New arrivals during an expensive turn
+        wait until the next pass, even if they promote the same urgent room.
+        The durable pending-input gate still decides at actual admission.
+        """
+        with self._queue_lock:
+            if not self._pending:
+                return ()
+            arrival = getattr(self, '_arrival', {})
+            owner = str(self.owner_id)
+            if night is None:
+                selected = [owner] if owner in self._pending_set else []
+                selected.extend([self._pending[0], next(iter(arrival), self._pending[0])])
+            elif night == 'ask' and nomination is not None:
+                key, since = nomination
+                selected = [key] if key in arrival and arrival[key] == since else []
+            elif night in ('owner', 'dm', 'addressed'):
+                # One loan only. Priority promotions change deque order but
+                # not arrival order; a fresh urgent wake cannot overtake the
+                # oldest eligible room at every completed stage.
+                candidate = next((key for key in arrival
+                                  if night == 'addressed' or (night == 'dm' and key.isdecimal())
+                                  or key == owner), None)
+                selected = [candidate] if candidate is not None else []
+            else:
+                return ()
+            result = []
+            for key in dict.fromkeys(selected):
+                self._pending.remove(key)
+                self._pending_set.remove(key)
+                result.append((key, arrival.pop(key, None)))
+            return result
 
     def take_priorities(self, chat_id: str) -> list[dict]:
         with self._queue_lock:
@@ -951,6 +1006,9 @@ class BotTransport:
                 return
             if chat_id not in self._pending_set:
                 self._pending_set.add(chat_id)
+                if not hasattr(self, '_arrival'):
+                    self._arrival = {}
+                self._arrival[chat_id] = time.monotonic()
                 (self._pending.appendleft if urgent else self._pending.append)(chat_id)
             else:
                 return
@@ -1211,6 +1269,7 @@ class BotTransport:
                           capture=(lambda row: self.inputs.capture(
                               row, room=conversation, sender_id=str(sender.get('id') or ''),
                               owner_id=self.owner_id, is_dm=is_dm, title=title,
+                              telegram_group=chat.get('type') in ('group', 'supergroup'),
                               input_text=(str(message.get('text') or message.get('caption') or '')
                                           if ('voice' in message or 'audio' in message) else text)))
                           if self._capture_allowed(update, message, outgoing=outgoing,
@@ -1291,6 +1350,7 @@ class BotTransport:
         self.inputs.discard_unbound()
         with self._queue_lock:
             self._pending.clear(); self._pending_set.clear()
+            getattr(self, '_arrival', {}).clear()
             self._wake_senders.clear(); self._wake_priority.clear()
             self._wake_priority_gist.clear(); self._wake_priority_rows.clear()
 
@@ -1307,7 +1367,7 @@ class BotTransport:
         self._muted.clear()
         log.info('допуск Telegram применён без перезапуска: %s', mode)
 
-    def is_allowed(self, sender_id) -> bool:
+    def is_allowed(self, sender_id, *, policy=None) -> bool:
         """Может ли этот человек ЗАПУСТИТЬ ход. Владелец — всегда.
 
         `telegram.allow_from`: "owner" (по умолчанию) — только владелец;
@@ -1315,11 +1375,16 @@ class BotTransport:
         было до 03.09; оставлено как явное, названное владельцем решение).
         """
         ident = str(sender_id or "")
-        if self.allow_from == "any":
+        mode, listed = self.allow_from, self.allowed_ids
+        if policy is not None:
+            # Recovery checks the on-disk policy too: the watcher can be a tick behind.
+            mode = str(policy.get('allow_from') or 'owner').strip().lower()
+            listed = {str(x).strip() for x in policy.get('allowed_ids') or []}
+        if mode == "any":
             return True
         if self.owner_id and ident == str(self.owner_id):
             return True
-        if self.allow_from == "listed" and ident in self.allowed_ids:
+        if mode == "listed" and ident in listed:
             return True
         # 1.2.5: впущенные владельцем рукой `admit` (telegram/admitted.json, пишет харнесс).
         # Впуск — прямое слово владельца об этом человеке; без этого `admit` ничего не открывал.
@@ -1455,7 +1520,8 @@ class BotTransport:
         identity_source = [type(self.client).__name__,str(base),str((self.me or {}).get('id') or '')]
         return hashlib.sha256(json.dumps(identity_source).encode()).hexdigest()
 
-    def _once(self, key, method, identity, operation, *, preflight=None, intent=None):
+    def _once(self, key, method, identity, operation, *, preflight=None, intent=None,
+              reconcile_only=False):
         if not key:
             if preflight:
                 preflight()
@@ -1465,7 +1531,8 @@ class BotTransport:
         who = self._delivery_identity()
         payload = {**identity, 'method':method, 'bot':who}
         return in_turn(self.tree, [who, method, intent] if intent else None,
-                       lambda: once(self.tree, key, payload, operation, preflight=preflight))
+                       lambda: once(self.tree, key, payload, operation, preflight=preflight,
+                                    reconcile_only=reconcile_only))
 
     def _preflight(self, room, generation):
         # The durable reservation can block on disk. Recheck Stop and room
@@ -1473,7 +1540,11 @@ class BotTransport:
         self._send_guard()
         self._guard_room(room, generation)
 
-    def deliver_text(self, chat_id: str, text: str, reply_to: str = "", *, reply_evidence=False, run_id='', delivery_key='', receipt_id=False) -> str:
+    def deliver_text(self, chat_id: str, text: str, reply_to: str = "", *, reply_evidence=False,
+                     run_id='', delivery_key='', receipt_id=False, authorize=None) -> str:
+        if authorize is None:
+            import telegram_recovery
+            authorize = telegram_recovery.live_guard(self, run_id)
         generation = self._guard_room(chat_id)
         self._before_send(chat_id)
         peer, thread = peer_thread(chat_id)
@@ -1485,7 +1556,9 @@ class BotTransport:
         import hashlib
         scope = self._intent_scope(run_id) if delivery_key else ''
         intent = [scope, str(peer), thread, target, hashlib.sha256(text.strip().encode()).hexdigest()] if scope else None
-        parts = _chunks(text)
+        # Continuity already persisted one part per receipt. Never silently
+        # turn it into several sends acknowledged with just the first ID.
+        parts = [text] if receipt_id else _chunks(text)
         from telegram_receipts import PartialDelivery, in_turn
         confirmed = []
 
@@ -1513,6 +1586,8 @@ class BotTransport:
                         self._preflight(chat_id, generation)
                     else:
                         send = lambda: self.client.call("sendMessage", **params)
+                    if authorize is not None:
+                        authorize()  # also after quote lookup and after every 429
 
                 try:
                     sent, retries = self._retry_send(peer, 'sendMessage', lambda: self._once(
@@ -1533,6 +1608,9 @@ class BotTransport:
                             f"пока не заблокировал.")
                     else:
                         raise
+                if receipt_id and not re.fullmatch(r'[1-9][0-9]*', str(sent.get('message_id') or '')):
+                    from telegram_receipts import UnknownDelivery
+                    raise UnknownDelivery('Invalid Telegram text acceptance ID')
                 confirmed.append(sent["message_id"])
                 try:
                     self.rooms.record(chat_id, part, outgoing=True,
@@ -1579,7 +1657,13 @@ class BotTransport:
         return f"Отправлено → {label} (Telegram, id {first_id}{extra}){destination}{archive_note}"
 
     def deliver_file(self, path: Path, *, chat_id: str, caption: str = "",
-                     media_kind: str = "document", voice_note: bool = False, delivery_key='') -> str:
+                     media_kind: str = "document", voice_note: bool = False, delivery_key='',
+                     receipt_id=False, reconcile_only=False, authorize=None) -> str:
+        if authorize is None:
+            import telegram_recovery
+            authorize = telegram_recovery.live_guard(self)
+        if reconcile_only and not delivery_key:
+            raise ValueError('Reconciliation requires an exact delivery key')
         generation = self._guard_room(chat_id)
         self._before_send(chat_id)
         peer, thread = peer_thread(chat_id)
@@ -1598,10 +1682,14 @@ class BotTransport:
                 identity = {'peer':str(peer),'thread':thread,'caption':hashlib.sha256(caption.encode()).hexdigest(),
                             'sha256':digest}
             scope = self._intent_scope() if delivery_key else ''
+            def check():
+                self._preflight(chat_id, generation)
+                if authorize is not None:
+                    authorize()
             sent, retries = self._retry_send(peer, method, lambda: self._once(delivery_key, method, identity,
                 lambda: self.client.upload(method, field, Path(path), chat_id=peer, message_thread_id=thread,
                                            caption=(caption or "")[:_CAPTION_LIMIT] or None),
-                preflight=lambda: self._preflight(chat_id, generation),
+                preflight=check, reconcile_only=reconcile_only,
                 intent=[scope, identity] if scope else None), room=chat_id, generation=generation)
         except BotApiError as exc:
             if exc.permanent:
@@ -1610,6 +1698,9 @@ class BotTransport:
             else:
                 raise
 
+        if receipt_id and not re.fullmatch(r'[1-9][0-9]*', str(sent.get('message_id') or '')):
+            from telegram_receipts import UnknownDelivery
+            raise UnknownDelivery('Invalid Telegram media acceptance ID')
         note = f"[файл] {Path(path).name}" + (f"\n{caption}" if caption else "")
         try:
             visual = telegram_media.outbound(self.tree, Path(path), media_kind=media_kind)
@@ -1624,6 +1715,8 @@ class BotTransport:
             log.exception("Telegram accepted file but local archive failed")
             import frame_language
             archive_note = " " + frame_language.text("outbound.result.archive_failed")
+        if receipt_id:
+            return str(sent['message_id'])
         return (f"Отправлен файл → {self.contacts.label(chat_id)} "
                 f"(id {(sent or {}).get('message_id')})" + (" — после ожидания Telegram" if retries else "") + archive_note)
 
@@ -1742,6 +1835,13 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
                                 **({"delivery_key": key} if (key := _tool_key()) else {}))
 
     def _fetch_context(chat_id, limit: int = 50) -> str:
+        if str(chat_id).startswith('-') and hasattr(agent_mod, 'group_compaction'):
+            from localharness import group_tape
+            ctx = agent_mod._TURN_CHANNEL.get()
+            if str(chat_id) != getattr(ctx, 'chat_id', ''):
+                raise ValueError('telegram_peer_mismatch')
+            return group_tape.explicit_read(bot.rooms, str(chat_id), limit,
+                                            source=getattr(ctx, 'telegram_group_source', ''))
         if _is_desk(chat_id):
             return desk_hooks["fetch_context"](chat_id, limit)
         lines = bot.rooms.lines(str(chat_id), int(limit))
@@ -1759,6 +1859,27 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
             return ("(архив этого чата пуст: бот помнит только то, что пришло при "
                     "нём — истории до его прихода Telegram ботам не отдаёт)")
         return "\n".join(lines)
+
+    def _read_other_chat(chat_ref, limit=30):
+        # The frame names this hook, not the retained legacy read_chat.
+        # A group preview can open a neighbour, never an owner window or DM.
+        from localharness import group_tape
+        ctx = agent_mod._TURN_CHANNEL.get()
+        ref = str(chat_ref or '').strip()
+        match = re.fullmatch(r'(-[1-9][0-9]*)#(?:topic|thread):([1-9][0-9]*)', ref)
+        if match:
+            ref = f'{match[1]}__topic__{match[2]}'
+        if not ref.startswith('-') and _is_desk(ref):
+            return desk_hooks['read_other_chat'](ref, limit)
+        target = ref if ref.startswith('-') else bot.contacts.resolve(ref)
+        if not target:
+            raise ValueError('telegram_chat_unavailable')
+        if not getattr(ctx, 'owner_audience', False):
+            if (getattr(ctx, 'is_dm', True) or peer_thread(ctx.chat_id)[0] != peer_thread(target)[0]
+                    or getattr(ctx, 'telegram_group_source', '') != 'botapi:' + bot.rooms.account):
+                raise ValueError('telegram_peer_mismatch')
+        return group_tape.explicit_read(bot.rooms, target, limit,
+                                        source=getattr(ctx, 'telegram_group_source', ''))
 
     def _search_chats(query: str) -> str:
         rows = bot.contacts.search(query, limit=10)
@@ -1834,9 +1955,11 @@ def install(agent_mod, desks, bot: BotTransport) -> None:
         "send_file": _send_file,
         "fetch_context": _fetch_context,
         "read_chat": _read_chat,
+        "read_other_chat": _read_other_chat,
         "search_chats": _search_chats,
         "search_private_messages": _search_private,
         "get_id": _get_id,
+        "find_telegram_id": _get_id,
         "resolve_entity": _get_id,
         "send_reaction": _react,
         "update_profile": _update_profile,

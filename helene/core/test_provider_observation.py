@@ -1,4 +1,4 @@
-import ast,dataclasses,json,os,pathlib,types,unittest
+import ast,json,os,pathlib,types,unittest
 from unittest.mock import patch
 import provider_observation as po
 import llm
@@ -8,20 +8,6 @@ def packet(events=(),coverage='complete'):
     return {'schema':po.SCHEMA,'coverage':coverage,'response_id':'resp_1','events':list(events)}
 def event(status='completed',**extra):
     return {'tool_type':'web_search','item_id':'ws_1','status':status,**extra}
-def real_stream_adapter():
-    tree=ast.parse((BASE/'llm.py').read_text(encoding='utf8'))
-    names={'LLMResponse','_openai_from_stream','_openai_stream_result','_relay_terminal_of',
-           '_openai_cached_tokens','_stream_transport_error'}
-    keep=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in names]
-    ns={'dataclass':dataclasses.dataclass,'field':dataclasses.field,'provider_observation':po,
-        'json':json,'USAGE_SCHEMA':2,'MALFORMED_JSON_KEY':'_bad_json','MALFORMED_JSON_KEEP':1000,
-        '_OPENAI_STOP':{'stop':'end_turn','tool_calls':'tool_use','length':'max_tokens'},
-        '_terminal_error':lambda term:None,'_guard_answer':lambda response:response,
-        '_service_tier_present':llm._service_tier_present,
-        '_observed_service_tier':llm._observed_service_tier,
-        'messages_to_openai':llm.messages_to_openai,'_wire_value':llm._wire_value}
-    exec(compile(ast.Module(body=keep,type_ignores=[]),'llm.py','exec'),ns)
-    return ns['_openai_from_stream']
 
 class ObservationTests(unittest.TestCase):
     def test_old_relay_absence_is_unknown(self):
@@ -59,14 +45,13 @@ class ObservationTests(unittest.TestCase):
         self.assertTrue(c.receipt()['truncated'])
 
     def test_sdk_extras_and_actual_stream_function(self):
-        parse=real_stream_adapter()
         tc=types.SimpleNamespace(index=0,id='call_reply',function=types.SimpleNamespace(
             name='reply',arguments='{"text":"source read"}'))
         choice=types.SimpleNamespace(delta=types.SimpleNamespace(content=None,tool_calls=[tc]),finish_reason='tool_calls')
         frames=[types.SimpleNamespace(model_extra={'relay_provider_observation':packet([event(action_type='open_page')],'partial')},choices=[]),
                 types.SimpleNamespace(choices=[choice]),
                 types.SimpleNamespace(model_extra={'relay_provider_observation':packet()},choices=[])]
-        r=parse(iter(frames),'gpt-6.1-sol')
+        r=llm._openai_from_stream(iter(frames),'gpt-6.1-sol')
         self.assertEqual(r.provider_observation['coverage'],'complete')
         self.assertEqual(r.provider_observation['events'],[event(action_type='open_page')])
         self.assertEqual(len(r.blocks),1)
@@ -76,7 +61,7 @@ class ObservationTests(unittest.TestCase):
 
     def test_actual_stream_missing_extension_is_unknown(self):
         choice=types.SimpleNamespace(delta=types.SimpleNamespace(content='hello',tool_calls=None),finish_reason='stop')
-        r=real_stream_adapter()(iter([types.SimpleNamespace(choices=[choice])]),'gpt-6.1-sol')
+        r=llm._openai_from_stream(iter([types.SimpleNamespace(choices=[choice])]),'gpt-6.1-sol')
         self.assertEqual(r.provider_observation['coverage'],'unknown')
         self.assertEqual(r.text,'hello')
 

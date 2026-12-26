@@ -16,6 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 import time
+from time import monotonic
 
 
 def physical(value: str | Path) -> Path:
@@ -46,21 +47,27 @@ def _lock_windows(handle, exclusive):
 
 
 @contextlib.contextmanager
-def transaction(root, state_dir: Path, timeout: float = 60):
-    if not root:
-        yield
+def transaction(root, state_dir: Path, timeout: float = 60, *, also=()):
+    """Acquire the union once, in the same order even for nested worktrees.
+
+    POSIX Git writers inherit the open descriptions. On Windows the Git
+    process and descendants are bound to a kill-on-close Job instead.
+    """
+    roots = {physical(path) for path in (root, *also) if path}
+    if not roots:
+        yield ()
         return
-    root=physical(root)
+    paths = roots.union(*(path.parents for path in roots))
     directory=Path(state_dir)/'root-mutexes'
     directory.mkdir(parents=True,exist_ok=True)
     handles=[]
-    deadline=time.monotonic()+max(.1,float(timeout))
+    deadline=monotonic()+max(.1,float(timeout))
     try:
-        for current in [*reversed(root.parents),root]:
+        for current in sorted(paths, key=lambda path: os.path.normcase(str(path))):
             digest=hashlib.sha256(os.path.normcase(str(current)).encode()).hexdigest()
             handle=(directory/(digest+'.lock')).open('a+b')
             handles.append(handle)
-            exclusive=current==root
+            exclusive=current in roots
             while True:
                 try:
                     if os.name=='nt':
@@ -70,10 +77,10 @@ def transaction(root, state_dir: Path, timeout: float = 60):
                         fcntl.flock(handle.fileno(),(fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)|fcntl.LOCK_NB)
                     break
                 except OSError:
-                    if time.monotonic()>=deadline:
-                        raise TimeoutError(f'physical-root transaction unavailable: {root}')
+                    if monotonic()>=deadline:
+                        raise TimeoutError(f'physical-root transaction unavailable: {current}')
                     time.sleep(.02)
-        yield
+        yield tuple(h.fileno() for h in handles) if os.name == 'posix' else ()
     finally:
         for handle in reversed(handles):handle.close()
 

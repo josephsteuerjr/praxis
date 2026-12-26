@@ -73,24 +73,28 @@ function mountSteps(host: HTMLElement, raw: boolean) {
           note.className = "activity-json-note";
           note.hidden = true;
           el.append(label, payload, note);
-          let requested = "";
+          let requested: { id: string } | undefined;
           let full: SavedResult | undefined;
           let failed = false;
           const paint = () => {
             if (!el.open) return;
             const ref = current.ref;
-            if (ref && requested !== ref.id) {
-              requested = ref.id;
+            if (requested?.id !== ref?.id) {
+              requested = undefined;
               full = undefined;
               failed = false;
+            }
+            if (ref && !requested) {
+              const ticket = { id: ref.id };
+              requested = ticket;
               void api<SavedResult>(`/api/run/${encodeURIComponent(run)}/result/${encodeURIComponent(ref.id)}`)
                 .then(value => {
-                  if (requested !== ref.id) return;
+                  if (requested !== ticket) return;
                   full = value;
                   failed = typeof value?.text !== "string";
                   paint();
                 }, () => {
-                  if (requested !== ref.id) return;
+                  if (requested !== ticket) return;
                   failed = true;
                   paint();
                 });
@@ -110,7 +114,14 @@ function mountSteps(host: HTMLElement, raw: boolean) {
           };
           let current = step;
           el.addEventListener("toggle", () => {
-            if (!el.open && failed) requested = "";
+            if (!el.open) {
+              requested = undefined;
+              full = undefined;
+              failed = false;
+              payload.textContent = "";
+              note.hidden = true;
+              return;
+            }
             paint();
           });
           row = { el, label, update: value => {
@@ -142,10 +153,13 @@ interface Receipt {
   paint: ReturnType<typeof mountSteps>;
   rows: Step[];
   detail?: RunDetail;
+  eventSeq?: number;
+  empty?: boolean;
   anchor?: HTMLElement;
   source?: string;
   status?: string;
   reading?: object;
+  readError?: string;
 }
 
 let side: ReturnType<typeof mountSteps> | undefined;
@@ -174,11 +188,12 @@ export function mountSide(host: HTMLElement): void {
 
 function paintSide(): void {
   const id = selected || active;
-  const rows = receipts.get(id)?.rows || [];
+  const value = receipts.get(id);
+  const rows = value?.rows || [];
   side?.(id, rows);
   if (sideEmpty) {
     sideEmpty.hidden = rows.length > 0 || !!workers?.selected();
-    sideEmpty.textContent = t(id ? "turn_activity.waiting_steps" : "turn_activity.no_steps");
+    sideEmpty.textContent = value?.readError || t(id ? "turn_activity.waiting_steps" : "turn_activity.no_steps");
   }
 }
 
@@ -240,21 +255,44 @@ function receipt(id: string): Receipt {
     if (receipts.get(id) !== value) return;
     if (node.open) {
       selected = id;
-      if (!value.detail && !value.reading && id !== active) void refresh(id);
-    } else if (selected === id) selected = "";
+      if (!value.reading && id !== active && (!value.detail || !terminal(value.status))) void refresh(id);
+    } else {
+      if (selected === id) selected = "";
+      releaseClosed(id, value);
+    }
     paintSide();
   });
   receipts.set(id, value);
   return value;
 }
 
+// The message can outlive hundreds of large tool results. Keep its status and
+// freshness cursor, then re-read the exact run when the owner expands it.
+function releaseClosed(id: string, value: Receipt) {
+  if (id === active || id === selected || value.node.open) return;
+  value.readError = undefined;
+  if (!value.detail) return;
+  value.detail = undefined;
+  value.rows = [];
+  value.paint(id, value.rows);
+}
+
 function terminal(status?: string) {
   return ["done", "cancelled", "canceled", "failed"].includes(status || "");
 }
 
-function historyCaption(id: string, value: Receipt) {
+function observedStatus(id: string, value: Receipt) {
   const run = S.runs.find(r => r.id === id);
-  const status = value.status || run?.terminal_status || run?.status;
+  const listed = run?.terminal_status || run?.status;
+  if (!listed || terminal(value.status)) return value.status;
+  // Without a cursor a legacy catalog cannot overrule a direct observation.
+  if ((run?.event_seq ?? -1) > (value.eventSeq ?? -1)) return listed;
+  return value.status || listed;
+}
+
+function historyCaption(id: string, value: Receipt) {
+  const status = observedStatus(id, value);
+  if (status === "in_doubt") return t("work.verify");
   if (status === "cancelled" || status === "canceled") return t("turn_activity.cancelled");
   if (status === "failed") return t("turn_activity.failed");
   if (status === "done" || (!status && value.anchor?.dataset.replyRun === id)) return t("turn_activity.done");
@@ -263,14 +301,17 @@ function historyCaption(id: string, value: Receipt) {
 
 function place(id: string, value: Receipt): void {
   if (!chat) return;
-  const live = active === id;
+  const status = observedStatus(id, value);
+  const uncertain = status === "in_doubt";
+  const live = active === id && !uncertain && !terminal(status);
   const own = live && ownWindow(id);
   const caption = live ? activityCaption(id, value.detail) : historyCaption(id, value);
   const label = own ? t("ui.ui.kit.window.views.frame.2558660870", { p0: caption }) : caption;
   if (value.label.textContent !== label) value.label.textContent = label;
   value.node.dataset.live = String(live);
-  value.node.hidden = !live && !!value.detail && !value.rows.length && !terminal(value.status);
+  value.node.hidden = !live && !uncertain && !!value.empty && !terminal(status);
   if (value.node.hidden && selected === id) selected = "";
+  releaseClosed(id, value);
   value.paint(id, value.rows);
   if (own) {
     // This is a live status, never a reply to a previous owner message.
@@ -362,7 +403,7 @@ export function sync(root?: HTMLElement): void {
     for (const [run, value] of receipts) {
       if (run === id || run === previous) continue;
       if (value.anchor?.isConnected) {
-        if (value.node.previousSibling !== value.anchor || value.node.dataset.live === "true") place(run, value);
+        place(run, value);
       } else {
         value.node.remove();
         receipts.delete(run);
@@ -385,19 +426,25 @@ async function refresh(run: string): Promise<void> {
   try {
     const detail = await api<RunDetail>(`/api/run/${encodeURIComponent(run)}`);
     if (scope !== ticket.scope || receipts.get(run) !== value || value.reading !== ticket || detail.id !== run) return;
-    if ((detail.manifest?.event_seq ?? Infinity) < (value.detail?.manifest?.event_seq || 0)) return;
+    if ((detail.manifest?.event_seq ?? Infinity) < (value.eventSeq ?? 0)) return;
     if (terminal(value.status) && !terminal(detail.manifest?.status)) return;
     value.status = detail.manifest?.status;
     if (terminal(value.status)) clocks.get(scope)?.closed.add(run);
+    value.readError = undefined;
     value.detail = detail;
+    value.eventSeq = detail.manifest?.event_seq ?? value.eventSeq;
     value.rows = steps(detail);
+    value.empty = !value.rows.length;
     if (live && run === active && terminal(value.status)) { sync(); return; }
     scroll.preserve(() => place(run, value));
     paintSide();
     if (live && run === active && detail.manifest?.status === "running") dispatchEvent(new CustomEvent("frame-run-detail", { detail }));
   } catch (error) {
-    if (scope === ticket.scope && value.reading === ticket && sideEmpty && run === (selected || active) && !value.detail) {
-      sideEmpty.textContent = humanError(error).text;
+    if (scope === ticket.scope && receipts.get(run) === value && value.reading === ticket && !value.detail
+        && (value.node.open || run === active)) {
+      value.readError = (error as { status?: number } | null)?.status === 404
+        ? t("turn_activity.run_unavailable") : humanError(error).text;
+      paintSide();
     }
   } finally {
     if (value.reading === ticket) value.reading = undefined;

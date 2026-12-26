@@ -546,6 +546,7 @@ export function start(opts: WindowOptions): void {
     FRAME_SECTION,
     SYSTEM_SHORTCUT,
     SKILLS_SECTION,
+    { id: "plans", label: uiText("work.title"), kicker: "", key: "6" },
   ];
   const SECTIONS = opts.claudeLayout ? CLAUDE_SHORTCUTS : ALL_SECTIONS;
   // Подвал отдельно от рабочих сочетаний, чтобы не дублировать основную навигацию.
@@ -583,6 +584,8 @@ export function start(opts: WindowOptions): void {
     roomAdd.classList.add("new-chat");
     roomAdd.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11" /></svg><span>${esc(roomAdd.getAttribute("aria-label") || "")}</span>`;
     railNav.append(roomAdd);
+    const plansLink = CLAUDE_SHORTCUTS.find(s => s.id === "plans")!;
+    railNav.append(railButton(plansLink.id, plansLink.label, plansLink.key));
   }
   if (!opts.claudeLayout) for (const s of SECTIONS) railNav.append(railButton(s.id, s.label, s.key));
   for (const f of FOOT) railBottom.append(railButton(f.id, f.label, f.key));
@@ -918,7 +921,6 @@ export function start(opts: WindowOptions): void {
       box.append(title);
       const links: Array<[View, string]> = [
         ["anatomy", uiText("ui.ui.kit.window.main.6da215b1bd")],
-        ["plans", uiText("ui.ui.kit.window.main.03cc1c2d5a")],
         ["wakes", uiText("ui.ui.kit.window.main.9643f15ecb")],
         ["journal", uiText("ui.ui.kit.window.main.97c459a6bb")],
         ["learn", uiText("ui.ui.kit.window.main.d76df572cb")],
@@ -1258,6 +1260,7 @@ export function start(opts: WindowOptions): void {
     if (identity !== cfg.base + "\n" + cfg.key) return;
     const previousRuns = S.runs;
     S.runs = runs;
+    if (opts.claudeLayout && S.view === "talk") turnActivity.sync();
     now.runsChanged(previousRuns);
     roomsError = chatsError || "";
     if (chats === undefined && S.rooms.length) {
@@ -1265,6 +1268,7 @@ export function start(opts: WindowOptions): void {
       return; // A failed catalog cannot erase known chats.
     }
     S.rooms = buildRooms(runs, chats);
+    plans.roomsChanged();
     // Чужой харнесс (Praxis): комната окна у неё пуста — чат открывается
     // на самой свежей комнате, пока владелец не выбрал сам.
     if (foreignHarness() && !roomPicked && S.room === WINDOW_ROOM) {
@@ -1611,14 +1615,17 @@ export function start(opts: WindowOptions): void {
         pulseBox.textContent = "";
         return;
       }
-      const total = (l.in || 0) + (l.cached || 0);
-      const share = total ? Math.round((100 * (l.cached || 0)) / total) : 0;
+      const total = (l.in || 0) + (l.cached || 0) + (l.cc || 0);
+      const share = total && l.measured?.in != null && l.measured?.cache_read != null
+        ? Math.round((100 * l.measured.cache_read) / total) : null;
       // The header identifies the model; detailed usage remains in the tooltip,
       // context disclosure and System. Keep the conversation visually primary.
       pulseHTML =
         uiText("ui.ui.kit.window.main.7048ed82c7", {p0: String(esc(l.model || "")), p1: String(l.err && l.ok !== true ? uiText("ui.ui.kit.window.main.0adb6d8dc1") : "")});
-      pulseLast = uiText("ui.ui.kit.window.main.5793d3e71d", {p0: String(fmtTs(l.ts)), p1: String(share)}) +
-        uiText("ui.ui.kit.window.main.473a8defb3", {p0: String(fmtK(total)), p1: String(fmtK(l.out || 0))});
+      pulseLast = (share == null ? uiText('usage.last.unknown', {at: String(fmtTs(l.ts))}) :
+        uiText("ui.ui.kit.window.main.5793d3e71d", {p0: String(fmtTs(l.ts)), p1: String(share)})) +
+        uiText("ui.ui.kit.window.main.473a8defb3", {p0: total || l.measured?.in != null ? String(fmtK(total)) : '—',
+          p1: l.out || l.measured?.out != null ? String(fmtK(l.out || 0)) : '—'});
       pulseStamp = new Date().toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
       pulseBox.title = pulseLast;
       if (p.calls_day != null) {
@@ -1835,6 +1842,14 @@ export function start(opts: WindowOptions): void {
   }
 
   // ---------------------------------------------------------------- события
+
+  // Native agent switches rebuild the window. Discovery can change the
+  // server in place, even while the old schedule search still has focus.
+  addEventListener('frame-server-changed', () => {
+    plans.dispose();
+    dropPage('plans');
+    if (S.view === 'plans') void show('plans');
+  });
 
   onConnection((ok) => {
     S.connected = ok;

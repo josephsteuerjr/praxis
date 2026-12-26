@@ -1,0 +1,49 @@
+#app.claude-layout #rail-nav .new-chat { margin-bottom: 4px; }
+#app.claude-layout #rail-nav [data-view=plans] { min-height: 40px; margin-bottom: 10px; }
+.forge-plans .work-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.forge-plans .work-actions button:last-child { margin-inline-start: auto; }
+.forge-plans section { margin-block: 24px; }
+.forge-plans h3 { margin: 0 0 8px; font: 600 17px/1.4 var(--sans); color: var(--ink); }
+.forge-plans h3 span { color: var(--muted); font-weight: 400; padding-left: 4px; }
+.forge-plans .work-line { padding: 12px 0; line-height: 1.55; font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.forge-plans .work-goal { white-space: pre-wrap; font-size: 15px; font-weight: 500; color: var(--ink); }
+.forge-plans .work-meta { font-size: 13px; color: var(--muted); }
+.forge-plans .work-meta strong { margin-inline-end: 6px; color: var(--accent); font-weight: 550; }
+.forge-plans .work-warning, .forge-plans .work-meta strong.work-alert { color: var(--err); }
+.forge-plans .work-warning { margin: 8px 0; padding-left: 10px; border-left: 2px solid; }
+.forge-plans .work-evidence { margin: 8px 0; padding-left: 10px; border-left: 2px solid var(--accent); }
+.forge-plans .work-evidence strong { display: block; color: var(--ink); font-weight: 600; }
+.forge-plans .work-incomplete ol { margin: 4px 0; padding-inline-start: 20px; line-height: 1.6; }
+.forge-plans .work-incomplete li { margin-bottom: 6px; }
+.forge-plans .work-refs { font-size: 13px; color: var(--ink-2); }
+.forge-plans .work-refs > summary { width: fit-content; cursor: pointer; padding-block: 5px; }
+.forge-plans .work-refs > code { white-space: pre-wrap; }
+.forge-plans .work-search { display: block; box-sizing: border-box; margin: 12px 0 2px; width: 100%; min-height: 40px; font: inherit; padding: 8px 12px; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong); border-radius: 9px; }
+.forge-plans .work-more { margin-top: 12px; }
+#app #view .page .forge-plans .btn { min-height: 36px; max-width: 100%; white-space: normal; height: auto; }
+@media (max-width: 760px), (pointer: coarse) {
+  #app #view .page .forge-plans .btn, .forge-plans .work-refs > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
+  .forge-plans .work-search { font-size: 16px; }
+  #app.claude-layout #rail-nav [data-view=plans] { min-height: 44px; }
+}
+
+#app.claude-layout #rail-nav:has([data-view=plans]) { overflow: visible; flex: none; margin-bottom: 10px; }
+.forge-plans { container-type: inline-size; }
+.work-columns > div { min-width: 0; }
+@container (min-width: 800px) {
+  .work-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 40px; }
+}
+
+#app #view .page .forge-plans .btn { appearance: none; background: var(--surface); border: 1px solid var(--line-strong); color: var(--ink); font-size: 13px; cursor: pointer; }
+#app #view .page .forge-plans .btn:hover { background: var(--surface-2); }
+#app #view .page .forge-plans .btn:disabled { color: var(--ink-2); cursor: wait; }
+#app #view .forge-plans .work-search::placeholder { color: var(--ink-3); opacity: 1; }
+.forge-plans .work-board { margin: 6px 0 0; }
+.forge-plans .work-columns section:first-child { margin-top: 12px; }
+.forge-plans .work-case .work-goal { font-weight: 600; margin-bottom: 3px; }
+.forge-plans .work-case { padding-block: 10px; }
+.forge-plans .work-case .case-wait { color: var(--accent); font-weight: 550; }
+.forge-plans .work-case .case-step { white-space: pre-wrap; }
+.forge-plans .work-case .case-report { color: var(--ink-2); }
+.forge-plans .work-case .case-room { margin-top: 7px; color: var(--muted); font-size: 13px; }
+#app #view .page .forge-plans .case-room .btn { display: block; text-align: start; overflow-wrap: anywhere; line-height: 1.4; padding-inline: 12px; }

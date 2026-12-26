@@ -424,12 +424,12 @@ class FoldByHand(unittest.TestCase):
             # 03.12.2026: the live Praxis memory-headroom port — the hand passes the source
             # mode and the budget through; the defaults are the stock ones.
             prepare.assert_called_once_with("-100777", limit=7, compact_id="",
-                                            source_kind="auto", budget_chars=48000)
+                                            source_kind="auto", budget_chars=48000, view_chars=agent._tool_inline_chars())
             self.assertEqual(out, prepared)
             json.loads(agent.tool_memory_compact(
                 "prepare", place="-100777", source_kind="hot", budget_chars=96000))
             prepare.assert_called_with("-100777", limit=50, compact_id="",
-                                       source_kind="hot", budget_chars=96000)
+                                       source_kind="hot", budget_chars=96000, view_chars=agent._tool_inline_chars())
 
     def test_fold_calls_authored_apply_and_reports_exact_receipt(self):
         import agent

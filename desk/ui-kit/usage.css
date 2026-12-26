@@ -66,10 +66,9 @@
   .usage-details tbody th:first-child { grid-column: 1 / -1; max-width: none; color: var(--ink); font-weight: 500; }
   .usage-details tbody th, .usage-details tbody td { padding: 0; border: 0; text-align: left; font-size: 11px; }
   .usage-details tbody td::before { display: block; margin-bottom: 3px; color: var(--ink-3); font-size: 10px; }
-  .usage-details tbody td:nth-child(2)::before { content: "Вызовы"; }
-  .usage-details tbody td:nth-child(3)::before { content: "Вход"; }
-  .usage-details tbody td:nth-child(4)::before { content: "Выход"; }
-  .usage-details tbody td:nth-child(5)::before { content: "Кэш"; }
+  .usage-details tbody td::before { content: attr(data-label); }
+  .usage-details tbody td { white-space: normal; overflow-wrap: anywhere; }
+  .usage-spend tbody tr { grid-template-columns: repeat(3,minmax(0,1fr)); }
   .usage-panel.usage-compact { padding: 0; margin: 14px 0; }
   .usage-summary { padding: 14px 16px; gap: 10px 14px; }
   .usage-brief { gap: 20px; flex-wrap: wrap; }
@@ -80,3 +79,6 @@
 
 /* Fresh (uncached) input under the per-model input total. */
 .usage-fresh { display: block; color: var(--muted); font-size: .85em; }
+
+.usage-spend th small, .usage-sample { display: block; color: var(--ink-3); font-size: 11px; }
+.usage-coverage, .usage-cost { margin: 0 0 12px; overflow-wrap: anywhere; }

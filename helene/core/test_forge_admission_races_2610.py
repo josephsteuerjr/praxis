@@ -236,7 +236,15 @@ class AdmissionRaces(unittest.TestCase):
         self.assertEqual(node['attempts'][0]['result_sha256'], digest)
 
     def test_unlocked_status_negative_control_erases_the_new_attempt(self):
-        interleaved, node, original, digest = self.status_rework_race(bypass_status_lock=True)
+        # A read-only snapshot cannot write back a stale plan, even if a future
+        # reader omits the lock. Recreate BOTH old faults for the negative control.
+        refresh = forge_swarm.refresh
+        def stale_reader(*args, **kwargs):
+            if threading.current_thread().name == 'status-reader':
+                kwargs['persist'] = True
+            return refresh(*args, **kwargs)
+        with mock.patch.object(forge_swarm, 'refresh', stale_reader):
+            interleaved, node, original, digest = self.status_rework_race(bypass_status_lock=True)
         self.assertTrue(interleaved)
         self.assertEqual(node['agent_id'], original.name)
         self.assertEqual(node['attempts'], [])
@@ -376,6 +384,12 @@ class AdmissionRaces(unittest.TestCase):
         forge._atomic_json(forge._task_dir(other) / 'agents/agent-dddddddd/request.json', {
             'id': 'agent-dddddddd', 'task_id': other, 'root': str(self.root), 'role': 'worker',
             'status': 'queued', 'created': 'now'})
+        # This task was discovered, but the shared root is still owned by B.
+        self.assertEqual(forge.tick_queued(), [])
+        self.assertTrue(forge._read_json(forge._task_dir(other) / 'agents/agent-dddddddd/request.json')['queued_reason'])
+        current = self.directory / 'agents/agent-bbbbbbbb'
+        forge._atomic_json(current / 'result.json', {'status': 'done'})
+        forge.release_worker_root(current / 'request.json')
         self.assertEqual(forge.tick_queued()[0]['task_id'], other)
         self.assertEqual(self.spawn.call_count, 3)
 

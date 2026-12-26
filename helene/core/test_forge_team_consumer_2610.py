@@ -233,6 +233,8 @@ class TeamConsumers:
     process_mode = False
 
     def setUp(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(mock.patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         self.tmp = tempfile.TemporaryDirectory(prefix="forge-team-", dir=os.environ.get('HELENE_TEST_SCRATCH') or CORE)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

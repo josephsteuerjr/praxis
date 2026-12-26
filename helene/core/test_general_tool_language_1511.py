@@ -20,7 +20,8 @@ REVIEWED = ('browser','generate_image','recall','clear_owner_marks','remember','
             'unschedule','send_message','narrate','home_note','git','code_outline','second_look','describe','call',
             'shell','fs_read','edit','fs_search','fs_ls','send_file','web_read','web_find',
             'send_email','check_email','mail_read','mail_draft_reply','task_control',
-            'manage_room','manage_notes','memory_compact','manage_loop','recent_turns','manage_appetite',
+            'manage_room','manage_notes','memory_compact','compact_prepare','compact_write',
+            'manage_loop','recent_turns','manage_appetite',
             'remind_self','telegram_account','manage_desire','update_profile','react','read_log','server_status','manage_service',
             'coding_session','coding_inspect','coding_run','coding_process','coding_checkpoint',
             'coding_verify','coding_swarm','coding_learn','coding_control',
@@ -31,7 +32,7 @@ def stock():
     result={}
     for name in ('BASE_TOOLS','SHARED_CONTEXT_TOOLS','OWNER_TOOLS','WEB_READ_TOOL','WEB_FIND_TOOL',
                  'SEND_EMAIL_TOOL','CHECK_EMAIL_TOOL','MAIL_READ_TOOL','MAIL_DRAFT_TOOL',
-                 'TASK_CONTROL_TOOL','DESCRIBE_TOOL','CALL_TOOL'):
+                 'TASK_CONTROL_TOOL','DESCRIBE_TOOL','CALL_TOOL','COMPACT_PREPARE_TOOL','COMPACT_WRITE_TOOL'):
         value=getattr(agent,name)
         for tool in value if isinstance(value,list) else [value]:
             if tool.get('input_schema'):result[tool['name']]=tool

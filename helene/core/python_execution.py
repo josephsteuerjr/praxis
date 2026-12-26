@@ -13,7 +13,9 @@ BOOTSTRAP = (
 
 
 def argv():
-    return [sys.executable, '-B', '-c', BOOTSTRAP,
+    # The parent's -X utf8 is not inherited. In particular a Windows child
+    # printing a nested receipt must not encode it using the system code page.
+    return [sys.executable, '-B', '-X', 'utf8', '-c', BOOTSTRAP,
             str(Path(__file__).resolve().parent / 'pyhands')]
 
 

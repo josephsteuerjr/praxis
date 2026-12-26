@@ -58,6 +58,7 @@ import alarm_clock
 import forge_events
 import updates
 import owner_stop
+import queue_scan
 import run_trigger
 import vision_policy
 
@@ -186,7 +187,9 @@ def _load_tree(code_dir: Path, tree: Path, cfg: dict):
     except OSError:
         log.debug("workspace не завёлся — shell пойдёт из корня дома", exc_info=True)
     os.environ.setdefault("PRAXIS_WORKDIR", str(workspace))
-    boot.apply_env(knobs, where="до импорта")
+    # The preserved tree may predate local cases. Enable only after the
+    # selected agent confirms its own protocol, not on file presence alone.
+    boot.apply_env(dict(knobs, PRAXIS_CONTINUITY='0'), where="до импорта")
     sys.path.insert(0, str(code_dir))
     try:
         import sitecustomize  # noqa: F401 — win32 LF-шим, no-op на POSIX
@@ -197,6 +200,10 @@ def _load_tree(code_dir: Path, tree: Path, cfg: dict):
     logsink.attach("praxis")
     import agent
     import memory_life
+    if not boot.local_case_protocol(agent):
+        if knobs.get('PRAXIS_CONTINUITY') == '1':
+            log.warning('PRAXIS_CONTINUITY=0: selected core lacks LOCAL_CASE_PROTOCOL=1 [%s]', code_dir)
+        knobs['PRAXIS_CONTINUITY'] = '0'
     boot.apply_env(knobs, where="после импорта")
     _agent, _life = agent, memory_life
     import owner_context
@@ -331,6 +338,19 @@ def _continuation_snapshot(chat_id):
     return source
 
 
+def _group_source(chat_id, numbered):
+    from localharness import group_tape
+    tape, records, media = group_tape.prepare(_life, _bot.rooms, chat_id, numbered=numbered)
+    source = dict(chat=chat_id, source=str(Path(_tree).resolve()), rows=records,
+                  cache_root=str(Path(_tree) / 'memory/.state/frame_continuation'),
+                  exact_dialogue=True, desk_group=True,
+                  generation=dict(boundary=tape['boundary'], scope=tape['scope'],
+                                  account=tape['botapi_account'], renderer='helene-group-v1'),
+                  admission={'owner': str(_bot.owner_id or ''),
+                             'local_owner': _continuity.owner_stamp() if _continuity is not None else ''})
+    return tape, source, media
+
+
 def _last_n(chat_id: str = "") -> int:
     import owner_context
     profile = getattr(_life, "helene_owner_context", {})
@@ -377,10 +397,7 @@ def _inbox_target(stem: str) -> str:
 
     Без суффикса и старым ключом (до 10.09.2026) — комната окна по умолчанию; `window-<hex>`
     — другая комната окна; всё прочее — Telegram-комната."""
-    if "__to__" not in stem:
-        return STREAM
-    target = stem.split("__to__", 1)[1].strip()
-    return STREAM if target in ("", STREAM, transport.ROOM_LEGACY) else target
+    return continuity.inbox_target(stem)
 
 
 _ATTACH_MARK = "[вложения]"
@@ -617,17 +634,33 @@ def _batch_files(paths: list[str], *, run_id: str) -> list[str]:
     return lines
 
 
+def _cases_enabled():
+    return boot.local_case_protocol(_agent) and _agent.work_cases.enabled()
+
+
 def _drain_owner_inputs(current, messages):
     """Room inputs plus the owner's direct window/DM inputs enter at a safe boundary."""
+    work_id = getattr(current, 'work_id', '')
+    if work_id and (continuity.is_case_id(_agent, work_id) or continuity.is_desk_id(work_id)):
+        # The private return has no reply route. Leave the owner's note in
+        # its own room; it also defers delivery until that ingress is handled.
+        return [], lambda: None
+    room = str(getattr(current, 'delivery_chat_id', '') or '')
+    # A local acceptance uses the immutable source of this turn. An unrelated
+    # direct note must get its own turn, not a .done in a different room. A
+    # focused work alarm similarly has an existing addressed task to finish.
+    scoped = _cases_enabled() and (
+        bool(work_id and getattr(current, 'work_alarm_id', ''))
+        or (getattr(current, 'kind', '') == 'chat_turn' and transport.is_room(room)))
     import turn_inbox
     drain_start = time.monotonic()
     acknowledgements = []
     additions, ack = turn_inbox.collect(sys.modules[__name__], current, messages)
     acknowledgements.append(ack)
-    if current is not None and str(current.delivery_chat_id or "") != STREAM:
+    if current is not None and room != STREAM:
         direct, direct_ack = turn_inbox.collect(
             sys.modules[__name__], current, messages,
-            source_room=STREAM, owner_direct=True)
+            source_room=STREAM, owner_direct=True, bound_only=scoped)
         additions.extend(direct)
         acknowledgements.append(direct_ack)
     if (current is not None and _bot is not None
@@ -636,10 +669,10 @@ def _drain_owner_inputs(current, messages):
         additions.extend(telegram)
         acknowledgements.append(telegram_ack)
     owner_room = str(getattr(_bot, "owner_id", "") or "")
-    if current is not None and owner_room and str(current.delivery_chat_id or "") != owner_room:
+    if current is not None and owner_room and room != owner_room:
         direct, direct_ack = telegram_inputs.collect(
             sys.modules[__name__], current, messages,
-            source_room=owner_room, owner_direct=True)
+            source_room=owner_room, owner_direct=True, bound_only=scoped)
         additions.extend(direct)
         acknowledgements.append(direct_ack)
     initial = _INITIAL_FILES.get()
@@ -779,8 +812,38 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
     sidecar: dict | None = {} if keat_stream else None
     continuation_api = getattr(_agent, 'frame_continuation', None)
     source = {}
+    tape = None
+    refresh = lambda: _continuation_snapshot(chat_id)
     continuation_enabled = os.getenv('PRAXIS_FRAME_CONTINUATION', 'on') == 'on'
-    if continuation_api is not None and continuation_enabled and not media_refs and not keat_stream:
+    from localharness import group_tape
+    if group_tape.active(_agent, _life, _bot, chat_id, getattr(ctx, 'is_dm', True)):
+        group_source = getattr(ctx, 'telegram_group_source', '')
+        try:
+            tape, observed, media = _group_source(chat_id, bool(group_source))
+            if group_source and group_source != 'botapi:' + tape['botapi_account']:
+                raise ValueError('telegram_group_account_changed')
+            history, current = continuation_api.dialogue(observed['rows'], exact=True)
+            convo = '\n'.join(row['line'] for row in observed['rows'])
+            if not convo.strip():
+                raise ValueError('telegram_group_tape_empty')
+            refs, notes = _telegram_media_refs(chat_id, ctx, admitted=media)
+            media_refs = tuple(media_refs) + tuple(refs)
+            if current.strip() and continuation_enabled and not media_refs and not notes:
+                source = observed
+                refresh = lambda: _group_source(chat_id, bool(group_source))[1]
+            # Last speaker may be the agent, e.g. an input admitted during
+            # delivery. In that case the role renderer requires a flat tape.
+            current = current or convo
+            if notes:
+                suffix = '\n\n' + '\n'.join(notes)
+                convo += suffix
+                current += suffix
+        except Exception:
+            # Never substitute an unrelated room, a stale FIRST, or the raw
+            # archive tail on a failed read. No activation/ACK has run yet.
+            log.exception('Telegram group tape unavailable [%s]', chat_id)
+            return None
+    elif continuation_api is not None and continuation_enabled and not media_refs and not keat_stream:
         history, current = _dialogue(chat_id, sidecar, continuation=source)
     else:
         history, current = (_dialogue(chat_id, sidecar) if sidecar is not None
@@ -840,14 +903,16 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
             turn_orient = str(priority_note) + "\n\n" + str(turn_orient or "")
         from contextlib import nullcontext
         continuation_gap = ('media_adapter_not_qualified' if media_refs else
-                            'keat_adapter' if keat_stream or os.getenv('PRAXIS_KEAT') == 'serve' else
+                            'keat_adapter' if keat_stream or tape is None and os.getenv('PRAXIS_KEAT') == 'serve' else
                             'disabled' if not continuation_enabled else
                             'canonical_source_unavailable' if not source else '')
-        source_binding = (continuation_api.bind_source(source, lambda: _continuation_snapshot(chat_id), reason=continuation_gap)
+        source_binding = (continuation_api.bind_source(source, refresh, reason=continuation_gap)
                           if continuation_api is not None else nullcontext())
         from contextlib import ExitStack
         with ExitStack() as admission:
             admission.enter_context(source_binding)
+            if tape is not None:
+                admission.enter_context(_agent.frame_epoch.bind(chat_id, None, tape=tape))
             observations = getattr(_agent, 'addressed_replies', None)
             if observations is not None and _tree is not None:
                 admission.enter_context(observations.bind(_tree, chat_id))
@@ -933,11 +998,16 @@ def _close_run(envelope, chat_id: str, *, delivered_text: str = "",
         return
     try:
         if delivered_text:
-            _agent.run_delivery_started(run_id, chat_id=chat_id,
-                                        text_chars=len(delivered_text),
-                                        media_count=int(media_count))
+            if not getattr(envelope, 'outbound', ()):
+                _agent.run_delivery_started(run_id, chat_id=chat_id,
+                                            text_chars=len(delivered_text),
+                                            media_count=int(media_count))
             _agent.run_delivery_text_accepted(run_id, text=delivered_text)
             _agent.run_delivery_finalize_recovered(run_id)
+        elif getattr(envelope, 'outbound', ()):
+            # A file already owns the intent. Never replace a failed handoff
+            # with a zero-effect silence receipt, even if enqueue failed.
+            return
         else:
             # Silence is a decision only when stay_silent declared it. Text written without
             # reply is an internal note: the receipt must not call that a chosen silence.
@@ -954,38 +1024,28 @@ def _close_run(envelope, chat_id: str, *, delivered_text: str = "",
         log.exception("запуск не закрылся расписками [%s]", run_id)
 
 
-def deliver_one_media(item, chat_id: str) -> str:
-    """Один спуленный файл на свою поверхность. -> расписка приёма.
-
-    Выделено из `_deliver_outbound` 17.09, чтобы тем же путём мог ходить и ВОЗОБНОВЛЁННЫЙ
-    ход: у него конверта нет, есть предмет очереди. Тело одно на оба пути — иначе живая и
-    восстановленная доставка разъехались бы, а это ровно тот класс расхождений, из-за
-    которого файл однажды пропал молча. Исключения наружу: решает вызывающий, повторять
-    ему или гасить долг.
-    """
-    target = str(getattr(item, "target_chat_id", "") or chat_id)
-    if (_bot is not None and target != STREAM
-            and botapi.is_telegram_key(target)):
-        return _bot.deliver_file(
-            Path(item.path), chat_id=target,
-            caption=str(getattr(item, "caption", "") or ""),
-            media_kind=str(getattr(item, "kind", "document") or "document"),
-            voice_note=bool(getattr(item, "voice_note", False)),
-            delivery_key='media:'+str(item.queue_id) if getattr(item,'queue_id','') else '')
-    caption = str(getattr(item, "caption", "") or "").strip()
+def deliver_one_media(item, chat_id: str, *, authorize, reconcile_only=False) -> str:
+    """Return the transport ID, not a human-readable caption. No route fallback."""
+    from media_delivery import Held
+    target = str(item.target_chat_id)
+    if not item.queue_id or not target or target != str(chat_id):
+        raise Held('authority')
+    key = 'media:' + item.queue_id
+    if not transport.is_room(target):
+        bot = _bot
+        if bot is None or not botapi.is_telegram_key(target):
+            raise Held('channel_unavailable')
+        return bot.deliver_file(
+            Path(item.path), chat_id=target, caption=item.caption, media_kind=item.kind,
+            voice_note=item.voice_note, delivery_key=key, receipt_id=True,
+            authorize=authorize, reconcile_only=reconcile_only)
     room = _room(target)
-    try:
-        relative = Path(item.path).resolve().relative_to(room.tree.resolve()).as_posix()
-    except (ValueError, OSError):
-        relative = ""
-    media_kind = str(getattr(item, "kind", "document") or "document")
-    if media_kind == "photo":
-        media_kind = "image"
-    if not relative:
-        raise ValueError("исходящее вложение вне дерева агента")
-    note = caption
-    return str(room.deliver(note,
-                            media_path=relative, media_kind=media_kind if relative else ""))
+    if room is None or room.stream != target:
+        raise Held('channel_unavailable')
+    relative = Path(item.path).resolve().relative_to(room.tree.resolve()).as_posix()
+    return room.deliver_once(item.caption, key=key, media_path=relative,
+                             media_kind='image' if item.kind == 'photo' else item.kind,
+                             authorize=authorize, reconcile_only=reconcile_only)
 
 
 def deliver_speech(job, audio, check) -> str:
@@ -1008,7 +1068,8 @@ def deliver_speech(job, audio, check) -> str:
     relative = artifacts.stage(room.tree, audio.path)
     check()
     message_id = room.deliver_once(job['caption'], key='speech:' + job['id'],
-                                   media_path=relative, media_kind='audio')
+                                   media_path=relative, media_kind='audio', authorize=check,
+                                   strict_archive=bool(job.get('recovered_at')))
     return 'window:' + str(message_id)
 
 
@@ -1019,201 +1080,75 @@ def speech_failed(job, status):
         product_notices.deliver(_room(job['chat_id']), ('speech_unknown' if status=='unknown' else 'speech_failed') ,kind='speech', source_id='speech-error:' + job['id'])
 
 
-def _media_receipt_message_id(receipt: str) -> str:
-    """message_id из расписки транспорта. Формат — контракт квитанции, не украшение.
-
-    Telegram-квитанция: «Отправлен файл → … (id 12345)» (`botapi.deliver_file`),
-    окно: «Отправлено → … (окно Frame, id 7)» (`transport.Desk.deliver`). Успех
-    заявляется только по принятым message_id — durable-расписка ядра кладёт его в
-    `run_delivery_media_result`, и без числа повтор после рестарта не отличил бы
-    доставленный файл от потерянного. Хвостовой «id N)» общий у обоих форматов.
-    """
-    match = re.search(r"id (\d+)\)", str(receipt or ""))
-    return match.group(1) if match else ""
-
-
-def _deliver_outbound(envelope, chat_id: str, *, intent_prepared=False) -> int:
-    """Медиа, спуленное ходом (`send_media`): документы/фото/аудио этого чата.
-
-    В живом раннере это делает mtproto на исходящей границе; здесь — мы, тем же
-    правилом: только то, что адресовано этому чату, и с распиской в лог.
-
-    ⚑ 10.10: ОШИБКА КАНАЛА БОЛЬШЕ НЕ ГЛОТАЕТСЯ. Живой сбой #113214: 429 на
-    sendPhoto, файл потерян, ошибка не дошла ни агенту, ни владельцу, ход закрыт
-    «отправлено». Теперь порядок — как у mtproto-границы ядра (`_queue_and_send_media`)
-    и `continuity.deliver_pending_media`: намерение durable ДО отправки
-    (`run_delivery_started` с точными `media_queue_ids`), на успех —
-    `run_delivery_media_result(ok=True, message_id)` и погашение спула, на ошибку —
-    `run_delivery_media_result(ok=False, permanent=…)` при предмете, ОСТАЮЩЕМСЯ в
-    спуле. Прогон не закрывается, пока долг жив: `resume_due` (45 с) вернётся к файлу
-    через `continuity.deliver_pending_media`, и policy-опрос перед попыткой не даст
-    отправить второй раз уже принятый.
-
-    Идемпотентность дублей — по ключу `queue_id`: перед каждой попыткой спрашиваем
-    `run_delivery_media_retry_policy` (ack — уже принято, drop — отказано навсегда);
-    это тот же запрос, которым живая граница гасит долги.
-    """
-    items = list(getattr(envelope, "outbound", ()) or ())
+def _stage_outbound(envelope, chat_id: str, *, intent_prepared=False, boundary_text='') -> list:
+    """Stage the exact batch before crossing a transport boundary."""
+    items = list(getattr(envelope, 'outbound', ()) or ())
     if not items:
-        return 0
-    run_id = str(getattr(envelope, "run_id", "") or "")
-    queue_ids = [str(getattr(item, "queue_id", "") or "") for item in items]
-    if (run_id and all(queue_ids) and not intent_prepared
-            and not getattr(envelope, "deferred", False)
-            and not getattr(envelope, "failed", False)):
-        try:
-            # Намерение — до первой отправки. Текст в намерении не наш: его
-            # доставляет граница (рука `reply` или `_close_run`), у нас — только
-            # медиа-часть; text_chars=0 держит `text_ok` честным (нет плана —
-            # нет и пустого долга по тексту).
-            _agent.run_delivery_started(
-                run_id, chat_id=chat_id, text_chars=0, media_count=len(items),
-                media_queue_ids=queue_ids)
-        except Exception:
-            # Конфликт/пауза/отмена: намерение уже лежит иначе или прогон закрыт —
-            # отправлять без него нельзя, расписание повтора видит только durable
-            # намерение. Файл остаётся у прогона (байты — артефакт хода): следующий
-            # шаг за durable-механикой — resume сам перепланирует доставку.
-            log.exception("медиа-намерение хода не записалось [%s]", run_id)
-            return 0
-    delivered = 0
-    spool = None
-    if run_id:
-        try:
-            spool = _agent._media_spool()
-        except Exception:
-            spool = None
-    if spool is not None and all(queue_ids):
-        # Предмет живого хода резолвится БЕЗ постановки в очередь
-        # (`resolve_outbound` — только байты и валидация). Повтору после ошибки
-        # нужен durable-предмет — как у mtproto-границы (`spool.enqueue` до
-        # попытки): иначе `continuity.deliver_pending_media` не найдёт файл, и
-        # долг останется намерением без тела.
-        for item, queue_id in zip(items, queue_ids):
+        return []
+    run_id = str(getattr(envelope, 'run_id', '') or '')
+    queue_ids = [str(getattr(item, 'queue_id', '') or '') for item in items]
+    if not run_id or not all(queue_ids) or len(set(queue_ids)) != len(items):
+        log.error('Missing or ambiguous media intent [%s]', run_id)
+        return []
+    try:
+        if not intent_prepared and not getattr(envelope, 'deferred', False) and not getattr(envelope, 'failed', False):
+            text_plan = None
+            if boundary_text and transport.is_room(chat_id):
+                text_plan = dict(schema=_agent._TELEGRAM_TEXT_PLAN_SCHEMA,
+                                 conversation_id=chat_id, peer_id=chat_id, topic_id=None,
+                                 chunks=[dict(index=0, text=boundary_text,
+                                              delivery_key=f'run:{run_id}:chunk:0')])
+            _agent.run_delivery_started(run_id, chat_id=chat_id, text_chars=len(boundary_text),
+                                        text_plan=text_plan, media_count=len(items), media_queue_ids=queue_ids)
+        spool = _agent._media_spool()
+        for item in items:
             try:
                 spool.enqueue(item)
             except Exception:
-                # Дубль queue_id (повтор конверта) — предмет уже стоит; любая
-                # иная ошибка отфильтруется ниже по pending(): попытка без
-                # durable-тела стала бы молчаливой потерей, какой она и была 10.10.
-                log.exception("медиа-предмет не встал в спул [%s]", queue_id)
-        try:
-            pending_ids = {str(p.queue_id) for p in spool.pending()}
-        except Exception:
-            pending_ids = set()
-        kept = [(item, queue_id) for item, queue_id in zip(items, queue_ids)
-                if queue_id in pending_ids]
-        items = [item for item, _ in kept]
-        queue_ids = [queue_id for _, queue_id in kept]
-        if not items:
-            return 0
-    closed_slots = 0
-    for item in items:
-        target = str(getattr(item, "target_chat_id", "") or chat_id)
-        queue_id = str(getattr(item, "queue_id", "") or "")
-        if run_id and queue_id:
-            # До попытки: возможно, расписка уже лежит (прошлый заход упал после
-            # приёма Telegram). ack/drop гасят слот без второй отправки человеку.
-            try:
-                policy = _agent.run_delivery_media_retry_policy(run_id, queue_id)
-            except Exception:
-                policy = "hold"
-            if policy == "hold":
-                continue
-            if policy in {"ack", "drop"}:
-                if spool is not None:
-                    try:
-                        if policy == "drop":
-                            # Отказано навсегда — терминальный «failed», не «delivered»:
-                            # та же честность, что у очистки mtproto-границы.
-                            spool.fail(queue_id, reason="linked durable run refused this upload")
-                        else:
-                            spool.discard(queue_id, receipt={"policy": policy})
-                    except Exception:
-                        log.exception("спул не погасил медиа-долг [%s]", queue_id)
-                closed_slots += 1
-                if policy == "ack":
-                    delivered += 1  # доставлено прошлым заходом; drop — не доставка
-                continue
-        try:
-            if run_id and queue_id:
-                _agent.run_delivery_media_started(run_id,queue_id)
-            upload_start = time.monotonic()
-            receipt = deliver_one_media(item, chat_id)
-            log.info("turn media_return_ms=%.2f", (time.monotonic()-upload_start)*1000)
-        except Exception as exc:
-            # Канал не принял файл: долг живёт. Прогон не терминализуется —
-            # `resume_due` вернётся к предмету, владелец видит честный статус
-            # («в очереди на повтор»), а не «отправлено».
-            if run_id and queue_id:
-                from telegram_receipts import BotApiDeliveryRefused
-                permanent = isinstance(exc,BotApiDeliveryRefused) or bool(
-                    isinstance(exc, botapi.BotApiError) and exc.permanent)
-                try:
-                    _agent.run_delivery_media_result(
-                        run_id, queue_id, ok=False,
-                        error=f"{type(exc).__name__}: {exc}"[:200],
-                        permanent=permanent, chat_id=target,
-                        path=str(getattr(item, "path", "") or ""),
-                        caption=str(getattr(item, "caption", "") or ""))
-                except Exception:
-                    log.exception("расписка неудачи медиа не записалась [%s]", queue_id)
-            log.exception("медиа хода не доставилось [%s]", target)
+                # A replay can have an existing item. Compare the actual durable
+                # descriptor, not only its queue id, before using those bytes.
+                log.warning('Media enqueue failed [%s]', item.queue_id, exc_info=True)
+        staged = {item.queue_id: item for item in spool.pending()}
+        return [item for item in items if staged.get(item.queue_id) == item]
+    except Exception:
+        log.exception('Media staging failed [%s]', run_id)
+        return []
+
+
+def _deliver_outbound(envelope, chat_id: str, *, intent_prepared=False, boundary_text='', staged=None) -> int:
+    import media_delivery
+    pending = (staged if staged is not None else _stage_outbound(
+        envelope, chat_id, intent_prepared=intent_prepared, boundary_text=boundary_text))
+    if not pending:
+        return 0
+    run_id = str(envelope.run_id)
+    try:
+        adapter = _agent._helene_continuity
+        return media_delivery.deliver(adapter, run_id, str(chat_id), pending,
+                                      deliver_one_media, log, live=True,
+                                      accepted=lambda item, mid: _ext_hook('on_delivery', chat_id, item, mid))
+    except Exception:
+        log.exception('Media batch retained [%s]', run_id)
+        return 0
+
+
+def _observe_case_input(room, ingress_id, text, attachments):
+    if not (_continuity and _cases_enabled() and ingress_id.startswith('note:')):
+        return
+    import hashlib
+    from localharness import case_dispatch
+    documents = []
+    for rel in attachments:
+        if Path(rel).suffix.lower() in _IMAGE_EXT or _audio_attachment(rel):
             continue
-        # Успех: сначала durable-расписка, затем гашение спула (образец
-        # continuity.deliver_pending_media) — падение между ними вернёт предмет в
-        # очередь, а расписка не даст отправить второй раз.
-        refusal = getattr(_agent, "DirectSendRefusal", None)
-        message_id = ""
-        if refusal is not None and isinstance(receipt, refusal):
-            # Telegram отказал навсегда (4xx≠429): это терминальный исход СЛОТА,
-            # не повод для вечного повтора (728 отказов за 13 часов — уже было).
-            if run_id and queue_id:
-                try:
-                    _agent.run_delivery_media_result(
-                        run_id, queue_id, ok=False, permanent=True,
-                        error=str(receipt)[:200], chat_id=target,
-                        path=str(getattr(item, "path", "") or ""),
-                        caption=str(getattr(item, "caption", "") or ""))
-                    if spool is not None:
-                        # В живом раннере отказанные предметы собирает отдельный
-                        # цикл выверки; в издании его нет — гасим сразу после
-                        # durable-расписки отказа, иначе pending-запись бессмертна.
-                        spool.fail(queue_id,
-                                    reason="telegram refused this upload permanently")
-                except Exception:
-                    log.exception("расписка отказа медиа не записалась [%s]", queue_id)
-            log.warning("медиа хода отказано навсегда [%s]: %s", target, str(receipt)[:160])
-            closed_slots += 1
+        path = _audio_source(rel)
+        if path is None:
             continue
-        message_id = _media_receipt_message_id(receipt)
-        if run_id and queue_id:
-            try:
-                _agent.run_delivery_media_result(
-                    run_id, queue_id, ok=True, message_id=message_id,
-                    chat_id=target, path=str(getattr(item, "path", "") or ""),
-                    caption=str(getattr(item, "caption", "") or ""))
-            except Exception:
-                log.exception("расписка приёма медиа не записалась [%s]", queue_id)
-                continue  # Retain the spool until the core has its durable acceptance.
-        if spool is not None and queue_id:
-            try:
-                spool.discard(queue_id, receipt={"message_id": message_id})
-            except Exception:
-                log.exception("спул не погасил доставленное медиа [%s]", queue_id)
-        delivered += 1
-        closed_slots += 1
-        log.info("медиа хода доставлено: %s", str(receipt)[:120])
-        _ext_hook("on_delivery", chat_id, item, receipt)
-    if run_id and closed_slots == len(items) and items:
-        # Все слоты закрыты (принято/отказано/погашено политикой) — предложить ядру
-        # терминализацию: `ready` у медиа-хода без текста теперь истинен. Ошибку
-        # не логируем: не-`ready` (текст ещё в пути) — законное состояние.
-        try:
-            _agent.run_delivery_finalize_recovered(run_id)
-        except Exception:
-            pass
-    return delivered
+        with path.open('rb') as handle:
+            size = os.fstat(handle.fileno()).st_size
+            digest = hashlib.file_digest(handle, 'sha256').hexdigest()
+        documents.append(dict(path=path.relative_to(_tree.resolve()).as_posix(), size=size, sha256=digest))
+    case_dispatch.observe(_continuity, room, ingress_id, text, documents)
 
 
 def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple[str, ...] = (),
@@ -1250,11 +1185,14 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     if display_text.strip() or not attachments:
         desk.archive(display_text, outgoing=False, now=now, source_id=source_id)
     desk.life(message, direction="in", actor=_speaker, source_id=source_id, now=now)
+    _observe_case_input(room, source_id, display_text, files)
     log.info("turn window_ingest_ms=%.2f", (time.monotonic()-write_start)*1000)
     token = _INITIAL_FILES.set({"room": room, "source_id": source_id, "paths": files} if files else None)
     try:
-        _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
-                        media_refs=tuple(refs))
+        with (_continuity.owner_note(room, source_id) if _continuity is not None
+              and source_id.startswith('note:') else contextlib.nullcontext()):
+            _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
+                            media_refs=tuple(refs))
     finally:
         _INITIAL_FILES.reset(token)
 
@@ -1371,13 +1309,6 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
         spoken = list(desk.sent)
         text = str(getattr(envelope, "text", "") or "").strip()
         run_id = str(getattr(envelope, "run_id", "") or "")
-        media_count = _deliver_outbound(envelope, room)
-        _pending_media = len(getattr(envelope, "outbound", ()) or ()) - media_count
-        if _pending_media > 0:
-            # ⚑ 10.10: сбой канала больше не молчит. Файл не потерян — он в durable
-            # очереди, и владелец видит это, а не пустоту после «отправлено». Слово
-            # «повтор» не обещается: «повтор или отказ» — два честных исхода очереди.
-            product_notices.deliver(desk, 'files_pending', count=_pending_media, run=run_id ,source_id=source_id)
         ending, word = ("", "")
         unspoken_note = False
         if not spoken and not text:
@@ -1401,6 +1332,8 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
                 text = word
                 log.info("%s: слово пришло заметкой хода — доставляю на границе",
                          "рождение" if birth else "ход")
+        staged = (_stage_outbound(envelope, room, boundary_text='' if spoken else text)
+                  if getattr(envelope, 'outbound', ()) else [])
         if getattr(envelope, "deferred", False):
             # Ход остановлен durable-статусом. Молчать об этом нельзя: окно выглядело бы
             # зависшим. Но «ждёт подтверждения» — только чекпойнт (paused/blocked); обрыв
@@ -1415,12 +1348,21 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
         elif not spoken and text:
             # Рычаг речи опущен (или ход закрылся текстом): реплика — возврат хода,
             # доставляем её мы. Под поднятым рычагом сюда не попадаем: слово ушло рукой.
-            desk.deliver(text, source_id=source_id)
+            key = (f'run:{run_id}:chunk:0' if run_id and getattr(envelope, 'outbound', ())
+                   else source_id)
+            desk.deliver(text, source_id=key)
             observation = getattr(_agent, 'addressed_replies', None)
             if observation is not None:
                 observation.safe_accepted(_tree, run_id, room, desk.last_delivery_id,
                                           delivery_key=desk.last_delivery_key)
-        elif not spoken and not text:
+            if staged:
+                _agent.run_delivery_text_chunk_accepted(run_id, index=0, delivery_key=key,
+                                                         message_id=desk.last_delivery_id)
+        media_count = _deliver_outbound(envelope, room, staged=staged)
+        _pending_media = len(getattr(envelope, 'outbound', ()) or ()) - media_count
+        if _pending_media > 0:
+            product_notices.deliver(desk, 'files_pending', count=_pending_media, run=run_id, source_id=source_id)
+        if not spoken and not text and not getattr(envelope, 'deferred', False) and not getattr(envelope, 'failed', False):
             # Владелец обязан видеть либо слово, либо явную пометку — пустое окно
             # после долгого хода читается как поломка. Пометка — плашка продукта
             # (`system`, вид `silence`): окно её показывает серым, память агента её
@@ -1437,10 +1379,11 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
                 product_notices.deliver(desk, ('closed_file' if media_count else
                                                'closed_unspoken' if unspoken_note else 'closed'),
                                         source_id=source_id, kind='silence')
-        _close_run(envelope, room,
-                   delivered_text=(text if not spoken else ""),
-                   spoken_by_hand=len(spoken), media_count=media_count,
-                   declared_silence=(ending == SILENCE))
+        if not getattr(envelope, 'outbound', ()):
+            _close_run(envelope, room,
+                       delivered_text=(text if not spoken else ""),
+                       spoken_by_hand=len(spoken), media_count=media_count,
+                       declared_silence=(ending == SILENCE))
     log.info("ход %s [окно%s]: %.1f с, реплик рукой %d%s", run_id or "—",
              "" if room == STREAM else f" {room}", time.time() - started, len(spoken),
              "" if not media_count else f", медиа {media_count}")
@@ -1561,7 +1504,7 @@ def _telegram_document_note(row, chat_id, scope, spool, owned) -> str:
 
 
 @_frame_pinned
-def _telegram_media_refs(chat_id: str, ctx) -> tuple[list, list[str]]:
+def _telegram_media_refs(chat_id: str, ctx, *, admitted=None) -> tuple[list, list[str]]:
     if _tree is None: return [], []
     archive_root=(Path(_tree)/'memory/groups').resolve()
     archive=(archive_root/f'{chat_id}.jsonl').resolve()
@@ -1569,14 +1512,15 @@ def _telegram_media_refs(chat_id: str, ctx) -> tuple[list, list[str]]:
         return [], []
     try:
         from jsonl_tail import tail_lines
-        rows=[]
-        for line in tail_lines(archive, _last_n(chat_id)):
-            try:
-                value=json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(value,dict) and not value.get('deleted'):
-                rows.append(value)
+        rows = [] if admitted is None else admitted[-_last_n(chat_id):]
+        if admitted is None:
+            for line in tail_lines(archive, _last_n(chat_id)):
+                try:
+                    value=json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(value,dict) and not value.get('deleted'):
+                    rows.append(value)
         spool=_agent._media_spool()
     except Exception: return [], []
     # Use the same audience as _media_prompt validation: an owner in a group
@@ -1697,8 +1641,12 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
     # ходом агент видит, что сработал приоритет и что его просят сделать.
     # Гист зафиксирован в момент приёма (история хода несёт «Имя: текст» —
     # парсить её задним числом ненадёжно).
-    convo = _conversation(_bot.rooms.lines(chat_id, _last_n(chat_id)), chat_id)
-    if not convo.strip():
+    group = False
+    if not is_dm:
+        from localharness import group_tape
+        group = group_tape.active(_agent, _life, _bot, chat_id, is_dm)
+    convo = '' if group else _conversation(_bot.rooms.lines(chat_id, _last_n(chat_id)), chat_id)
+    if not group and not convo.strip():
         return
     # ⚠ `principal_id` раньше не передавался вовсе, и кадр на КАЖДОМ ходе из
     # Telegram писал «личность транспортом НЕ подтверждена» — при том, что id
@@ -1707,6 +1655,11 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
     # заводил, не «известный» (гейт входящих — в botapi._ingest).
     origin = (telegram_inputs.origin_fields(pending_batch[0]) if pending_batch
               else {'origin_text':origin_text})
+    if group and pending_batch and pending_batch[0]['record'].get('telegram_group') is True:
+        account = pending_batch[0]['record']['row'].get('telegram_account')
+        if not account or account != _bot.rooms.account:
+            return
+        origin['telegram_group_source'] = 'botapi:' + account
     ctx = _agent.ChannelContext(chat_id=chat_id, is_dm=is_dm, owner=owner,
                                 principal_id=str(sender_id or "") or None,
                                 known=bool(owner or _bot.is_allowed(sender_id)),
@@ -1716,10 +1669,13 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
     _bot.sent_now.clear()
     import addressing as _addressing
     all_priorities = _bot.take_priorities(chat_id)
-    priorities = [row for row in all_priorities if str(row.get('sender_id') or '') == str(sender_id)]
-    _bot.restore_priorities(chat_id, [row for row in all_priorities if row not in priorities])
+    selected = {telegram_inputs.identity(item['record']) for item in pending_batch}
+    priorities = [row for row in all_priorities if row['id'] in selected
+                  and str(row.get('sender_id') or '') == str(sender_id)]
+    _bot.restore_priorities(chat_id, [row for row in all_priorities
+                            if row['id'] not in selected and _bot.inputs.get(row['id'])])
     priority_note = '\n'.join(_addressing.priority_banner(row['sender'], row['gist']) for row in priorities)
-    media_refs,media_notes=_telegram_media_refs(chat_id,ctx)
+    media_refs,media_notes=([],[]) if group else _telegram_media_refs(chat_id,ctx)
     if media_notes: convo+='\n'+'\n'.join(media_notes)
     started = time.time()
     _set_busy(True, chat_id=chat_id)
@@ -1774,7 +1730,9 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
             if ending == WORD and _deliver_unspoken:
                 text = word
         plan = None
-        if (not spoken and text and run_id and _continuity is not None and is_dm and owner
+        import telegram_recovery
+        if (not spoken and text and run_id and _continuity is not None
+                and ((is_dm and owner) or (pending_batch and telegram_recovery.supports(pending_batch[0]['record'])))
                 and not getattr(envelope,'deferred',False) and not getattr(envelope,'failed',False)):
             try:
                 plan = _continuity.prepare_telegram_text(run_id,chat_id,text,
@@ -1782,18 +1740,19 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
             except Exception:
                 log.exception('Telegram result plan could not be saved [%s]',run_id)
                 return
-        media_count = _deliver_outbound(envelope, chat_id, intent_prepared=plan is not None)
+        staged = (_stage_outbound(envelope, chat_id, intent_prepared=plan is not None,
+                                  boundary_text='' if spoken else text)
+                  if getattr(envelope, 'outbound', ()) else [])
+        if plan is not None and not _continuity.deliver_telegram_plan(plan):
+            return  # No upload while any part of the explanatory text is pending.
+        media_count = _deliver_outbound(envelope, chat_id, staged=staged)
         _pending_media = len(getattr(envelope, "outbound", ()) or ()) - media_count
         if _pending_media > 0:
-            # ⚑ 10.10: сбой канала больше не молчит — тот же инцидент #113214.
-            # «Повтор или отказ», не «в очереди на повтор»: очередь кончается и
-            # отказом, и обещать доставку нельзя (728 отказов — уже было).
+            # Unconfirmed includes permanent refusal and unknown outcomes.
             if is_dm and owner:
                 try:
-                    _bot.deliver_text(
-                        chat_id,
-                        f"⏳ файлов не доставлено сейчас: {_pending_media} "
-                        f"(запуск {run_id}) — не потеряны: повтор или отказ.")
+                    _bot.deliver_text(chat_id, product_notices.legacy(product_notices.recipe(
+                        'files_pending', count=_pending_media, run=run_id)))
                 except Exception:
                     log.exception("не доложила владельцу об очереди медиа [%s]", chat_id)
         if getattr(envelope, "deferred", False) or getattr(envelope, "failed", False):
@@ -1829,18 +1788,13 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
                 log.info("ход %s [бот %s]: слово пришло заметкой хода — доставляю на границе",
                          run_id or "—", chat_id)
         delivered_boundary = ""
-        if not spoken and text:
+        if not spoken and text and plan is None:
             try:
-                if plan is not None:
-                    if not _continuity.deliver_telegram_plan(plan):
-                        return  # A failed send is an undelivered result, never a silence decision.
-                    delivered_boundary = text
-                else:
-                    receipt = _bot.deliver_text(chat_id, text, reply_evidence=True, run_id=run_id)
-                    if isinstance(receipt, _agent.DirectSendRefusal):
-                        _agent.run_delivery_failed(run_id,str(receipt))
-                        return
-                    delivered_boundary = text
+                receipt = _bot.deliver_text(chat_id, text, reply_evidence=True, run_id=run_id)
+                if isinstance(receipt, _agent.DirectSendRefusal):
+                    _agent.run_delivery_failed(run_id,str(receipt))
+                    return
+                delivered_boundary = text
             except Exception:
                 log.exception("возврат хода не доставился [%s]", chat_id)
                 _agent.run_delivery_blocked(run_id,reason='Telegram result was not delivered')
@@ -1900,6 +1854,7 @@ def _write_anatomy(tree: Path, cfg: dict) -> None:
         except OSError:
             pass
         telegram = dict(cfg.get("telegram") or {})
+        import refresh_care
         anatomy = tree / "memory" / ".state" / "anatomy.json"
         _write_json(anatomy, {
             "written_at": _now().isoformat(timespec="seconds"),
@@ -1925,7 +1880,8 @@ def _write_anatomy(tree: Path, cfg: dict) -> None:
             # РИСУЕТСЯ ТАБЛИЦЕЙ на экране «Система» — то есть виден на скриншоте и
             # при демонстрации экрана. Строкой выше ключ из блока model вырезался,
             # а тут печатался: закрыта была ровно половина.
-            "knobs": boot.safe_knobs(cfg, tree),
+            "knobs": {**boot.safe_knobs(cfg, tree), **refresh_care.runtime_knobs(),
+                      'PRAXIS_CONTINUITY': '1' if _cases_enabled() else '0'},
             "git": _git_state(tree),
             "transports": (["окно Hélène"]
                            + (["Telegram-аккаунт"] if str(telegram.get("mode") or "bot") == "account"
@@ -2392,6 +2348,108 @@ def _sleep_cycle_on() -> bool:
         "0", "off", "false", "no"}
 
 
+def _window_once(inbox, processed, *, before_admit=None, nominate=None):
+    """One admitted note. A pending voice or seal must not block a ready note."""
+    for path in sorted(inbox.glob('*.md')):
+        if path.name.startswith('.tmp-'):
+            continue
+        try:
+            blob = _note_bytes(path)
+        except OSError:
+            continue
+        verdict, why = _seal_claim(path, blob=blob)
+        if verdict is None:
+            continue
+        if verdict is False:
+            _reject_note(path, why)
+            continue
+        message = _message_text(blob)
+        if nominate is not None:
+            if not message:
+                continue
+            try:
+                vote = nominate(path, blob)
+            except OSError:
+                return False
+            if vote is None:
+                continue
+            if not vote:
+                return False
+        try:
+            if not _prepare_note_voice(path, message, processed):
+                if nominate is not None:
+                    return False
+                continue
+            if before_admit is not None:
+                before_admit()  # the owner could have paused during voice admission
+            os.replace(path, processed / path.name)
+        except OSError:
+            if nominate is not None:
+                return False
+            continue
+        _handle_note(processed / path.name, message, processed)
+        return True
+    return False
+
+
+def _telegram_slice(*, night=None, nomination=None):
+    if _bot is None or owner_stop.paused():
+        return False
+    reserved = False
+    for chat_id, since in _bot.take_slice(night=night, nomination=nomination):
+        if owner_stop.paused() or _restart_wanted[0]:
+            break  # the durable input remains outstanding
+        try:
+            if since is not None:
+                log.info('telegram queue_ms=%.2f', (time.monotonic() - since) * 1000)
+            reserved = True  # even a failing turn consumes this stage's one loan
+            token = telegram_inputs.NIGHT_POLICY.set(night)
+            try:
+                handle_bot(chat_id)
+            finally:
+                telegram_inputs.NIGHT_POLICY.reset(token)
+        except Exception:
+            log.exception('Telegram turn retained [%s]', chat_id)
+    return reserved
+
+
+_night_telegram_next = False  # single consumer; reset at the start of each night
+
+
+def _night_handover(stage, *, choices=None):
+    """Park this exact synchronous stack. No sleep credentials enter the chat."""
+    import contextvars
+    import sleep as tree_sleep
+    def check():
+        if owner_stop.paused() or _restart_wanted[0] or not _sleep_cycle_on():
+            raise tree_sleep.NightInterrupted(stage)
+    def take():
+        global _night_telegram_next
+        policy = os.getenv('PRAXIS_NIGHT_HANDOVER', 'off').strip().lower()
+        if policy not in ('owner', 'dm', 'addressed', 'ask') or _tree is None:
+            return False
+        inbox = Path(_tree) / 'memory/.control/desk_inbox'
+        if policy == 'ask':
+            return choices is not None and choices.offer(sys.modules[__name__], inbox, check, stage)
+        # At most one loan per stage. Alternate on contention, not on time:
+        # a perpetually busy window cannot consume every Telegram opportunity.
+        if _night_telegram_next and _telegram_slice(night=policy):
+            _night_telegram_next = False
+            return True
+        check()
+        if _window_once(inbox, inbox / 'processed', before_admit=check):
+            _night_telegram_next = True
+            return True
+        check()
+        return not _night_telegram_next and _telegram_slice(night=policy)
+    check()
+    try:
+        return contextvars.Context().run(take)
+    finally:
+        _set_busy(True, 'sleep')
+        check()
+
+
 def _sleep_due() -> None:
     """Её ночной цикл (`sleep.run_scheduled`) — шагом главного цикла, МЕЖДУ ходами.
 
@@ -2403,8 +2461,8 @@ def _sleep_due() -> None:
     компьютера не случались никогда — и нигде не было решения, что так надо.
 
     Шаг главного цикла, а не поток: сон переписывает то, из чего она думает, и обязан
-    идти между ходами — ровно как у неё под `_ONE_MIND`. Цена та же, что у неё: пока идёт
-    сон, ответ ждёт его конца. Когда — решает её `sleep.due`: окно PRAXIS_SLEEP_WINDOW
+    идти между ходами. PRAXIS_NIGHT_HANDOVER разрешает уступить ход на границе
+    законченного этапа. Когда — решает её `sleep.due`: окно PRAXIS_SLEEP_WINDOW
     (4–6 по часам машины — `boot.local_tz_name`) и не чаще раза в ~20 ч; если компьютер в
     это время спал или программа была выключена — догон через 48 ч, но не раньше десяти
     минут после старта. Пауза фона (`appetite.background_hold`) откладывает сон её же
@@ -2414,7 +2472,8 @@ def _sleep_due() -> None:
     (`_SLEEP_IDLE_SEC`, 20 минут без ходов) — иначе догон через 48 ч приходился на
     середину разговора, и агент немел на время сна, пока владелец за компьютером.
     """
-    if owner_stop.paused() or _agent is None or not _brain_ready() or not _sleep_cycle_on():
+    global _night_telegram_next
+    if _restart_wanted[0] or owner_stop.paused() or _agent is None or not _brain_ready() or not _sleep_cycle_on():
         return
     import sleep as tree_sleep
     if not tree_sleep.due(None, _STARTED_AT):
@@ -2425,9 +2484,15 @@ def _sleep_due() -> None:
                  int(quiet // 60), int(_SLEEP_IDLE_SEC // 60))
         return
     log.info("сон: пора — ночной цикл начинается")
+    _night_telegram_next = False
     _set_busy(True, "sleep")
     try:
-        summary = tree_sleep.run_scheduled()
+        if hasattr(tree_sleep, 'NightInterrupted'):
+            from localharness.night_choice import Choices
+            choices = Choices()
+            summary = tree_sleep.run_scheduled(handover=lambda stage: _night_handover(stage, choices=choices))
+        else:
+            summary = tree_sleep.run_scheduled()
     finally:
         _set_busy(False)
     log.info("сон: %s", str(summary or "")[:1200])
@@ -2897,7 +2962,8 @@ def _reflection_tick() -> None:
 
 def _fire_due_tasks() -> None:
     """Адресное срабатывание: claim -> durable run -> погашение намерения."""
-    if owner_stop.paused() or _desk is None or _life is None or _alarms is None or not _brain_ready():
+    if (owner_stop.paused() or owner_stop.stopped() or _busy.get('busy')
+            or _desk is None or _life is None or _alarms is None or not _brain_ready()):
         return
     tasks = _alarms.tasks
     _alarms.reconcile_claims()
@@ -2905,12 +2971,29 @@ def _fire_due_tasks() -> None:
         run_id = str(held.get("after_run") or "")
         if run_id and _agent.run_is_terminal(run_id):
             tasks.clear_after_run(str(held.get("id") or ""))
-    for task in list(tasks.due())[:_ALARM_PER_TICK]:
+    if hasattr(tasks, 'admit_forge_result'):
+        _alarms.release_focus_waits()
+    fired = 0
+    for task in tasks.due():
+        # An unresolved card does not consume the whole page forever.
+        if fired >= _ALARM_PER_TICK or owner_stop.paused() or owner_stop.stopped():
+            return
         now_ts = time.time()
         _ALARM_FIRED[:] = [t for t in _ALARM_FIRED if now_ts - t < 3600]
         if len(_ALARM_FIRED) >= _ALARM_HOUR_CAP:
             log.warning("будильники: достигнут прежний часовой предел; намерения ждут")
             return
+        if task.get('work_id'):
+            try:
+                status = 'connected' if _bot is not None and _bot.connected() else 'disconnected'
+                if _alarms.fire_focus(task, transport_status=status):
+                    _ALARM_FIRED.append(now_ts)
+                    fired += 1
+            except Exception:
+                log.exception('Focused alarm #%s not handed off', task.get('id'))
+            finally:
+                _set_busy(False)
+            continue
         # Ревью 26.09 (W4 S3): её правило паузы фона — и здесь. «Попроси умерить фон — новый
         # фон не начнёт» держалось только у неё на сервере (`mtproto_runner`); в издании
         # повторяющиеся пробуждения поднимали ход модели и на паузе. Вхождение расписания
@@ -2952,6 +3035,7 @@ def _fire_due_tasks() -> None:
         try:
             if _alarms.fire(task, invoke):
                 _ALARM_FIRED.append(now_ts)
+                fired += 1
         except Exception:
             log.exception("будильник #%s не завершил передачу владения", task.get("id"))
 
@@ -3038,6 +3122,40 @@ def _start_forge_maintenance(tree, forge, review, *, interval=0.5):
     thread = threading.Thread(target=maintain, name="forge-maintenance", daemon=True)
     thread.start()
     return stop, thread
+
+
+def _desk_ready():
+    if (_reflection is None or not _reflection.state()['enabled'] or _restart_wanted[0]
+            or _tree is None or not _cases_enabled() or owner_stop.paused() or owner_stop.stopped()):
+        return False
+    import appetite
+    import heartbeat
+    if appetite.background_hold() or heartbeat.hour_in(
+            heartbeat.local_now().hour, heartbeat.parse_hours(os.getenv('PRAXIS_SLEEP_WINDOW', '4-6'))):
+        return False
+    if _bot is not None and _bot.has_pending_turn():
+        return False
+    return not _continuity.pending_input()
+
+
+def _cases_due() -> None:
+    if (not _cases_enabled() or _continuity is None
+            or owner_stop.paused() or owner_stop.stopped() or _restart_wanted[0]):
+        return
+    from localharness import case_delivery, case_dispatch
+    try:
+        if getattr(_agent.work_cases, 'LINKED_WINDOW_PROTOCOL', None) == 1:
+            from localharness import linked_delivery
+            linked_delivery.tick(_continuity)
+        case_delivery.tick(_continuity)
+        if _brain_ready() and case_dispatch.tick(_continuity):
+            case_delivery.tick(_continuity)
+        elif (getattr(_agent, 'DESK_PROTOCOL', None) == 1 and not _busy.get('busy')
+              and _brain_ready()):
+            from localharness import desk_dispatch
+            desk_dispatch.tick(_continuity)
+    finally:
+        _set_busy(False)
 
 
 def _forge_events_due() -> None:
@@ -3162,6 +3280,37 @@ def _sweep_attachments(inbox: Path, days: int = 14) -> None:
         except OSError:
             return  # unreadable unresolved source grants no cleanup authority
         pending.update((inbox/p).resolve().parent for p in attached)
+    # A processed message may be the only original for a later (document AND
+    # time) return. Keep the bytes even with autonomy off or the owner changed.
+    if _continuity is not None and folders:
+        # Read the actual inbox's tree, including after a downgrade. Both
+        # cores can read TASK.md; only the newer task_ids knows include_cases.
+        tree = inbox.parents[2]
+        tasks = tree / 'memory/work/tasks'
+        try:
+            try:
+                entries = list(tasks.iterdir())
+            except FileNotFoundError:
+                entries = []
+            for folder in entries:
+                wid = folder.name
+                if not continuity.is_case_id(_agent, wid):
+                    continue
+                if all(p.name == '.lock' for p in folder.iterdir()):
+                    continue  # a failed reservation, before the first write
+                store = _agent.work_store
+                card = store.card(wid, base=tree, include_body=False)
+                if (not card or card['id'] != wid or card['kind'] != 'continuity'
+                        or card['status'] not in store.STATUSES):
+                    raise ValueError('case_card_unreadable')
+                if card['status'] not in store.TERMINAL:
+                    c = card['continuity']
+                    for event in (c['event'], c.get('material', {})):
+                        for doc in event.get('documents', []):
+                            pending.add((tree / doc['path']).resolve().parent)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            log.warning('Attachment cleanup deferred: unreadable work reference')
+            return
     for folder in folders:
         try:
             if folder.resolve() in pending:
@@ -3504,6 +3653,7 @@ def _adopt_stale_processed(processed: Path, older_than_sec: int = 1800) -> int:
 #: первый повтор упавшей записки ждал до пяти минут, а владелец не видел ни ответа, ни
 #: плашки — исключение было выше `_turn_in_window`.
 _REPLAY_EVERY_SEC = 30.0
+_replay_cursor = None
 _REPLAY_MAX_TRIES = 3
 #: Пауза перед повтором по числу уже сделанных повторов: сразу, через минуту, через пять.
 _REPLAY_BACKOFF_SEC = (0.0, 60.0, 300.0)
@@ -3559,13 +3709,18 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
     старте и раз в пять минут), но не больше `_REPLAY_MAX_TRIES` раз — потом записка
     помечается сдавшейся. Возвращаются имена отыгранных записок.
     """
+    global _replay_cursor
     replayed: list[str] = []
     # Фильтр по `.done` — ДО среза: иначе пять старейших разобранных записок
     # закрывали бы дорогу настоящим кандидатам (A6 F1г).
     unclaimed = [path for path in sorted(processed.glob("*.md"))
                  if not (processed / (path.name + ".done")).exists()
                  and not Path(str(path) + '.batch.json').exists()]
-    for path in unclaimed[:max(0, int(limit or 5))]:
+    # Five unreadable or unrecognized notes must not indefinitely bury a
+    # sixth. Keep the per-tick limit on attempted reads as well as turns.
+    candidates, _replay_cursor = queue_scan.page(
+        unclaimed, _replay_cursor, max(0, int(limit or 5)), key=lambda path: path)
+    for path in candidates:
         if Path(str(path) + '.batch.json').exists():
             # This input belongs to a recorded run, never replay as a new task.
             # Its model-boundary consumer reconciles checkpoint/ack after resume.
@@ -3782,10 +3937,10 @@ def main() -> None:
         raise SystemExit(3)
 
     code_raw = str(cfg.get("code") or "../../live")
-    runner_startup.phase(tree, 'code')
     code_dir = Path(code_raw)
     if not code_dir.is_absolute():
         code_dir = (config_path.parent / code_dir).resolve()
+    runner_startup.phase(tree, 'code', selected_code=code_dir)
     if not (code_dir / "agent.py").is_file():
         # Дерево — это и есть харнесс. Без него нечего запускать, и подменять её ход
         # своим («кадр-лайт») значило бы держать вторую реализацию продукта.
@@ -3904,6 +4059,7 @@ def main() -> None:
         agent, _desks, config_path,
         lambda run, chat: _set_busy(True, run, chat_id=chat),
         media_sender=deliver_one_media,telegram=lambda:_bot)
+    _continuity.desk_ready = _desk_ready
     _continuity.install()
     import turn_inbox
     agent.OWNER_INPUT_DRAIN = _drain_owner_inputs
@@ -4120,14 +4276,22 @@ def main() -> None:
         tree, agent._runs(), agent.run_manager.NONTERMINAL_STATUSES,
         started=_STARTED_UTC, before_resume=lambda: _bot.discard_pending() if _bot and hasattr(_bot, 'discard_pending') else None)
     atexit.register(control_stop.set)
+    from localharness import mail_pilot
+    mail_pilot.install(agent, tree, owner_stop, restarting=lambda: _restart_wanted[0])
+    speech = getattr(agent, '_application_speech', None)
+    if speech is not None and (tree / 'memory/.state/speech-jobs').is_dir():
+        try:
+            speech.start()
+        except (OSError, RuntimeError, ValueError):
+            log.exception('Speech queue recovery unavailable')
     forge_stop, _forge_thread = _start_forge_maintenance(tree, forge, _self_review)
     atexit.register(forge_stop.set)
     import refresh_care
     global _refresh_care
     _refresh_care = refresh_care.RefreshCare(
-        memory_life, cooldown=float(os.getenv("PRAXIS_REFRESH_COOLDOWN_SEC", "600") or 600)).start()
+        memory_life, cooldown=refresh_care.refresh_cooldown()).start()
     atexit.register(_refresh_care.stop)
-    runner_startup.phase(tree, 'ready')
+    runner_startup.phase(tree, 'ready', selected_code=code_dir)
     def warm_local_history():
         try:
             import memory_life
@@ -4157,8 +4321,13 @@ def main() -> None:
     from localharness.inbox_wake import InboxWake
     inbox_wake = InboxWake(inbox, notes_only=True)
     atexit.register(inbox_wake.close)
-    if _bot is not None:
+    from localharness import matrix_pilot
+    matrix = matrix_pilot.start(sys.modules[__name__], config_path, tree, inbox_wake.notify)
+    if matrix is not None:
+        atexit.register(matrix.close)
+    if _bot is not None or matrix is not None:
         inbox_wake.enable_push()
+    if _bot is not None:
         _bot._wake_consumer = inbox_wake.notify
     while True:
         if owner_stop.stopped():
@@ -4170,26 +4339,7 @@ def main() -> None:
                         "движок заново", RESTART_EXIT_CODE)
             _set_busy(False)
             sys.exit(RESTART_EXIT_CODE)
-        for path in sorted(inbox.glob("*.md")):
-            if path.name.startswith(".tmp-"):
-                continue
-            try:
-                blob = _note_bytes(path)
-            except OSError:
-                continue
-            verdict, why = _seal_claim(path, blob=blob)
-            if verdict is None:
-                continue          # канал молчит — записка подождёт следующего тика
-            if verdict is False:
-                _reject_note(path, why)
-                continue
-            try:
-                message = _message_text(blob)
-                if not _prepare_note_voice(path,message,processed):continue
-                os.replace(path, processed / path.name)
-            except OSError:
-                continue
-            _handle_note(processed / path.name, message, processed)
+        window_progress = _window_once(inbox, processed)
         # No owner-fold queue: only the current agent may author its memory.
         # 20.09: replay processed-записок, чей ход не дошёл до модели (краш между
         # переносом в processed и ходом). `.done` — по факту завершения handle_desk без
@@ -4208,14 +4358,9 @@ def main() -> None:
             telegram_inputs.tick(sys.modules[__name__])
         except Exception:
             log.exception('Telegram pending-input maintenance retained its work')
-        while _bot is not None:
-            chat_id = _bot.pop_pending()
-            if chat_id is None:
-                break
-            try:
-                handle_bot(chat_id)
-            except Exception:
-                log.exception("ход бота упал [%s]", chat_id)
+        telegram_progress = _telegram_slice()
+        if matrix is not None:
+            matrix.tick()
         if time.time() - resume_at > 45:
             resume_at = time.time()
             try:
@@ -4227,6 +4372,10 @@ def main() -> None:
         # вперёд, будильник подождёт полминуты.
         if time.time() - alarms_at > _ALARM_EVERY_SEC:
             alarms_at = time.time()
+            try:
+                _cases_due()
+            except Exception:
+                log.exception('Ordinary window work retained until the next pass')
             try:
                 _fire_due_tasks()
                 _reflection_tick()
@@ -4261,7 +4410,10 @@ def main() -> None:
         if time.time() - swept_at > 6 * 3600:
             swept_at = time.time()
             _sweep_processed(processed)
-        inbox_wake.wait(_POLL_SEC)
+        # A single push can cover a full batch. Give all other turns their
+        # usual opportunities above, but only pay the idle wait if idle.
+        if not window_progress and not telegram_progress:
+            inbox_wake.wait(_POLL_SEC)
 
 
 if __name__ == "__main__":

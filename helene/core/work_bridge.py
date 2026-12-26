@@ -62,7 +62,8 @@ def start(base, execution, ctx, channel, choice, goal, options):
             row = work.materialize(base, root)
             # The start receipt is immutable. Never echo a later private decision on group retry.
             return result + "\n" + _json({"work": {"id": row["id"], "root_id": root,
-                                         "revision": 1, "phase": "active"}, "timer_created": False})
+                                         "revision": 1, "phase": "active",
+                                         "reporting_choice": row.get("reporting_choice")}, "timer_created": False})
         except Exception:
             # Forge succeeded. Never present an attempt to repair the projection as a new start.
             return result + "\n" + _json({"root_id": root, "work": "reconcile_from_task",
@@ -107,7 +108,7 @@ def status(base, root, ctx, manager=None):
         if (row["claim"] or {}).get("run_id") == ctx.run_id:
             work_return.capture(base, root, manager, ctx.run_id)
         row = work.read(base, root)
-    return "\n" + _json({"work": work.view(row), "events_enabled": events.enabled(),
+    return "\n" + _json({"work": work.view(row, base=base), "events_enabled": events.enabled(),
                          "results": [dict(key=k, status=r["fact"]["status"],
                                           shown=bool(r["shown"]), decided=bool(r["decision"]))
                                      for k, r in row["results"].items()]})
@@ -124,8 +125,21 @@ def agenda(base, ctx):
     selected = {row["id"] for row in report["items"] if row["kind"] == "forge"}
     detail = [c for c in cards if c["root_id"] in selected]
     decisions = {c["root_id"]: c["last_decision"] for c in detail}
-    return ("\n" + work_overview.render(report, decisions=decisions) + "\n"
+    progress = ''.join(f"\n{b['id']} · {len(b['received'])}/{len(b['targets'])} · {b['state']}"
+                       for card in detail if (b := card.get('return_barrier')))
+    return ("\n" + work_overview.render(report, decisions=decisions) + progress + "\n"
             + _json({"linked": detail, "events_enabled": events.enabled()}))
+
+
+def wait_all(base, execution, ctx, kind, goal, members, manager):
+    """Never fall through to the timer path, including on an invalid member."""
+    import work_barrier
+    work._check(isinstance(members, list) and 2 <= len(members) <= 4
+                and all(isinstance(m, dict) and set(m) == {"task_id", "agent_id"}
+                        and all(isinstance(v, str) and v for v in m.values()) for m in members),
+                "supply 2–4 exact Forge task_id / agent_id pairs")
+    args = dict(kind=kind, goal=goal, after_forge_members=members)
+    return _json(work_barrier.register(base, execution, ctx, args, manager))
 
 
 def wait(base, execution, ctx, tid, uid, goal):
@@ -145,10 +159,9 @@ def wait(base, execution, ctx, tid, uid, goal):
         if work.task(base, fact["root"]).get("linked_work"):
             raise work.Conflict("no authority in this conversation")
         return None
-    import tasks
-    if (tid, uid) in tasks.selected_forge_pairs():
-        raise work.Conflict("existing named return already owns this result")
-    return _json(work.wait(base, fact, execution, ctx, goal=goal, available=events.enabled()))
+    import agent
+    return _json(work.wait(base, fact, execution, ctx, goal=goal, available=events.enabled(),
+                           manager=agent._runs()))
 
 
 def decide(base, root, execution, ctx, choice, manager):
@@ -261,6 +274,9 @@ def poll(base, execution, ctx, tid, uid, render, *, tool="coding_agent"):
             if preview:
                 inline["preview_only"] = True
         item = work.observe(base, fact, inline=inline)
+        if item is None or (inline not in item.get("polls", ()) and item.get("barrier_id")):
+            import frame_language
+            return "[work] " + frame_language.text("work.linked.closing" if item is None else "work.linked.group")
         if linked:
             work._check(inline in item["polls"], "linked poll not recorded")
             execution["_linked_poll"] = dict(root=fact["root"], key=fact["key"])
@@ -276,9 +292,15 @@ def describe_pilot(tools, reminder, agenda_tool):
     import frame_language
     if reminder:
         reminder["description"] += " " + frame_language.text("work.wait")
+        reminder["input_schema"]["properties"]["after_forge_members"] = {
+            "type": "array", "minItems": 2, "maxItems": 4,
+            "description": frame_language.text("work.linked.members"),
+            "items": {"type": "object", "additionalProperties": False, "required": ["task_id", "agent_id"],
+                      "properties": {"task_id": {"type": "string"}, "agent_id": {"type": "string"}}}}
+
     if agenda_tool:
         agenda_tool["description"] += " " + frame_language.text("work.agenda")
-    session = next((x for x in tools if x["name"] == "coding_session"), None)
+    session = next((x for x in tools if x.get("name") == "coding_session"), None)
     if not session:
         return
     props = session["input_schema"]["properties"]
@@ -435,3 +457,6 @@ def describe_pilot(tools, reminder, agenda_tool):
     fields["requirements"]["description"] = frame_language.text("work.requirements")
     fields["observation"]["description"] = frame_language.text("work.observe")
     fields["checks"]["description"] = frame_language.text("work.checks")
+    for name in ("resume_barrier", "blocked_by", "report_required", "report_text"):
+        fields[name] = {"type": "boolean" if name == "report_required" else "string",
+                        "description": frame_language.text("work.linked." + name)}

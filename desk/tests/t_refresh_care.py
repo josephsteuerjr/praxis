@@ -101,7 +101,7 @@ class SavedArchiveTests(unittest.TestCase):
               patch.object(repair, "check_archive") as check,
               patch.object(frame_epoch, "room_enabled", return_value=True),
               patch.object(frame_epoch, "load", return_value=dict(tape=tape)) as loaded,
-              patch.dict(os.environ, {repair.LEVER: "0", repair._EARLY: "1"})):
+              patch.dict(os.environ, {repair.LEVER: "0", repair._EARLY: "1", repair.EARLY_REPAIR: "1"})):
             runner._compact("origin")
             context, chat = care._pending["canonical"]
             context.run(care._pay, "canonical", chat)

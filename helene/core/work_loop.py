@@ -351,10 +351,11 @@ def nudge(spent: int, total: int) -> str:
         if left else
         frame_language.text('helper.work_loop.nudge.355', p0=f'{total}')
     )
-    return (
-        frame_language.text('helper.work_loop.nudge.358')
-        + tail
-    )
+    import run_context
+    import work_cases
+    if work_cases.private_return(getattr(run_context.current_run(), 'work_id', '')):
+        return frame_language.text('work.case.decide') + '\n' + tail
+    return frame_language.text('helper.work_loop.nudge.358') + tail
 
 
 @frame_language.pinned

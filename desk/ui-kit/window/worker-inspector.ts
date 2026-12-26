@@ -107,9 +107,11 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
   error.hidden = group.hidden = true;
   error.setAttribute("role", "status");
   group.append(title, choices, detail);
-  const history = element("p", "activity-json-note");
+  const history = element("details", "activity-json-note worker-archive");
+  const caption = element("summary"), explanation = element("p"), paths = element("div");
+  history.append(caption, explanation, paths);
   history.hidden = true;
-  history.classList.add("worker-warning");
+  explanation.textContent = t("turn_activity.archive_explain");
   host.prepend(group, error, history);
   let selected = "", reading: ReturnType<typeof calls> | undefined;
   let generation = 0, timer = 0, expiry = 0, watching = "";
@@ -169,7 +171,9 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
       clearTimeout(expiry);
       paint(data.workers, !!data.incomplete);
       if (data.history?.length) {
-        history.textContent = t("turn_activity.archive_error", { ids: data.history.map(pair => pair.join("/")).join(", ") });
+        caption.textContent = t("turn_activity.archive_count", {count: data.history.length});
+        const names = data.history.map(pair => pair.join(" / ")).join("\n");
+        if (paths.textContent !== names) paths.textContent = names;
         history.hidden = false;
       }
       void reading?.();
@@ -180,6 +184,7 @@ export function workerInspector(host: HTMLElement, main: HTMLElement, empty: HTM
   function watch(on: boolean) {
     const next = on ? channel() : "";
     if (watching === next) return;
+    history.open = false;
     watching = next;
     clearTimeout(timer);
     clearTimeout(expiry);

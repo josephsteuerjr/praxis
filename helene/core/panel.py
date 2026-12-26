@@ -1763,33 +1763,17 @@ def llm_usage() -> dict:
     pricing = llm.pricing()
     cfg = llm._config()
     models = {r: ((cfg.get("roles") or {}).get(r) or {}).get("model") or "" for r in _LLM_ROLES}
-    cost: dict = {}
+    import usage_cost
+    cost, coverage = {}, {}
     if pricing:
         for day, roles in days.items():
-            for role, d in (roles or {}).items():
-                if not isinstance(d, dict):
-                    continue
-                # 18.5: если есть по-модельный подразрез (день→роль→models) — ценим по
-                # ФАКТИЧЕСКОЙ модели вызова; старые дни без него — по текущей модели роли.
-                by_model = d.get("models") if isinstance(d.get("models"), dict) else {}
-                try:
-                    if by_model:
-                        c = 0.0
-                        for mname, m in by_model.items():
-                            p = pricing.get(mname) or {}
-                            if isinstance(p, dict) and isinstance(m, dict):
-                                c += (int(m.get("in", 0)) * float(p.get("in_per_1m", 0)) +
-                                      int(m.get("out", 0)) * float(p.get("out_per_1m", 0))) / 1e6
-                    else:
-                        p = pricing.get(models.get(role, "")) or {}
-                        if not isinstance(p, dict):
-                            continue
-                        c = (int(d.get("in", 0)) * float(p.get("in_per_1m", 0)) +
-                             int(d.get("out", 0)) * float(p.get("out_per_1m", 0))) / 1e6
-                except (TypeError, ValueError):
-                    continue
-                cost.setdefault(day, {})[role] = round(c, 4)
-    return {"days": days, "models": models, "priced": bool(pricing), "cost": cost}
+            for role, row in (roles or {}).items():
+                detail = usage_cost.estimate({role: row}, pricing, models)
+                coverage.setdefault(day, {})[role] = detail
+                if detail['estimate'] is not None:
+                    cost.setdefault(day, {})[role] = round(detail['estimate'], 6)
+    return {"days": days, "models": models, "priced": bool(pricing), "cost": cost,
+            "cost_coverage": coverage}
 
 
 def appetite_state() -> dict:

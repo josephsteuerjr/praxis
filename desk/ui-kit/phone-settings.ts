@@ -4,7 +4,7 @@ import { matrixPreview } from './matrix-preview';
 import { relayAccounts } from '../app/src/relay-accounts';
 import { subscriptionTransport } from './relay-subscription';
 import { lookCard } from './window/look';
-import { serviceTierReceipt } from './service-tier';
+import { FAST_MODE_HINT, serviceTierReceipt } from './service-tier';
 import { effortPlan, fastModeAvailability, type ModelDetails, type ProviderKind } from './providers';
 import { setEffortOptions, setTierOptions, type ModelCatalog } from './model-controls';
 import { saveLocale, localePreference, type Lang } from '../lang/lang';
@@ -109,7 +109,7 @@ export function phoneSettings(root:HTMLElement,request:SettingsRequest) {
     }
     const fastHint=controls.get('model.service_tier')?.closest<HTMLElement>('.phone-setting')?.querySelector<HTMLElement>('[data-service-tier-hint]');
     if(fastHint) {
-      const original=snapshot?.fields.find(row=>row.path==='model.service_tier')?.hint || '';
+      const original=FAST_MODE_HINT();
       fastHint.textContent=original+(fastAvailable===null?uiText("ui.ui.kit.phone.settings.06748d5c07"):fastAvailable===false?uiText("ui.ui.kit.phone.settings.926cda0497"):uiText("ui.ui.kit.phone.settings.d2a47b9913"));
     }
     for(const [path,control] of controls) {

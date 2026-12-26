@@ -20,12 +20,13 @@ import tool_offerings
 import work_store
 from forge_outcome import Outcome, Execution
 import work_receipts
+import work_barrier as barrier
 
 SCHEMA = "praxis.work.linked.pilot.v2"
 ROOT = re.compile(r"code-[a-f0-9]{8}")
 PAUSED = {"blocked", "deferred"}
 CLOSED = {"done", "dropped"}
-STOPPED = PAUSED | CLOSED | {"uncertain"}
+STOPPED = PAUSED | CLOSED | {"uncertain", "reporting"}
 CHOICES = {"continue": "active", "resume": "active", "defer": "deferred",
            "block": "blocked", "drop": "dropped", "finish": "done"}
 
@@ -103,6 +104,10 @@ def validate(row, root):
                         row["author_phase"] = CHOICES[e["action"]]
                     break
     _check(row["author_phase"] in PAUSED | CLOSED | {"active"}, "invalid author phase")
+    import work_reporting
+    row.setdefault("report", None)
+    work_reporting.validate(row)
+    barrier.validate(row)
     _project(row)
     return row
 
@@ -149,7 +154,9 @@ def _project(row):
                              "presented" if claim and claim.get("proof") else
                              "reserved" if claim else "ready" if any(map(eligible, items)) else
                              "settled" if any(i.get("settled") for i in items) else "idle")
-    row["phase"] = (row["author_phase"] if row["author_phase"] != "active" else
+    import work_reporting
+    due = (row.get("report") or {}).get("decision_revision") and work_reporting.pending(row)
+    row["phase"] = ("reporting" if due else row["author_phase"] if row["author_phase"] != "active" else
                     "uncertain" if problem else "ready" if pending else
                     "waiting" if row["waits"] else "active")
 
@@ -183,9 +190,17 @@ def _authored(row, entry, tool):
     receipt = call.get("receipt", {})
     return (origin.get("call_key") == key and call.get("origin") == origin
             and receipt.get("root_id") == row["root_id"] and receipt.get("id") == row["id"]
+            and (entry.get("action") not in ("wait", "wait_all") or all(
+                receipt.get(k) == entry.get(k) for k in ("wake_armed", "wake_state", "wake_note")))
+            and (entry.get("action") != "wait_all" or (
+                receipt.get("timer_created") is False and entry.get("timer_created") is False
+                and receipt.get("route") == entry.get("route") == "forge_event"
+                and all(receipt.get(k) == entry.get(k) for k in ("received", "missing", "state"))))
             and all(receipt.get(k) == entry.get(k) for k in
-                    ("revision", "action", "phase", "resume_on", "target", "evidence_scope",
-                     "results", "checks", "personal_proofs")))
+                    ("revision", "action", "phase", "resume_on", "resume_barrier", "target", "evidence_scope",
+                     "barrier_id", "targets", "wait_goal",
+                     "results", "checks", "personal_proofs", "blocked_by", "automatic_return",
+                     "report_kind", "final_report_due")))
 
 
 def last_decision(row):
@@ -208,6 +223,22 @@ def last_decision(row):
             return {"unverified": True}
         choice = {"action": action, "at": at, "revision": index + 1}
         if action != "defer":
+            return choice
+        bid = entry.get("resume_barrier")
+        if bid:
+            choice["resume_barrier"] = bid
+            condition = barrier.view(row)
+            if (not condition or condition["id"] != bid or entry.get("resume_on")
+                    or condition["created_revision"] >= choice["revision"]
+                    or condition["state"] == "needs_reconciliation"):
+                choice["condition"] = "unknown"
+            elif condition["selected"] and row["author_phase"] == "deferred":
+                choice["condition"] = "cancelled" if condition["state"] == "cancelled" else "pending"
+            elif (condition["ready_revision"] and row["author_phase"] == "active"
+                  and all(row["results"][k].get("via_barrier") == bid for k in barrier.members(row).values())):
+                choice["condition"] = "met"
+            else:
+                choice["condition"] = "unknown"
             return choice
         target = entry.get("resume_on")
         if target:
@@ -236,16 +267,28 @@ def last_decision(row):
     return None
 
 
-def view(row):
+def view(row, *, base=None):
     choice = last_decision(row)
+    condition = barrier.view(row, base)
+    extra = {"reporting_choice": row["reporting_choice"]} if "reporting_choice" in row else {}
+    if (choice or {}).get("action") == "block":
+        entry = row["history"][choice["revision"] - 1]
+        extra.update({k: entry[k] for k in ("blocked_by", "automatic_return", "report_kind", "final_report_due")
+                      if k in entry})
+    if condition and condition["state"] == "needs_reconciliation" and (choice or {}).get("resume_barrier"):
+        choice["condition"] = "unknown"
     return {k: row[k] for k in ("id", "root_id", "phase", "revision", "goal", "next_move",
                                 "reason", "criteria", "updated_at", "source_run", "bounds")} | {
+        **extra,
+        **({"report_required": True, "report_state": row["report"]["delivery"]["state"],
+            "report_revision": row["report"]["decision_revision"]} if row.get("report") else {}),
         "requirements": row.get("requirements"),
         "last_decision": choice,
         "author_phase": row["author_phase"], "delivery_state": row["delivery_state"],
         "reconciliation": row.get("reconciliation"),
         "condition_state": (choice or {}).get("condition", ""),
         "resume_on": row.get("resume_on", ""),
+        "resume_barrier": row.get("resume_barrier", ""), "return_barrier": condition,
         "findings": {x["fact"]["review_id"]: x["fact"]["subject_sha256"]
                      for x in row["results"].values() if x["fact"]["kind"] == "review"
                      and not x.get("superseded") and x["fact"].get("verdict") == "findings"
@@ -253,6 +296,8 @@ def view(row):
         "outcomes": [{"item": item["fact"]["item"], "key": key,
                       "wait_goal": item.get("wait_goal", ""),
                       "status": item["fact"]["status"], "expected": item.get("expected", False),
+                      "muted": bool(item["muted"]), "paused": bool(item.get("paused")),
+                      "quiet": bool(item.get("quiet")),
                       "kind": item["fact"]["kind"], "verdict": item["fact"].get("verdict"),
                       "shown": bool(item.get("shown")), **Outcome.read(item["fact"]).fields()}
                      for key, item in row["results"].items()
@@ -267,16 +312,28 @@ def view(row):
 
 
 def list_cards(base):
-    return [view(read(base, root)) for root in roots(base)]
+    return [view(read(base, root), base=base) for root in roots(base)]
 
 
 def _save(base, row, action, **fields):
     _project(row)
+    if row.get("report"):
+        import copy
+        previous = next((e["report_snapshot"] for e in reversed(row["history"]) if "report_snapshot" in e), None)
+        if previous != row["report"]:
+            fields["report_snapshot"] = copy.deepcopy(row["report"])
+    b = row.get("return_barrier")
+    if not b:
+        row.pop("return_barrier", None)
+    elif b["ready_revision"] == row["revision"] + 1:
+        fields.update(ready_barrier=b["id"], ready_keys=list(barrier.members(row).values()))
     row["revision"] += 1
     row["updated_at"] = work_store._now()
     row["history"].append(dict(revision=row["revision"], at=row["updated_at"],
                                action=action, phase=row["phase"], author_phase=row["author_phase"],
                                delivery_state=row["delivery_state"], **fields))
+    if row.get("report") is None:
+        row.pop("report", None)
     # Atomic fsync/replace, including the operation receipt. No two-file commit.
     body = "# " + row["goal"] + "\n\n" + row["next_move"] + "\n"
     text = work_store._dump(dict(row, state_sha256=digest(row)), body)
@@ -296,8 +353,8 @@ def matches_dispatch(tool, raw, args):
 def _choice(raw):
     # Strict providers pad optional object members too. Only the declared optional
     # work fields may be absent. Preserve false, zero, empty arrays and nested evidence.
-    allowed = {"action", "bounds", "next_move", "revision", "reason", "resume_on", "results",
-               "checks", "requirements", "observation"}
+    allowed = {"action", "bounds", "next_move", "revision", "reason", "resume_on", "resume_barrier", "results",
+               "checks", "requirements", "observation", "report_required", "report_text", "blocked_by"}
     _check(isinstance(raw, dict) and set(raw) <= allowed, "explicit work fields required. Remove unknown keys.")
     return tool_offerings.without_nulls(raw)
 
@@ -324,7 +381,7 @@ def accept(execution, ctx, channel, *, goal, criteria, choice):
            and digest(args.get("work")) == digest(choice) and args.get("goal") == goal
            and args.get("success_criteria") == criteria, "start arguments changed")
     choice = _choice(choice)
-    _check(set(choice) - {"reason", "requirements"} == {"action", "bounds", "next_move"}
+    _check(set(choice) - {"reason", "requirements", "report_required"} == {"action", "bounds", "next_move"}
            and choice["action"] == "accept",
            "explicit acceptance required. Set work.action=accept, bounds and next_move. "
            "Leave revision, results, checks and resume_on null. Do not retry unchanged.")
@@ -355,6 +412,12 @@ def accept(execution, ctx, channel, *, goal, criteria, choice):
                "topic": route.topic_id if route else None, "messages": ids,
                "reply_to": msg or (ids[0] if len(ids) == 1 else None),
                "delivery_chat": str(ctx.delivery_chat_id or "")}
+    if "report_required" in choice:
+        import work_reporting
+        _check(type(choice["report_required"]) is bool, "explicit reporting choice required")
+        extra["reporting_choice"] = choice["report_required"]
+        if choice["report_required"]:
+            extra["promise"] = work_reporting.promise(ctx, channel, address, origin)
     return dict(schema=SCHEMA, origin=origin, address=address, bounds=_text(choice["bounds"]),
                 durable_source=bool(ctx.context_snapshot), reason=_text(choice["reason"]) if "reason" in choice else "",
                 goal=_text(goal), criteria=[_text(c) for c in criteria],
@@ -406,6 +469,11 @@ def materialize(base, root):
                    address=proof["address"], goal=proof["goal"], criteria=proof["criteria"],
                    bounds=proof["bounds"], next_move=proof["next_move"], reason=proof.get("reason", ""),
                    author_phase="active", results={}, waits={}, claim=None, history=[], calls={})
+        if "reporting_choice" in proof:
+            row["reporting_choice"] = proof["reporting_choice"]
+        if "promise" in proof:
+            import work_reporting
+            row["report"] = work_reporting.initial(proof["promise"])
         if "requirements" in proof:
             row["requirements"] = proof["requirements"]
         _check(enabled(), "linked work is off")
@@ -451,26 +519,39 @@ def register(base, row, origin, *, action, reason="", next_move="", **fields):
                    revision=row["revision"] + 1, action=action, **fields)
     row["calls"][origin["call_key"]] = dict(origin=origin, receipt=receipt)
     _save(base, row, action, origin=origin, reason=reason, next_move=next_move, **fields)
+    if action in ("resume", "wait", "wait_all") and row["delivery_state"] == "ready":
+        # Even an already ACKed publication can become eligible again. No
+        # synthetic event: let the normal pump recheck the durable card.
+        import work_return
+        work_return.request_scan(base)
     return receipt
 
 
 def _release_paused(row):
     # Both explicit resume and satisfaction of the named wait release the same set.
     claim = row.get("claim")
+    _check(not (claim or {}).get("close_only"), "close the previous return before resuming")
     # Only remove the authored pause from an existing run. A quiet result
     # independently revokes delivery. A stale, uncreated reservation must
     # still be released by capture and rebuilt with the new decision.
     if (claim and claim.get("created") and not any(
             row["results"][k].get("quiet") for k in claim_keys(claim))):
         claim.pop("stop_requested", None)
+    b = row.get("return_barrier")
     for item in row["results"].values():
+        if b and item.get("barrier_id") == b["id"] and not b["ready_revision"]:
+            continue
+        # A confirmed poll during a pause remains usable evidence. Its proof,
+        # not the pause bit, prevents a second presentation in eligible().
         if (item.get("paused") and item.get("expected") and not item.get("quiet")
-                and not item.get("superseded") and not item["decision"] and not item["shown"] and not item.get("settled")):
+                and not item.get("superseded") and not item["decision"]):
             item["muted"] = item["paused"] = False
 
 
 def replaceable(row, key):
     item = row["results"][key]
+    if item.get("barrier_id") and (row.get("return_barrier") or {}).get("ready_revision"):
+        return False
     return (key not in claim_keys(row.get("claim"))
             and not any(item.get(k) for k in ("shown", "settled", "decision", "polls")))
 
@@ -517,7 +598,8 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
     origin = _identity(execution, ctx, "coding_session", args)
     choice = _choice(choice)
     action = choice.get("action")
-    _check(set(choice) <= {"action", "revision", "reason", "next_move", "results", "checks", "resume_on"}
+    _check(set(choice) <= {"action", "revision", "reason", "next_move", "results", "checks", "resume_on", "resume_barrier",
+                            "report_text", "report_required", "blocked_by"}
            and isinstance(action, str) and action in CHOICES.keys() | {"reconcile"},
            "invalid work decision")
     with work_store._Lock(_location(base, root)):
@@ -528,6 +610,8 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
             return old
         _check(type(choice.get("revision")) is int and choice["revision"] == row["revision"],
                "stale work revision")
+        import work_reporting
+        work_reporting.require_release(row, manager)
         before = row["author_phase"]
         problem = row.get("reconciliation")
         if action == "reconcile":
@@ -540,6 +624,7 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
             return register(base, row, origin, action=action, reason=row["reason"],
                             next_move=row["next_move"], problem=problem, note=note,
                             selected=choice.get("results", []))
+        _check(row["phase"] != "reporting", "report or reconcile the outstanding decision first")
         _check(before not in CLOSED, "work is closed")
         owner = (row["claim"] or {}).get("run_id")
         lift_only = (action == "resume" and ctx.scope == "owner" and ctx.principal_id == "praxis:self"
@@ -561,7 +646,13 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
         outcomes = {}
         for k in keys:
             item = row["results"][k]
-            _check(not item["decision"] and item.get("shown") and not item.get("superseded"),
+            # An interim notice did not consume successful evidence. A later
+            # finish may present it again to the *same* source/proof checks.
+            retained = action == "finish" and item["decision"] and any(
+                e["action"] == "block" and e.get("report_kind") == "blocker"
+                and e["origin"]["call_key"] == item["decision"] and k in e["results"]
+                and _authored(row, e, "coding_session") for e in row["history"])
+            _check((not item["decision"] or retained) and item.get("shown") and not item.get("superseded"),
                    "result has not been shown or already decided")
             fresh = resolve_result(item["fact"])
             outcomes[k] = Outcome.read(fresh)
@@ -570,9 +661,27 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
                    "result version changed")
         if "resume_on" in choice:
             _check(action == "defer" and isinstance(choice["resume_on"], str)
-                   and choice["resume_on"] in row["waits"], "condition must name an open wait")
+                   and choice["resume_on"] in row["waits"]
+                   and not row["waits"][choice["resume_on"]].get("barrier_id"),
+                   "condition must name an open wait")
+        if "resume_barrier" in choice:
+            b = row.get("return_barrier")
+            _check(action == "defer" and "resume_on" not in choice and b
+                   and choice["resume_barrier"] == b["id"] and not problem
+                   and not any(row["results"][k]["shown"] or k in claim_keys(row.get("claim"))
+                               for k in barrier.members(row).values()), "name one unpresented barrier")
         checks = choice.get("checks", [])
         proof_fields = {}
+        _check(action == "block" or "blocked_by" not in choice, "blocked_by is only for block")
+        # Old cards and outstanding calls retain their original pause contract.
+        # No classifier decides who owns the next step: the author names the dependency.
+        if action == "block" and ("reporting_choice" in row or "blocked_by" in choice):
+            dependency = choice.get("blocked_by")
+            _check(isinstance(dependency, str) and dependency.strip(),
+                   "block has no automatic return. Name the external dependency in blocked_by. "
+                   "If the next move is yours, act now or continue and arrange a return; "
+                   "use defer for a deliberate pause or a registered condition.")
+            proof_fields.update(blocked_by=dependency.strip(), automatic_return=False)
         if action == "finish":
             _check(not row["waits"] and all(not r.get("expected") or r["decision"] or r.get("superseded") or k in keys
                    for k, r in row["results"].items()),
@@ -627,8 +736,15 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
             presentations[digest(proof)] = proof
         for proof in presentations.values():
             _check(verify_shown and verify_shown(proof), "cannot verify original presentation")
+        if (not row.get("claim") and row.get("report") and action in ("block", "drop", "finish")
+                and (row["report"]["delivery"]["state"] == "owed" or choice.get("report_required"))):
+            _check(not any(eligible(r) for r in row["results"].values()), "new result awaits presentation")
         # No arbitrary expressions or natural-language wake triggers.
         row["resume_on"] = choice.get("resume_on", "")
+        if "resume_barrier" in choice:
+            row["resume_barrier"] = proof_fields["resume_barrier"] = choice["resume_barrier"]
+        else:
+            row.pop("resume_barrier", None)
         if action == "resume":
             _release_paused(row)
         elif action in ("block", "defer", "drop"):
@@ -651,6 +767,7 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
             import work_closing
             claim["close_only"] = work_closing.seal(
                 claim, row["start_seal"], origin, action, row["revision"] + 1)
+        proof_fields.update(work_reporting.decision(row, choice, origin, base, ctx, manager))
         row["author_phase"] = CHOICES[action]
         if action in ("drop", "defer", "block") and row.get("claim"):
             row["claim"]["stop_requested"] = True
@@ -659,7 +776,27 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
                         evidence_scope="authored decision only", **proof_fields)
 
 
-def wait(base, fact, execution, ctx, *, goal, available):
+def wait_effect(row, keys, *, target=None):
+    """Receipt at this revision, not authority to dispatch or change a pause."""
+    import frame_language
+    items = [row["results"][k] for k in keys]
+    if any(i.get("shown") or i.get("settled") or i.get("decision") for i in items):
+        state = "already_presented"
+    elif any(i.get("quiet") for i in items):
+        state = "quiet"
+    elif row["author_phase"] in PAUSED:
+        selected = (row["author_phase"] == "deferred" and target and target == row.get("resume_on")
+                    and target in row["waits"])
+        state = "conditional" if selected else "paused"
+    elif set(keys).intersection(claim_keys(row.get("claim"))):
+        state = "reserved"
+    else:
+        state = "ready" if items and all(eligible(i) for i in items) else "waiting"
+    return dict(wake_armed=state in ("ready", "waiting", "conditional"), wake_state=state,
+                wake_note=frame_language.text("work.linked.wake." + state))
+
+
+def wait(base, fact, execution, ctx, *, goal, available, manager=None):
     """A named wait, not another timer. It cannot silently unpause a project."""
     _check(enabled() and fact.get("verified"), "unverified wait")
     args = (execution or {}).get("args") or {}
@@ -668,6 +805,7 @@ def wait(base, fact, execution, ctx, *, goal, available):
            and args.get("after_forge_agent") == fact["agent_id"]
            and args.get("goal") == goal and args.get("kind") in ("wake", "window")
            and not any(args.get(k) for k in ("work_id", "when", "after_run", "target"))
+           and args.get("after_forge_members") is None
            and args.get("focus_note_id") is None, "different reminder")
     root = fact["root"]
     with work_store._Lock(_location(base, root)):
@@ -676,11 +814,31 @@ def wait(base, fact, execution, ctx, *, goal, available):
         old = _call(row, origin)
         if old:
             return old
-        _check(not row["claim"] or row["claim"]["run_id"] == ctx.run_id,
-               "another run owns this work")
+        _check(not row["claim"] or (row["claim"]["run_id"] == ctx.run_id and "close_only" not in row["claim"]),
+               "another run owns this work or the decision is closing")
+        _check(row["phase"] != "reporting", "settle the report before registering another wait")
         _check(row["author_phase"] not in CLOSED and not row.get("reconciliation"), "work is on hold")
         _check(available, "Forge event route disabled, no return registered")
+        import work_reporting
+        work_reporting.require_release(row)
+        # The initial lookup routed the call; it preceded the card lock. A
+        # critic subscribes to the entire assignment, not just its own pair.
+        from core import events
+        import tasks
+        fresh = work_receipts.lookup(base, fact["task_id"], fact["agent_id"])
+        _check(fresh["verified"] and work_receipts.matches_target(fact, fresh), "wait assignment changed")
+        _check(barrier.available(fresh, tasks.selected_forge_pairs()),
+               "existing named return already owns this result")
+        try:
+            seal = _verified(task(base, root))["seal"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise Conflict("work link unavailable, no return registered") from exc
+        _check(seal == row["start_seal"], "work link changed")
+        _check(enabled() and events.enabled(), "Forge event route disabled, no return registered")
+        fact = fresh
         target = fact["target"]
+        _check(target not in (row.get("return_barrier") or {}).get("targets", ()),
+               "target belongs to an all barrier")
         existing = row["waits"].get(target)
         _check(not existing or work_receipts.matches_target(existing, fact), "wait assignment changed")
         arrived = [k for k, r in row["results"].items()
@@ -693,14 +851,28 @@ def wait(base, fact, execution, ctx, *, goal, available):
             _check(work_receipts.matches_target(fact, item["fact"]), "review membership changed")
             # A previous transport ack while unexpected does not imply a showing.
             if not item["decision"]:
+                # The model may be asking in its very reply to a direct poll.
+                # Check only this result, after replay and before promising a wake.
+                if (item.get("polls") and not item["shown"] and not item.get("settled")
+                        and arrived[0] not in claim_keys(row.get("claim"))):
+                    import work_return
+                    try:
+                        work_return._record_poll(base, row, arrived[0], manager or run_manager.RunManager(base))
+                    except (OSError, KeyError, ValueError, TypeError, run_manager.RunError) as exc:
+                        raise Conflict("cannot verify previous poll; no new wait registered") from exc
+                    _check(not row.get("reconciliation"), "poll evidence needs reconciliation")
                 item.update(expected=True, wait_goal=_text(goal))
-                if not (item["shown"] or item.get("settled")):
-                    paused = row["author_phase"] in PAUSED
-                    item.update(paused=paused, muted=bool(item.get("quiet") or paused))
+                paused = row["author_phase"] in PAUSED
+                item.update(paused=paused, muted=bool(item.get("quiet") or paused))
         return register(base, row, origin, action="wait", reason=row["reason"],
                         next_move=row["next_move"], wait_goal=_text(goal),
                         target=target, route="forge_event", already_received=arrived,
-                        timer_created=False)
+                        timer_created=False, **wait_effect(row, arrived, target=target))
+
+
+def closing(row):
+    # Delivery to the local archive starts only after this exact return has closed.
+    return bool((row.get("claim") or {}).get("close_only"))
 
 
 def observe(base, fact, *, publication="", wake="", quiet=False, inline=None):
@@ -712,6 +884,8 @@ def observe(base, fact, *, publication="", wake="", quiet=False, inline=None):
     with work_store._Lock(_location(base, root)):
         row = read(base, root)
         _check(enabled() and row, "unlinked result")
+        if closing(row) and not (quiet and key in claim_keys(row["claim"])):
+            return None  # Leave the publication or open wait for a later pass.
         old = row["results"].get(key)
         if old:
             # Delivery order must not decide whether a cancellation or a
@@ -721,6 +895,7 @@ def observe(base, fact, *, publication="", wake="", quiet=False, inline=None):
                 _save(base, row, "verified_legacy_review", result=key)
             if quiet and not old.get("quiet"):
                 old["quiet"] = old["muted"] = True
+                barrier.mute_group(row, old)
                 claim = row.get("claim")
                 if claim and key in claim["keys"] and not claim.get("presented"):
                     # Let capture check that a run was never created before
@@ -729,7 +904,7 @@ def observe(base, fact, *, publication="", wake="", quiet=False, inline=None):
                 _save(base, row, "quiet", result=key)
             # Even a settled result can enter another request via an explicit
             # read. Keep that origin for admission, preserving its first proof.
-            if inline and inline not in old.setdefault("polls", []):
+            if inline and not barrier.withhold_poll(row, old, inline) and inline not in old.setdefault("polls", []):
                 old["polls"].append(inline)
                 _save(base, row, "poll", result=key, inline=inline)
             if publication and publication not in old["publications"]:
@@ -785,10 +960,16 @@ def observe(base, fact, *, publication="", wake="", quiet=False, inline=None):
         item = dict(fact=fact, wait_goal=(wait or {}).get("wait_goal", ""),
                     expected=expected, quiet=quiet, via_condition=via_condition,
                     paused=paused, publications={publication: wake} if publication else {},
-                    polls=[inline] if inline else [], muted=muted, decision="", shown=None)
+                    polls=[], muted=muted, decision="", shown=None)
+        if (wait or {}).get("barrier_id"):
+            item.update(barrier_id=wait["barrier_id"], muted=True)
         if report_for:
             item["report_for"] = report_for
+        if inline and not barrier.withhold_poll(row, item, inline):
+            item["polls"].append(inline)
         row["results"][key] = item
-        _save(base, row, "result", result=key, conflict=conflict, muted=muted,
-              expected=expected, resumed=via_condition)
+        if item.get("barrier_id"):
+            barrier.refresh(base, row)
+        _save(base, row, "result", result=key, conflict=conflict, muted=item["muted"],
+              expected=expected, resumed=bool(via_condition or item.get("via_barrier")))
         return item

@@ -36,7 +36,8 @@ class CheckpointOutcome(unittest.TestCase):
                     self.assertEqual(forge.get(row['id'])['status'], 'done', answer)
                     self.assertNotEqual(before, self.git_run('rev-parse', 'HEAD'))
                     self.assertEqual(self.path.read_bytes(), raw)
-                    self.assertEqual(self.git_run('log', '-1', '--format=%B'), RAW)
+                    self.assertEqual(self.git_run('log', '-1', '--format=%B'),
+                                     RAW + '\n\nForge-Operation: ' + answer.receipt['operation_id'])
                     self.assertFalse(Path(row['worktree_root']).exists())
                     self.assertNotIn(row['branch'], self.git_run('branch', '--list'))
 

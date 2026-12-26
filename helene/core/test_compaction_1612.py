@@ -107,7 +107,7 @@ class EarlyCompaction(Base):
         self.enterContext(mock.patch.object(er, "BASE", self.tmp))
         self.enterContext(mock.patch.object(er, "_HINTS", {}))
         self.enterContext(mock.patch.object(er, "_COOLDOWN", {}))
-        self.enterContext(mock.patch.dict(os.environ, {er.LEVER:"1"}))
+        self.enterContext(mock.patch.dict(os.environ, {er.LEVER: "1", er.EARLY_REPAIR: "1"}))
         os.environ.pop(er._EARLY, None)
         self.enterContext(mock.patch.object(fe, "room_enabled", return_value=True))
         self.scope = self.enterContext(mock.patch.object(

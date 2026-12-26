@@ -136,14 +136,15 @@ class File429RespectsCooldown(unittest.TestCase):
 
 
 class ReceiptMessageId(unittest.TestCase):
-    """Формат квитанции — контракт: message_id извлекается из обоих транспортов."""
+    """Acceptance comes from transport IDs, never translated receipt prose."""
 
     def test_both_transport_receipt_formats(self):
-        self.assertEqual(runner._media_receipt_message_id(
-            "Отправлен файл → Владелец (id 113216)"), "113216")
-        self.assertEqual(runner._media_receipt_message_id(
-            "Отправлено → Владелец (окно Frame, id 7)"), "7")
-        self.assertEqual(runner._media_receipt_message_id("без id"), "")
+        from media_delivery import _id, UnknownDelivery
+        self.assertEqual(_id('123', '113216'), '113216')
+        self.assertEqual(_id('window', 'helene-' + '7'*24), 'helene-' + '7'*24)
+        for invalid in ('без id', 'Отправлен файл → Владелец (id 113216)', '', True, 0):
+            with self.assertRaises(UnknownDelivery):
+                _id('123', invalid)
 
 
 # ------------------------------------------------------------------- runner
@@ -157,6 +158,7 @@ class _Item:
         self.target_chat_id = target
         self.voice_note = False
         self.scope = "owner"
+        self.run_id = 'run-1'
 
 
 class _Envelope:
@@ -187,6 +189,15 @@ class _Spool:
     def pending(self):
         return tuple(self._items.values())
 
+    def ready(self, queue_id):
+        return queue_id in self._items
+
+    def validate_outbound(self, item, **kwargs):
+        return item
+
+    def note_pending(self, key, reason):
+        pass
+
     def discard(self, queue_id, *, receipt=None):
         self.discarded.append((str(queue_id), receipt))
         self._items.pop(str(queue_id), None)
@@ -206,6 +217,8 @@ class _Agent:
     """Поверхность ядра, которой касается _deliver_outbound."""
 
     DirectSendRefusal = _Refusal
+    run_manager = types.SimpleNamespace(TOOL_OUTCOME_KINDS={'tool_result', 'tool_failed'})
+    run_resume = types.SimpleNamespace(_transport_intent=lambda rid, ctx, rows: rows[0])
 
     def __init__(self, spool, policy="retry"):
         self.spool = spool
@@ -213,6 +226,22 @@ class _Agent:
         self.calls = []
         self.started = {}
         self.media_started = []
+        self._helene_continuity = types.SimpleNamespace(
+            agent=self, verify_delivery_owner=lambda *a: None,
+            config_path=types.SimpleNamespace(read_text=lambda **kw: '{}'),
+            telegram=lambda: types.SimpleNamespace(owner_id='123', me={'id': 9}, media_account='test',
+                                                     media_identity=lambda cfg: 'test'))
+
+    def _runs(self):
+        return types.SimpleNamespace(
+            context=lambda rid: types.SimpleNamespace(run_id=rid, delivery_chat_id='123', scope='owner', principal_id='123'),
+            # The deferred envelope already has this exact slot in durable evidence.
+            iter_events=lambda rid, strict: iter([dict(kind='tool_started', call_id='delivery:'+rid,
+                args=self.started.get(rid, {'media_count': 1, 'media_queue_ids': ['q-1']}))]),
+            manifest=lambda rid: {'status': 'running'})
+
+    def _load_exact_run_channel(self, manager, context):
+        return types.SimpleNamespace(owner=True, is_dm=True), {'authority': {'owner': True, 'is_dm': True}}
 
     def run_delivery_started(self, run_id, **kw):
         self.started[run_id] = dict(kw)
@@ -226,8 +255,11 @@ class _Agent:
         # so an unknown outcome after a crash is never mistaken for "not sent".
         self.media_started.append((run_id, str(queue_id), len(self.calls)))
 
-    def run_delivery_media_retry_policy(self, run_id, queue_id):
-        return self.policy
+    def _delivery_evidence(self, run_id):
+        return dict(delivery_chat_id='123', expected_media_queue_ids=['q-1'],
+                    started_media_queue_ids=[], legacy_media_ambiguous=False,
+                    refused_media_queue_ids=['q-1'] if self.policy == 'drop' else [],
+                    media_message_ids={'q-1': '77'} if self.policy == 'ack' else {})
 
     def run_delivery_media_result(self, run_id, queue_id, *, ok, message_id=None,
                                   error="", permanent=False, chat_id="",
@@ -265,7 +297,7 @@ class TheIntentIsDurableBeforeTheFirstSend(_AgentPatchMixin, unittest.TestCase):
         self._bind(agent)
         env = _Envelope("run-1", [_Item("q-1")])
         with mock.patch.object(runner, "deliver_one_media",
-                               return_value="Отправлен файл → Владелец (id 77)"):
+                               side_effect=lambda item, room, **kw: kw['authorize']() or '77'):
             got = runner._deliver_outbound(env, "123")
         self.assertEqual(got, 1)
         started = agent.started.get("run-1")
@@ -304,7 +336,7 @@ class TheIntentIsDurableBeforeTheFirstSend(_AgentPatchMixin, unittest.TestCase):
 
         spool.discard = traced_discard
         with mock.patch.object(runner, "deliver_one_media",
-                               return_value="Отправлен файл → Владелец (id 5)"):
+                               return_value="5"):
             runner._deliver_outbound(env, "123")
         self.assertEqual(order, ["result", "discard"])
 
@@ -315,7 +347,7 @@ class TheIntentIsDurableBeforeTheFirstSend(_AgentPatchMixin, unittest.TestCase):
         self._bind(agent)
         env = _Envelope("run-1", [_Item("q-1")])
 
-        def boom(item, chat_id):
+        def boom(item, chat_id, **kwargs):
             raise botapi.BotApiError("sendPhoto", 429, "Too Many Requests",
                                      retry_after=19)
 
@@ -351,14 +383,13 @@ class RetryAfterRestartDoesNotDuplicate(_AgentPatchMixin, unittest.TestCase):
         spool = _Spool()
         agent = _Agent(spool, policy="ack")
         self._bind(agent)
-        spool.enqueue(_Item("q-1"))
-        env = _Envelope("run-1", [_Item("q-1")])
+        env = _Envelope("run-1", [spool.enqueue(_Item("q-1"))])
         sent = []
         with mock.patch.object(runner, "deliver_one_media",
                                side_effect=lambda *a: sent.append(1) or "x"):
             got = runner._deliver_outbound(env, "123")
         self.assertEqual(sent, [], "файл ушёл второй раз")
-        self.assertEqual(spool.discarded, [("q-1", {"policy": "ack"})])
+        self.assertEqual(spool.discarded, [("q-1", {"message_id": "77"})])
         self.assertEqual(got, 1)
 
     def test_failed_intent_returns_zero_and_sends_nothing(self):
@@ -384,7 +415,7 @@ class RetryAfterRestartDoesNotDuplicate(_AgentPatchMixin, unittest.TestCase):
         env = _Envelope("run-1", [_Item("q-1")])
         env.deferred = True
         with mock.patch.object(runner, "deliver_one_media",
-                               return_value="Отправлен файл → Владелец (id 9)"):
+                               return_value="9"):
             got = runner._deliver_outbound(env, "123")
         self.assertEqual(got, 1)
         kinds = [c[0] for c in agent.calls]
@@ -402,7 +433,7 @@ class AgentStatusAfterFailure(_AgentPatchMixin, unittest.TestCase):
         self._bind(agent)
         env = _Envelope("run-1", [_Item("q-1")])
 
-        def boom(item, chat_id):
+        def boom(item, chat_id, **kwargs):
             raise OSError("сеть моргнула")
 
         with mock.patch.object(runner, "deliver_one_media", boom):

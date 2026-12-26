@@ -114,7 +114,8 @@ def replay(directory, subject, request, state, *, raw=Path.read_bytes):
     pending = state["next_boundary"] == "model_received"
     steps = state["review_steps"]
     protocol = state["review_book"]["protocol"]
-    expected = w.initial(request, subject, state["review_policy"], protocol)
+    expected = w.initial(request, subject, state["review_policy"], protocol,
+                         language=state.get("frame_language", "en"))
     w.require(request.get("role") == "reviewer" and not request.get("continuation_source")
               and not request.get("source_update") and not request.get("parent_unit_id")
               and directory.name == state["unit_id"] == request["id"]

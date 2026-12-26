@@ -1445,5 +1445,197 @@
       ],
       "variant": "merger"
     }
+  ],
+  "mesh": [
+    {
+      "sha256": "057e2c17d9a483362c148c23c789b1bdc707b5fd28a9b14da7ef020456dd55a2",
+      "descriptions": [
+        {
+          "path": [
+            "description"
+          ],
+          "present": true,
+          "source": "Coordinate the current task's swarm using logical node IDs. View the current team and dependencies; spawn a specialist, send addressed peer mail, wait for any or all selected nodes, cancel an authorized branch, or read an exact result page. Spawn registers an assignment; it may queue before a model runs. Wait may park this turn and yield capacity; settle detached jobs first. In a ready wait, an outcome with observation=nonterminal is blocked or uncertain, with no result page or proof of stop. Do not retry unknown effects blindly. Page by result_sha256 and next_offset; a changed result refuses the old hash.",
+          "key": "mesh.schema.mesh.tool"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "action",
+            "description"
+          ],
+          "present": true,
+          "source": "Participant operation.",
+          "key": "mesh.schema.mesh.action"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "id",
+            "description"
+          ],
+          "present": true,
+          "source": "Logical ID for the new node (spawn).",
+          "key": "mesh.schema.mesh.id"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "brief",
+            "description"
+          ],
+          "present": true,
+          "source": "Concrete assignment for the new node (spawn).",
+          "key": "mesh.schema.mesh.brief"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "role",
+            "description"
+          ],
+          "present": true,
+          "source": "Child role (spawn).",
+          "key": "mesh.schema.mesh.role"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "model",
+            "description"
+          ],
+          "present": true,
+          "source": "Exact per-node model slug (spawn); omit for the voice-role default.",
+          "key": "mesh.schema.mesh.model"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "owns",
+            "description"
+          ],
+          "present": true,
+          "source": "Advisory path ownership (spawn).",
+          "key": "mesh.schema.mesh.owns"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "deps",
+            "description"
+          ],
+          "present": true,
+          "source": "Required predecessor node IDs (spawn).",
+          "key": "mesh.schema.mesh.deps"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "phase",
+            "description"
+          ],
+          "present": true,
+          "source": "Assignment stage (spawn).",
+          "key": "mesh.schema.mesh.phase"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "success_criteria",
+            "description"
+          ],
+          "present": true,
+          "source": "Observable criteria (spawn).",
+          "key": "mesh.schema.mesh.success_criteria"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "target",
+            "description"
+          ],
+          "present": true,
+          "source": "Selected node ID (send, cancel, or read); send to the coordinator, with an empty string.",
+          "key": "mesh.schema.mesh.target"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "message",
+            "description"
+          ],
+          "present": true,
+          "source": "Addressed coordination message (send).",
+          "key": "mesh.schema.mesh.message"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "targets",
+            "description"
+          ],
+          "present": true,
+          "source": "Selected node IDs (wait).",
+          "key": "mesh.schema.mesh.targets"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "mode",
+            "description"
+          ],
+          "present": true,
+          "source": "Which selected node outcomes to wait for; a blocked or unknown observation can return without a result.",
+          "key": "mesh.schema.mesh.mode"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "result_sha256",
+            "description"
+          ],
+          "present": true,
+          "source": "Full result hash from view, wait, or the previous read page; pins the current result (read).",
+          "key": "mesh.schema.mesh.result_sha256"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "offset",
+            "description"
+          ],
+          "present": true,
+          "source": "Zero-based Unicode character offset (read).",
+          "key": "mesh.schema.mesh.offset"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "limit",
+            "description"
+          ],
+          "present": true,
+          "source": "Maximum Unicode characters in a result page (read).",
+          "key": "mesh.schema.mesh.limit"
+        }
+      ],
+      "variant": "MESH_TOOL"
+    }
   ]
 }

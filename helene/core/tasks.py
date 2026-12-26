@@ -319,7 +319,9 @@ def list_open() -> list:
 
 
 def selected_forge_pairs() -> set[tuple[str, str]]:
-    return {tuple(dep) for alarm in list_open()
+    # Unreadable is not empty: otherwise the ordinary Forge pump can consume
+    # an event whose exclusive owner is a focused alarm.
+    return {tuple(dep) for alarm in _load(strict=True) if _is_open(alarm)
             if isinstance(dep := alarm.get("after_forge"), list) and len(dep) == 2
             and all(isinstance(token, str) and token for token in dep)}
 
@@ -344,6 +346,11 @@ def cancel(task_id: str) -> bool:
     items, changed = _load(strict=True), False
     for t in items:
         if t.get("id") == task_id and _is_open(t):
+            if (t.get('work_id') and (t.get('claim') or {}).get('run_id')
+                    and not t['claim'].get('failed_without_output')):
+                # The scheduled occurrence has an allocated run. A cancellation
+                # of the reminder must not free its result to the generic pump.
+                return False
             t["status"], changed = "cancelled", True
     if changed:
         _save(items)
@@ -428,6 +435,21 @@ def claim_open(task_id: str, kind: str = "", *, run_id: str = "", work_id: str =
     if changed:
         _save(items)
     return changed
+
+
+@_serialized_writer
+def release_work_claim(alarm: dict, *, failed_without_output=False) -> bool:
+    """Release only this claim; a failure after dispatch permits cancel, not retry."""
+    items = _load(strict=True)
+    for row in items:
+        if row == alarm and row.get('work_id') and _is_open(row) and row.get('claim'):
+            if failed_without_output:
+                row['claim']['failed_without_output'] = True
+            else:
+                row.pop('claim')
+            _save(items)
+            return True
+    return False
 
 
 @_serialized_writer

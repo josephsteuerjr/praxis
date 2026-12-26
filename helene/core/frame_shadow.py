@@ -71,6 +71,8 @@ import re
 import subprocess
 import threading
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -557,6 +559,38 @@ def identity_line(ident: dict) -> str:
 # ------------------------------------------------------------------------ зона K
 
 
+_K_CAPTURE = ContextVar('frame_k_capture', default=None)
+
+
+@contextmanager
+def capture_k():
+    """Capture the live K before CURRENT without depending on the optional trace."""
+    parts = []
+    token = _K_CAPTURE.set(parts)
+    try:
+        yield parts
+    finally:
+        _K_CAPTURE.reset(token)
+
+
+def owner_locator(ctx, skills_dir):
+    import self_map
+    if _audience(ctx) != 'owner' or self_map.enabled():
+        return ''
+    import skill_navigation
+    try:
+        return skill_navigation.owner_map(skills_dir / 'INDEX.md')
+    except Exception as exc:
+        log.warning('Skill locator unavailable', exc_info=True)
+        return frame_language.text('skills.index_unreadable', error_type=type(exc).__name__)
+
+
+def note_k(soul, voice, parts, owner_skills):
+    capture = _K_CAPTURE.get()
+    if capture is not None and not capture:
+        capture.append((soul, voice, ''.join(parts), owner_skills))
+
+
 def _zone_k(*, soul: str | None = None, voice: str | None = None, ctx=None) -> str:
     soul = _read(BASE / "soul" / "SOUL.md") if soul is None else soul
     voice = _read(BASE / "soul" / "VOICE.md") if voice is None else voice
@@ -729,7 +763,7 @@ def _block_hands(tools, meta: dict | None = None) -> str:
     return text
 
 
-def _block_memory_index(audience: str = "other", ctx=None) -> str:
+def _block_memory_index(audience: str = "other", ctx=None, *, owner_skills=None) -> str:
     """В owner-потоке — ПОЛНОЕ каноническое тело `memory/INDEX.md` (её слово 21.08,
     №8: «полное каноническое тело в E, не альтернативный сгенерированный список
     имён»). Синтетический указатель молча отменял бы её с владельцем решение 10.08 класть
@@ -751,9 +785,11 @@ def _block_memory_index(audience: str = "other", ctx=None) -> str:
         if not body:
             body = (frame_language.text('owned.frame_shadow.476d85cce207'))
         text = body + frame_language.text('owned.frame_shadow.9397a9511ce4')
-        if not self_map.enabled():
+        if owner_skills is None and not self_map.enabled():
             import skill_navigation
-            text += "\n\n" + skill_navigation.owner_map(BASE / "soul" / "skills" / "INDEX.md")
+            owner_skills = skill_navigation.owner_map(BASE / "soul" / "skills" / "INDEX.md")
+        if owner_skills:
+            text += "\n\n" + owner_skills
         return text
     people_dir = BASE / "memory" / "people"
     names = sorted(p.stem for p in people_dir.glob("*.md")
@@ -1314,7 +1350,7 @@ def _epoch_blocks(ctx, tools, now: datetime,
     blocks = {
         "self": _block_self(),
         "hands": _block_hands(tools, hands_meta),
-        "memory_index": _block_memory_index(audience, ctx),
+        "memory_index": _block_memory_index(audience, ctx, owner_skills=(payload or {}).get('owner_skills')),
         "address_book": book,
         "lifted": lifted_block,
     }

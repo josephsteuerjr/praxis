@@ -76,8 +76,11 @@ class LateTelegram(TelegramInputs):
                 if len(calls) > 1: raise ConnectionError('second chunk failed')
                 return {'message_id': 501, 'date': 1}, 0
             self.bot._retry_send = split
-            with run_context.bind_run(self.current), self.assertRaises(ConnectionError):
+            from telegram_receipts import PartialDelivery
+            with run_context.bind_run(self.current), self.assertRaises(PartialDelivery) as partial:
                 self.bot.deliver_text('123', 'x'*10000, reply_evidence=True)
+            self.assertIsInstance(partial.exception.__cause__, ConnectionError)
+            self.assertEqual(partial.exception.confirmed_prefix, ('501', 1, 3))
             self.assertFalse(replies.covered(self.root, self.current.run_id, '10'))
 
 

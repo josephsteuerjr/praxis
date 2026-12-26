@@ -376,6 +376,9 @@
   transform: rotate(45deg);
 }
 #app.claude-layout .worker-choice[aria-pressed=true]::after { transform: rotate(135deg); }
+#app.claude-layout #panel .worker-archive { overflow-wrap: anywhere; padding: 4px 10px; }
+#app.claude-layout #panel .worker-archive summary { cursor: pointer; padding: 6px 0; }
+#app.claude-layout #panel .worker-archive div { white-space: pre-line; }
 #app.claude-layout #panel .worker-warning {
   padding-inline-start: 10px; border-inline-start: 2px solid var(--accent);
   line-height: 1.45; margin: 8px 0 12px; overflow-wrap: anywhere; color: var(--ink-2);

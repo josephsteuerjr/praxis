@@ -591,8 +591,12 @@ def sweep_inbox(days: int = INBOX_SWEEP_DAYS, now: float | None = None) -> int:
     return n
 
 
+class NightInterrupted(RuntimeError):
+    """The owner interrupted a completed stage; never log this as a failed step."""
+
+
 @frame_language.pinned
-def run(depth: str | None = None) -> str:
+def run(depth: str | None = None, *, handover=None) -> str:
     """Night cycle: episodic upkeep → formation claims → identity from claims → report.
 
     PASS 18.4: depth — МОЙ план из договора об аппетитах (appetite.sleep_depth):
@@ -604,6 +608,24 @@ def run(depth: str | None = None) -> str:
     идемпотентной ночи (fold_offers → gnomes → verify), каждый под квитанцией;
     повторный прогон того же дня пропускает завершённые шаги (нулевые дубли).
     """
+    lent = False
+    resumed_at = time.monotonic()
+    def checkpoint(stage):
+        nonlocal lent, resumed_at
+        if handover is None:
+            return False
+        boundary = time.monotonic()
+        reserved = False
+        try:
+            reserved = handover(stage)
+            lent |= bool(reserved)
+            return reserved
+        finally:
+            now = time.monotonic()
+            log.info('night_stage stage=%s work_ms=%.2f offer_ms=%.2f reserved=%s',
+                     stage, (boundary-resumed_at)*1000, (now-boundary)*1000, bool(reserved))
+            resumed_at = now
+
     if depth is None:
         try:
             depth = appetite.sleep_depth()
@@ -639,6 +661,10 @@ def run(depth: str | None = None) -> str:
                 day_steps[name] = "ok"
                 night_memory.receipt(run_id, day, name, "ok")
                 return out
+            except NightInterrupted as exc:
+                day_steps[name] = "cancelled"
+                night_memory.receipt(run_id, day, name, "cancelled", reason=str(exc))
+                raise
             except Exception as e:
                 day_steps[name] = "failed"
                 night_memory.receipt(run_id, day, name, "failed",
@@ -649,15 +675,27 @@ def run(depth: str | None = None) -> str:
                 _state_save(steps=steps)
 
         fold_out = _step("fold_offers", lambda: night_memory.resolve_fold_offers())
+        checkpoint('fold_offers')
         gnome_out = {}
         def _gnomes():
-            gnome_out["compacts"] = night_memory.gnome_compact_audit(day)
-            gnome_out["contradictions"] = night_memory.gnome_contradiction_audit(day)
+            # Both auditors already signal after each persisted verdict. Bind
+            # just these loops, and disarm the thread-local during borrowed chat.
+            import service_turns
+            def audited(stage):
+                with service_turns.bind(None, None):
+                    reserved = checkpoint(stage)
+                    audited.lent = lent
+                    return reserved
+            audited.lent = lent
+            with service_turns.bind('night', audited):
+                gnome_out["compacts"] = night_memory.gnome_compact_audit(day)
+                gnome_out["contradictions"] = night_memory.gnome_contradiction_audit(day)
             gnome_out["freshness"] = night_memory.freshness_candidates(day)
             return gnome_out
         _step("gnomes", _gnomes)
         verify_out = _step("verify", lambda: night_memory.verify_pass(
             (gnome_out.get("freshness") or [])))
+        checkpoint('verify')
         # 07.10 (oro/runs-nightly-0710): прогоны → ночная память. Дайджесты
         # Forge-задач из durable-материала; рычаг PRAXIS_RUNS_NIGHTLY = off|dry|on
         # (off — честный skip с причиной, dry — репетиция рядом с задачей, on —
@@ -683,17 +721,22 @@ def run(depth: str | None = None) -> str:
                 day, fold_out or {}, gnome_out, verify_out or {}, deferred), salience=2)
         else:
             night_lines.append(frame_language.text('owned.sleep.6770178cb359'))
+    except NightInterrupted:
+        raise
     except Exception:
         log.exception("сон: блок ночного цикла честности упал целиком")
         night_lines.append(frame_language.text('owned.sleep.f6acb0b3f3d7'))
     # --- конец шагов C1 ---------------------------------------------------- #
+    checkpoint('night_memory')
     svs = consolidate.run()
+    checkpoint('index')
     try:  # PASS 19: после forward harvest — итеративное копание по fresh compact frontier
         formed = formation.run("light" if depth == "light" else "full", reason=frame_language.text('owned.sleep.14b181780d27'))
         formation_line = formed.get("summary") or (frame_language.text('owned.sleep.c841701f97d6') if formed.get("noop") else frame_language.text('owned.sleep.b15413deaf8c'))
     except Exception:
         log.exception("сон: активное формирование упало")
         formation_line = frame_language.text('owned.sleep.278f63b17f28')
+    checkpoint('formation')
     try:  # PASS 20: ночная ревизия характера — по прожитому (self-claims формирования,
         # деформации, «всё ещё так?»); light пропускает, «кто я сейчас» держит СВС
         import identity
@@ -701,6 +744,7 @@ def run(depth: str | None = None) -> str:
     except Exception:
         log.exception("сон: ночная ревизия характера упала")
         identity_line = frame_language.text('owned.sleep.882978cb4859')
+    checkpoint('identity')
     try:
         # Candidate discovery may write an episodic proposal, but automatic
         # dossier merge would bypass formation claim/attack/provenance.
@@ -708,11 +752,13 @@ def run(depth: str | None = None) -> str:
     except Exception:
         log.exception("сон: фаза дублей досье упала")
         merged = proposed = 0
+    checkpoint('dossiers')
     try:
         # Тот же рисунок, что у дублей досье: НАЙТИ и ПРЕДЛОЖИТЬ, не сделать.
         crystallisation_pass()
     except Exception:
         log.exception("сон: фаза кристаллизации уроков упала")
+    checkpoint('lessons')
     # Direct graph rewrites are explicit maintenance only.  Formation owns all
     # scheduled durable graph changes and records their claim/patch receipts.
     pruned = 0
@@ -738,6 +784,7 @@ def run(depth: str | None = None) -> str:
         except Exception:
             log.exception("сон: РЕМ упал")
             hyps = 0
+    checkpoint('rem')
     try:
         swept = sweep_inbox()
     except Exception:
@@ -753,6 +800,7 @@ def run(depth: str | None = None) -> str:
         rails.sync_md()
     except Exception:
         log.exception("сон: rails.sync_md упал")
+    checkpoint('inbox_and_rails')
     try:  # deterministic nightly navigation/inventory; no model and no second memory authority
         import computer_inventory
         inventory = computer_inventory.refresh()
@@ -761,11 +809,13 @@ def run(depth: str | None = None) -> str:
     except Exception:
         log.exception("сон: инвентаризация компьютера упала")
         inventory_line = frame_language.text('owned.sleep.b15413deaf8c')
+    checkpoint('inventory')
     try:
         import memory_catalog
         memory_catalog.rebuild()
     except Exception:
         log.exception("сон: карта памяти не пересобралась")
+    checkpoint('catalog')
     try:  # 12.09: ретенция прогонов — снимки старше недели, события старше 60 дней
         import runs_prune
         runs_line = runs_prune.report_line(runs_prune.prune(agent.BASE, budget_seconds=600))
@@ -787,7 +837,9 @@ def run(depth: str | None = None) -> str:
         report += frame_language.text('owned.sleep.32371e0b2815')
     try:  # 18.4: фактический расход сна — честная цена ночи в отчёте
         if spent0 is not None:
-            report += frame_language.text('owned.sleep.1940f84315da', v0=appetite.usage_delta(spent0))
+            usage = appetite.usage_delta(spent0)
+            report += (' ' + frame_language.text('sleep.usage_with_chats', usage=usage) if lent
+                       else frame_language.text('owned.sleep.1940f84315da', v0=usage))
     except Exception:
         pass
     _journal(report, salience=2)
@@ -849,7 +901,7 @@ def due(now: float | None = None, started_at: float | None = None) -> bool:
     return False
 
 
-def run_scheduled(now: float | None = None) -> str:
+def run_scheduled(now: float | None = None, *, handover=None) -> str:
     """Сон по будильнику: run() + честный persist попытки. Ошибка — warning и retry
     следующей ночью (метка попытки пишется в любом случае — не крэш-луп раз в 30 мин).
     Часовое пробуждение живёт отдельно; у него нет дневного поведенческого капа."""
@@ -864,9 +916,12 @@ def run_scheduled(now: float | None = None) -> str:
         _state_save(last_error=f"пропуск: {hold}")
         return f"сон отложен: {hold}"
     try:
-        summary = run()
+        summary = run(handover=handover) if handover is not None else run()
         _state_save(last_run_ts=t, last_ok_ts=t, last_error="")
         return summary
+    except NightInterrupted as exc:
+        _state_save(last_run_ts=t, last_error=f'interrupted: {exc}')
+        return 'interrupted'
     except Exception as e:
         _state_save(last_run_ts=t, last_error=f"{type(e).__name__}: {str(e)[:200]}")
         log.warning("сон упал — retry следующей ночью", exc_info=True)

@@ -97,13 +97,15 @@ def summary(slot: dict, *, error: BaseException | None = None, expired: bool = F
 _SKIP_PREFIXES = (sys.prefix, sys.base_prefix, "/proc/", "/sys/", "/dev/", "/usr/lib/", "/usr/local/lib/", "/etc/ssl/")
 _SKIP_SUFFIXES = (".py", ".pyc", ".so", ".pyi")
 # Свой журнал хода и служебное состояние — не действие руки, а её собственный учёт.
-_SKIP_PARTS = ("__pycache__", "/.git/", ".lock", "/memory/runs/", "/memory/.state/", "/memory/.forge/")
+_SKIP_PARTS = ("__pycache__", "/.git/", ".lock", "/memory/runs/", "/memory/.state/", "/memory/.forge/",
+               "/memory/.desk/")
 
 
 def _uninteresting(path: str) -> bool:
     # The same journal and lock paths arrive with native separators on Windows.
     physical = path.replace(os.sep, "/")
     return (path.startswith(_SKIP_PREFIXES) or path.endswith(_SKIP_SUFFIXES)
+            or physical.endswith('/memory/.desk')
             or any(part in physical for part in _SKIP_PARTS))
 
 

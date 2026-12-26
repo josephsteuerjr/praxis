@@ -12,7 +12,7 @@ import { t as uiText } from "../lang/lang";
 // отдаёт (КОНТРАКТ-B→A §4); на 403 честно говорит «телефону не отдаётся».
 import { applyTheme, el, q, toast, type Theme } from "./dom";
 import "./version";
-import { esc, fmtDay, fmtTime, isToday, md, runTitle, systemNoticeText } from "./text";
+import { esc, fmtDay, fmtTime, isToday, md, runTitle, systemNoticeText, hourRows } from "./text";
 import {agentStatePhrase} from './status';
 import { setResultFetcher, stepsHTML, type RunDetail } from "./steps";
 import contract from "./contract.json";
@@ -21,6 +21,7 @@ import { mountUsage, usageShell } from "./usage";
 import { artifactCaption, mediaDescriptor, paperMediaHTML, mountPaperMedia } from "./paper-media";
 import { artifactBytes, browserSave } from "./paper-transfer";
 import { mountRoomControl } from "./room-control";
+import { hourHistory } from './hour-history';
 import { phoneSettings } from './phone-settings';
 import { phoneActions } from './phone-actions';
 import { mountPaperSelects } from './paper-select';
@@ -702,7 +703,8 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
   let feedReady = false;
 
   async function readArchive(peer: string): Promise<Msg[]> {
-    return api<Msg[]>("/api/chat/" + encodeURIComponent(peer) + "?n=120");
+    const rows = await api<Msg[]>("/api/chat/" + encodeURIComponent(peer) + "?n=120" + (peer === "window" ? "&hours=1&fast=1&hour_limit=250" : ""));
+    return peer === "window" ? hourRows(rows) : rows;
   }
 
   async function renderRoom(guard: () => boolean = () => tab === "chats" && !!room) {
@@ -754,7 +756,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       const showName = !m.outgoing && !system && !windowish && name !== state?.owner;
       const foreignRow = showName && !!state?.owner;
       const own = !m.outgoing && !system && !foreignRow && (windowish || !!state?.owner);
-      const silence = system && m.kind === "silence";
+      const silence = system && (m.kind === "silence" || m.kind === "own_hour");
       const cls = own ? "own" : system ? "system" + (silence ? " silence" : "") : m.outgoing ? "agent" : "";
       const topic = m.topic_title && !/__topic__/.test(peer) ? ` <span class="badge">${esc(m.topic_title)}</span>` : "";
       const head = m.outgoing
@@ -771,6 +773,10 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     if (next === lastFeed && feedReady) return false;
     lastFeed = next;
     const nearBottom = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 200;
+    const history = feed.previousElementSibling;
+    if (peer === WINDOW_ROOM) {
+      if (!history?.classList.contains('hour-history')) feed.before(hourHistory(api, () => JSON.stringify([agent,room,location.origin,location.pathname])));
+    } else if (history?.classList.contains('hour-history')) history.remove();
     feed.innerHTML = next || uiText("ui.ui.kit.phone.a0e02db634", {p0: String(windowish ? uiText("ui.ui.kit.phone.38455fc008") : uiText("ui.ui.kit.phone.4b71346fa2"))});
     if (nearBottom || !feedReady) screen.scrollTop = screen.scrollHeight;
     feedReady = true;

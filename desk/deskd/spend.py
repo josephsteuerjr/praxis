@@ -79,10 +79,27 @@ def _who_by_run(tree: Path) -> dict[str, str]:
     return out
 
 
+def measured(row):
+    """Pre-coverage log rows use 0 for unknown. Never infer a miss from them."""
+    fields = row.get('measured')
+    if not isinstance(fields, dict):
+        fields = {key: row.get(name) for key, name in (
+            ('in', 'in'), ('out', 'out'), ('cache_read', 'cached'), ('cache_creation', 'cc'))
+            if _int(row.get(name)) > 0}
+    return {key: value for key, value in fields.items() if type(value) is int and value >= 0}
+
+
+def cache_counts(fields):
+    if 'in' in fields and 'cache_read' in fields:
+        return fields['in'] + fields['cache_read'] + fields.get('cache_creation', 0), fields['cache_read']
+    return None
+
+
 class _Bucket:
-    __slots__ = ("calls", "in_", "cached", "out", "runs", "kinds", "models", "ms", "errors", "extra")
+    __slots__ = ("known", "zeros", "denominator", "read", "creation", "measured", "calls", "in_", "cached", "out", "runs", "kinds", "models", "ms", "errors", "extra")
 
     def __init__(self) -> None:
+        self.known = self.zeros = self.denominator = self.read = self.creation = self.measured = 0
         self.calls = 0
         self.in_ = 0
         self.cached = 0
@@ -96,9 +113,18 @@ class _Bucket:
 
     def add(self, row: dict, run: str) -> None:
         self.calls += 1
-        self.in_ += _int(row.get("in"))
-        self.cached += _int(row.get("cached"))
-        self.out += _int(row.get("out"))
+        fields = measured(row)
+        self.measured += int('in' in fields and 'out' in fields)
+        self.in_ += fields.get('in', 0)
+        self.creation += fields.get('cache_creation', 0)
+        self.cached += fields.get('cache_read', 0)
+        self.out += fields.get('out', 0)
+        pair = cache_counts(fields)
+        if pair is not None:
+            self.known += 1
+            self.zeros += int(pair[1] == 0)
+            self.denominator += pair[0]
+            self.read += pair[1]
         self.ms += _int(row.get("ms"))
         if run:
             self.runs.add(run)
@@ -110,12 +136,14 @@ class _Bucket:
             self.errors += 1
 
     def row(self) -> dict:
-        total_in = self.in_ + self.cached
+        total_in = self.in_ + self.cached + self.creation
         return {
             "calls": self.calls, "runs": len(self.runs),
-            "input_tokens": total_in, "cached_tokens": self.cached, "fresh_tokens": self.in_,
+            "input_tokens": total_in, "cached_tokens": self.cached, "fresh_tokens": self.in_ if self.known == self.calls else None,
+            "measured_calls": self.measured, "cache_known_calls": self.known, "cache_zero_calls": self.zeros,
+            "cache_known_input": self.denominator,
             "output_tokens": self.out, "total_tokens": total_in + self.out,
-            "cache_ratio": (self.cached / total_in) if total_in else None,
+            "cache_ratio": (self.read / self.denominator) if self.denominator else None,
             "seconds": round(self.ms / 1000, 1), "errors": self.errors,
             "kinds": dict(self.kinds.most_common(4)), "models": dict(self.models.most_common(3)),
             **self.extra,

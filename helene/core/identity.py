@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import frame_language
 
+import copy
 import datetime as _dt
 import praxis_time
 import hashlib
@@ -41,6 +42,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -864,12 +866,85 @@ def night_pass(depth: str = "full") -> str:
 # --------------------------------------------------------------------------- #
 #  наружу: STATE, тул, пульт
 # --------------------------------------------------------------------------- #
+_SHIFT_KINDS = frozenset(("identity_shift", "identity_note"))
+_SHIFT_DAYS = {}
+_SHIFT_GUARD = threading.Lock()
+# Unhashable kinds also fail the membership test in the canonical reader.
+_CONTAINER_KIND = re.compile(r'"kind"\s*:\s*[\[{]')
+
+
+def _shift_stamp(path):
+    st = path.stat()
+    return st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns, st.st_dev
+
+
+def _shift_candidates(path, size):
+    # Match the tolerant reader's decoding and LF framing, including U+2028.
+    # Escaped JSON keys/values require parsing even without the literal prefix.
+    with path.open("rb") as source:
+        body = source.read(size)
+    if len(body) != size:
+        raise OSError("short event read")
+    for line in body.decode("utf-8", errors="ignore").split("\n"):
+        if "identity_" not in line and "\\u" not in line and not _CONTAINER_KIND.search(line):
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def _day_shifts(life, path):
+    key = str(path)
+    stamp = _shift_stamp(path)
+    with _SHIFT_GUARD:
+        entry = _SHIFT_DAYS.get(key)
+        if entry is not None and entry[0] == stamp:
+            return entry[1]
+    # The canonical cache publishes a new day on append, never mutating the
+    # previous day. Read that exact view or scan candidates without warming it.
+    with life._EVENTS_CACHE_GUARD:
+        hit = life._EVENTS_CACHE.get(key)
+    rows = hit[1] if hit is not None and hit[0] == stamp else _shift_candidates(path, stamp[0])
+    matches = tuple(row for row in rows if row.get("kind") in _SHIFT_KINDS)
+    if stamp == _shift_stamp(path):
+        with _SHIFT_GUARD:
+            if _SHIFT_DAYS.get(key) is entry:
+                _SHIFT_DAYS.pop(key, None)
+                held = sum(old[0][0] for old in _SHIFT_DAYS.values())
+                if held + stamp[0] <= life._EVENTS_CACHE_LIMIT:
+                    _SHIFT_DAYS[key] = (stamp, matches)
+    return matches
+
+
 def recent_shifts(n: int = 5) -> list[dict]:
     """Последние события identity_shift/identity_note из позвоночника (глобальный поток)."""
     try:
         import memory_life as life
-        evs = life.iter_events(kinds={"identity_shift", "identity_note"})
-        return [e for e in evs if e.get("chat_id") is None][-n:]
+        if not life.events_cache_enabled() or life._EVENTS_CACHE_LIMIT <= 0:
+            evs = life.iter_events(kinds=_SHIFT_KINDS)
+        else:
+            paths = life._event_paths()
+            with _SHIFT_GUARD:
+                for stale in _SHIFT_DAYS.keys() - {str(path) for path in paths}:
+                    del _SHIFT_DAYS[stale]
+            # Late imports can change any day. Filename order is not time order.
+            evs = []
+            for path in paths:
+                try:
+                    evs.extend(_day_shifts(life, path))
+                except OSError:
+                    # Never cache a transient read failure as an empty day.
+                    continue
+            evs.sort(key=lambda e: (life._epoch(e.get("ts")), str(e.get("id", ""))))
+        selected = [e for e in evs if e.get("chat_id") is None][-n:]
+        try:
+            return copy.deepcopy(selected)
+        except RecursionError:
+            # JSON can decode some structures deeper than deepcopy can visit.
+            return json.loads(json.dumps(selected))
     except Exception:
         return []
 

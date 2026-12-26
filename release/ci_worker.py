@@ -40,6 +40,9 @@ def main():
                 raise ValueError("Rebuilt source archive bytes differ across hosts")
         with zipfile.ZipFile(destination/record["asset"]) as z:
             meta = json.loads(z.read("Helene/RELEASE-ORIGIN.json"))
+            passport = json.loads(z.read('Helene/relay-product/BUILD-PASSPORT.json'))
+            assert passport['edition'] == 'helene-' + meta['version']
+            assert passport['source_commit'] == meta['source_commit'] == candidate['commit']
             guide = z.read("Helene/START-HERE.md").decode()
             assert meta["map"] in guide and meta["source_archive"] in guide
             assert hashlib.sha256(z.read("Helene/"+meta["map"])).hexdigest()==meta["map_sha256"]

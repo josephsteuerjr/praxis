@@ -7,20 +7,23 @@ const block=main.slice(main.indexOf('  let roomsReading:'),main.indexOf('  async
 assert.ok(block.includes('async function readRooms'));
 const stand=stripTypeScriptTypes(block);
 const fixture=new Function('fetchRooms',`
- const cfg={base:'old',key:'old-key'}, S={room:'-1',roomName:'group',rooms:[{key:'-1',count:1,mtime:1}],runs:[]};
+ const opts={claudeLayout:true},turnActivity={sync(){synced++}};let synced=0;
+ const cfg={base:'old',key:'old-key'}, S={view:'talk',room:'-1',roomName:'group',rooms:[{key:'-1',count:1,mtime:1}],runs:[]};
  const WINDOW_ROOM='window';let roomPicked=true,rendered=0,refreshed=0,runsRead=0;
  const foreignHarness=()=>false,buildRooms=(_,chats)=>chats;
  const renderRooms=()=>rendered++,talk={onArchiveEvent:()=>refreshed++};
  const now={runsChanged:previous=>{assertPrevious(previous);runsRead++;}};
+ const plans={roomsChanged(){this.snapshot=S.rooms;this.calls++;},calls:0};
  const assertPrevious=previous=>{if(previous===S.runs)throw new Error('The previous run snapshot must be retained');};
  ${stand}
- return {cfg,S,loadRooms,get rendered(){return rendered},get refreshed(){return refreshed},get runsRead(){return runsRead},get attempted(){return lastRoomsAttempt}};
+ return {cfg,S,plans,loadRooms,get synced(){return synced},get rendered(){return rendered},get refreshed(){return refreshed},get runsRead(){return runsRead},get attempted(){return lastRoomsAttempt}};
 `);
 let pending=[];
 const f=fixture(()=>new Promise(resolve=>pending.push(resolve)));
 const a=f.loadRooms(),b=f.loadRooms();assert.strictEqual(a,b);assert.equal(pending.length,1);
 pending.shift()({runs:[],chats:[{key:'-1',name:'group',count:2,mtime:2}]});await a;
 assert.equal(f.refreshed,1,'idle passive message changes feed');assert.equal(f.S.rooms[0].count,2);
+assert.equal(f.synced,1,'idle chat refreshes the run status');
 assert.equal(f.runsRead,1,'successful reads notify the mounted Now screen');
 const noChange=f.loadRooms();pending.shift()({runs:[],chats:[{key:'-1',name:'group',count:2,mtime:2}]});await noChange;
 assert.equal(f.refreshed,1,'unchanged metadata does not reread archive');
@@ -29,10 +32,13 @@ assert.notStrictEqual(old,fresh);assert.equal(pending.length,2);
 const oldResolve=pending.shift(),newResolve=pending.shift();
 oldResolve({runs:[],chats:[{key:'-1',name:'wrong profile',count:99,mtime:99}]});await old;
 assert.equal(f.S.rooms[0].count,2,'late previous profile cannot replace current rooms');
+assert.equal(f.synced,2,'no activity refresh across profiles');
 assert.equal(f.runsRead,2,'stale profile responses do not notify Now');
+assert.equal(f.plans.calls,2,'stale room names must not reach work cards');
 assert.strictEqual(f.loadRooms(),fresh,'old finalizer cannot clear new flight');
 newResolve({runs:[],chats:[{key:'-1',name:'new profile',count:3,mtime:3}]});await fresh;
 assert.equal(f.S.rooms[0].name,'new profile');assert.equal(f.refreshed,2);
+assert.equal(f.plans.calls,3);assert.strictEqual(f.plans.snapshot,f.S.rooms);
 
 const timerStart=main.lastIndexOf('  setInterval(',main.indexOf('    const active = !!engineOperation'));
 assert.ok(timerStart>=0,'the production passive polling timer must be present');

@@ -304,7 +304,7 @@ def _append_jsonl(path: Path, row: dict) -> None:
 
 def _read_json(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = _strict_json_loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise RunNotFound(str(path)) from exc
     except (TypeError, ValueError) as exc:
@@ -1097,7 +1097,9 @@ class RunManager:
                 continue
             if status in TERMINAL_STATUSES:
                 try:
-                    manifest_seq = int(raw_manifest.get("event_seq") or 0)
+                    manifest_seq = raw_manifest.get("event_seq")
+                    if type(manifest_seq) is not int or manifest_seq < 0:
+                        raise RunError("invalid manifest cursor")
                     if proofs is None:
                         wal_seq, tag = self._last_event_seq(manifest_path.parent, strict=True), None
                     else:
@@ -1435,7 +1437,7 @@ class RunManager:
                             raise RunError(f"unterminated event JSON at {path}:{line_no}")
                         continue
                     try:
-                        row = (_strict_json_loads(line) if strict_json
+                        row = (_strict_json_loads(line) if strict or strict_json
                                else json.loads(line))
                     except ValueError:
                         if strict:
@@ -1466,7 +1468,7 @@ class RunManager:
     def _events_may_be_absent(self, run_dir: Path) -> bool:
         """Прогон терминален по манифесту — событий у него может уже не быть (ретенция)."""
         try:
-            raw = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+            raw = _strict_json_loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
         return str((raw or {}).get("status") or "") in TERMINAL_STATUSES
@@ -1510,7 +1512,7 @@ class RunManager:
                             continue
                         skip_eof_separator = False
                         try:
-                            row = json.loads(raw)
+                            row = _strict_json_loads(raw) if strict else json.loads(raw)
                         except (UnicodeDecodeError, ValueError):
                             if strict:
                                 raise RunError(f"invalid event JSON in {path}")
@@ -1526,7 +1528,7 @@ class RunManager:
                             raise RunError(f"empty event row in {path}")
                     else:
                         try:
-                            row = json.loads(remainder)
+                            row = _strict_json_loads(remainder) if strict else json.loads(remainder)
                         except (UnicodeDecodeError, ValueError):
                             if strict:
                                 raise RunError(f"invalid event JSON in {path}")
@@ -2748,6 +2750,14 @@ class RunManager:
             raise RunError(f"invalid published event cursor: {run_id}")
         selected: dict | None = None
         selected_path: str | None = None
+        selected_call = None
+        desk = False
+        # Model tapes/checkpoints can contain the arguments and observations
+        # of many hands. They inherit the window's audience, even if the
+        # process stopped before a corresponding tool receipt was written.
+        context = manifest.get('context') or {}
+        private_tape = bool(context.get('hourly_pulse_id') or
+                            re.fullmatch('case-desk-[0-9a-f]{32}', str(context.get('work_id'))))
         count = 0
         rows = self._iter_events(
             run_dir, strict=True, strict_json=True,
@@ -2757,6 +2767,9 @@ class RunManager:
             count += 1
             if type(row.get("seq")) is not int or row["seq"] != count:
                 raise RunError(f"event WAL published prefix is not contiguous: {run_id}")
+            if (selected_call and row.get('kind') == 'tool_model_response'
+                    and row.get('call_id') == selected_call and row.get('projection') == 'desk'):
+                desk = True
             if "result" not in row:
                 continue
             ref = row["result"]
@@ -2791,18 +2804,25 @@ class RunManager:
                         raise RunConflict(f"conflicting ResultRefs: {run_id}/{rid}")
                 selected = ref
                 selected_path = path
+                selected_call = row.get('call_id')
+                meta = row.get('metadata')
+                if (isinstance(meta, dict) and meta.get('projection') == 'desk'
+                        or private_tape and (row.get('kind') != 'tool_result'
+                                             or row.get('name') in ('task_control', 'end_turn'))):
+                    desk = True
         if count != published:
             raise RunError(f"event WAL is truncated before published cursor: {run_id}")
         if allow_missing and selected_path != source_path:
             return {}
         if selected is None or (source_path is not None and selected["path"] != source_path):
             raise RunError(f"result has no matching ResultRef: {run_id}/{result_id}")
-        return dict(selected)
+        # Read-only projection: the immutable ResultRef itself never changes.
+        return dict(selected, projection='desk') if desk else dict(selected)
 
     def _archived_result_path(self, run_id: str, result: str, *,
                               deadline_monotonic: float | None = None,
                               validated_ref: dict | None = None,
-                              ) -> tuple[bytes, ArchiveLocator]:
+                              ) -> tuple[bytes, ArchiveLocator, dict]:
         """Resolve one absent hot body through its strict deterministic sidecar."""
         run_dir = self._find(run_id)
         value = str(result or "").strip().replace("\\", "/")
@@ -2857,11 +2877,12 @@ class RunManager:
         except ContractError as exc:
             raise ArchivedResultUnavailable(locator, str(exc)) from exc
         _check_read_deadline(deadline_monotonic, "archived result evidence")
-        return path, locator
+        return path, locator, ref
 
     def read_result(self, run_id: str, result: str, *, byte_offset: int = 0,
                     byte_limit: int = 65536, line_start: int | None = None,
                     line_count: int | None = None, verify_sha256: bool = True,
+                    include_projection: bool = False,
                     deadline_monotonic: float | None = None) -> dict:
         """Read a byte or one-based line cursor from an externalised result.
 
@@ -2880,22 +2901,25 @@ class RunManager:
         hot_stream = None
         stack = contextlib.ExitStack()
         try:
-            path, hot_ref = self._result_path(
+            path, ref = self._result_path(
                 run_id, result, deadline_monotonic=deadline_monotonic,
             )
+            if include_projection and not ref:
+                # The model tool needs a receipt carrying the audience. The
+                # owner inspector can still read unregistered hot files.
+                raise RunNotFound(f"result has no matching ResultRef: {run_id}")
             try:
                 hot_stream = stack.enter_context(safe_evidence_stream(path))
             except EvidenceNotFound:
-                raise _HotResultAbsent(f"{run_id}/{result}", hot_ref) from None
+                raise _HotResultAbsent(f"{run_id}/{result}", ref) from None
             except ContractError as exc:
                 raise RunConflict(f"unsafe result body {run_id}/{result}: {exc}") from exc
         except _HotResultAbsent as absent:
             stack.close()
-            path, locator = self._archived_result_path(
+            payload, locator, ref = self._archived_result_path(
                 run_id, result, deadline_monotonic=deadline_monotonic,
                 validated_ref=absent.ref or None,
             )
-            payload = path
         try:
             size = len(payload) if payload is not None else os.fstat(hot_stream.fileno()).st_size
             common = {
@@ -2903,6 +2927,8 @@ class RunManager:
                 "path": locator.source_path if locator is not None else f"results/{path.name}",
                 "size": size,
             }
+            if include_projection and ref.get('projection') == 'desk':
+                common['projection'] = 'desk'
             if verify_sha256:
                 if locator is not None:
                     common["sha256"] = locator.body_sha256

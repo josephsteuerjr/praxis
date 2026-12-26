@@ -62,7 +62,9 @@ class StrictWork(unittest.TestCase):
 
     def test_strict_starts_preserve_independent_wire_and_replay(self):
         raw = self.start_wire()
-        self.assertEqual((16, 10), (len(raw), len(raw["work"])))  # edition omits two server fields
+        self.assertEqual((17, 14), (len(raw), len(raw["work"])))
+        for name in ('report_text', 'report_required', 'blocked_by', 'resume_barrier'):
+            self.assertIsNone(raw['work'][name])
         self.assertIsNone(raw["work"]["requirements"])
         self.assertIsNone(raw["work"]["observation"])
         out = self.invoke(self.h.ctx, "coding_session", raw, "start")

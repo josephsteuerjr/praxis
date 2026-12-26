@@ -257,8 +257,23 @@ function fenceHTML(hands: HandFence[] | undefined, sandboxOn: boolean): string {
   return uiText("ui.ui.kit.window.views.anatomy.7160c65a6e", {p0: String(inside.length), p1: String(outside.length), p2: String(inside.length ? uiText("ui.ui.kit.window.views.anatomy.a52bcb4808", {p0: String(table(inside))}) : ""), p3: String(outside.length ? uiText("ui.ui.kit.window.views.anatomy.a5ab2e861e", {p0: String(table(outside))}) : ""), p4: String(stale.length ? uiText("ui.ui.kit.window.views.anatomy.d9e14cd775", {p0: String(stale.map((h) => `<code>${esc(h.name)}</code>`).join(", "))}) : ""), p5: String(sandboxOn ? "" : uiText("ui.ui.kit.window.views.anatomy.e1e31ba56f"))});
 }
 
-interface CutRow { group: string; calls: number; runs: number; cache_ratio: number | null; output_tokens: number; median_ms: number; p90_ms: number; cuts: number }
-interface FrameCuts { days: number; summary: { calls: number; runs: number; cache_ratio: number | null; cached_tokens: number; input_tokens: number; output_tokens: number; cuts: number }; by: Record<string, CutRow[]> }
+interface Coverage { calls: number; cache_known_calls?: number; cache_known_input?: number; cache_known_read?: number; measured_calls?: number; errors?: number }
+function coverage(row: Coverage) {
+  const parts: string[] = [];
+  const calls = fmtN(row.calls);
+  if (row.cache_known_calls != null && row.cache_known_calls < row.calls)
+    parts.push(uiText('usage.coverage', {known: fmtN(row.cache_known_calls), calls}));
+  if (row.measured_calls != null && row.measured_calls < row.calls)
+    parts.push(uiText('usage.incomplete', {known: fmtN(row.measured_calls), calls}));
+  if (row.errors) parts.push(uiText('usage.errors', {count: fmtN(row.errors)}));
+  return parts.length ? `<p class="muted usage-coverage">${esc(parts.join(' '))}</p>` : '';
+}
+function sample(row: Coverage) {
+  return row.cache_known_calls != null && row.cache_known_calls < row.calls
+    ? `<div class="muted">${row.cache_known_calls}/${row.calls}</div>` : '';
+}
+interface CutRow extends Coverage { group: string; calls: number; runs: number; cache_ratio: number | null; output_tokens: number; median_ms: number; p90_ms: number; cuts: number }
+interface FrameCuts { days: number; summary: Coverage & { calls: number; runs: number; cache_ratio: number | null; cached_tokens: number; input_tokens: number; output_tokens: number; cuts: number }; by: Record<string, CutRow[]> }
 
 // Все семь осей deskd/frame_cuts.py: до 0.5.0 экран рисовал три, а role/model/frame_mode/day
 // считались и были видны только через `python frame_stats.py --by …` в дереве.
@@ -279,13 +294,13 @@ function cutsHTML(c: FrameCuts | null): string {
   const sec = (ms: number) => uiText("ui.ui.kit.window.views.anatomy.baf1ec7874", {p0: (ms / 1000).toLocaleString(locale(), {minimumFractionDigits: 1, maximumFractionDigits: 1})});
   const table = (rows: CutRow[]) => uiText("ui.ui.kit.window.views.anatomy.07b3e05efe", {p0: String(rows
     .slice(0, 12)
-    .map((r) => `<tr><td>${esc(r.group)}</td><td>${r.calls}</td><td>${pct(r.cache_ratio)}</td><td>${fmtK(r.output_tokens)}</td><td>${sec(r.median_ms)}</td><td>${r.cuts || ""}</td></tr>`)
+    .map((r) => `<tr><td>${esc(r.group)}</td><td>${r.calls}</td><td>${pct(r.cache_ratio)}${sample(r)}</td><td>${fmtK(r.output_tokens)}</td><td>${sec(r.median_ms)}</td><td>${r.cuts || ""}</td></tr>`)
     .join(""))});
   const s = c.summary;
-  return uiText("ui.ui.kit.window.views.anatomy.3ac0578d61", {p0: String(c.days), p1: String(s.calls), p2: String(s.runs), p3: String(pct(s.cache_ratio)), p4: String(fmtK(s.cached_tokens)), p5: String(fmtK(s.input_tokens)), p6: String(fmtK(s.output_tokens)), p7: String(s.cuts ? uiText("ui.ui.kit.window.views.anatomy.35e7681979", {p0: String(s.cuts)}) : ""), p8: String(CUT_AXES().map(([axis, title]) => (c.by[axis]?.length ? `<details class="fold" ${axis === "iteration" ? "open" : ""}><summary><b>${esc(title)}</b></summary><div class="fold-body">${table(c.by[axis])}</div></details>` : "")).join(""))});
+  return uiText("ui.ui.kit.window.views.anatomy.3ac0578d61", {p0: String(c.days), p1: String(s.calls), p2: String(s.runs), p3: String(pct(s.cache_ratio)), p4: s.cache_known_calls === 0 ? "—" : String(fmtK(s.cache_known_read ?? s.cached_tokens)), p5: s.cache_known_calls === 0 ? "—" : String(fmtK(s.cache_known_input ?? s.input_tokens)), p6: String(fmtK(s.output_tokens)), p7: String(s.cuts ? uiText("ui.ui.kit.window.views.anatomy.35e7681979", {p0: String(s.cuts)}) : ""), p8: coverage(s) + String(CUT_AXES().map(([axis, title]) => (c.by[axis]?.length ? `<details class="fold" ${axis === "iteration" ? "open" : ""}><summary><b>${esc(title)}</b></summary><div class="fold-body">${table(c.by[axis])}</div></details>` : "")).join(""))});
 }
 
-interface SpendRow { calls: number; runs: number; input_tokens: number; cached_tokens: number; fresh_tokens: number; output_tokens: number; total_tokens: number; cache_ratio: number | null; seconds: number; errors: number; kinds: Record<string, number>; models: Record<string, number> }
+interface SpendRow extends Coverage { calls: number; runs: number; input_tokens: number; cached_tokens: number; fresh_tokens: number; output_tokens: number; total_tokens: number; cache_ratio: number | null; seconds: number; errors: number; kinds: Record<string, number>; models: Record<string, number> }
 interface SpendChat extends SpendRow { chat_id: string; title: string }
 interface SpendPerson extends SpendRow { who: string; name: string; chats: string[] }
 interface SpendRun extends SpendRow { run_id: string; kind: string; chat_id: string; chat_title: string; who: string; who_name: string; goal_head: string; first_ts: number; last_ts: number; status: string }
@@ -297,7 +312,7 @@ const KIND_RU: Record<string, string> = { get chat_turn() { return uiText("ui.ui
 function spendCutsHTML(s: Spend | null): string {
   if (!s || !s.summary.calls) return "";
   const pct = (r: number | null) => (r == null ? "—" : `${Math.round(r * 100)}%`);
-  const cell = (r: SpendRow) => `<td>${r.calls}</td><td>${r.runs || ""}</td><td>${fmtK(r.total_tokens)}</td><td>${pct(r.cache_ratio)}</td><td>${fmtK(r.output_tokens)}</td>`;
+  const cell = (r: SpendRow) => `<td>${r.calls}</td><td>${r.runs || ""}</td><td>${fmtK(r.total_tokens)}</td><td>${pct(r.cache_ratio)}${sample(r)}</td><td>${fmtK(r.output_tokens)}</td>`;
   const head = uiText("ui.ui.kit.window.views.anatomy.9249c1083a");
   // Ключ рядом с именем — чтобы различить двух одинаково названных. Поэтому он
   // показывается, ТОЛЬКО когда что-то добавляет: у комнаты без имени читалка
@@ -321,14 +336,14 @@ function spendCutsHTML(s: Spend | null): string {
   };
   const runs = uiText("ui.ui.kit.window.views.anatomy.93f2fb2a9e", {p0: String(s.by_run
     .slice(0, 25)
-    .map((r) => `<tr><td><b>${esc(KIND_RU[r.kind] || r.kind || uiText("ui.ui.kit.window.views.anatomy.a4beab58fa"))}</b> · ${esc(when(r))}${r.chat_title ? ` · ${esc(r.chat_title)}` : ""}${r.who_name && r.who !== "praxis:self" ? ` · ${esc(r.who_name)}` : ""}${r.goal_head ? `<div class="muted">${esc(r.goal_head)}</div>` : ""}</td><td>${r.calls}</td><td>${fmtK(r.total_tokens)}</td><td>${pct(r.cache_ratio)}</td><td>${fmtK(r.output_tokens)}</td></tr>`)
+    .map((r) => `<tr><td><b>${esc(KIND_RU[r.kind] || r.kind || uiText("ui.ui.kit.window.views.anatomy.a4beab58fa"))}</b> · ${esc(when(r))}${r.chat_title ? ` · ${esc(r.chat_title)}` : ""}${r.who_name && r.who !== "praxis:self" ? ` · ${esc(r.who_name)}` : ""}${r.goal_head ? `<div class="muted">${esc(r.goal_head)}</div>` : ""}</td><td>${r.calls}</td><td>${fmtK(r.total_tokens)}</td><td>${pct(r.cache_ratio)}${sample(r)}</td><td>${fmtK(r.output_tokens)}</td></tr>`)
     .join(""))});
   const unbound = s.unbound.length
     ? uiText("ui.ui.kit.window.views.anatomy.fa077ac32b", {p0: String(s.unbound.map((u) => `${esc(u.role)} — ${u.calls} ${plural(u.calls, uiText("ui.ui.kit.window.views.anatomy.92034d087d"), uiText("ui.ui.kit.window.views.anatomy.0c492cda7b"), uiText("ui.ui.kit.window.views.anatomy.038d0bde3b"))}, ${fmtK(u.total_tokens)}`).join("; "))})
     : "";
   const sum = s.summary;
   const source = sum.fields_in_log.chat ? uiText("ui.ui.kit.window.views.anatomy.fb44c4d959") : uiText("ui.ui.kit.window.views.anatomy.dace6994a6");
-  return uiText("ui.ui.kit.window.views.anatomy.085b04aec5", {p0: String(s.days), p1: String(sum.calls), p2: String(fmtK(sum.total_tokens)), p3: String(pct(sum.cache_ratio)), p4: String(fmtK(sum.output_tokens)), p5: String(sum.bound_calls), p6: String(sum.unbound_calls), p7: String(source), p8: String(chats), p9: String(people), p10: String(runs), p11: String(unbound)});
+  return uiText("ui.ui.kit.window.views.anatomy.085b04aec5", {p0: String(s.days), p1: String(sum.calls), p2: String(fmtK(sum.total_tokens)), p3: String(pct(sum.cache_ratio)), p4: String(fmtK(sum.output_tokens)), p5: String(sum.bound_calls), p6: String(sum.unbound_calls), p7: String(source), p8: coverage(sum) + String(chats), p9: String(people), p10: String(runs), p11: String(unbound)});
 }
 
 export async function render(container: HTMLElement): Promise<void> {
@@ -339,7 +354,9 @@ export async function render(container: HTMLElement): Promise<void> {
   const memory = memoryR.status === "fulfilled" ? memoryR.value : null;
   const mode = mR.status === "fulfilled" ? mR.value : null;
   const computer = computerOverview(mode?.computer || a.computer, mode?.computer_live);
-  const overview = uiText("ui.ui.kit.window.views.anatomy.ad3a306e59", {p0: String(esc(agentStatePhrase(current) || uiText("ui.ui.kit.window.views.anatomy.9f07bc1895"))), p1: String(esc(a.agent_name || "")), p2: String(esc(current?.brain?.model || uiText("ui.ui.kit.window.views.anatomy.9f07bc1895"))), p3: String(esc(computer.status)), p4: String(esc(computer.scopes.join(", "))), p5: String(memory?.hot == null ? uiText("ui.ui.kit.window.views.anatomy.9f07bc1895") : uiText("ui.ui.kit.window.views.anatomy.306eb57ee2", {p0: String(fmtN(memory.hot))})), p6: String(memory?.tape_chars ? uiText("ui.ui.kit.window.views.anatomy.ecee140de3", {p0: String(fmtN(memory.tape_chars))}) : uiText("ui.ui.kit.window.views.anatomy.2968cbf1b3")), p7: String(inspectionHTML(current?.update_inspection))});
+  const offerWarning = memory?.offer_state === "unavailable"
+    ? `<p class="receipt err" role="status" data-fold-warning>${esc(uiText("work.offers"))}</p>` : "";
+  const overview = offerWarning + uiText("ui.ui.kit.window.views.anatomy.ad3a306e59", {p0: String(esc(agentStatePhrase(current) || uiText("ui.ui.kit.window.views.anatomy.9f07bc1895"))), p1: String(esc(a.agent_name || "")), p2: String(esc(current?.brain?.model || uiText("ui.ui.kit.window.views.anatomy.9f07bc1895"))), p3: String(esc(computer.status)), p4: String(esc(computer.scopes.join(", "))), p5: String(memory?.hot == null ? uiText("ui.ui.kit.window.views.anatomy.9f07bc1895") : uiText("ui.ui.kit.window.views.anatomy.306eb57ee2", {p0: String(fmtN(memory.hot))})), p6: String(memory?.tape_chars ? uiText("ui.ui.kit.window.views.anatomy.ecee140de3", {p0: String(fmtN(memory.tape_chars))}) : uiText("ui.ui.kit.window.views.anatomy.2968cbf1b3")), p7: String(inspectionHTML(current?.update_inspection))});
   const spend = spendHTML(pR.status === "fulfilled" ? pR.value : null);
   const materials = materialsHTML(retR.status === "fulfilled" ? retR.value : null);
   const modeBox = modeHTML(mR.status === "fulfilled" ? mR.value : null);

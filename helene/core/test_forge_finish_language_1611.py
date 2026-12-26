@@ -91,7 +91,7 @@ class FinishLanguage(unittest.TestCase):
                 self.assertEqual(forge.finish(row['id']), fl.text('forge.finish.42', v0=row['id'], v2='done'))
             self.assertEqual(path.read_bytes(), before)
 
-    def test_failed_cleanup_after_real_merge_is_described_as_requested(self):
+    def test_failed_cleanup_after_real_merge_reports_only_confirmed_merge(self):
         with self.settings('ru', 'fr'):
             row = self.worktree(); raw = RAW.encode('utf8')
             (Path(row['root'])/'authored.txt').write_bytes(raw)
@@ -105,8 +105,8 @@ class FinishLanguage(unittest.TestCase):
             self.assertEqual(forge.get(row['id'])['status'], 'done')
             self.assertEqual(self.path.read_bytes(), raw)
             self.assertTrue(Path(row['worktree_root']).is_dir())
-            self.assertIn(fl.text('forge.finish.28', v1=row['source_branch'],
-                v3=self.git_run('rev-parse', '--short', 'HEAD')), answer)
+            self.assertIn(fl.text('forge.integration.integrated', branch=row['source_branch'],
+                sha=self.git_run('rev-parse', 'HEAD')), answer)
 
     def test_survey_and_saved_unknowns_pin_language_across_remote_readback(self):
         settings = {'lang':'zh', 'agent':{'frame_language':'en'}}

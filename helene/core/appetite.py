@@ -35,6 +35,7 @@ import urllib.request
 from pathlib import Path
 
 import llm
+import usage_cost
 
 log = logging.getLogger("praxis-appetite")
 
@@ -171,52 +172,47 @@ def _provider_remaining_value(data: dict | None, window: str) -> float | None:
 def observed_today() -> dict:
     """Локальный usage и фактические окна Codex, если relay смог их прочитать."""
     tokens_in = tokens_out = calls = 0
+    day = {}
     try:
         day = llm.usage_days(1).get(praxis_time.day_key(), {})
         for rec in day.values():
             tokens_in += int(rec.get("in", 0))
+            if rec.get('schema', 1) >= 2:
+                tokens_in += int(rec.get('cache_read', 0)) + int(rec.get('cache_creation', 0))
             tokens_out += int(rec.get("out", 0))
             calls += int(rec.get("calls", 0))
     except Exception:
         log.debug("observed_today: usage не прочитался", exc_info=True)
     limits = provider_limits()
+    cost = _estimate(day)
     return {"tokens_today": tokens_in + tokens_out, "tokens_in": tokens_in,
             "tokens_out": tokens_out, "calls_today": calls,
-            "estimated_cost_today": estimated_cost_today(),
+            "estimated_cost_today": cost["estimate"], "cost_coverage": cost,
             "provider_remaining": provider_remaining_text(limits),
             "provider_limits": limits}
 
 
-def estimated_cost_today() -> float | None:
-    """Оценка $ за сегодня по pricing из llm.json; None = цены не заданы.
-    По-модельный разрез usage (18.5) точнее; без него — текущая модель роли."""
+def _estimate(day):
     try:
-        pricing = llm.pricing()
-        if not pricing:
-            return None
-        day = llm.usage_days(1).get(praxis_time.day_key(), {})
-        if not day:
-            return 0.0
-        snap = llm.snapshot()
-        total = 0.0
-        for role, rec in day.items():
-            by_model = rec.get("models") or {}
-            if by_model:
-                for model, m in by_model.items():
-                    p = pricing.get(model)
-                    if p:
-                        total += (int(m.get("in", 0)) * float(p.get("in_per_1m", 0))
-                                  + int(m.get("out", 0)) * float(p.get("out_per_1m", 0))) / 1e6
-            else:
-                model = (snap.get(role) or {}).get("model", "")
-                p = pricing.get(model)
-                if p:
-                    total += (int(rec.get("in", 0)) * float(p.get("in_per_1m", 0))
-                              + int(rec.get("out", 0)) * float(p.get("out_per_1m", 0))) / 1e6
-        return round(total, 4)
-    except Exception:
-        log.debug("estimated_cost_today упал", exc_info=True)
-        return None
+        return usage_cost.estimate(day, llm.pricing())
+    except (TypeError, ValueError, AttributeError, OSError):
+        log.debug("Cannot read usage or pricing", exc_info=True)
+        return usage_cost.estimate({}, {})
+
+
+def estimated_cost_today() -> float | None:
+    """An incomplete subtotal must never stand for the day's estimate."""
+    return _estimate(llm.usage_days(1).get(praxis_time.day_key(), {}))['estimate']
+
+
+@frame_language.pinned
+def _cost_note(obs):
+    cost = obs.get('cost_coverage') or {}
+    if cost.get('status') == 'partial':
+        return frame_language.text('usage.cost.partial', amount=f"{cost['subtotal']:.6g}")
+    if obs.get('estimated_cost_today') is None:
+        return frame_language.text('usage.cost.unknown')
+    return frame_language.text('usage.cost.estimate', amount=f"{obs['estimated_cost_today']:.6g}")
 
 
 # ---------------------------------------------------------------- слово владельца
@@ -319,6 +315,7 @@ def unacked_request() -> dict | None:
 
 # ---------------------------------------------------------------- её рука (тул)
 
+@frame_language.pinned
 def interpret(mode: str, text: str, windows: bool | None = None,
               sleep_depth: str | None = None, note: str = "", raw_request: str = "") -> str:
     """МОЁ толкование просьбы (или моя собственная перестройка). Меняет mode и план фона.
@@ -349,10 +346,9 @@ def interpret(mode: str, text: str, windows: bool | None = None,
     _contract_append("моё толкование", body)
     _journal(f"аппетит: режим {mode}; {text[:160] if text else 'перестроила фон'}")
     obs = observed_today()
-    cost = obs.get("estimated_cost_today")
     return (f"Приняла: режим {mode}; окна {'открыты' if plan['windows'] else 'не начинаю'}; "
             f"сон {plan['sleep_depth']}. Сегодня уже: {_k(obs['tokens_today'])} ток, "
-            f"{obs['calls_today']} выз." + (f", ≈${cost}" if cost is not None else "") +
+            f"{obs['calls_today']} выз. {_cost_note(obs)}" +
             " Записано в договор (memory/appetite.md).")
 
 
@@ -397,19 +393,21 @@ def promise_check() -> str | None:
     prom = s.get("promise") or {}
     obs = observed_today()
     msgs = []
-    if prom.get("daily_tokens"):
+    if prom.get("daily_tokens") is not None:
         used, cap = obs["tokens_today"], int(prom["daily_tokens"])
-        if used >= cap:
+        if used > cap:
             msgs.append(frame_language.text('owned.appetite.fff9364cd3dd', v0=_k(used), v1=_k(cap)))
         elif used >= cap * 0.85:
             msgs.append(frame_language.text('owned.appetite.a10adc9ebadd', v0=_k(used), v1=_k(cap)))
     if prom.get("daily_cost") is not None and obs.get("estimated_cost_today") is not None:
         used_c, cap_c = float(obs["estimated_cost_today"]), float(prom["daily_cost"])
-        if cap_c > 0:
-            if used_c >= cap_c:
+        if cap_c >= 0:
+            if used_c > cap_c:
                 msgs.append(frame_language.text('owned.appetite.6d2db7498b31', v0=used_c, v1=cap_c))
             elif used_c >= cap_c * 0.85:
                 msgs.append(frame_language.text('owned.appetite.67ee3dc75766', v0=used_c, v1=cap_c))
+    if prom.get('daily_cost') is not None and obs.get('estimated_cost_today') is None:
+        msgs.append(frame_language.text('usage.pledge.unverified', cap=prom['daily_cost'], note=_cost_note(obs)))
     return "; ".join(msgs) or None
 
 
@@ -584,6 +582,7 @@ def _journal(msg: str) -> None:
         log.debug("appetite: дневник не дописался", exc_info=True)
 
 
+@frame_language.pinned
 def describe() -> str:
     """Статус для тула manage_appetite(status) и пульта."""
     s = state()
@@ -608,14 +607,12 @@ def describe() -> str:
         warn = promise_check()
         if warn:
             lines.append(f"Сверка: ⚠ {warn}")
-    cost = obs.get("estimated_cost_today")
     if obs["calls_today"] and not obs["tokens_today"]:
         today = f"токены не сообщены relay, {obs['calls_today']} выз."
     else:
         today = (f"{_k(obs['tokens_today'])} ток ({_k(obs['tokens_in'])}→{_k(obs['tokens_out'])}), "
-                 f"{obs['calls_today']} выз." +
-                 (f", ≈${cost}" if cost is not None else " (цены не заданы)"))
-    lines.append(f"Сегодня: {today}")
+                 f"{obs['calls_today']} выз.")
+    lines.append(f"Сегодня: {today} {_cost_note(obs)}")
     visibility = "снимок relay" if obs.get("provider_limits") else "честно: unknown"
     lines.append(f"Остаток у провайдера: {obs['provider_remaining']} ({visibility}); "
                  f"внешний лимит: {s.get('external_provider_boundary', 'absent')}")

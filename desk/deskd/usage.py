@@ -9,6 +9,7 @@ import math
 import threading
 import time
 from pathlib import Path
+from functools import lru_cache
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
@@ -28,11 +29,22 @@ def _row(rows):
     sums = {key: sum(_count(row.get(key)) for row in rows)
             for key in ("in", "out", "cache_read", "cache_creation", "calls", "fallback")}
     incoming = sums["in"] + sums["cache_read"] + sums["cache_creation"] if known else None
-    return {"calls": sums["calls"], "output_tokens": sums["out"], "input_tokens": incoming,
+    calls = sums['calls']
+    measured = sum(_count(row.get('measured_calls')) for row in rows)
+    paired = sum(_count(row.get('cache_known_calls')) for row in rows)
+    denominator = sum(_count(row.get('cache_known_input')) for row in rows)
+    hits = sum(_count(row.get('cache_known_read')) for row in rows)
+    complete = not calls or measured == calls
+    if calls and not measured and not (incoming or sums['out']):
+        incoming = None
+    return {"calls": calls, "output_tokens": sums["out"] if complete or sums["out"] else None, "input_tokens": incoming,
+            "measured_calls": measured, "cache_known_calls": paired,
+            "cache_zero_calls": sum(_count(row.get('cache_zero_calls')) for row in rows),
+            "cache_known_input": denominator,
             "total_tokens": incoming + sums["out"] if incoming is not None else None,
             "cache_read_tokens": sums["cache_read"], "cache_creation_tokens": sums["cache_creation"],
-            "fresh_input_tokens": sums["in"] if known else None,
-            "cache_percent": round(sums["cache_read"] * 100 / incoming, 1) if incoming else None,
+            "fresh_input_tokens": sums["in"] if known and paired == calls else None,
+            "cache_percent": round(hits * 100 / denominator, 1) if known and paired and 0 <= hits <= denominator and denominator else None,
             "fallback_calls": sums["fallback"], "legacy_semantics": not known}
 
 
@@ -47,6 +59,46 @@ def _clock(tree):
         spec.loader.exec_module(module)
         return module.today(), "agent"
     return dt.datetime.now().astimezone().date(), "host"
+
+
+@lru_cache(maxsize=1)
+def _estimator():
+    # Only the shipped sibling core or source overlay. Never execute code in
+    # the selected user profile to obtain a price estimate.
+    root = Path(__file__).resolve().parents[2]
+    for path in (root / 'tree' / 'usage_cost.py', root / 'helene' / 'core' / 'usage_cost.py'):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location('helene_usage_cost', path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module.estimate
+    return None  # An older independently preserved core may lack this module.
+
+
+def _pricing(tree, day):
+    def read(name):
+        try:
+            value = json.loads((tree / 'memory' / name).read_text(encoding='utf8'))
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+    result = {}
+    price = read('llm.json').get('pricing')
+    if price and isinstance(price, dict):
+        calculate = _estimator()
+        result['cost'] = calculate(day, price) if calculate else {'status': 'unknown'}
+    state = read('.state/appetite.json')
+    request, decision = state.get('owner_request'), state.get('interpretation')
+    if isinstance(request, dict):
+        result['request_pending'] = (number(request.get('ts')) or 0) > (
+            (number(decision.get('ts')) or 0) if isinstance(decision, dict) else 0)
+    promise = state.get('promise')
+    if isinstance(promise, dict):
+        daily = number(promise.get('daily_cost'))
+        if daily is not None and daily >= 0:
+            result['daily_cost_pledge'] = daily
+            result.setdefault('cost', {'status': 'unknown'})
+    return result
 
 
 def statistics(tree: Path):
@@ -88,6 +140,7 @@ def statistics(tree: Path):
                   week_total=_row(week),
                   roles=[{"name": name, **_row(rows)} for name, rows in by_role.items()],
                   models=[{"name": name, **_row(rows)} for name, rows in by_model.items()])
+    result.update(_pricing(tree, data.get(today.isoformat(), {})))
     result["models"].sort(key=lambda row: row["calls"], reverse=True)
     return result
 

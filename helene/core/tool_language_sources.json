@@ -112,8 +112,8 @@
     "english": "3a40a5aca1981b3de1f2c7ae826646fa923450c34787fcf40fed9c0c4a9a67f3"
   },
   "proposal": {
-    "raw": "b47a409342944c2da39b970259ea859ef00226ccbe57f514e71a4ed684e3f530",
-    "english": "b47a409342944c2da39b970259ea859ef00226ccbe57f514e71a4ed684e3f530"
+    "raw": "1cac56f41ec1033e353d25b11e608d643d7d4ee84cffd0377120ef748629abe5",
+    "english": "1cac56f41ec1033e353d25b11e608d643d7d4ee84cffd0377120ef748629abe5"
   },
   "project": {
     "raw": "2f47941b814df151a810b55725c0c6ab2caf3ff6fdfb5b36ba57f51a25dd64d4",
@@ -132,8 +132,8 @@
     "english": "53c241168dc8958d7e9e114c39dd23d47919dd7e08e546ebe42979411598cf55"
   },
   "write_skill": {
-    "raw": "2dd2ef38b8fa545c14f3274645fa36283842cf330e1fc93603e9c96d19709ee4",
-    "english": "4bd94876fca894b5b79c6f6000d546a131d3c918217cd17fc8ce947ebad8a4a8"
+    "raw": "7009b19b7b2203b1b9849d5e4c85ed9b7c022fbee5a76e221a48896af45687e6",
+    "english": "9e0e2f870d63c42338d75777d52a2140e815f3abf78faa3fdd80bb2954cd1180"
   },
   "restart_self": {
     "raw": "c66eae2a1489fecef658f252429c9fc1bb42e8d2565b1b3598f6fb4dfad56749",
@@ -155,9 +155,17 @@
     "raw": "b4daf92be8424e5d903a4dcf7b622e688740e930fe71b3a526893083ca7bf26e",
     "english": "4b9811cecf32ee35cd71a879f009909de0a867817669b7969d5cebca0e4fe844"
   },
+  "compact_prepare": {
+    "raw": "68c2b182e2b69837c549e1fc3ebfc83a2e6df6587dd75cf452e97003144de2e7",
+    "english": "68c2b182e2b69837c549e1fc3ebfc83a2e6df6587dd75cf452e97003144de2e7"
+  },
+  "compact_write": {
+    "raw": "e44d5fc37ac9f5038fdb7ea8b10da9c6fa23efbb9bc6a98f32cbd93b4d1972eb",
+    "english": "e44d5fc37ac9f5038fdb7ea8b10da9c6fa23efbb9bc6a98f32cbd93b4d1972eb"
+  },
   "memory_compact": {
-    "raw": "3e414b230bf3b3b95012d9d92e124a0cec235800ae564fa001f9b905702d52da",
-    "english": "fab051130139bbd1a27fb8407c43840aec103f2b27b0a3fa2254cd8ad0f168ec"
+    "raw": "81733af378005389fcda72a303674f1a6df127c5286e5f61420d7edcba784597",
+    "english": "d5d000a5f23f524e971ce11fe7c33a44c60d2452c2cedd2e90a5f0430da939b8"
   },
   "manage_loop": {
     "raw": "e343f8078c470b3b8706204a0102622f2e9b667759f80001ee7b0c3e6e386eab",
@@ -240,8 +248,8 @@
     "english": "23c80c3093f812e56fc8c19d254277550df3408a4d892c933b3629ca6c403666"
   },
   "edit": {
-    "raw": "d23a5dc99161a769a3bf6bd9bc1f640d0688b729957155e9c8da3e776065a192",
-    "english": "d23a5dc99161a769a3bf6bd9bc1f640d0688b729957155e9c8da3e776065a192"
+    "raw": "d5bb69d87d02a4878b050ab3ba0cb07de9c01eb2232758d0ddfd14a014f1fdfb",
+    "english": "d5bb69d87d02a4878b050ab3ba0cb07de9c01eb2232758d0ddfd14a014f1fdfb"
   },
   "code_outline": {
     "raw": "8f811abbf14a1307d72524e34843628088ff97e1f8b733d29cec72bbd6a9a28b",
@@ -260,8 +268,8 @@
     "english": "5729513a2e59f5fedda5740463797e341627d0515ee160d8dcfd1b62d1b13531"
   },
   "coding_session": {
-    "raw": "efed0b9e71c179b40e993eceb2cb98473a16d4150cb6f661e5c9328c58a82e3c",
-    "english": "387791d8786292661e6678564fc662f9fd245ea49ddc7f14d2772c1d7a6adad6"
+    "raw": "ee7b7adb542b003dc9e8405981e5df484de0711a97602117f52df6014299df49",
+    "english": "69245fdae15b7eb99ecb423ed74aba245357fd96d9358bc0b05c5088c2606982"
   },
   "coding_inspect": {
     "raw": "249e9bddcb5ee8dd879f435076fae941b7658d9417b3f9d947f6e862674d7d69",
@@ -288,8 +296,8 @@
     "english": "55ff5fa0ffd9feceb6059575e3124421346ffeea6d6a9c2ce506f6fb465c26ef"
   },
   "coding_swarm": {
-    "raw": "13d7eef36d8ef2a0731ba05adbfb86d145c2a3714711d95682e1c14897fc2ecf",
-    "english": "d363f3ebf9383e1c3a5234b3d312eef6e2865cb069de613eecb9fd3d76d2a473"
+    "raw": "1fdc97f4995dd219878dbc7c1bf5c746efbc795fc8f0158ef4151a51af2acf88",
+    "english": "e9cb9a7fc0784333dc8ace7384cdbf54c6890363e9601c33440de83c9b570179"
   },
   "coding_learn": {
     "raw": "b81887376732da46a491cd27270099a51d68a981f949efdc8d4216b8ac7e2d11",
@@ -304,8 +312,8 @@
     "english": "314aa43c17c01be52480c12009e579004d7f72865577a31266d77c1a95350407"
   },
   "coding_review": {
-    "raw": "52a10ec34bc817f39a6c73f8b2b3754499d146cb1b3c35e124ccb61466806c8d",
-    "english": "52a10ec34bc817f39a6c73f8b2b3754499d146cb1b3c35e124ccb61466806c8d"
+    "raw": "00c1efa9014b4342919814e187ad51fa1af6308c9f45de1ac9f6dc0a7c053c1e",
+    "english": "00c1efa9014b4342919814e187ad51fa1af6308c9f45de1ac9f6dc0a7c053c1e"
   },
   "web_read": {
     "raw": "603f56c0a6b6bf576574e22f3c170d2276a953a75a77cda32bc1ce692de58742",

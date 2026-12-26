@@ -20,6 +20,7 @@ import re
 import threading
 import time
 import types
+import uuid
 from pathlib import Path
 
 import botapi
@@ -30,6 +31,16 @@ log = logging.getLogger("helene.mtproto")
 
 def session_path(tree: Path) -> Path:
     return Path(tree) / "telegram" / "account"
+
+
+def _media_id(peer, message):
+    # The post address survives a replacement, even within one edit second.
+    # An object with no stable Telegram ID must not hit an older cache entry.
+    for kind in ('photo', 'document'):
+        native = getattr(getattr(message, kind, None), 'id', None)
+        if native:
+            return f'{peer}:{message.id}:{kind}:{native}'
+    return f'{peer}:{message.id}:unknown:{uuid.uuid4().hex}'
 
 
 class MtprotoClient:
@@ -166,6 +177,8 @@ class MtprotoClient:
             ctype = "private"
         elif isinstance(chat, Channel):
             ctype = "channel" if getattr(chat, "broadcast", False) else "supergroup"
+        elif chat is None:
+            ctype = 'unknown'  # missing entity isn't proof of an ordinary group wake
         else:
             ctype = "group"
         title = getattr(chat, "title", None) or " ".join(
@@ -190,8 +203,9 @@ class MtprotoClient:
         text = m.message or ""
         if m.media is not None:
             message["caption"] = text
+            media_id = _media_id(event.chat_id, m)
             if getattr(m, "photo", None):
-                message["photo"] = [{'file_unique_id':f'{event.chat_id}:{m.id}'}]
+                message["photo"] = [{'file_unique_id':media_id}]
             else:
                 file = getattr(m, "file", None)
                 kind = next((k for k in ("sticker", "gif", "voice", "video_note", "audio", "video")
@@ -200,8 +214,8 @@ class MtprotoClient:
                 message[kind] = {"file_name": getattr(file, "name", "") or "",
                                  "duration": getattr(file, "duration", 0) or 0,
                                  "mime_type":getattr(file,'mime_type','') or '',
-                                 "file_unique_id":f'{event.chat_id}:{m.id}',
-                                 "thumbnail":{'file_id':f'thumb:{event.chat_id}:{m.id}'}}
+                                 "file_unique_id":media_id,
+                                 "thumbnail":{'file_id':'thumb:' + media_id}}
                 if kind=='sticker':
                     message[kind]['is_video']=getattr(file,'mime_type','')=='video/webm'
                     message[kind]['is_animated']=getattr(file,'mime_type','')=='application/x-tgsticker'
@@ -210,7 +224,6 @@ class MtprotoClient:
         if m.media is not None:
             import hashlib
             import telegram_media
-            import uuid
             account = getattr(getattr(self, "_me", None), "id", None)
             generation = freeze.generation(tree,room,account)
             async def cache_file(path, **args):
@@ -233,7 +246,7 @@ class MtprotoClient:
                 file=getattr(m,'file',None)
                 ext=getattr(file,'ext','') or '.jpg'
                 if ext not in {'.jpg','.jpeg','.png','.webp','.gif','.tgs','.webm','.mp4','.ogg','.mp3','.m4a','.wav','.pdf','.txt'}: ext='.bin'
-                cache=self._media_root/(hashlib.sha256(f'{event.chat_id}:{m.id}'.encode()).hexdigest()[:24]+ext)
+                cache=self._media_root/(hashlib.sha256(media_id.encode()).hexdigest()[:24]+ext)
                 if int(getattr(file,'size',0) or 0)>telegram_media.LIMIT: raise ValueError('Медиа больше доступного размера.')
                 if not await cache_file(cache):
                     return None
@@ -246,7 +259,7 @@ class MtprotoClient:
                             return None
                     except Exception:
                         pass
-                if thumb.is_file(): self._media_thumbs[f'thumb:{event.chat_id}:{m.id}']=thumb
+                if thumb.is_file(): self._media_thumbs['thumb:' + media_id]=thumb
             except Exception:
                 pass  # text/update still reaches the archive
         reply = getattr(m, "reply_to", None)
@@ -326,21 +339,27 @@ class MtprotoClient:
             if self._media_root.resolve() not in source.parents: raise ValueError('Неверный путь медиа Telegram.')
             shutil.copyfile(source,destination)
             return
-        self._run(self._download_message(int(message['chat']['id']),int(message['message_id']),destination),timeout=60)
+        import telegram_media
+        expected = telegram_media.item(message)[1]['file_unique_id']
+        self._run(self._download_message(int(message['chat']['id']),int(message['message_id']),destination,
+                                         expected=expected),timeout=60)
 
     def download_file(self, file_id: str, destination: Path):
         if file_id in self._media_thumbs:
             import shutil
             shutil.copyfile(self._media_thumbs[file_id],destination)
             return
-        kind,peer,ident=file_id.split(':')
+        kind,peer,ident,*_ = file_id.split(':')
         if kind!='thumb': raise ValueError('Неизвестное превью Telegram.')
-        self._run(self._download_message(int(peer),int(ident),destination,thumb=True),timeout=60)
+        self._run(self._download_message(int(peer),int(ident),destination,
+                                         expected=file_id.removeprefix('thumb:'),thumb=True),timeout=60)
 
-    async def _download_message(self, peer: int, ident: int, destination: Path, *, thumb=False):
+    async def _download_message(self, peer: int, ident: int, destination: Path, *, expected, thumb=False):
         import telegram_media
         message=await self.client.get_messages(peer,ids=ident)
-        if not message or int(getattr(getattr(message,'file',None),'size',0) or 0)>telegram_media.LIMIT:
+        legacy = expected == f'{peer}:{ident}' and not getattr(message, 'edit_date', None)
+        if (not message or (not legacy and expected != _media_id(peer, message))
+                or int(getattr(getattr(message,'file',None),'size',0) or 0)>telegram_media.LIMIT):
             raise ValueError('Медиа недоступно или больше доступного размера.')
         await self.client.download_media(message,file=str(destination),**({'thumb':-1} if thumb else {}))
 

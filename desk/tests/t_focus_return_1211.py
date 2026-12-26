@@ -143,8 +143,11 @@ class FocusReturn(unittest.TestCase):
         envelope=types.SimpleNamespace(run_id=run.run_id,outbound=(item,),failed=False,deferred=False)
         plan=self.adapter.prepare_telegram_text(run.run_id,'42','report ready',media_queue_ids=[item.queue_id])
         with mock.patch.object(runner,'_agent',agent),mock.patch.object(runner,'_bot',self.bot):
-            self.assertEqual(runner._deliver_outbound(envelope,'42',intent_prepared=True),1)
-        self.assertTrue(self.adapter.deliver_telegram_plan(plan))
+            self.adapter.media_sender = runner.deliver_one_media
+            self.assertEqual(runner._deliver_outbound(envelope,'42',intent_prepared=True),0)
+            self.bot.client.upload.assert_not_called()
+            self.assertTrue(self.adapter.deliver_telegram_plan(plan))
+            self.assertEqual(self.adapter.deliver_pending_media(),1)
         self.assertEqual(self.manager.manifest(run.run_id)['status'],'done')
         self.assertEqual(self.bot.client.upload.call_count,1)
         self.assertEqual(self.bot.client.call.call_count,1)

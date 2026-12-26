@@ -21,6 +21,8 @@ RAW='literal Русский 中文 {v1} <script>inert</script>'
 
 class ForgeRunLanguage(unittest.TestCase):
     def setUp(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup);self.base=Path(temp.name)
         self.root=self.base/'project';self.root.mkdir();self.path=self.root/'authored.txt';self.path.write_bytes(b'initial\r\n')
         self.git=shutil.which('git');self.assertIsNotNone(self.git)

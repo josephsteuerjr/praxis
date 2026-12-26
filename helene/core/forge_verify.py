@@ -141,42 +141,16 @@ def _run_one(index: int, check: dict, root: Path, directory: Path, default_timeo
     unresolved_note = ""
     custody: dict = {}
     try:
-        if scope == "host":
-            import serverd_client
+        if scope in {'host', 'windows'}:
+            import forge_verify_remote
             deadline_s = timeout or MATRIX_DEADLINE_SEC
-            wait_s = max(60, deadline_s + 60)
-            result = serverd_client.call(
-                "op.run", {"root_value": str(root), "command": command, "cwd": rel_cwd,
-                           "timeout": deadline_s}, timeout=wait_s,
-                request_id=f"verify-{matrix_id}-{cid}",
-            )
-            body = str(result.get("body") or result.get("error") or "")
-            if not own_timeout:
-                # Свой срок проверки не назначала — значит подставлен общий, и он обязан
-                # быть виден в её же логе, а не только в коде (закон 2).
-                body += (f"\n[срок] у этой проверки своего предела не было — применён общий "
-                         f"срок матрицы {deadline_s}с (PRAXIS_VERIFY_TIMEOUT_SEC); демон "
-                         f"остановит команду сам, клиент ждёт {wait_s}с.")
-            log_path.write_text(body, encoding="utf-8", errors="replace")
-            code = int(result.get("exit") if result.get("exit") is not None else -1)
-            status = "passed" if result.get("ok") and code == 0 else (
-                "timed_out" if result.get("status") == "timed_out" else "failed"
-            )
-            remote_log = str(result.get("log") or "")
-        elif scope == "windows":
-            import body_client
-            task = dict(observation or {})
-            task.setdefault("root", str(root))
-            with body_client.observation_context(task):
-                result = body_client.run_result(str(root), command, cwd=rel_cwd, timeout=timeout)
-            body = str(result.get("body") or result.get("error") or "")
-            log_path.write_text(body, encoding="utf-8", errors="replace")
-            terminal = result.get("result") or {}
-            code = int(terminal.get("exit_code") if terminal.get("exit_code") is not None else -1)
-            status = "passed" if result.get("ok") and code == 0 else (
-                "timed_out" if result.get("status") == "timed_out" else "failed"
-            )
-            remote_log = str(terminal.get("stdout_log") or "")
+            remote = forge_verify_remote.run_check(index, check, root, directory, deadline_s,
+                {**(observation or {}), 'scope': scope}, stopped=lambda: _stop_requested(directory))
+            code, status, custody = remote['exit'], remote['status'], remote['custody']
+            log_path.write_text(remote.get('body', ''), encoding='utf-8')
+            remote_log = remote.get('remote_log', '')
+            if status == 'unknown':
+                unresolved_note = remote.get('note') or 'remote_tree_exit_unconfirmed'
         else:
             remote_log = ""
             with log_path.open("w", encoding="utf-8", errors="replace") as log:
@@ -219,7 +193,9 @@ def _run_one(index: int, check: dict, root: Path, directory: Path, default_timeo
         result = {"id": cid, "status": "error", "exit": -1,
                   "duration_s": round(time.monotonic() - started, 3), "command": command,
                   "error": f"{type(exc).__name__}: {exc}", "log": str(log_path)}
-        if custody.get("spawned"):
+        if scope in {'host', 'windows'}:
+            result.update(status='unknown', liveness='remote_check_readback_required', custody=custody)
+        elif custody.get("spawned"):
             try:
                 stopped, note = _terminate_tree(proc)
             except Exception as stop_exc:  # do not turn an unproven kill into error/terminal
@@ -238,10 +214,46 @@ def _run_one(index: int, check: dict, root: Path, directory: Path, default_timeo
 def run(request_path: Path) -> int:
     request = json.loads(request_path.read_text(encoding="utf-8"))
     directory = request_path.parent
-    _STOP.clear()
-    scope = str(request.get("scope") or "self")
-    root = Path(request["root"]) if scope == "windows" else Path(request["root"]).resolve()
+    import forge_verify_remote
+    # An old result is immutable. A second supervisor may read it, never
+    # replace it. Check the authority before choosing even a local executor.
+    scope = str(request.get('scope') or 'self')
+    result_path = directory / 'result.json'
+    if directory.parent.name == 'verifications':
+        owner = forge_verify_remote._read(directory.parent.parent / 'task.json')
+        expected = str(owner.get('scope') or 'self')
+        if (not owner or owner.get('id') != directory.parent.parent.name
+                or request.get('task_id') != owner.get('id') or request.get('id') != directory.name
+                or request.get('scope', 'self') != expected or expected not in {'host', 'windows', 'self'}
+                or not owner.get('root') or request.get('root') != owner.get('root')
+                or (request.get('root_binding') or {}) != (owner.get('root_binding') or {})
+                or (request.get('device_id') or '') != (owner.get('device_id') or '')
+                or request.get('verification_custody') != 'check-tree-v1'):
+            if not result_path.exists() and not (directory / 'stop.json').exists():
+                _write(directory / 'stop.json', {'state': 'unresolved', 'note': 'matrix_authority_unproven', 'at': _now()})
+            return 2
+        scope = expected
+    if result_path.exists():
+        status = forge_verify_remote.result_status(request, forge_verify_remote._read(result_path), scope=scope)
+        if status in {'passed', 'passed_with_skips', 'done'}:
+            return 0
+        return 1 if status in forge_verify_remote.MATRIX_TERMINAL else 2
+    if (directory / 'state.json').exists() or (directory / 'stop.json').exists():
+        # A first supervisor may still be running. Do not write into its
+        # journal or replace its stop receipt on a duplicate delivery.
+        return 2
+    try:
+        # O_EXCL closes the race between two fresh deliveries; the claim
+        # remains as evidence even when the first state write was interrupted.
+        with (directory / 'matrix.claim').open('x', encoding='ascii') as claim:
+            claim.write(str(os.getpid()))
+    except FileExistsError:
+        return 2
+    root = Path(request['root']) if scope in {'host', 'windows'} else Path(request['root']).resolve()
     checks = [row for row in (request.get("checks") or []) if str(row.get("command") or "").strip()]
+    if not checks or len(checks) != len(request['checks']):
+        _write(directory / 'stop.json', {'state': 'unresolved', 'note': 'invalid_matrix', 'at': _now()})
+        return 2
     parallel = max(1, min(int(request.get("max_parallel") or 4), 8))
     timeout = max(0, int(request.get("timeout") or MATRIX_DEADLINE_SEC))
     # Номер супервизора без метки рождения — это приглашение убить постороннего:
@@ -281,7 +293,7 @@ def run(request_path: Path) -> int:
                 state["liveness"] = note
                 _write(directory / "state.json", state)
             return 2
-        if _stop_requested(directory):
+        if _stop_requested(directory) or any(row.get('status') == 'stopped' for row in results):
             final_status = "stopped"
         # The request's HEAD tree is a reuse key only if the same clean worktree
         # still exists after all checks. A check (or another worker) may edit
@@ -318,6 +330,12 @@ def run(request_path: Path) -> int:
                                              "result_status": "stopped"})
         return 0 if final_status in {"passed", "passed_with_skips"} else 1
     except BaseException as exc:  # noqa: BLE001
+        if result_path.exists():
+            # Publication succeeded before writing the Stop receipt failed.
+            # Preserve the result verbatim; Stop can repair its own receipt.
+            _write(directory / 'stop.json', {'state': 'unresolved', 'at': _now(),
+                'note': f'stop_receipt_unconfirmed:{type(exc).__name__}'})
+            return 2
         live = [cid for cid, row in state["checks"].items()
                 if row.get("status") in {"starting", "running", "unknown"}]
         if live:

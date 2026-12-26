@@ -434,6 +434,21 @@ def confirm_started(new_root: Path, operation: str, *, proof):
             raise FileNotFoundError(data)
     config=load(new_root/'helene.json')
     if not isinstance(proof,dict):raise ValueError('Channel identity proof is absent')
+    if not proof.get('stopped'):
+        from . import agents
+        active, held = agents.update_roster(new_root)
+        if held != proof.get('pending_returns', {}):
+            raise ValueError('Returned profile changed during migration')
+        if held:
+            if (not active or [p.get('id') for p in proof.get('agents', [])] != [a.id for a in active]
+                    or any(r['tree'] not in note['data_paths'] for r in held.values())
+                    or not all(Path(p['selected']).is_dir() for p in note['source_paths'])):
+                raise ValueError('Returned profile data or active roster is unconfirmed')
+            primary = active[0]
+            config = load(primary.config)
+            if (proof.get('id') != primary.id or (config.get('mode') != 'remote'
+                    and proof.get('tree') != str(primary.tree.resolve()))):
+                raise ValueError('Migration profile identity differs')
     remote=config.get('mode')=='remote'
     if proof.get('stopped') is True:
         from . import owner_stop

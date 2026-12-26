@@ -49,7 +49,14 @@ def compile_relay(source, work, target, server):
                 info = zipfile.ZipInfo(path.relative_to(src).as_posix())
                 z.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     env = dict(os.environ, CARGO_TARGET_DIR=str(work / "rust"), CARGO_INCREMENTAL="0")
-    log = subprocess.check_output(["cargo", "test", "--lib", "--locked"], cwd=src, env=env)
+    # Relay's test fixtures share process state. Use its standalone CI order;
+    # keep the names of failures visible even when no passport can be written.
+    tests = subprocess.run(["cargo", "test", "--lib", "--locked", "--", "--test-threads=1"],
+                           cwd=src, env=env, stdout=subprocess.PIPE)
+    log = tests.stdout
+    if tests.returncode:
+        print(log.decode("utf8", "replace"), flush=True)
+        tests.check_returncode()
     print(log.decode("utf8", "replace").splitlines()[-2:])
     cmd = ["cargo", "build", "--release", "--locked"]
     build = work / "rust"
@@ -70,11 +77,11 @@ def compile_relay(source, work, target, server):
     name = "praxis-relay-headless" + (".exe" if os.name == "nt" else "")
     shutil.copy2(build / "release" / name, out / name)
     probe([*launcher, str(out / name)])
-    commit = json.loads((source / "RELEASE-ORIGIN.json").read_bytes())["commit"]
-    passport = dict(product="praxis-relay", version="1.4.2", edition="helene-3.6.0",
+    origin = json.loads((source / "RELEASE-ORIGIN.json").read_bytes())
+    passport = dict(product="praxis-relay", version="1.4.2", edition="helene-" + origin['version'],
                     base_commit="863b7bfd1ee8f408ff2d88d02c3b7f636af33c40",
                     upstream_commit="863b7bfd1ee8f408ff2d88d02c3b7f636af33c40",
-                    source_commit=commit, source_archive_sha256=digest(out / "source.zip"),
+                    source_commit=origin['commit'], source_archive_sha256=digest(out / "source.zip"),
                     native_platform=target, binary=dict(name=name, sha256=digest(out / name)),
                     qualification=dict(scope="cargo test --locked --lib, check-media", audio_limit=600,
                                        tests_sha256=hashlib.sha256(log).hexdigest()))

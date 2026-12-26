@@ -276,6 +276,10 @@ class ForgeEvents:
             import tasks
             from core import subagents
             blocked.update(subagents.event_key(*pair) for pair in tasks.selected_forge_pairs())
+            if (getattr(agent, '_helene_continuity', None) is not None
+                    and getattr(getattr(agent, 'work_cases', None), 'LINKED_WINDOW_PROTOCOL', None) == 1):
+                from localharness import case_dispatch
+                blocked.update(subagents.event_key(*pair) for pair in case_dispatch.forge_pairs())
             base = agent.BASE
             if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2" or (base / "memory/work/linked").is_dir():
                 owned, entered = work_return.pump_pass(

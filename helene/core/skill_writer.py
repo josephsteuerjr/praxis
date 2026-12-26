@@ -157,21 +157,77 @@ def _recover(skills: Path, journal: Path, transaction: dict) -> None:
     _publish(journal, None)
 
 
-def _plan(old, slug, name, content, metadata, resident, index_builder):
-    if not name.strip() or name.splitlines() != [name]:
+def _plan(old, slug, name, content, purpose, trigger, domains, resident, index_builder):
+    """Merge against the locked, post-recovery snapshot, never a second filesystem read."""
+    if not isinstance(name, str) or not name.strip() or name.splitlines() != [name]:
         raise ValueError("name")
-    body = content.strip()
-    if not body.startswith("#"):
-        body = f"# {name}\n\n{body}"
-    raw = _bytes(old["index"]) or b""
-    index = index_builder(slug, name, metadata["trigger"], source=raw.decode("utf-8"))
-    return {
-        "body": _updated((body + "\n").encode(), old["body"]),
-        "metadata": _updated((json.dumps(metadata, ensure_ascii=False, indent=2) + "\n").encode(),
-                             old["metadata"]),
-        "resident": _updated((resident + "\n").encode() if resident else None, old["resident"]),
-        "index": _updated(index.encode(), old["index"]),
-    }
+    creating = old["body"] is None
+    desired = dict(old)
+    if creating or content is not None:
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("content")
+        body = content.strip()
+        if not body.startswith("#"):
+            body = f"# {name}\n\n{body}"
+        desired["body"] = _updated((body + "\n").encode(), old["body"])
+
+    previous = {}
+    if old["metadata"] is not None:
+        try:
+            previous = json.loads(_bytes(old["metadata"]).decode("utf-8"))
+            resident_skills.validate_metadata(previous)
+        except (ValueError, RecursionError) as exc:
+            # Only an explicit replacement can repair an unreadable record.
+            if any(value is None for value in (content, purpose, trigger, domains, resident)):
+                raise ValueError("skill.json") from exc
+            previous = {}
+    # A legacy resident can still be active without its companion Markdown
+    # file. Restoring that body must not require invented metadata or drop
+    # the existing rule. An empty folder is not a legacy skill.
+    previously_live = old["metadata"] is None and bool((_bytes(old["resident"]) or b"").decode(
+        "utf-8", errors="ignore").strip())
+    legacy = old["metadata"] is None and (not creating or previously_live)
+    if resident is not None:
+        if not isinstance(resident, str):
+            raise ValueError("resident")
+        rule = resident.rstrip()
+        desired["resident"] = _updated((rule + "\n").encode() if rule else None, old["resident"])
+        if not rule and domains is None:
+            domains = []
+    elif domains == []:
+        desired["resident"] = None
+
+    if domains is None:
+        domains = previous.get("domains", ["always"] if previously_live else [])
+    # A legacy body edit or removal must not invent a trigger or promote an
+    # on-demand skill to an always-visible one.
+    keep_legacy = legacy and purpose is None and trigger is None and (
+        domains == [] or (previously_live and domains == ["always"]))
+    if not keep_legacy:
+        fields = {"schema": resident_skills.METADATA_SCHEMA, "domains": domains,
+                  "purpose": previous.get("purpose") if not creating and purpose is None else purpose,
+                  "trigger": previous.get("trigger") if not creating and trigger is None else trigger}
+        meta = resident_skills.validate_metadata(fields)
+        if "|" in meta["trigger"]:
+            raise ValueError("trigger")
+    raw_rule = _bytes(desired["resident"]) or b""
+    has_rule = bool(raw_rule.decode("utf-8", errors="ignore" if keep_legacy else "strict").strip())
+    if has_rule != bool(domains):
+        raise ValueError("resident_domains")
+    if keep_legacy:
+        return desired, domains
+    updated = {**previous, "schema": meta["schema"], "domains": meta["domains"]}
+    for key, value in (("purpose", purpose), ("trigger", trigger)):
+        if value is not None:
+            updated[key] = meta[key]
+    if updated != previous:
+        desired["metadata"] = _updated(
+            (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode(), old["metadata"])
+    if creating or trigger is not None:
+        raw = _bytes(old["index"]) or b""
+        index = index_builder(slug, name, meta["trigger"], source=raw.decode("utf-8"))
+        desired["index"] = _updated(index.encode(), old["index"])
+    return desired, meta["domains"]
 
 
 def _json_version(value: dict) -> dict:
@@ -196,8 +252,9 @@ def _writing_lock(state: Path):
         raise RecoveryRequired("в ходе записи сменился владелец замка")
 
 
-def write(skills: Path, state: Path, slug: str, name: str, content: str, *,
-          metadata: dict, resident: str, index_builder, on_written) -> dict:
+def write(skills: Path, state: Path, slug: str, name: str, content: str | None, *,
+          purpose: str | None, trigger: str | None, domains: list | None,
+          resident: str | None, index_builder, on_written) -> dict:
     journal = state / "skill-write.pending.json"
     with _writing_lock(state):
         try:
@@ -208,9 +265,10 @@ def write(skills: Path, state: Path, slug: str, name: str, content: str, *,
             raise RecoveryRequired("неразрешённая запись в skill-write.pending.json") from exc
         paths = _paths(skills, slug)
         before = {key: _version(path) for key, path in paths.items()}
-        desired = _plan(before, slug, name, content, metadata, resident, index_builder)
+        desired, selected = _plan(before, slug, name, content, purpose, trigger, domains,
+                                  resident, index_builder)
         changes = {key: (before[key], desired[key]) for key in paths if before[key] != desired[key]}
-        receipt = {"domains": metadata["domains"], "files": []}
+        receipt = {"domains": selected, "files": []}
         if not changes:
             return receipt
         transaction = {"slug": slug, "files": changes, "applied": [], "pending": None}
@@ -254,7 +312,7 @@ def write(skills: Path, state: Path, slug: str, name: str, content: str, *,
                 raise RecoveryRequired(f"skill-write.pending.json: {recovery}") from exc
             raise
         for key, (old, new) in changes.items():
-            path = paths[key].relative_to(skills).as_posix()
+            path = 'soul/skills/' + paths[key].relative_to(skills).as_posix()
             receipt["files"].append({
                 "path": path,
                 "before_sha256": None if old is None else hashlib.sha256(_bytes(old)).hexdigest(),

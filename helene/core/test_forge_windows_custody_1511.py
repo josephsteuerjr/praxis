@@ -19,6 +19,7 @@ from command_process import CommandProcess, WindowsJob
 @unittest.skipUnless(os.name == 'nt', 'native Windows Job ownership')
 class WindowsCustody(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)

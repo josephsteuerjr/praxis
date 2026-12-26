@@ -1,4 +1,4 @@
-"""Persistent DAG, mailbox and advisory ownership for Praxis Forge workers."""
+"""Durable participants, accepted inputs, peer mail and advisory file claims."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 import frame_language
+from forge_capacity import PRESSURE
 
 
 KINDS = {"finding", "question", "blocker", "contract", "result", "claim", "release"}
@@ -49,8 +50,29 @@ def _node_id(value: str) -> str:
     return clean[:64]
 
 
+TEAMS = {
+    'studio': (('designer-1', 'scout'), ('designer-2', 'scout'), ('engineer', 'scout'), ('scout', 'scout'), ('skeptic', 'scout')),
+    'trace': (('scout-path', 'scout'), ('scout-history', 'scout'), ('witness', 'scout'), ('experiment', 'scout')),
+    'jury': (('reviewer-1', 'reviewer'), ('reviewer-2', 'reviewer'), ('judge', 'scout')),
+}
+
+
 @frame_language.pinned
-def create(task_dir: Path, raw_plan: str | list | dict, *, max_parallel: int = 8) -> dict:
+def cast(spec: dict) -> list[dict]:
+    """Expand an explicit recipe into ordinary editable, read-only assignments."""
+    if not isinstance(spec, dict) or set(spec) != {'team', 'brief'}:
+        raise ValueError('use exactly team and brief, or supply your own nodes')
+    team, brief = spec['team'], spec['brief']
+    if not isinstance(team, str) or team not in TEAMS:
+        raise ValueError('team: ' + '|'.join(TEAMS))
+    if not isinstance(brief, str) or not brief.strip():
+        raise ValueError('team requires a common brief')
+    return [dict(id=nid, role=role, brief=frame_language.text('mesh.lens.' + nid) + '\n' + brief)
+            for nid, role in TEAMS[team]]
+
+
+@frame_language.pinned
+def create(task_dir: Path, raw_plan: str | list | dict, *, max_parallel: int | None = None) -> dict:
     if load(task_dir):
         raise ValueError(frame_language.text('forge.swarm.11'))
     if isinstance(raw_plan, str):
@@ -58,8 +80,12 @@ def create(task_dir: Path, raw_plan: str | list | dict, *, max_parallel: int = 8
             raw_plan = json.loads(raw_plan)
         except ValueError as exc:
             raise ValueError(frame_language.text('forge.swarm.12', v1=f'{exc}')) from exc
+    if max_parallel is not None and (type(max_parallel) is not int or max_parallel <= 0):
+        raise ValueError(frame_language.text('mesh.cap'))
     if isinstance(raw_plan, dict):
-        raw_nodes = raw_plan.get("nodes") or []
+        if 'max_parallel' in raw_plan:
+            raise ValueError('pass max_parallel alongside plan, not inside it')
+        raw_nodes = cast(raw_plan) if 'team' in raw_plan else raw_plan.get("nodes") or []
     else:
         raw_nodes = raw_plan or []
     if not isinstance(raw_nodes, list) or not raw_nodes:
@@ -82,6 +108,7 @@ def create(task_dir: Path, raw_plan: str | list | dict, *, max_parallel: int = 8
         deps = [_node_id(dep) for dep in (item.get("deps") or [])]
         owns = [str(path).replace("\\", "/") for path in (item.get("owns") or []) if str(path).strip()]
         nodes.append({"id": nid, "role": role, "brief": brief, "deps": deps,
+                      "model": str(item.get('model') or '').strip(),
                       "phase": str(item.get("phase") or ""),
                       "success_criteria": list(item.get("success_criteria") or []),
                       "owns": owns, "status": "pending", "agent_id": "", "attempts": []})
@@ -109,7 +136,7 @@ def create(task_dir: Path, raw_plan: str | list | dict, *, max_parallel: int = 8
     for nid in graph:
         visit(nid)
     plan = {"version": 2, "created": _now(), "updated": _now(),
-            "max_parallel": max(1, min(int(max_parallel or 8), 32)), "nodes": nodes}
+            "max_parallel": max_parallel, "nodes": nodes}
     _atomic(_plan_path(task_dir), plan)
     return plan
 
@@ -162,6 +189,8 @@ def refresh(task_dir: Path, agent_state: Callable[[str], dict], *, persist: bool
         aid = str(node.get("agent_id") or "")
         if not aid:
             continue
+        if (node.get('mesh_cancel') or {}).get('state') == 'confirmed':
+            continue
         state = agent_state(aid)
         status = str(state.get("status") or "lost")
         digest = str(state.get("result_sha256") or "")
@@ -173,6 +202,7 @@ def refresh(task_dir: Path, agent_state: Callable[[str], dict], *, persist: bool
                   "stopped": "stopped", "lost": "lost", "unknown": "unknown",
                   "queued": "queued", "stalled": "stalled"}.get(status, "running")
         updates = {"status": mapped, "execution_status": status,
+                   "request_sha256": state.get('request_sha256', ''),
                    "result_sha256": digest, "acceptance": decision.get("disposition") or "pending",
                    "accepted_sha256": digest if accepted else "",
                    "queued_reason": str(state.get("queued_reason") or ""),
@@ -206,6 +236,17 @@ def refresh(task_dir: Path, agent_state: Callable[[str], dict], *, persist: bool
     return plan
 
 
+def slots_left(plan: dict, used: int) -> int:
+    # Omission on new plans follows the live team, including future spawns.
+    # A missing key on a legacy document retains the old fallback of one.
+    limit = plan.get('max_parallel', 1)
+    return max(0, (len(plan['nodes']) if limit is None else int(limit)) - used)
+
+
+def full(plan: dict, used: int) -> bool:
+    return slots_left(plan, used) == 0
+
+
 @frame_language.pinned
 def ready_nodes(plan: dict) -> list[dict]:
     nodes = plan.get("nodes") or []
@@ -215,13 +256,11 @@ def ready_nodes(plan: dict) -> list[dict]:
     by_id = {node["id"]: node for node in nodes}
     # A queued attempt bound to an old dependency cannot start. Retain its
     # identity/history, but let upstream repair use the otherwise idle slot.
-    running = sum(1 for node in nodes
-                  if node.get("status") in {"starting", "running", "unknown"}
-                  or (node.get("status") == "queued" and not dependency_reason(node, by_id)))
-    slots = max(0, int(plan.get("max_parallel") or 1) - running)
+    running = occupied(plan)
+    slots = slots_left(plan, running)
     ready = []
     for node in nodes:
-        if node.get("status") != "pending":
+        if node.get("status") != "pending" or node.get('mesh_cancel'):
             continue
         deps = node.get("deps") or []
         if all(accepted.get(dep) for dep in deps):
@@ -235,6 +274,16 @@ def ready_nodes(plan: dict) -> list[dict]:
     return ready[:slots]
 
 
+def occupied(plan: dict, *, queued: bool = True, exclude: str = '') -> int:
+    by_id = {node['id']: node for node in plan.get('nodes', [])}
+    return sum(1 for node in by_id.values() if node['id'] != exclude
+               if node.get('status') in {'starting', 'unknown'}
+               or (node.get('status') == 'running' and not node.get('mesh_wait'))
+               or (queued and node.get('status') == 'queued'
+                   and not str(node.get('queued_reason')).startswith(PRESSURE)
+                   and not dependency_reason(node, by_id)))
+
+
 @frame_language.pinned
 def rework(task_dir: Path, node_id: str, brief: str, result_sha256: str) -> dict:
     """Keep the logical DAG node but retain every immutable previous unit/result."""
@@ -242,11 +291,14 @@ def rework(task_dir: Path, node_id: str, brief: str, result_sha256: str) -> dict
     node = next((n for n in plan.get("nodes", []) if n.get("id") == node_id), None)
     if not node or not node.get("agent_id") or not brief.strip():
         raise ValueError(frame_language.text('forge.swarm.24'))
+    if node.get('mesh_cancel'):
+        raise ValueError(frame_language.text('mesh.cancelled'))
     if (node.get("status") in {"starting", "running", "queued", "unknown"}
             or not result_sha256 or node.get("result_sha256") != result_sha256):
         raise ValueError(frame_language.text('forge.swarm.25'))
     prior = {key: value for key, value in node.items() if key != "attempts"}
     node.setdefault("attempts", []).append(prior)
+    node.pop('mesh_wait', None)
     node.update(previous_unit_id=node["agent_id"], previous_result_sha256=result_sha256,
                 agent_id="", brief=brief.strip(), status="pending", execution_status="pending",
                 result_sha256="", acceptance="pending", accepted_sha256="", finished="",
@@ -314,11 +366,13 @@ def mailbox(task_dir: Path, limit: int = 100) -> list[dict]:
 def summary(plan: dict, messages: list[dict] | None = None) -> str:
     if not plan:
         return frame_language.text('forge.swarm.27')
-    lines = [f"swarm max_parallel={plan.get('max_parallel')} updated={plan.get('updated')}"]
+    lines = [f"swarm max_parallel={plan.get('max_parallel', 1) or 'auto'} updated={plan.get('updated')}"]
     for node in plan.get("nodes") or []:
         deps = ",".join(node.get("deps") or []) or "-"
         owns = ",".join(node.get("owns") or []) or "-"
         lines.append(f"- {node.get('id')} [{node.get('status')}] {node.get('role')} "
+                     f"parent={node.get('parent_id') or '-'} wait={node.get('mesh_wait') or '-'} "
+                     f"cancel={(node.get('mesh_cancel') or {}).get('state') or '-'} "
                      f"phase={node.get('phase') or '-'} acceptance={node.get('acceptance') or 'pending'} "
                      f"sha256={node.get('result_sha256') or '-'} "
                      f"agent={node.get('agent_id') or '-'} deps={deps} owns={owns}: {node.get('brief')}"

@@ -27,9 +27,9 @@ def _policy(limit=1_000_000, reserve=2048):
 
 
 def _llm():
-    # The transport conversion is deliberately a double in this standalone exercise.
-    return SimpleNamespace(messages_to_openai=lambda messages: json.loads(json.dumps(messages)),
-                           tools_to_openai=lambda tools: tools, system_text=lambda text: text)
+    # Fake the SDK answer, not the lowering that admission and replay verify.
+    import llm
+    return llm
 
 
 def _tools(*items):

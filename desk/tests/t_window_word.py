@@ -20,6 +20,7 @@ import json
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 
@@ -40,7 +41,8 @@ class _Envelope:
 class _Media:
     def __init__(self, path: str):
         self.path, self.caption, self.kind = path, "снимок", "photo"
-        self.target_chat_id, self.voice_note = "", False
+        self.target_chat_id, self.voice_note = 'window', False
+        self.queue_id, self.scope, self.run_id = 'shot', 'owner', 'run-2'
 
 
 class _Ctx:
@@ -51,10 +53,33 @@ class _Ctx:
 class _StubAgent:
     """Дерево: пишет запись хода и возвращает конверт; расписки доставки считает."""
     ChannelContext = _Ctx
+    _TELEGRAM_TEXT_PLAN_SCHEMA = 'praxis.telegram.text-plan.v1'
+    DirectSendRefusal = type('Refusal', (str,), {})
 
     def __init__(self, tree: Path, row: dict, envelope: _Envelope):
         self.tree, self.row, self.envelope = tree, row, envelope
         self.receipts: list[tuple] = []
+        self._helene_continuity = types.SimpleNamespace(agent=self, verify_local_owner=lambda *a: None)
+
+    def _media_spool(self):
+        return types.SimpleNamespace(enqueue=lambda item: item, pending=lambda: self.envelope.outbound,
+                                     validate_outbound=lambda item, **kw: item,
+                                     ready=lambda key: True, note_pending=lambda *a: None,
+                                     discard=lambda key, **kw: True)
+
+    def _delivery_evidence(self, run_id):
+        return dict(delivery_chat_id='window', expected_media_queue_ids=['shot'],
+                    started_media_queue_ids=[], legacy_media_ambiguous=False,
+                    refused_media_queue_ids=[], media_message_ids={})
+
+    def context(self, run_id):
+        return types.SimpleNamespace(delivery_chat_id='window', scope='owner')
+
+    def run_delivery_media_started(self, run_id, queue_id):
+        self.receipts.append(('media_started', queue_id))
+
+    def run_delivery_media_result(self, run_id, queue_id, **kwargs):
+        self.receipts.append(('media', queue_id, kwargs))
 
     def voice_turn_envelope(self, chat_id, convo, speaker, *, ctx, history,
                             current_text, orient):
@@ -71,11 +96,16 @@ class _StubAgent:
     def status(self, run_id):
         return {"status": self.row.get("run_status", "running")}
 
+    manifest = status
+
     def run_delivery_started(self, run_id, **kw):
         self.receipts.append(("started", run_id))
 
     def run_delivery_text_accepted(self, run_id, *, text):
         self.receipts.append(("text", text))
+
+    def run_delivery_text_chunk_accepted(self, run_id, **kwargs):
+        self.receipts.append(('chunk', run_id, kwargs))
 
     def run_delivery_finalize_recovered(self, run_id):
         self.receipts.append(("finalize", run_id))

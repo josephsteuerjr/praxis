@@ -267,12 +267,29 @@ class FinishKeepsBlockedMergeHonest(unittest.TestCase):
                                      encoding="utf-8")
         return row
 
+    @staticmethod
+    def submission(state, text):
+        def submit(pid, *args, _operation, **kwargs):
+            facts = {'merge_sha': 'a'*40} if state == 'merged' else {}
+            receipt = forge.forge_finish.seal(_operation, state, proposal_id=pid, message=text, **facts)
+            return forge.selfdev.SubmitReply(text, status='merged' if state == 'merged' else 'refused',
+                                             receipt=receipt)
+        return submit
+
+    def test_unbound_status_alone_does_not_publish(self):
+        self._proposal_task()
+        reply = forge.selfdev.SubmitReply('merged', status='merged')
+        with mock.patch.object(forge.selfdev, 'submit', return_value=reply):
+            result = forge._finish_unlocked('code-notmerged', review='r', survey={})
+        self.assertIsNone(forge.forge_finish.proof(result.receipt))
+        self.assertTrue(forge.get('code-notmerged')['finish_pending'])
+
     def test_not_merged_submission_keeps_task_active(self):
         self._proposal_task()
         survey = {"changed": [], "notes": [], "verification_before": {}}
         with mock.patch.object(
                 forge.selfdev, "submit",
-                return_value=forge.selfdev.SubmitReply("НЕ смёржено: гейт тестов красный, BLOCKED гнома", status="refused")), \
+                side_effect=self.submission('blocked', "НЕ смёржено: гейт тестов красный, BLOCKED гнома")), \
              mock.patch.object(forge, "_finish_survey", return_value=survey):
             out = forge._finish_unlocked("code-notmerged", title="t",
                                          review="r", checked="c")
@@ -287,7 +304,7 @@ class FinishKeepsBlockedMergeHonest(unittest.TestCase):
         survey = {"changed": [], "notes": [], "verification_before": {}}
         with mock.patch.object(
                 forge.selfdev, "submit",
-                return_value=forge.selfdev.SubmitReply("Смёржено в proposal/prop-1 (main)", status="merged")), \
+                side_effect=self.submission('merged', "Смёржено в proposal/prop-1 (main)")), \
              mock.patch.object(forge, "_finish_survey", return_value=survey):
             out = forge._finish_unlocked("code-notmerged", title="t",
                                          review="r", checked="c")

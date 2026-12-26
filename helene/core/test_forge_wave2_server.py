@@ -26,6 +26,8 @@ import forge_worker
 
 class ServerWave2(unittest.TestCase):
     def setUp(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(mock.patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.base=Path(self.tmp.name);self.root=self.base/'project';self.root.mkdir()
         (self.root/'code.py').write_text('answer = 1\n')

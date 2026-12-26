@@ -24,7 +24,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-                           KeyboardButtonRequestUsers, MenuButtonDefault, Message,
+                           KeyboardButtonRequestUsers, LinkPreviewOptions, MenuButtonDefault, Message,
                            ReplyKeyboardMarkup, WebAppInfo)
 from dotenv import load_dotenv
 
@@ -34,7 +34,8 @@ import immune
 import mailer
 import selfdev
 import mailroom
-import mailer
+import mail_text
+import frame_language
 import interface_language
 import memory_viz
 import panel
@@ -248,13 +249,29 @@ def _praxis_viewer(request: web.Request) -> praxis_app.Viewer | None:
 #  обработчиков, а весь трафик на / был сканерами (.env, .git/config, phpinfo.php).
 # --------------------------------------------------------------------------- #
 
-def _preview(e: dict, n: int = 200) -> dict:
+@interface_language.localized
+def _preview(e: dict, n: int = mail_text.PREVIEW_LIMIT) -> dict:
     """Компактная карточка письма для списка (без полного тела)."""
+    return _preview_data(e, n)
+
+
+_preview_data = mailroom.preview_data
+
+
+def _mail_notice(entry: dict) -> str:
     with interface_language.use():
-        subject = mailroom.subject_text(e)
-    return {"hash": e.get("hash"), "from": e.get("from", ""), "subject": subject,
-            "status": e.get("status", ""), "date": e.get("date", ""),
-            "preview": (e.get("body", "") or "")[:n], "has_draft": bool((e.get("draft") or "").strip())}
+        card = _preview_data(entry, mail_text.PREVIEW_LIMIT)
+        lines = [frame_language.text('mail.result.inbox_notice', hash=card['hash'],
+                                     sender=mail_text.preview(card['from'], 180)[0],
+                                     subject=mail_text.preview(card['subject'], 180)[0]),
+                 '', card['preview'] or frame_language.text('mail.result.empty_body')]
+        if card['preview_truncated']:
+            lines.append(frame_language.text('mail.result.preview_cut'))
+        if extent := mailroom.body_extent(entry):
+            lines.append(extent)
+        if card['attachment_name_count']:
+            lines.append(frame_language.text('mail.result.preview_names', count=card['attachment_name_count']))
+        return '\n'.join(lines)
 
 
 async def api_compose(request: web.Request):
@@ -1809,11 +1826,10 @@ async def _poll(bot: Bot) -> None:
             msgs = await asyncio.to_thread(mailer.fetch, FETCH_LIMIT, False)
             added = await asyncio.to_thread(mailroom.ingest, msgs)
             for e in added:
-                body = (e.get("body", "") or "")[:200]
                 try:
                     await bot.send_message(
-                        OWNER_ID,
-                        f"📬 Новое письмо `{e['hash']}`\nОт: {e['from']}\nТема: {e['subject']}\n\n{body}",
+                        OWNER_ID, _mail_notice(e), parse_mode=None,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
                     )
                 except Exception:
                     # напр. «chat not found» — владелец ещё не нажал Start у бота. Письмо уже в ящике,

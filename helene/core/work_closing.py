@@ -81,7 +81,8 @@ def owner(base, row, claim, ctx, manager):
     work._check(action in ("block", "defer", "drop", "finish")
                 and type(revision) is int and revision == row["revision"]
                 and type(claim.get("version")) is int and revision > claim["version"]
-                and row["author_phase"] == row["phase"] == work.CHOICES[action]
+                and row["author_phase"] == work.CHOICES[action]
+                and row["phase"] in (row["author_phase"], "reporting")
                 and not row.get("reconciliation") and not claim.get("run_unverified")
                 and claim.get("created") is True and claim.get("proof")
                 and claim.get("presented") == claim["keys"] and claim["keys"]
@@ -110,7 +111,7 @@ def owner(base, row, claim, ctx, manager):
     # call, never the first bundle's, and a quiet or muted one revokes the close.
     supplemented = {key: s for s in work_return._supplements(claim) for key in s["keys"]}
     work._check(all(receipt.get(k) == entry.get(k) for k in
-                    ("results", "checks", "personal_proofs", "resume_on"))
+                    ("results", "checks", "personal_proofs", "resume_on", "resume_barrier"))
                 and all(row["results"][k].get("decision") == origin["call_key"]
                         and not row["results"][k].get("superseded")
                         and work_return.presentation_valid(manager, row, k)

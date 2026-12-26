@@ -9,9 +9,20 @@ import unittest
 from unittest import mock
 import agent
 import llm
+import frame_language
 import memory_life as ml
 from test_coverage_vs_current import Base as MemoryBase, ROOM
 from test_layer7 import Base as AgentBase, FakeResp
+
+
+def offered_call(request, name, args):
+    """The edition normally offers native hands, not the legacy call pointer."""
+    offered = {tool.get('name') for tool in request['tools']}
+    if name in offered:
+        return dict(name=name, input=args)
+    if 'call' in offered:
+        return dict(name='call', input={'name': name, 'args_json': json.dumps(args)})
+    raise AssertionError(f'missing hand: {name}')
 
 class CurrentTurn(AgentBase):
     def test_prepare_author_apply_and_next_model_call(self):
@@ -48,8 +59,7 @@ class CurrentTurn(AgentBase):
                     return FakeResp('The authored recap is retained; unselected sources remain.')
                 client.step += 1
                 return types.SimpleNamespace(stop_reason='tool_use',content=[types.SimpleNamespace(
-                    type='tool_use',id='fold-'+str(client.step),name='call',
-                    input={'name':'memory_compact','args_json':json.dumps(args)})],
+                    type='tool_use', id='fold-'+str(client.step), **offered_call(kw, 'memory_compact', args))],
                     usage=types.SimpleNamespace(input_tokens=5,output_tokens=1))
         llm.use_test_client(Client())
         with mock.patch.multiple(ml, GROUP_HOT_LO=2, GROUP_HOT_HI=1000, GROUP_HOT_HARD_HI=1001, GROUP_HOT_TOKEN_CAP=1_000_000, GROUP_TAPE_CHARS=0), \
@@ -67,6 +77,8 @@ class CurrentTurn(AgentBase):
 
 
     def test_long_prepare_is_read_completely_before_current_turn_authorship(self):
+        # The explicit externalization marker asserted below is localized prose.
+        self.enterContext(frame_language.use("en"))
         memory = MemoryBase()
         memory.setUp()
         self.addCleanup(memory.tearDown)
@@ -88,17 +100,13 @@ class CurrentTurn(AgentBase):
             "END-SOURCE-2 and END-SOURCE-3. The remaining tail is not covered."
         )
 
-        def tool_response(call_id, name, args):
+        def tool_response(request, call_id, name, args):
             return types.SimpleNamespace(
                 stop_reason="tool_use",
                 content=[types.SimpleNamespace(
                     type="tool_use",
                     id=call_id,
-                    name="call",
-                    input={
-                        "name": name,
-                        "args_json": json.dumps(args),
-                    },
+                    **offered_call(request, name, args),
                 )],
                 usage=types.SimpleNamespace(
                     input_tokens=5, output_tokens=1),
@@ -120,11 +128,11 @@ class CurrentTurn(AgentBase):
             # otherwise-complete JSON response.
             return json.JSONDecoder().raw_decode(text)[0]
 
-        def read_request():
+        def read_request(request):
             state["read_calls"] += 1
             state["read_id"] = f"read-{state['read_calls']}"
             return tool_response(
-                state["read_id"],
+                request, state["read_id"],
                 "read_run_result",
                 {
                     "result": state["result_id"],
@@ -153,13 +161,13 @@ class CurrentTurn(AgentBase):
                 if state["phase"] == "prepare":
                     state["phase"] = "prepared"
                     return tool_response(
-                        "prepare", "memory_compact",
+                        kw, "prepare", "memory_compact",
                         {"action": "prepare", "place": ROOM, "limit": 3},
                     )
 
                 if state["phase"] == "prepared":
                     shown = result_text(kw, "prepare")
-                    self.assertIn("chars externalized", shown, shown)
+                    self.assertIn("characters are in the full result", shown, shown)
                     marker = re.search(
                         r"\[ResultRef run=(\S+) id=(\S+) "
                         r"path=\S+ sha256=([0-9a-f]{64}) size=(\d+) ",
@@ -174,11 +182,11 @@ class CurrentTurn(AgentBase):
                         phase="reading",
                     )
                     self.assertGreater(state["size"], 4000)
-                    return read_request()
+                    return read_request(kw)
 
                 if state["phase"] == "reading":
                     shown = result_text(kw, state["read_id"])
-                    self.assertNotIn("chars externalized", shown, shown)
+                    self.assertNotIn("characters are in the full result", shown, shown)
                     page = decode_result(shown)
                     self.assertEqual(page["run_id"], state["run_id"])
                     self.assertEqual(page["sha256"], state["sha256"])
@@ -192,7 +200,7 @@ class CurrentTurn(AgentBase):
                     chunks.append(chunk)
                     state["offset"] = page["next_offset"]
                     if not page["eof"]:
-                        return read_request()
+                        return read_request(kw)
 
                     raw = b"".join(chunks)
                     self.assertEqual(len(raw), state["size"])
@@ -210,7 +218,7 @@ class CurrentTurn(AgentBase):
                         source["id"] for source in prepared["sources"]]
                     state["phase"] = "folded"
                     return tool_response(
-                        "fold", "memory_compact",
+                        kw, "fold", "memory_compact",
                         {
                             "action": "fold",
                             "place": ROOM,

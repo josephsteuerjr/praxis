@@ -191,6 +191,26 @@ def _fold_operation(room, queued, processing, receipt, reader, paused, now):
     return None
 
 
+def _room_offer(tree: Path, room: str):
+    # The desk runs separately from the core and cannot import memory_life.
+    def fields(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError('duplicate offer field')
+        return values
+
+    try:
+        book = json.loads((_state_dir(tree) / 'fold_offers.json').read_text(encoding='utf-8'),
+                          object_pairs_hook=fields)
+    except FileNotFoundError:
+        return 'absent', None
+    except (OSError, ValueError, RecursionError):
+        return 'unavailable', None
+    if not isinstance(book, dict) or not all(isinstance(row, dict) for row in book.values()):
+        return 'unavailable', None
+    return ('present', book[room]) if room in book else ('absent', None)
+
+
 def fold_state(tree: Path, room: str) -> dict:
     """Сколько в горячей памяти места, её пороги, идёт ли свёртка и чем кончилась.
     `hot` — None, если состояния памяти этого места ещё нет (или оно не под этим именем)."""
@@ -199,7 +219,7 @@ def fold_state(tree: Path, room: str) -> dict:
     life = _life_state(tree, room)
     hot_rows = life.get('hot') if isinstance(life.get('hot'), list) else []
     hot = len(hot_rows) if isinstance(life.get("hot"), list) else None
-    offers = _read(_state_dir(tree) / "fold_offers.json")
+    offer_state, offer = _room_offer(tree, room)
     ctl = Path(tree) / "memory" / ".control"
     queued = _read(ctl / FOLD_REQUEST)
     processing = _read(ctl / FOLD_PROCESSING)
@@ -232,7 +252,7 @@ def fold_state(tree: Path, room: str) -> dict:
             "policy_source": "runtime" if bounds else "core_defaults",
             "operation": operation, "paused": paused,
             "delivery": delivery,
-            "offer": offers.get(room) if isinstance(offers.get(room), dict) else None,
+            "offer": offer, "offer_state": offer_state,
             "pending": pending if pending.get("room") == room else None,
             "receipt": receipt if receipt.get("room") == room else None}
 

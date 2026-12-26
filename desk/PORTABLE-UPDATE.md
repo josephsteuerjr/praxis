@@ -25,3 +25,30 @@ Manual archive launches never acquire that cleanup authority.
 
 Implementation status is recorded in the task checkpoint; this document is
 the accepted contract and does not itself assert qualification.
+
+## Actual recovery boundaries (December 2026)
+
+The five-minute trial above describes `portable_switch`, not every updater.
+`clean_update` retires the old program after startup acknowledgement and
+data separation. Until that acknowledgement, a failed launch can move the
+relocated data back after the new process is stopped. After acknowledgement,
+cleanup can be incomplete: do not run the previous program from leftovers.
+Check `python-migration.json` for `startup_proof`, `cleanup_errors` and
+`retirement.old_folder_removed`. A missing value does not mean removal.
+`python_source_updater` can instead apply an in-place overlay; its recovery
+journal is not a backup. It can restore the old program before startup commit
+and retire unchanged previous files after commit. Neither path promises to
+undo changes to live memory. Back up the profile before changing versions.
+
+Returned profiles marked `return_pending` retain their launch hold. Migration
+checks their server-stop receipts and data rather than waiting for nonexistent
+channels. Other active profiles must still prove readiness. Resume only after
+checking the returned profile. If all profiles are pending, a migration cannot
+claim active readiness. Global Stop retains its separate acknowledgement.
+
+Moving `helene.json` can change the local owner binding even without an owner
+edit. Existing window commitments are then hidden, not adopted. Do not run
+both copies. Check the original profile and chat. For an uncertain report in
+the original profile, **Check archive** reads the task revision and exact
+message receipt (up to 32 MiB of archive). A match is not proof of readership;
+no match is not permission to resend. The button never edits or sends.

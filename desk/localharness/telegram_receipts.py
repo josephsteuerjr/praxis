@@ -79,7 +79,7 @@ class BotApiDeliveryRefused(RuntimeError):
         super().__init__(f'Telegram permanently refused delivery ({self.code}); original text is retained')
 
 
-def once(tree, key, identity, send, *, preflight=None):
+def once(tree, key, identity, send, *, preflight=None, reconcile_only=False):
     from localharness.package_notice import write
     root = Path(tree)/'memory/.state/telegram-receipts'
     root.mkdir(parents=True, exist_ok=True)
@@ -104,7 +104,7 @@ def once(tree, key, identity, send, *, preflight=None):
     row = previous()
     if row and row.get('state') == 'accepted': return accepted(row)
     if row and row.get('state') == 'refused': raise BotApiDeliveryRefused(row['code'])
-    if row and row.get('state') != 'retryable':
+    if (row and row.get('state') != 'retryable') or (reconcile_only and not row):
         raise UnknownDelivery('Telegram acceptance is unknown; automatic resend suspended; receipt '+name)
     try:
         fd = os.open(lease, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -117,7 +117,7 @@ def once(tree, key, identity, send, *, preflight=None):
         row = previous()
         if row and row.get('state') == 'accepted': return accepted(row)
         if row and row.get('state') == 'refused': raise BotApiDeliveryRefused(row['code'])
-        if row and row.get('state') != 'retryable':
+        if (row and row.get('state') != 'retryable') or (reconcile_only and not row):
             raise UnknownDelivery('Telegram acceptance is unknown; inspect '+name)
         record = {'schema':1, 'identity':identity, 'state':'sending', 'at':time.time()}
         write(path,record)  # durable intent BEFORE the HTTP side effect

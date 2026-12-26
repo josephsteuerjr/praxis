@@ -73,8 +73,9 @@ class _Endpoint:
         if call is None:
             return self.endpoint.create(*args, **kwargs)
         tier = call['selected']
-        if tier == 'priority' and not codex(self.spec):
-            raise ValueError('Fast mode requires a configured Codex subscription route')
+        if tier == 'priority' and (not codex(self.spec) or self.spec != call['primary']
+                                   or kwargs.get('model') not in call['models']):
+            tier = None
         if str(self.spec.get('provider') or '').casefold() not in ('', 'relay', 'openai'):
             tier = None
         if tier is not None:
@@ -152,16 +153,14 @@ def install(module, tree):
 
     def client_for(framework):
         spec = (module._config().get('frameworks') or {}).get(framework) or {}
-        call = _CALL.get()
         protocol = spec.get('protocol') or framework
-        if call is not None and call['selected'] == 'priority' and not codex(spec):
-            raise ValueError('Fast mode requires a configured Codex subscription route')
         client = original_client(framework)
         return _Client(client, spec) if client is not None and protocol in ('openai', 'anthropic') else client
 
     @wraps(original_chat)
     def chat(role, *args, **kwargs):
         selected = normalize(kwargs.pop('service_tier', None))
+        inherited = selected is None
         if selected is None:
             selected = normalize(((module._config().get('roles') or {}).get(role) or {}).get('service_tier'))
         cfg = module._config()
@@ -172,7 +171,14 @@ def install(module, tree):
             effort = (cfg.get('roles', {}).get(role) or {}).get('reasoning_effort')
         if codex(spec) and effort and (effort == 'none' or effort not in module.REASONING_EFFORTS):
             raise ValueError('Codex reasoning effort is unsupported by this transport')
-        call = {'selected': selected, 'requested': None, 'actual': None, 'attempted': False}
+        settings = (cfg.get('roles') or {}).get(role) or {}
+        requested_model = kwargs.get('model') or settings.get('model')
+        if inherited and (account != settings.get('framework') or requested_model != settings.get('model')):
+            selected = None
+        if selected == 'priority' and not codex(spec):
+            raise ValueError('Fast mode requires a configured Codex subscription route')
+        call = {'selected': selected, 'requested': None, 'actual': None, 'attempted': False,
+                'primary': dict(spec), 'models': (requested_model, settings.get('fallback_model'))}
         token = _CALL.set(call)
         try:
             response = original_chat(role, *args, **kwargs)

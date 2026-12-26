@@ -37,6 +37,8 @@ class ForgeCase(unittest.TestCase):
         self.assertEqual(spawn.call_args.kwargs["model"], "gpt-5.6-terra")
 
     def setUp(self):
+        # Exercise the scheduler, independent of this test host's spare RAM.
+        self.enterContext(mock.patch('forge_capacity.room_bytes', return_value=16 * 1024**3))
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
         self.project = self.base / "project"

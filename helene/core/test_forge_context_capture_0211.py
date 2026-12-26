@@ -37,6 +37,7 @@ class CapturedContext(unittest.TestCase):
         script='''import json,sys
 from pathlib import Path
 from unittest import mock
+sys.path[:0]=json.loads(sys.argv[4])
 import forge,forge_worker,run_context
 p=Path(sys.argv[1]); base=Path(sys.argv[2])
 forge.BASE=base;forge.STATE_DIR=base/'memory/.forge';forge.TASKS_DIR=p.parents[3]
@@ -52,8 +53,12 @@ with run_context.bind_run(ambient),mock.patch.object(forge_worker.llm,'chat',sid
  model.assert_not_called()
  assert run_context.current_run()==ambient
 '''
-        process=subprocess.Popen([sys.executable,'-B','-c',script,str(path),str(self.base),
-                               json.dumps(self.context('B').to_dict())],
+        # The portable Windows interpreter uses an isolated ._pth and does not
+        # add cwd. Load the same composed files as the parent, never another installation.
+        tree = Path(forge.__file__).resolve().parent
+        roots = [tree, tree/'pyhands', tree.parent/'app', tree.parent/'app/localharness']
+        process=subprocess.Popen([sys.executable,'-B','-X','utf8','-c',script,str(path),str(self.base),
+                               json.dumps(self.context('B').to_dict()), json.dumps(list(map(str, roots)))],
                               cwd=Path(forge.__file__).parent,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         if not wait:return process,evidence
         return self.binding_result((process,evidence))

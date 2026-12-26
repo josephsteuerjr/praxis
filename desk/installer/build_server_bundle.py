@@ -21,6 +21,13 @@ def relay_bytes(path,arch):
     return raw
 
 
+def requirements(core):
+    # The actual Hélène runner, not the historical channel-only desk flavor.
+    runner = dict.fromkeys([*deskpkg.DEPS_CHANNEL, *deskpkg.DEPS_RUNNER, 'PyYAML', 'psutil', 'PySocks'])
+    base = core['requirements.txt'].data.decode('utf8')
+    return (base + '\n# Server channel and local runner\n' + '\n'.join(runner) + '\n').encode()
+
+
 def build(source,output,*,version,arch,relay):
     source,output,relay=(Path(p).resolve() for p in (source,output,relay))
     if arch not in ('arm64','x86_64'):raise ValueError('Unsupported server architecture')
@@ -42,11 +49,11 @@ def build(source,output,*,version,arch,relay):
         archive_modes[name] = mode
     def record(name,value):write(name,(json.dumps(value,ensure_ascii=False,indent=2)+'\n').encode())
     for name,entry in core.items():write('tree/'+name,entry.data,int(entry.mode[-3:],8))
+    # Regenerated below. Don't attribute the new inventory to the legacy file's bytes.
+    prints='server/updater/shipped-code.json'
+    app.pop(prints,None)
     for name,entry in app.items():write(name,entry.data,int(entry.mode[-3:],8))
-    # These dependencies power the actual Hélène runner; GUI wheels are excluded.
-    requirements=core['requirements.txt'].data.decode('utf8')+'\n# Server channel and local runner\n'
-    requirements+='\n'.join(dict.fromkeys([*deskpkg.DEPS_CHANNEL,*deskpkg.DEPS_RUNNER,'PyYAML','psutil','PySocks']))+'\n'
-    write('requirements.txt',requirements.encode())
+    write('requirements.txt',requirements(core))
     for name in ('LICENSE','NOTICE'):write(name,(source/name).read_bytes())
     for name in ('licenses/media/LGPL-3.txt','licenses/media/GPL-3.txt'):
         if (source/'desk/installer'/name).is_file():
@@ -73,10 +80,11 @@ def build(source,output,*,version,arch,relay):
         digest=digest('\n'.join(f'{k} {v}' for k,v in sorted(app_hashes.items())).encode())))
     sys.path.insert(0,str(source/'desk/server/updater'))
     import codecarry
-    record('server/updater/shipped-code.json',{version+'/server-'+target:codecarry.code_prints(output)})
+    record(prints,{version+'/server-'+target:codecarry.code_prints(output)})
     record('SERVER-SOURCE.json',dict(format='helene-server-source.v1',version=version,target=target,
         core={name:dict(origin=core_origins[name],sha256=digest(entry.data)) for name,entry in core.items()},
         application={name:dict(origin=app_origins[name],sha256=digest(entry.data)) for name,entry in app.items()},
+        generated={prints:dict(sha256=digest((output/prints).read_bytes()))},
         relay_sha256=digest(binary)))
     archive=output.parent/f'Helene-{version}-server-{target}.zip'
     if archive.exists():raise FileExistsError(archive)

@@ -1393,6 +1393,7 @@ def _project_stream(source: Source, numbered: Iterable[tuple[int, str]],
                     corrupt: int = 0) -> tuple[list[dict], int]:
     rows: list[dict] = []
     seen_keys: set[str] = set()
+    desk_seen = False
     for line_no, line in numbered:
         if not line.strip():
             continue
@@ -1404,6 +1405,17 @@ def _project_stream(source: Source, numbered: Iterable[tuple[int, str]],
         if not isinstance(item, dict):
             corrupt += 1
             continue
+        if source.kind == 'run_event':
+            meta = item.get('metadata')
+            if (item.get('projection') == 'desk' or
+                    isinstance(meta, dict) and meta.get('projection') == 'desk'):
+                desk_seen = True
+                continue
+            # A task_control closure can quote the observation in both reason
+            # and details. Keep unrelated hands from the same run searchable.
+            if desk_seen and (item.get('kind') == 'status_changed' or
+                              item.get('tool') in ('task_control', 'end_turn')):
+                continue
         text = _json_text(item)
         automatic_text = text
         if source.kind == "computer_event" and item.get("goal"):

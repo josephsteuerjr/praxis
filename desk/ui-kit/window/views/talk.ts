@@ -19,7 +19,9 @@ import { deliveryWords, type FoldState } from "../../memory-fold";
 import { replyPreview } from "../../reply-preview";
 import { STARTERS } from "./learn";
 import { bindFail, esc, failHTML, fmtDay, fmtTime, humanError, md, q } from "../lib";
-import { isToday, systemNoticeText } from "../../text";
+import { isToday, systemNoticeText, hourRows } from "../../text";
+import { hourHistory } from '../../hour-history';
+import { currentId } from '../agents';
 import * as panel from "../panel";
 import * as turnActivity from "../turn-activity";
 import { confirmedByFeed } from "../pending";
@@ -99,7 +101,8 @@ function roomRuns(): Run[] {
  * legacy parent-row layout; filtering a bounded parent tail here loses topics.
  */
 async function readArchive(peer: string): Promise<Msg[]> {
-  return api<Msg[]>("/api/chat/" + encodeURIComponent(peer) + "?n=250");
+  const rows = await api<Msg[]>("/api/chat/" + encodeURIComponent(peer) + "?n=250" + (peer === "window" ? "&hours=1&fast=1&hour_limit=250" : ""));
+  return peer === "window" ? hourRows(rows) : rows;
 }
 
 /** Ходы, которые не дошли до конца — на месте, под перепиской. */
@@ -295,7 +298,7 @@ function buildRows(rows: Msg[], peer: string): Row[] {
     const own = !m.outgoing && !system && !foreign;
     // `kind: "silence"` — серая плашка (КОНТРАКТ A→B §3): молчание по
     // решению или ход без реплики; не слово агента и не тревога.
-    const silence = system && m.kind === "silence";
+    const silence = system && (m.kind === "silence" || m.kind === "own_hour");
     // Записка первого запуска (1.2.3): агенту она нужна целиком, человеку — нет. Серой
     // плашкой одной строкой, полный текст — по щелчку. Старые установки клали её без
     // `kind`: узнаём по началу текста.
@@ -557,7 +560,7 @@ export async function render(container: HTMLElement): Promise<void> {
     const foreign=!isWindowRoom(peer) && !!S.agentState?.owner && m.sender_name!==S.agentState.owner;
     if(!m.system && (m.outgoing || foreign) && freshVoice.has(String(m.media_path)))dispatchEvent(new CustomEvent('helene:voice-incoming',{detail:mediaDescriptor(m)}));
   }
-  const own = rows.filter((m) => !m.outgoing);
+  const own = rows.filter((m) => !m.outgoing && !m.system);
   const confirmed = new Set<string>();
   if (S.pending.length) {
     // Голосовое и картинка лентой несут не заглушку пузыря, а «[голосовое]: расшифровка»
@@ -573,6 +576,10 @@ export async function render(container: HTMLElement): Promise<void> {
   const d = dom;
   const firstPaint = !d.painted;
   scroll.preserve(() => {
+    const history = d.zoom.querySelector<HTMLDetailsElement>('.hour-history');
+    if (peer === WINDOW_ROOM && !foreignHarness()) {
+      if (!history) d.zoom.querySelector('.feed')!.before(hourHistory(api, () => JSON.stringify([cfg.base,cfg.agent,cfg.key,currentId(),S.room])));
+    } else history?.remove();
     d.feed.set(list, {
       animate: d.painted,
       still: (el) => confirmed.size > 0 && el.classList.contains("own") && confirmed.has((el.querySelector(".msg-body")?.textContent || "").trim()),

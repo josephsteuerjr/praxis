@@ -473,7 +473,8 @@ def monitored_validation(program,window,validator,*,stopped=None):
 def trial_paused(program):
     """Read explicit pause intent for these agents without waking any runner."""
     from . import agents,owner_stop
-    for agent in agents.raisable(Path(program).resolve()):
+    active, _ = agents.update_roster(Path(program).resolve())
+    for agent in active:
         generation=owner_stop.pause_generation(agent.tree)
         if owner_stop.present(agent.tree/'memory/.control/autonomy-paused.json') or (generation is not None and generation['paused']):
             return True
@@ -490,7 +491,8 @@ def health(new):
     if Path(descriptor.get('program','')).resolve()!=new or session_host.process_state(descriptor)!='alive':
         raise RuntimeError('The admitted new session is not running')
     proofs=[]
-    for agent in agents.raisable(new):
+    active, held = agents.update_roster(new)
+    for agent in active:
         checkpoint()
         pause=agent.tree/'memory/.control/autonomy-paused.json'
         generation=owner_stop.pause_generation(agent.tree)
@@ -531,7 +533,7 @@ def health(new):
     if not proofs:raise RuntimeError('No agent tree is running')
     from .probation_settings import working
     material={'generation':descriptor['generation'],'pid':descriptor['pid'],'birth':descriptor['birth'],
-              'proofs':proofs,'code':working(new,payload(new,runtime=False))}
+              'proofs':proofs,'pending_returns':held,'code':working(new,payload(new,runtime=False))}
     return hashlib.sha256(json.dumps(material,sort_keys=True).encode()).hexdigest()
 
 

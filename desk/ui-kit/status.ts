@@ -26,7 +26,7 @@ export function statusWords(value:unknown):string{
     const until=values.until as number;
     return uiText('status.'+row.kind,{reset:until?uiText('status.reset_time',{time:clock(until)}):''});
   }
-  if(row.kind==='wake_wait')return uiText('status.wake_wait',{time:clock(values.at as number)});
+  if(row.kind==='wake_wait')return uiText('status.wake_wait',{time:new Date((values.at as number)*1000).toLocaleDateString(locale())+' '+clock(values.at as number)});
   return uiText('status.'+row.kind,Object.fromEntries(Object.entries(values).map(([key,value])=>[key,(value as number).toLocaleString(locale(),{maximumFractionDigits:0})])));
 }
 

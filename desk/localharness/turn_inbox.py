@@ -54,7 +54,7 @@ def _message(runner, name, text, messages, *, replay, current, source_room=None)
     return {'role': 'user', 'content': prefix + content}, content if heard else text
 
 
-def collect(runner, current, messages, *, source_room=None, owner_direct=False):
+def collect(runner, current, messages, *, source_room=None, owner_direct=False, bound_only=False):
     if current is None:
         return [], lambda: None
     room = str(source_room if source_room is not None else current.delivery_chat_id or '')
@@ -73,8 +73,8 @@ def collect(runner, current, messages, *, source_room=None, owner_direct=False):
         if Path(str(target) + '.done').exists():
             continue
         binding = Path(str(target) + '.batch.json')
-        if path.parent == processed and not binding.exists():
-            continue  # ordinary idle ingress remains owned by its original flow
+        if (bound_only or path.parent == processed) and not binding.exists():
+            continue  # preserve pre-upgrade bindings, never take a new note on a scoped run
         from deskd import freeze
         if not binding.exists() and freeze.blocked(runner._tree,room,when=path.stat().st_mtime):
             continue
@@ -109,7 +109,11 @@ def collect(runner, current, messages, *, source_room=None, owner_direct=False):
             desk = runner._room(room)
             desk.archive(archive, outgoing=False, now=runner._now(), source_id='note:' + path.stem)
             desk.life(archive, direction='in', actor=runner._speaker, source_id='note:' + path.stem, now=runner._now())
-        if owner_direct:
+        observe = getattr(runner, '_observe_case_input', None)
+        if observe is not None:
+            body, attached = runner._split_attachments(text)
+            observe(room, 'note:' + path.stem, body, attached)
+        if owner_direct and not message.get('owner_direct'):
             if __package__:
                 from .owner_direct import mark
             else:

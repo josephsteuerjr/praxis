@@ -48,6 +48,7 @@ def calls_from_run(run_dir: Path) -> list[dict]:
     manifest = _load_json(run_dir / "manifest.json")
     context = manifest.get("context") or {}
     kind = str(context.get("kind") or "")
+    from deskd.spend import measured, cache_counts
     rows: list[dict] = []
     frame_by_call: dict[str, dict] = {}
     current: dict | None = None
@@ -63,14 +64,15 @@ def calls_from_run(run_dir: Path) -> list[dict]:
             }
         elif ek == "model_completed":
             ordinal += 1
-            usage = ev.get("usage") or {}
+            usage = measured({'measured': ev.get('usage') or {}})
             meta = frame_by_call.get(str(ev.get("call_id") or ""), {})
             current = {
                 "run": str(ev.get("run_id") or run_dir.name), "kind": kind,
                 "role": str(ev.get("role") or context.get("model_profile") or ""),
                 "model": str(ev.get("model") or ""), "at": str(ev.get("at") or ""),
                 "iteration": "первая" if ordinal == 1 else "продолжение",
-                "in": int(usage.get("in") or 0), "cached": int(usage.get("cache_read") or 0),
+                "in": usage.get('in', 0) + usage.get('cache_creation', 0), "cached": usage.get('cache_read', 0),
+                "pair": cache_counts(usage), "measured": 'in' in usage and 'out' in usage,
                 "out": int(usage.get("out") or 0), "ms": int(ev.get("duration_ms") or 0),
                 "stop": str(ev.get("stop_reason") or ""), "text_chars": int(ev.get("text_chars") or 0),
                 "hand": "", "frame_mode": meta.get("frame_mode", ""),
@@ -107,6 +109,15 @@ def collect(tree: Path, *, days: int = 7) -> list[dict]:
     return rows
 
 
+def _coverage(rows):
+    pairs = [r['pair'] for r in rows if r.get('pair') is not None]
+    total = sum(i for i, _ in pairs)
+    hits = sum(k for _, k in pairs)
+    return dict(cache_known_calls=len(pairs), cache_known_input=total, cache_known_read=hits,
+                measured_calls=sum(bool(r.get('measured')) for r in rows),
+                cache_ratio=round(hits / total, 3) if total else None)
+
+
 def group(rows: list[dict], axis: str) -> list[dict]:
     buckets: dict[str, list[dict]] = collections.defaultdict(list)
     for row in rows:
@@ -120,7 +131,7 @@ def group(rows: list[dict], axis: str) -> list[dict]:
         out.append({
             "group": key, "calls": len(items), "runs": len({r["run"] for r in items}),
             "input_tokens": total, "cached_tokens": s_cached,
-            "cache_ratio": round(s_cached / total, 3) if total else None,
+            **_coverage(items),
             "output_tokens": sum(r["out"] for r in items),
             "median_ms": int(statistics.median(ms)) if ms else 0,
             "p90_ms": ms[max(0, int(len(ms) * 0.9) - 1)] if ms else 0,
@@ -141,7 +152,7 @@ def cuts(tree: Path, *, days: int = 7) -> dict:
         "summary": {
             "calls": len(rows), "runs": len({r["run"] for r in rows}),
             "input_tokens": total, "cached_tokens": s_cached,
-            "cache_ratio": round(s_cached / total, 3) if total else None,
+            **_coverage(rows),
             "output_tokens": sum(r["out"] for r in rows),
             "cuts": sum(1 for r in rows if r["stop"] == "max_tokens"),
         },

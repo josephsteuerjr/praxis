@@ -64,6 +64,7 @@ export function runControlNote(value: unknown): string {
 }
 
 const NOTICE_FIELDS: Record<string, readonly string[]> = {
+  telegram_partial:["run","first","count","total","next"],
   speech_failed:[], speech_unknown:[], turn_incomplete:[], files_pending:["count","run"],
   paused:["run"], turn_failed:["run"], turn_cut:["run"], run_in_doubt:["run"], run_stopped:["run"], road_wait:["run","reason"], turn_cut_continue:["run","attempt","limit","chars","preview"], silence:["agent"], silence_reason:["agent","reason"],
   closed:[], closed_file:[], closed_unspoken:[], tree_busy:["agent","pid"], birth_silent:["agent"], birth_failed:["tries"],
@@ -79,6 +80,32 @@ export function systemNoticeText(value: unknown): string {
   if(Object.keys(values).length!==fields.length||fields.some(key=>!Object.hasOwn(values,key))
     ||Object.values(values).some(v=>typeof v!=="string"&&(typeof v!=="number"||!Number.isFinite(v))))return "";
   return uiText("notice."+r.kind,values as Record<string,string|number>);
+}
+
+/** Consecutive self turns share a quiet line per local day and outcome.
+ * Never group over a real message. Only the fixed status caption is shown. */
+export function hourRows<T extends {timestamp?: string; system?: boolean; kind?: string; text?: string}>(rows: T[]): T[] {
+  const result: T[] = [];
+  let previous = "";
+  for (const row of rows) {
+    if (!row.system || row.kind !== "own_hour") {
+      previous = "";
+      result.push(row);
+      continue;
+    }
+    const status = titleRecord(row)?.outcome;
+    const outcome = typeof status === "string" && ["done", "blocked", "paused", "running", "cancelled", "failed"].includes(status) ? status : "unknown";
+    const key = new Date(row.timestamp || "").toDateString() + outcome;
+    if (previous === key) {
+      const last = result[result.length - 1];
+      if (last.text === uiText("hour.event." + outcome)) last.text += ": " + fmtTime(last.timestamp);
+      last.text += ", " + fmtTime(row.timestamp);
+    } else {
+      result.push({...row, text: uiText("hour.event." + outcome)});
+      previous = key;
+    }
+  }
+  return result;
 }
 
 export function fmtTime(iso?: string | null): string {

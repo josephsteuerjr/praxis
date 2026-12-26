@@ -938,6 +938,33 @@ def _reader(fn: Callable[[], Any]):
     return handler
 
 
+async def _r_agenda(c: Call):
+    # Goals, recipients and scheduler dependencies are owner-only on both transports.
+    if c.role != 'owner':
+        raise web.HTTPForbidden()
+    return await asyncio.to_thread(readers.agenda)
+
+
+async def _r_work_status(c: Call):
+    if c.role != 'owner':
+        raise web.HTTPForbidden()
+    from deskd import work_status
+    section = c.query.get('section', '')
+    if section and section not in work_status.SECTIONS:
+        raise web.HTTPBadRequest()
+    if 'check' in c.query:
+        if section != 'cards':
+            raise web.HTTPBadRequest()
+        return await asyncio.to_thread(work_status.check_archive, readers.tree(), c.query['check'],
+                                       _int_arg(c.query, 'revision', 0, 0, 2**53 - 1),
+                                       evidence=c.query.get('evidence') == '1')
+    pages = {name: (_int_arg(c.query, name + '_offset', 0, 0, 2**53 - 1),
+                    c.query.get(name + '_revision', ''))
+             for name in work_status.SECTIONS if not section or name == section}
+    return await asyncio.to_thread(work_status.snapshot, readers.tree(), pages,
+                                   _int_arg(c.query, 'limit', 20, 1, 50))
+
+
 async def _r_forge(c: Call):
     # Device scope permits a structural overview, not Forge's free-text goal
     # or worker metadata. Authorization alone cannot sanitize the response.
@@ -1170,8 +1197,18 @@ async def _r_chat(c: Call):
             return Fail(403, 'Owner only')
         return await asyncio.to_thread(matrix_store.history, readers.tree(),c.match["peer"],
                                        _int_arg(c.query, "n", 200, 1, 600))
-    return await asyncio.to_thread(readers.chat_tail, c.match["peer"],
-                                   _int_arg(c.query, "n", 200, 1, 600))
+    n = _int_arg(c.query, "n", 200, 1, 600)
+    if (c.role in ('owner', 'device') and c.match['peer'] == 'window'
+            and c.query.get('hours') in ('1', 'only')):
+        limit = _int_arg(c.query, 'hour_limit', n, 1, 600)
+        if c.query['hours'] == 'only':
+            from deskd import own_hours
+            try:
+                return await asyncio.to_thread(own_hours.page, readers.tree(), limit, c.query.get('before', ''))
+            except ValueError:
+                raise web.HTTPBadRequest() from None
+        return await asyncio.to_thread(readers.window_timeline, n, limit, fast=c.query.get('fast') == '1')
+    return await asyncio.to_thread(readers.chat_tail, c.match["peer"], n)
 
 
 async def _r_chat_turns(c: Call):
@@ -1810,7 +1847,8 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/api/allowances", _reader(lambda: usage.allowances(readers.tree()))),
     Route("GET", "/api/errors", _reader(lambda: readers.errors())),
     Route("GET", "/api/board", _reader(lambda: readers.board())),
-    Route("GET", "/api/agenda", _reader(lambda: readers.agenda())),
+    Route("GET", "/api/agenda", _r_agenda),
+    Route("GET", "/api/work-status", _r_work_status),
     Route("GET", "/api/forge", _r_forge),
     Route("POST", "/api/program/invoke", _r_program_invoke),
     Route("GET", "/api/phone/settings", _r_phone_settings),
@@ -1968,7 +2006,7 @@ def _http_handler(route: Route):
             # причину из тела ответа словами.
             return web.Response(status=result.status, text=result.error)
         response = _json(result)
-        if route.path.startswith(_remote_computer.PREFIX) or route.path.startswith('/api/forge/'):
+        if route.path.startswith((_remote_computer.PREFIX, '/api/forge/')) or route.path in ('/api/agenda', '/api/work-status'):
             response.headers['Cache-Control'] = 'no-store'
         return response
     return handler

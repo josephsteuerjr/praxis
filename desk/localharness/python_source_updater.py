@@ -745,9 +745,13 @@ os.execv(entry,command)
     except (OSError,ValueError,KeyError,RuntimeError) as exc:state['source_materials_error']=str(exc)
     app_migration.write_note(old,state)
     pending.unlink(missing_ok=True)
-    report('completed', new_ready_observed_at=time.time(), recovery=str(recovery))
+    # The journal remains here even if the detached cleanup retires the old
+    # bytes. Neither the directory nor the startup receipt is a backup.
+    report('completed', new_ready_observed_at=time.time(), recovery=str(recovery),
+           recovery_retention='not_guaranteed',startup_receipt=note['id'],effect='committed')
     _job_report(args,'completed',result={'installed_root':str(old),'recovery':str(recovery),
-                                       'startup_receipt':note['id'],'effect':'committed'})
+                                       'startup_receipt':note['id'],'effect':'committed',
+                                       'recovery_retention':'not_guaranteed'})
     print('Python update launched',child.pid,'root',old,'recovery',recovery,flush=True)
     helper=recovery/'cleanup-update.py'
     shutil.copy2(Path(__file__),helper)

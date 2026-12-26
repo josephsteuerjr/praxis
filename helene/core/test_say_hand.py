@@ -103,10 +103,12 @@ class TheNormIsAuthoredNotARequiredPrivateProfile(unittest.TestCase):
         import tempfile
         from pathlib import Path
         temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
-        self.skills = Path(temp.name) / 'skills'
-        self.enterContext(mock.patch.object(agent, 'SKILLS_DIR', self.skills))
+        base = Path(temp.name)
+        self.skills = base / 'soul' / 'skills'
+        self.enterContext(mock.patch.multiple(agent, BASE=base, SKILLS_DIR=self.skills))
+        self.enterContext(mock.patch.object(agent.selfgit, 'tracked_paths', side_effect=set))
         self.enterContext(mock.patch.object(agent, '_reindex'))
-        self.enterContext(mock.patch.object(agent.selfgit, 'snapshot', return_value=''))
+        self.enterContext(mock.patch.object(agent.selfgit, 'snapshot_paths', return_value=''))
         self.enterContext(mock.patch.object(agent.immune, 'enqueue'))
 
     def write(self, text):

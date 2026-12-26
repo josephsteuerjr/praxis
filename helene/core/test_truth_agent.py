@@ -754,13 +754,39 @@ class ReceiptReconcilerTests(_RunHarness):
         path.write_text(json.dumps(value))
         self.assertIsNone(forge_review.decision_receipt(first.run_id,"same-call",args))
 
-    def test_finished_forge_task_closes_its_own_outstanding_call(self):
+    def test_legacy_task_status_does_not_identify_a_finish_call(self):
         self._forge_task("hcode-done", status="done",
                          finished="2026-07-26T21:45:11+00:00")
         context = self._in_doubt_finish("finished", "hcode-done")
-        reports = agent.reconcile_in_doubt_from_receipts()
-        self.assertTrue(any(row["run_id"] == context.run_id for row in reports))
-        self.assertEqual(self.manager.manifest(context.run_id)["status"], "paused")
+        self.assertEqual(agent.reconcile_in_doubt_from_receipts(), [])
+        self.assertEqual(self.manager.manifest(context.run_id)['status'], 'in_doubt')
+
+    def test_only_exact_finish_reconciles_after_reply_loss(self):
+        tid = 'code-12341234'
+        forge._save_task(dict(id=tid, root=str(self.base), goal='test', status='active', max_active_workers=None))
+        first = self._in_doubt_finish('first', tid)
+        other = self._in_doubt_finish('other', tid)
+        args = dict(action='finish', task_id=tid)
+        execution = dict(run_id=first.run_id, call_id='call-finish', tool='coding_session', args=args)
+        token = agent._TOOL_EXECUTION.set(execution)
+        self.addCleanup(agent._TOOL_EXECUTION.reset, token)
+        with mock.patch.object(forge, '_finish_survey', return_value={}) as survey, \
+                mock.patch.object(agent, 'tool_journal'), mock.patch.object(forge, 'STATE_DIR', self.base/'state'):
+            out = agent.tool_coding_session(**args)
+            self.assertEqual(out.receipt['state'], 'closed')
+            self.assertEqual(agent.tool_coding_session(**args).receipt, out.receipt)
+        survey.assert_called_once()
+        self.assertIsNone(forge.operation_receipt(first.run_id, 'call-finish', 'coding_session', dict(args, checked='other')))
+        self.assertIsNone(forge.operation_receipt(first.run_id, 'other', 'coding_session', args))
+        with mock.patch.object(forge, 'finish', side_effect=AssertionError('replayed finish')):
+            reports = agent.reconcile_in_doubt_from_receipts()
+        self.assertEqual([r['run_id'] for r in reports], [first.run_id])
+        self.assertEqual(self.manager.manifest(first.run_id)['status'], 'paused')
+        self.assertEqual(self.manager.manifest(other.run_id)['status'], 'in_doubt')
+        task = forge.get(tid)
+        task['finish_operations'][out.receipt['operation_id']]['message'] = 'edited'
+        forge._save_task(task)
+        self.assertIsNone(forge.operation_receipt(first.run_id, 'call-finish', 'coding_session', args))
 
     def test_unfinished_forge_task_leaves_the_run_visible_and_untouched(self):
         # Граница: расписки нет -> вывода нет. Отсутствие улики ничего не доказывает.

@@ -27,10 +27,10 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 
 ## Reading the source
 
-This branch combines Hélène 3.6.0 with the Praxis cloud snapshot from
+This branch combines Hélène 3.7.0 with the Praxis cloud snapshot from
 20 December 2026 UTC. For the exact sources of the published packages, use
-[the v3.6.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.6.0) or
-[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.6.0/Helene-3.6.0-source.zip).
+[the v3.7.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.0) or
+[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.7.0/Helene-3.7.0-source.zip).
 
 | Path | Source |
 | --- | --- |
@@ -45,6 +45,17 @@ This branch combines Hélène 3.6.0 with the Praxis cloud snapshot from
 The desktop build starts with `praxis/` and applies `helene/core/` on top.
 The shared files in `main` include later cloud changes. See the
 [source bindings](SOURCE-SNAPSHOTS.md) for the exact versions.
+
+## Included in 3.7.0
+
+Open Work to find a pending request or check whether a reply is still due.
+The main chat shows wake history. Hélène can set aside ideas on a personal
+desk, revisit a group conversation by message number and coordinate Forge
+participants. [Release notes, update cautions and downloads](https://github.com/josephsteuerjr/praxis/releases/tag/v3.7.0).
+
+Back up your data and local edits first. Keep changes asks the agent to
+compare local edits with the incoming version. Restore upstream code restores
+the original code of the installed version and can remove local edits.
 
 ## Included in 3.6.0
 

@@ -143,7 +143,7 @@ def _payload_refs(result: dict) -> dict:
 @lru_cache(maxsize=4)
 def _recovery_validator(path: Path, stamp: tuple):
     """Cache code loading, never the custody verdict or its current inputs."""
-    spec = importlib.util.spec_from_file_location('_helene_forge_recovery_reader', path)
+    spec = importlib.util.spec_from_file_location('_helene_' + path.stem + '_reader', path)
     if spec is None or spec.loader is None:
         return None
     validator = importlib.util.module_from_spec(spec)
@@ -151,14 +151,14 @@ def _recovery_validator(path: Path, stamp: tuple):
     return validator
 
 
-def _validator():
+def _validator(filename='forge_recovery.py'):
     # Use the shipped pure validator, independently of the profile's code path.
     # The two layouts are portable app/deskd and repository desk/deskd.
     root = Path(__file__).resolve().parents[2]
-    path = root/'tree/forge_recovery.py'
+    path = root/'tree'/filename
     if not path.is_file():
-        path = root/'helene/core/forge_recovery.py'
-    if not path.is_file():
+        path = root/'helene/core'/filename
+    if not path.is_file() and filename == 'forge_recovery.py':
         path = root/'praxis/forge_recovery.py'
     if not path.is_file():
         return None
@@ -322,6 +322,9 @@ def _unit(folder: Path, task_id: str) -> dict:
     process=request.get('process_identity') or {}
     return {
         "id": folder.name, "parent_unit_id": str(request.get("parent_unit_id") or ""),
+        "node_id": str(request.get("node_id") or ""),
+        "queued_reason": str(request.get("queued_reason") or '') if effective == 'queued' else '',
+        "queued_for_memory": effective == 'queued' and request.get('queued_for_memory') is True,
         "role": request.get("role") or result.get("role"),
         "model": progress.get("model") or request.get("model") or result.get("model"),
         "subtask": request.get("brief") or request.get("goal") or "",
@@ -357,6 +360,79 @@ def _ancestry(agents: list[dict]) -> list[dict]:
     return sorted(agents, key=order)
 
 
+def _finish(task: dict, task_id: str) -> dict:
+    operation = task.get('finish_pending') or task.get('last_finish')
+    if not operation:
+        return {}
+    invalid = {'state': 'unknown'}
+    # Only shipped code is loaded; a profile can supply data but never a validator.
+    validator = _validator('forge_finish.py')
+    if validator is None or task.get('id') != task_id:
+        return invalid
+    try:
+        row = validator.lookup(task, 'finish_operations', operation)
+        if (not row or row.get('forge_task_id') != task_id
+                or row.get('proposal_id') != (task.get('proposal_id') or '')):
+            return invalid
+        if task.get('finish_pending'):
+            return {'state': 'pending'} if row['state'] in {'checkpointing', 'submitting', 'merging'} else invalid
+        if validator.proof(row):
+            return {key: row[key] for key in ('state', 'merge_sha', 'verification_id', 'receipt_sha256') if key in row}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return invalid
+    return invalid
+
+
+def _team(folder: Path, agents: list[dict]) -> dict:
+    """Read one plan, never mesh inboxes, messages or prior-attempt controls."""
+    try:
+        plan = _read(folder, 'swarm.json')
+        if not plan:
+            return {}
+        if plan.get('version', 1) not in (1, 2) or not isinstance(plan['nodes'], list):
+            raise ValueError()
+        index = {node['id']: node for node in plan['nodes']}
+        if len(index) != len(plan['nodes']) or any(not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', nid) for nid in index):
+            raise ValueError()
+        physical = {unit['id']: unit for unit in agents}
+        mapping, pending, outstanding, stops = {}, [], [], []
+        for nid, node in index.items():
+            aid = node.get('agent_id') or ''
+            unit = physical.get(aid)
+            parent, deps = node.get('parent_id') or '', node.get('deps') or []
+            if (parent and parent not in index) or not isinstance(deps, list) or any(d not in index for d in deps):
+                raise ValueError()
+            cancel = node.get('mesh_cancel') or {}
+            stop = (cancel.get('state') == 'pending' or (cancel.get('state') == 'already_terminal'
+                    and cancel.get('agent_id') and cancel.get('custody_pending', True)))
+            if stop:
+                stops.append(nid)
+            if not unit:
+                if not cancel and node.get('status') in {'pending', 'admission_failed', 'blocked_identity', 'starting', 'lost'}:
+                    pending.append(nid)
+                continue
+            if aid in mapping or unit['node_id'] != nid:
+                raise ValueError()
+            entry = mapping[aid] = {'id': nid, 'parent': parent, 'deps': deps, 'stop_pending': bool(stop),
+                                    'stale': node.get('status') == 'stale_dependencies'}
+            wait = node.get('mesh_wait') or {}
+            if (wait and not cancel and not unit.get('result_ref') and wait.get('agent_id') == aid
+                    and node.get('status') in {'running', 'queued', 'starting', 'unknown'}):
+                if (wait['mode'] not in {'any', 'all'} or not isinstance(wait['targets'], list)
+                        or any(d not in index for d in wait['targets'])):
+                    raise ValueError()
+                entry['wait'] = {'mode': wait['mode'], 'targets': wait['targets']}
+            if unit['status'] == 'done' and not unit.get('current_disposition') and not cancel:
+                outstanding.append(nid)
+        for aid, entry in mapping.items():
+            physical[aid]['mesh'] = entry
+        return {'pending': pending, 'awaiting': outstanding, 'stops': stops,
+                'started': bool(plan.get('started')), 'max_parallel': plan.get('max_parallel')}
+    except (ReadError, TypeError, ValueError, KeyError, AttributeError):
+        # A damaged optional plan does not erase physical evidence or stop controls.
+        return {'unavailable': True}
+
+
 def task_detail(tree: Path, task_id: str) -> dict:
     folder = task_dir(tree, task_id)
     task = _read(folder, "task.json")
@@ -365,10 +441,22 @@ def task_detail(tree: Path, task_id: str) -> dict:
         folders = sorted(p for p in agents_path.iterdir() if p.is_dir()) if agents_path.exists() else []
         # Parent/task/agents were validated above; _unit validates each request.
         # Avoid rewalking those identical parents for every participant.
-        agents = [_unit(_inside(agents_path, agents_path / identity(p.name)), task_id) for p in folders]
+        agents = []
+        for p in folders:
+            unit = _inside(agents_path, agents_path / identity(p.name))
+            # A reserved directory may predate its atomic request. Only the
+            # publisher's empty/temp-only shape is unpublished, never a result,
+            # a Job binding, or an unreadable request with missing evidence.
+            if not (unit / 'request.json').exists() and all(
+                    re.fullmatch(r'request\.json\.(?:[0-9]+\.)?[a-z0-9_]+\.tmp', part.name)
+                    and part.is_file() and not part.is_symlink() for part in unit.iterdir()):
+                continue
+            agents.append(_unit(unit, task_id))
     except OSError as exc:
         raise ReadError(f"Forge participants unreadable: {exc}", 503) from exc
+    team = _team(folder, agents)
     return {"id": task_id, "goal": task.get("goal") or "", "status": task.get("status") or "unknown",
+            'team': team, 'finish': _finish(task, task_id),
             'kind':'review' if task.get('self_review') else 'source_update' if task.get('source_update') else 'work',
             "created": task.get('created') or '',
             "finished": max([str(task.get('finished') or '')] + [str(unit.get('finished') or '') for unit in agents]),
@@ -417,9 +505,11 @@ def activity(tree: Path, limit: int = 20, cursor: str = '') -> dict:
     active, recent = [], []
     for folder in folders:
         row = task_detail(tree, folder.name)
-        if not row['agents']:
+        team = row['team']
+        unfinished = team.get('stops') or (team.get('pending') and team.get('started') and row['status'] == 'active')
+        if not row['agents'] and not unfinished:
             continue
-        if any(not unit.get('custody_recovered') and unit['status'] not in _TERMINAL
+        if unfinished or any(not unit.get('custody_recovered') and unit['status'] not in _TERMINAL
                for unit in row['agents']):
             active.append(row)
         else:

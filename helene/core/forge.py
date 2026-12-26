@@ -38,8 +38,11 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 import forge_intelligence
+import forge_finish
 import forge_learning
 import forge_swarm
+import forge_mesh_runtime
+import forge_mesh
 import body_client
 import computer_memory
 import hands
@@ -59,8 +62,7 @@ _RUNNERS: dict[int, subprocess.Popen] = {}  # reap local children; durable state
 
 SELF_REVIEW_API = 1
 SOURCE_UPDATE_API = 1
-DEFAULT_WORKERS = 16
-MAX_WORKERS = 64
+DEFAULT_WORKERS = None  # optional task ceiling; process admission also checks available RAM
 
 _SKIP_DIRS = {
     ".git", ".venv", "__pycache__", "node_modules", "target", ".pytest_cache",
@@ -237,6 +239,16 @@ def _break_stale_lock(path: Path, victim: str | None) -> bool:
 
 @contextmanager
 def _mutation_lock(task_id: str, timeout: float = 60.0, *, create_task_dir: bool = True):
+    import forge_roots
+    with frame_language.pin():
+        task = get(task_id) or {}
+        with forge_roots.task_transaction(task, STATE_DIR, timeout):
+            with _task_mutation_lock(task_id, timeout, create_task_dir=create_task_dir) as beat:
+                yield beat
+
+
+@contextmanager
+def _task_mutation_lock(task_id: str, timeout: float = 60.0, *, create_task_dir: bool = True):
     """Cross-process task mutex for edits/checkpoints/integration.
 
     Agents still think and run in parallel.  Only the short mutation transaction is
@@ -467,6 +479,12 @@ def get(task_id: str) -> dict | None:
 
 
 def _save_task(task: dict) -> None:
+    from core.file_state import locked
+    with locked(_task_dir(task['id']) / '.card.lock'):
+        _replace_task(task)
+
+
+def _replace_task(task):
     task["updated"] = _now()
     _atomic_json(_task_file(task["id"]), task)
 
@@ -492,9 +510,14 @@ def _revive_if_lost(task_id: str) -> None:
         task = get(task_id)
         if not isinstance(task, dict) or task.get("status") != "lost":
             return
-        task["status"] = "active"
-        task["lost_reason"] = ""
-        _save_task(task)
+        from core.file_state import locked
+        with locked(_task_dir(task_id) / '.card.lock'):
+            task = get(task_id)
+            if not task or task.get('status') != 'lost' or task.get('finish_pending'):
+                return
+            task['status'] = 'active'
+            task['lost_reason'] = ''
+            _replace_task(task)
         _event(task_id, "task_reopened",
                summary=frame_language.text('forge.lifecycle.62'))
     except Exception:
@@ -519,14 +542,19 @@ def _events(task_id: str, limit: int = 20) -> list[dict]:
 
 
 def _run(argv: list[str], *, cwd: Path | None = None, timeout: int = 30,
-         input_text: str | None = None) -> subprocess.CompletedProcess:
+         input_text: str | None = None, pass_fds=None) -> subprocess.CompletedProcess:
     # Пайпы БАЙТАМИ, а не text=True: текстовый stdin на Windows молча переводит
     # LF в CRLF (TextIOWrapper без newline), и патч приезжал в git apply с CRLF
     # против LF-файлов — «patch does not apply». На POSIX поведение байт-в-байт
     # прежнее; нормализация CRLF на чтении повторяет text-режим.
     data = input_text.encode("utf-8") if input_text is not None else None
-    raw = subprocess.run(argv, cwd=str(cwd) if cwd else None, input=data,
-                         capture_output=True, timeout=timeout)
+    if pass_fds is not None and os.name == 'nt' and any(
+            verb in argv for verb in ('merge', 'merge-tree', 'commit', 'add', 'worktree', 'branch')):
+        raw = forge_finish.windows_git(argv, timeout)
+    else:
+        kwargs = {'pass_fds': pass_fds} if pass_fds else {}
+        raw = subprocess.run(argv, cwd=str(cwd) if cwd else None, input=data,
+                             capture_output=True, timeout=timeout, **kwargs)
     _crlf, _lf = chr(13) + chr(10), chr(10)
     def _text(blob):
         return (blob or b"").decode("utf-8", "replace").replace(_crlf, _lf)
@@ -1169,7 +1197,11 @@ def _unpublished_agent(directory: Path, request: dict) -> bool:
     return (request.get("status") == "starting" and request.get("supervisor_publication_required")
             and not request.get("supervisor_pid") and not request.get("process_identity")
             and not request.get("wait_launch_id")
-            and not any((directory / name).exists() for name in ("checkpoint.json", "events.jsonl", "result.json")))
+            # A bound Windows Job is already a launch even if the coordinator
+            # died before publishing the PID in request.json. Keep its custody
+            # record intact for reconciliation; never replace it on retry.
+            and not any((directory / name).exists() for name in
+                        ("checkpoint.json", "events.jsonl", "result.json", "windows-job.json")))
 
 
 def reconcile_subagent_events(force: bool = False) -> int:
@@ -1457,6 +1489,13 @@ def live_tasks_brief() -> list[str]:
     return [line for _, line in sorted(rows)]
 
 
+def _owns_proposal(task):
+    pid = task.get('proposal_id')
+    return (task.get('status') in LIVE_TASK_STATUSES and task.get('cleanup') == 'selfdev'
+            and isinstance(pid, str) and bool(pid) and task.get('branch') == 'proposal/' + pid
+            and task.get('root') == task.get('worktree_root') == str(selfdev.worktree_path(pid).resolve()))
+
+
 @frame_language.pinned
 def reconcile_submitted_tasks() -> int:
     """Сданная задача узнаёт судьбу своего предложения. -> сколько закрыто.
@@ -1483,47 +1522,76 @@ def reconcile_submitted_tasks() -> int:
     for path in TASKS_DIR.glob("*/task.json"):
         try:
             task = _read_json(path)
-            if not isinstance(task, dict) or str(task.get("status") or "") != "submitted":
+            if not isinstance(task, dict):
                 continue
-            task_id = str(task.get("id") or path.parent.name)
-            proposal_id = str(task.get("proposal_id") or "").strip()
-            if not proposal_id:
-                continue
-            proposal = selfdev.get(proposal_id)
-            if not isinstance(proposal, dict):
-                # Реестр не знает предложения. Хоронить задачу по ОТСУТСТВИЮ записи
-                # нельзя — это доказательство слабее, чем вердикт. Оставляем статус и
-                # один раз записываем саму слепоту, чтобы она была видима, а не тиха.
-                if not task.get("submission_unknown_since"):
-                    task["submission_unknown_since"] = _now()
-                    _save_task(task)
-                    _event(task_id, "task_submission_unknown", proposal=proposal_id,
-                           summary=frame_language.text('forge.reconcile.proposal_unknown',
-                                                       proposal=proposal_id))
-                continue
-            verdict = str(proposal.get("status") or "")
-            if verdict not in ("merged", "rejected"):
-                continue
-            decided_by = str(proposal.get("decided_by") or "").strip()
-            who = f" ({decided_by})" if decided_by else ""
-            if verdict == "merged":
-                result = frame_language.text('forge.reconcile.merged',
-                                             proposal=proposal_id, who=who)
-            else:
-                reason = str(proposal.get("reason") or "").strip()
-                result = frame_language.text(
-                    'forge.reconcile.rejected', proposal=proposal_id, who=who,
-                    reason=(f": {reason[:200]}" if reason else ""))
-            task["status"] = "done"
-            task["finished"] = _now()
-            task["submission_status"] = verdict
-            task["submission_result"] = result
-            _save_task(task)
-            _event(task_id, "task_submission_settled", proposal=proposal_id,
-                   proposal_status=verdict, summary=result)
-            settled += 1
-            log.info("forge: сданная задача %s закрыта по вердикту предложения %s (%s)",
-                     task_id, proposal_id, verdict)
+            if task.get('status') == 'done' and task.get('proposal_fate'):
+                continue  # Any still-open exact call is reconciled on demand.
+            if not (task.get('status') == 'submitted' or task.get('finish_pending')):
+                # Direct proposal submit can settle the owning Forge task even
+                # after a later blocked finish put the task back into active.
+                if not _owns_proposal(task) or (selfdev.get(task['proposal_id']) or {}).get('status') not in ('merged', 'rejected'):
+                    continue
+            task_id = path.parent.name
+            with _finish_lock(task_id) as (_, run):
+                task = get(task_id)
+                if not task or task.get('id') != task_id:
+                    continue
+                if task.get('finish_pending'):
+                    before = task.get('status')
+                    _recover_finish(task, run)
+                    if task.get('status') == 'done':
+                        settled += int(before != 'done')
+                        continue
+                    # The exact finish call may remain unresolved even when a
+                    # distinct, independently recorded proposal decision closes
+                    # this owning task. Neither receipt substitutes for the other.
+                    if task.get('finish_pending') and not _owns_proposal(task):
+                        continue
+                if task.get('status') != 'submitted' and not _owns_proposal(task):
+                    continue
+                proposal_id = str(task.get("proposal_id") or "").strip()
+                if not proposal_id:
+                    continue
+                proposal = selfdev.get(proposal_id)
+                if not isinstance(proposal, dict):
+                    # Реестр не знает предложения. Хоронить задачу по ОТСУТСТВИЮ записи
+                    # нельзя — это доказательство слабее, чем вердикт. Оставляем статус и
+                    # один раз записываем саму слепоту, чтобы она была видима, а не тиха.
+                    if not task.get("submission_unknown_since"):
+                        task["submission_unknown_since"] = _now()
+                        _save_task(task)
+                        _event(task_id, "task_submission_unknown", proposal=proposal_id,
+                               summary=frame_language.text('forge.reconcile.proposal_unknown',
+                                                           proposal=proposal_id))
+                    continue
+                verdict = str(proposal.get("status") or "")
+                if proposal.get('id') != proposal_id or verdict not in ("merged", "rejected"):
+                    continue
+                if task.get('status') != 'submitted' and (_shared_writer_reason(task_id, '')
+                        or proposal.get('branch') != task.get('branch')):
+                    continue
+                decided_by = str(proposal.get("decided_by") or "").strip()
+                who = f" ({decided_by})" if decided_by else ""
+                if verdict == "merged":
+                    result = frame_language.text('forge.reconcile.merged',
+                                                 proposal=proposal_id, who=who)
+                else:
+                    reason = str(proposal.get("reason") or "").strip()
+                    result = frame_language.text(
+                        'forge.reconcile.rejected', proposal=proposal_id, who=who,
+                        reason=(f": {reason[:200]}" if reason else ""))
+                task["status"] = "done"
+                task["finished"] = _now()
+                task["submission_status"] = verdict
+                task["submission_result"] = result
+                task['proposal_fate'] = dict(proposal_id=proposal_id, status=verdict,
+                                             merge_sha=proposal.get('merge_commit'), decided_by=decided_by)
+                _save_task(task)
+                _event(task_id, "task_submission_settled", proposal=proposal_id,
+                       proposal_status=verdict, summary=result)
+                settled += 1
+                log.info("forge: сданная задача %s закрыта по вердикту предложения %s (%s)",
+                         task_id, proposal_id, verdict)
         except Exception:
             log.debug("сверка сдачи: задача %s пропущена", path, exc_info=True)
     return settled
@@ -1590,62 +1658,70 @@ def reconcile_lost_tasks() -> int:
                     or _dedicated_adapter(task)):
                 continue
             task_id = str(task.get("id") or path.parent.name)
-            if not _wake_parse_iso(str(task.get("created") or "")):
-                continue        # возраста не знаем — молчим, а не выдумываем смерть
-            quiet_for = now - _task_last_trace(task_id, task)
-            if quiet_for < TASK_ABANDONED_SEC:
+            if task.get('finish_pending'):
                 continue
-            live = [row for kind in ("agents", "processes", "verifications")
-                    for row in _units(task_id, kind)
-                    if row.get("status") in _LIVE_UNIT_STATES]
-            if live:
+            if now - _task_last_trace(task_id, task) < TASK_ABANDONED_SEC:
                 continue
-            scope = str(task.get("scope") or "self")
-            remote_blind = ("" if scope == "self" else
-                            " " + frame_language.text('forge.reconcile.remote_blind',
-                                                      scope=scope))
-            trace_line = _last_trace_line(task_id)
-            recap = (
-                frame_language.text('forge.reconcile.lost_quiet',
-                                    created=f"{task.get('created')}",
-                                    hours=f"{quiet_for / 3600:.1f}",
-                                    goal=str(task.get('goal') or '')[:200])
-                + f" {_root_state_line(task)} "
-                + (trace_line + " " if trace_line else "")
-                + frame_language.text('forge.reconcile.lost_note',
-                                      threshold=f"{TASK_ABANDONED_SEC / 3600:.0f}")
-                + remote_blind)
-            # ⚠ 27.07, находка ревью. Ключ был `forge:<id>:task` — один на задачу
-            # НАВСЕГДА. Юнит завершается ровно раз, и для него это верно; задача же
-            # теряется многократно: потерялась → разбудила → она сделала ход (задача
-            # снова active) → бросила опять. Второе событие ложилось в журнал с тем же
-            # ключом, `core/events.undelivered` пропускало его как доставленное (ключ
-            # живёт в delivered, пока журнал не сожмётся, — на проде недели), а лог
-            # рапортовал «ярлык lost + пробуждение». То есть ровно тот класс, ради
-            # которого жнец и написан: её намерение пропадает молча, и мы при этом
-            # утверждаем обратное. Ключ поколенческий: своя потеря — своё пробуждение.
-            lost_count = int(task.get("lost_count") or 0) + 1
-            payload = core_subagents.normalize(
-                task_id, "task",
-                {"status": "lost", "role": "task", "finished": _now(), "result": recap,
-                 "error": frame_language.text('forge.reconcile.lost_error',
-                                              hours=f"{quiet_for / 3600:.1f}")},
-                request={"created": str(task.get("created") or "")},
-                task=task, unit_dir=str(_task_dir(task_id)))
-            core_events.emit("subagent_result", "forge", payload=payload,
-                             dedup_key=core_subagents.event_key(task_id, "task",
-                                                                suffix=f"lost{lost_count}"))
-            _event(task_id, "task_lost", quiet_hours=round(quiet_for / 3600, 2),
-                   lost_count=lost_count,
-                   summary=frame_language.text('forge.reconcile.lost_event',
-                                               hours=f"{quiet_for / 3600:.1f}"))
-            task["status"] = "lost"
-            task["lost_reason"] = recap
-            task["lost_count"] = lost_count
-            _save_task(task)
-            woken += 1
-            log.info("forge-жнец: задача %s без следов %.1fч — ярлык lost + пробуждение "
-                     "(потеря №%d)", task_id, quiet_for / 3600, lost_count)
+            with _mutation_lock(task_id, timeout=.1, create_task_dir=False):
+                task = get(task_id)
+                if not task or task.get('status') != 'active' or task.get('finish_pending'):
+                    continue
+                if not _wake_parse_iso(str(task.get("created") or "")):
+                    continue        # возраста не знаем — молчим, а не выдумываем смерть
+                quiet_for = now - _task_last_trace(task_id, task)
+                if quiet_for < TASK_ABANDONED_SEC:
+                    continue
+                live = [row for kind in ("agents", "processes", "verifications")
+                        for row in _units(task_id, kind)
+                        if row.get("status") in _LIVE_UNIT_STATES]
+                if live:
+                    continue
+                scope = str(task.get("scope") or "self")
+                remote_blind = ("" if scope == "self" else
+                                " " + frame_language.text('forge.reconcile.remote_blind',
+                                                          scope=scope))
+                trace_line = _last_trace_line(task_id)
+                recap = (
+                    frame_language.text('forge.reconcile.lost_quiet',
+                                        created=f"{task.get('created')}",
+                                        hours=f"{quiet_for / 3600:.1f}",
+                                        goal=str(task.get('goal') or '')[:200])
+                    + f" {_root_state_line(task)} "
+                    + (trace_line + " " if trace_line else "")
+                    + frame_language.text('forge.reconcile.lost_note',
+                                          threshold=f"{TASK_ABANDONED_SEC / 3600:.0f}")
+                    + remote_blind)
+                # ⚠ 27.07, находка ревью. Ключ был `forge:<id>:task` — один на задачу
+                # НАВСЕГДА. Юнит завершается ровно раз, и для него это верно; задача же
+                # теряется многократно: потерялась → разбудила → она сделала ход (задача
+                # снова active) → бросила опять. Второе событие ложилось в журнал с тем же
+                # ключом, `core/events.undelivered` пропускало его как доставленное (ключ
+                # живёт в delivered, пока журнал не сожмётся, — на проде недели), а лог
+                # рапортовал «ярлык lost + пробуждение». То есть ровно тот класс, ради
+                # которого жнец и написан: её намерение пропадает молча, и мы при этом
+                # утверждаем обратное. Ключ поколенческий: своя потеря — своё пробуждение.
+                lost_count = int(task.get("lost_count") or 0) + 1
+                payload = core_subagents.normalize(
+                    task_id, "task",
+                    {"status": "lost", "role": "task", "finished": _now(), "result": recap,
+                     "error": frame_language.text('forge.reconcile.lost_error',
+                                                  hours=f"{quiet_for / 3600:.1f}")},
+                    request={"created": str(task.get("created") or "")},
+                    task=task, unit_dir=str(_task_dir(task_id)))
+                core_events.emit("subagent_result", "forge", payload=payload,
+                                 dedup_key=core_subagents.event_key(task_id, "task",
+                                                                    suffix=f"lost{lost_count}"))
+                _event(task_id, "task_lost", quiet_hours=round(quiet_for / 3600, 2),
+                       lost_count=lost_count,
+                       summary=frame_language.text('forge.reconcile.lost_event',
+                                                   hours=f"{quiet_for / 3600:.1f}"))
+                task["status"] = "lost"
+                task["lost_reason"] = recap
+                task["lost_count"] = lost_count
+                _save_task(task)
+                woken += 1
+                log.info("forge-жнец: задача %s без следов %.1fч — ярлык lost + пробуждение "
+                         "(потеря №%d)", task_id, quiet_for / 3600, lost_count)
         except Exception:
             log.debug("жнец: задача %s пропущена", path, exc_info=True)
     return woken
@@ -2348,10 +2424,9 @@ def _task_run_context(task_id: str) -> dict:
 
 @frame_language.pinned
 def _worker_slots(value: int) -> int:
-    slots = int(value)
-    if not 1 <= slots <= MAX_WORKERS:
-        raise ValueError(frame_language.text('forge.lifecycle.124', v1=f'{MAX_WORKERS}'))
-    return slots
+    if type(value) is not int or value <= 0:
+        raise ValueError(frame_language.text('mesh.cap'))
+    return value
 
 
 class TaskStartReply(str):
@@ -2367,7 +2442,7 @@ def start(goal: str, target: str = "self", isolation: str = "auto",
           priority: str = "normal", origin_chat: str = "",
           success_criteria: list[str] | None = None,
           verify_commands: list[str] | None = None,
-          max_active_workers: int = DEFAULT_WORKERS, *, _linked=None) -> str:
+          max_active_workers: int | None = DEFAULT_WORKERS, *, _linked=None) -> str:
     """Open a durable coding task and return its factual orientation."""
     def decline(reason):
         # Only validation above _id is guaranteed not to allocate a task,
@@ -2380,7 +2455,7 @@ def start(goal: str, target: str = "self", isolation: str = "auto",
     if not goal:
         return decline(frame_language.text('forge.io.5'))
     try:
-        slots = _worker_slots(max_active_workers)
+        slots = None if max_active_workers is None else _worker_slots(max_active_workers)
     except (ValueError, TypeError) as exc:
         return decline(frame_language.text('forge.io.6', v1=f'{exc}'))
     source, label = _resolve_target(target)
@@ -2491,14 +2566,14 @@ def start(goal: str, target: str = "self", isolation: str = "auto",
 
 @frame_language.pinned
 def start_host(goal: str, target: str, priority: str = "normal",
-               origin_chat: str = "", max_active_workers: int = DEFAULT_WORKERS) -> str:
+               origin_chat: str = "", max_active_workers: int | None = DEFAULT_WORKERS) -> str:
     """Open a canonical Forge task whose execution backend is the root broker."""
     goal = str(goal or "").strip()
     target = str(target or "").strip()
     if not goal:
         return frame_language.text('forge.io.13')
     try:
-        slots = _worker_slots(max_active_workers)
+        slots = None if max_active_workers is None else _worker_slots(max_active_workers)
     except (ValueError, TypeError) as exc:
         return frame_language.text('forge.io.14', v1=f'{exc}')
     if not target or not Path(target).is_absolute():
@@ -2534,7 +2609,7 @@ def start_host(goal: str, target: str, priority: str = "normal",
 
 @frame_language.pinned
 def start_windows(goal: str, target: str, priority: str = "normal",
-                  origin_chat: str = "", max_active_workers: int = DEFAULT_WORKERS) -> str:
+                  origin_chat: str = "", max_active_workers: int | None = DEFAULT_WORKERS) -> str:
     """Open a canonical Forge task whose execution backend is a Windows body."""
     from pathlib import PureWindowsPath
 
@@ -2543,7 +2618,7 @@ def start_windows(goal: str, target: str, priority: str = "normal",
     if not goal:
         return frame_language.text('forge.io.19')
     try:
-        slots = _worker_slots(max_active_workers)
+        slots = None if max_active_workers is None else _worker_slots(max_active_workers)
     except (ValueError, TypeError) as exc:
         return frame_language.text('forge.io.20', v1=f'{exc}')
     if not target or not PureWindowsPath(target).is_absolute():
@@ -2753,8 +2828,8 @@ def _inspect(task_id: str, action: str = "status", path: str = "", query: str = 
             return InspectReply(f"Source revision unavailable: {exc}", "refused")
         return json.dumps(metadata, ensure_ascii=False)
     if action == "status":
-        # Refresh writes the graph. Reading before the lock would let a slow
-        # status observer overwrite a later rework/reservation transaction.
+        # Join graph and worker observations under one lock. A status read
+        # must not write back a graph or migrate a legacy plan.
         if err:
             agents = _worker_tree(task_id)
             jobs = _units(task_id, "processes")
@@ -2779,11 +2854,12 @@ def _inspect(task_id: str, action: str = "status", path: str = "", query: str = 
                          if git else frame_language.text('forge.io.35'))
         return _cap("\n".join([
             f"{task_id} [{task.get('status')}] {task.get('goal')}",
+            *_finish_status(task),
             frame_language.text('forge.io.53') + json.dumps(_coordinator_state(task), ensure_ascii=False),
             frame_language.text('forge.io.51', v1=f"{task.get('root')}", v3=f"{task.get('isolation')}"),
             *([frame_language.text('forge.io.36', v1=f'{err}')] if err else []),
             frame_language.text('forge.io.52', v1=f'{_unit_counts(agents)}', v3=f'{_unit_counts(jobs)}', v5=f'{_unit_counts(checks)}'),
-            frame_language.text('forge.io.37', v1=f"{sum((r.get('status') in _LIVE_UNIT_STATES | {'unknown'} for r in agents))}", v3=f"{task.get('max_active_workers', DEFAULT_WORKERS)}"),
+            frame_language.text('forge.io.37', v1=f"{sum((r.get('status') in _LIVE_UNIT_STATES | {'unknown'} for r in agents))}", v3=f"{task.get('max_active_workers') or 'auto'}"),
             *(f"- {r['id']} [{r.get('status')}] parent={r.get('parent_unit_id') or '-'} "
               f"result_sha256={r.get('result_sha256') or '-'} "
               f"dispositions={','.join(d.get('disposition', '') for d in r.get('dispositions', [])) or '-'} "
@@ -3545,7 +3621,7 @@ class CheckpointReply(str):
 
 
 @frame_language.pinned
-def _checkpoint_unlocked(task_id: str, message: str = "forge checkpoint") -> str:
+def _checkpoint_unlocked(task_id: str, message: str = "forge checkpoint", *, _run_git=None) -> str:
     task, root, err = _task_root(task_id)
     if err:
         return CheckpointReply(err, status="refused")
@@ -3560,17 +3636,11 @@ def _checkpoint_unlocked(task_id: str, message: str = "forge checkpoint") -> str
     git = _git_root(root)
     if not git:
         return CheckpointReply(frame_language.text('forge.execution.37'), status='refused')
-    status = _git_text(git, "status", "--porcelain")
-    if not status.strip():
-        return CheckpointReply(frame_language.text('forge.execution.38'), status='unchanged')
-    _run(["git", "-C", str(git), "add", "-A"], timeout=30)
-    r = _run(["git", "-C", str(git), "-c", "user.name=Praxis", "-c",
-              "user.email=praxis@local", "commit", "-m", str(message or "forge checkpoint")], timeout=60)
-    if r.returncode != 0:
-        return CheckpointReply(frame_language.text('forge.execution.40') + _cap((r.stderr or r.stdout).strip(), 5000), status='unknown')
-    sha = _git_text(git, "rev-parse", "--short", "HEAD").strip()
-    _event(task_id, "checkpoint", summary=f"{sha} {message}", sha=sha)
-    return CheckpointReply(frame_language.text('forge.execution.41', v1=f'{sha}', v3=f'{message}'), status='committed', sha=sha)
+    state, sha, text = forge_finish.checkpoint(_run_git or _run, git, message)
+    if state == 'created':
+        _event(task_id, 'checkpoint', summary=text, sha=sha)
+    return CheckpointReply(text, status={'created': 'committed', 'unchanged': 'unchanged',
+                                        'failed': 'unknown'}[state], sha=sha)
 
 
 @frame_language.pinned
@@ -3652,6 +3722,10 @@ def _unit_state(path: Path) -> dict:
                 pass
             if local.poll() is not None:
                 _RUNNERS.pop(pid, None)
+        if path.parent.name == 'verifications':
+            import forge_verify_remote
+            owner = get(path.parents[1].name) or {}
+            result['status'] = forge_verify_remote.result_status(request, result, scope=owner.get('scope') or 'self') or 'unknown'
         return {**request, **result, "id": request.get("id") or path.name}
     if request.get("remote"):
         remote_state = _read_json(path / "state.json", {}) or {}
@@ -3660,6 +3734,10 @@ def _unit_state(path: Path) -> dict:
                 "status": "unknown", "liveness": frame_language.text('forge.workers.2')}
     if request.get("status") == "queued":
         return {**request, "id": request.get("id") or path.name}
+    if path.parent.name == 'agents' and _unpublished_agent(path, request):
+        # tick_queued still owns this admission. Lack of a PID before publication
+        # is not an extinct attempt that finish may leave behind.
+        return {**request, 'id': path.name, 'status': 'starting', 'liveness': 'publication pending'}
     if path.parent.name == "agents" and (bound := _bound_child_wait(path, request)):
         handoff = bound[0]
         if handoff.get("restart_requested"):
@@ -3713,7 +3791,10 @@ def _units(task_id: str, kind: str) -> list[dict]:
     base = _task_dir(task_id) / kind
     if not base.is_dir():
         return []
-    rows = [_unit_state(p) for p in base.iterdir() if p.is_dir()]
+    # A mkdir or interrupted first atomic write is a logical reservation, not
+    # a supervisor. Fencing it with stop.json would poison its later Resume.
+    rows = [_unit_state(p) for p in base.iterdir() if p.is_dir() and not (
+        kind == 'agents' and not (p / 'request.json').exists() and _empty_reservation(p))]
     rows.sort(key=lambda x: x.get("created", ""), reverse=True)
     return rows
 
@@ -3871,8 +3952,12 @@ def _worker_depth(task_id: str, unit_id: str) -> int:
     return len(seen)
 
 
-def observe_focus_child(work: dict, task_id: str, agent_id: str) -> dict | None:
-    """None: not a direct child of this private work. Empty: no usable terminal receipt."""
+class FocusChildConflict(ValueError):
+    """Durable evidence for a selected unit contradicts its terminal receipt."""
+
+
+def observe_focus_child(work: dict, task_id: str, agent_id: str, *, strict=False) -> dict | None:
+    """None: not a direct child; empty: no usable terminal receipt. Strict names contradictions."""
     if (not isinstance(task_id, str) or not isinstance(agent_id, str)
             or not re.fullmatch(r"code-[0-9a-f]{8}", task_id)
             or not re.fullmatch(r"agent-[0-9a-f]{8}", agent_id)):
@@ -3880,27 +3965,84 @@ def observe_focus_child(work: dict, task_id: str, agent_id: str) -> dict | None:
     task = get(task_id) or {}
     origin = task.get("run_context") or {}
     if (task.get("id") != task_id or not isinstance(origin, dict)
+            or task.get('linked_work') or task.get('self_review') or task.get('source_update')
             or origin.get("forge_task_id") != task_id or origin.get("scope") != "owner"
             or origin.get("run_id") not in (work.get("run_ids") or ())
             or origin.get("work_id") not in (None, "", work.get("id"))):
         return None
     unit = _unit_dir(task_id, "agents", agent_id)
-    request = _read_json(unit / "request.json")
-    if (not isinstance(request, dict) or request.get("id") != agent_id
-            or request.get("parent_unit_id")):
+    request_path = unit / "request.json"
+    request = _read_json(request_path)
+    if (not isinstance(request, dict) or request.get("parent_unit_id")
+            or request.get("self_review") or request.get("source_update")):
         return None
+
+    def conflict(message, fallback=None):
+        if strict:
+            raise FocusChildConflict(f"{task_id}/{agent_id}: {message}")
+        return fallback
+
+    if request.get("id") != agent_id or request.get("task_id", task_id) != task_id:
+        return conflict("worker request identity mismatch")
+    result_path = unit / "result.json"
     try:
-        raw = (unit / "result.json").read_bytes()
+        raw = result_path.read_bytes()
         value = json.loads(raw)
     except (OSError, ValueError, UnicodeError):
         return {}
-    if not isinstance(value, dict) or value.get("status") not in _TERMINAL_AGENT_STATES:
+    status = value.get("status") if isinstance(value, dict) else None
+    if not isinstance(status, str) or status not in _TERMINAL_AGENT_STATES:
         return {}
+    if (value.get("task_id", task_id) != task_id or value.get("id", agent_id) != agent_id
+            or value.get("agent_id", agent_id) != agent_id):
+        return conflict("worker result identity mismatch", {})
+
+    generation = value.get("generation")
+    request_generation = request.get("generation")
+    if generation is not None and not isinstance(generation, str):
+        return conflict("invalid worker result generation", {})
+    if request_generation and generation != request_generation:
+        return conflict("worker result generation differs from request", {})
+    if generation:
+        checkpoint = _read_json(unit / "checkpoint.json", {})
+        if (not isinstance(checkpoint, dict)
+                or generation != checkpoint.get("generation", request_generation)
+                or checkpoint.get("task_id", task_id) != task_id
+                or checkpoint.get("unit_id", agent_id) != agent_id):
+            return conflict("worker result generation differs from checkpoint", {})
+
+    stop_path = unit / "stop.json"
+    stop = _read_json(stop_path)
+    stop_requested = (unit / "stop-request.json").exists()
+    sha = hashlib.sha256(raw).hexdigest()
+    if isinstance(stop, dict) and stop.get("state") == "settled":
+        from forge_outcome import result_stop_issue
+        if result_stop_issue(stop_requested, stop, sha):
+            return conflict("settled Stop names different result bytes", {})
+        if stop.get("generation") and stop["generation"] != generation:
+            return conflict("settled Stop names a different generation", {})
+    elif stop_requested or stop_path.exists():
+        # A verified reboot witness releases custody without deleting the old
+        # pending Stop. The original terminal outcome must still match below.
+        import forge_recovery
+        if not forge_recovery.read_recovery(unit):
+            return {}
+
+    queued = request.get("status") == "queued"
+    if queued or value.get("never_started"):
+        if (not queued or value.get("never_started") is not True or status != "stopped"
+                or request.get("supervisor_pid") or generation or (unit / "checkpoint.json").exists()):
+            return conflict("queued result does not identify a never-started Stop", {})
+        if stop is None:
+            return {}
+
     state = _unit_state(unit)
-    if state.get("status") != value["status"] or _result_identity(unit / "result.json") != hashlib.sha256(raw).hexdigest():
+    if (state.get("status") != status or _result_identity(result_path) != sha
+            or _read_json(request_path) != request or _read_json(stop_path) != stop
+            or (stop is None and stop_path.exists())
+            or (unit / "stop-request.json").exists() != stop_requested):
         return {}
-    return {"task_id": task_id, "agent_id": agent_id, "status": value["status"],
-            "result_sha256": hashlib.sha256(raw).hexdigest()}
+    return {"task_id": task_id, "agent_id": agent_id, "status": status, "result_sha256": sha}
 
 
 def _result_identity(path: Path) -> str:
@@ -3918,6 +4060,8 @@ def _admission_reason(task_id: str, parent_request_path: str = "", *, general: b
     task = get(task_id)
     if not task or task.get("status") not in LIVE_TASK_STATUSES:
         return frame_language.text('forge.workers.7')
+    if task.get('finish_pending'):
+        return frame_language.text('forge.integration.unconfirmed')
     if task.get('coordinator_task_id'):
         coordinator = get(str(task['coordinator_task_id']))
         if not coordinator or coordinator.get('status') not in LIVE_TASK_STATUSES:
@@ -3960,6 +4104,14 @@ def _admission_reason(task_id: str, parent_request_path: str = "", *, general: b
     if (BASE / 'memory' / '.panic').exists():
         return frame_language.text('forge.workers.12')
     parent_id, caller_request = _worker_parent(task_id, parent_request_path)
+    if caller_request.get('mesh_version') == 1:
+        plan = forge_swarm.load(_task_dir(task_id))
+        participant = next((n for n in plan.get('nodes', [])
+                            if n.get('agent_id') == parent_id and n['id'] == caller_request.get('node_id')), None)
+        if not participant or participant.get('mesh_cancel'):
+            return 'mesh participant cancelled or replaced'
+        if (participant.get('mesh_wait') or {}).get('agent_id') == parent_id and not waiting:
+            return 'mesh participant has yielded its execution slot'
     if caller_request.get("supervisor_publication_required") or caller_request.get("checkout_identity"):
         root_error = _worker_root_error(task, caller_request)
         if root_error:
@@ -3996,6 +4148,10 @@ def _admission_reason(task_id: str, parent_request_path: str = "", *, general: b
 @frame_language.pinned
 def _shared_writer_reason(task_id: str, caller: str, executing_process: str = "") -> str:
     """General tools obey the same root ownership as worker admission."""
+    import forge_roots
+    foreign = forge_roots.foreign_writer_reason(sys.modules[__name__], task_id)
+    if foreign:
+        return foreign
     writers = []
     for row in _units(task_id, "agents"):
         unit = str(row["id"])
@@ -4093,7 +4249,8 @@ def _agent_snapshot(task_id: str, unit_id: str, state: dict | None = None) -> di
     current = [d for d in decisions if d.get("result_sha256") == digest
                and str(d.get("parent_unit_id") or "") == parent]
     current.sort(key=lambda d: (int(d.get("revision") or 1), str(d.get("at") or "")))
-    return {**row, "result_sha256": digest, "dispositions": decisions,
+    return {**row, "result_sha256": digest, "request_sha256": _result_identity(directory / "request.json"),
+            "dispositions": decisions,
             "current_disposition": current[-1] if current else {}}
 
 
@@ -4506,6 +4663,9 @@ def _process_unlocked(task_id: str, action: str, process_id: str = "", command: 
         _atomic_json(req, request)
         try:
             pid = _spawn_runner(REPO / "forge_process.py", req, d / "supervisor.log")
+        except _RunnerStartedBeforeError as exc:
+            pid = exc.pid
+            log.warning('process supervisor started with a log-close error: %s', exc)
         except Exception as exc:
             _atomic_json(d / "result.json", {"status": "error", "error": f"{type(exc).__name__}: {exc}"})
             return frame_language.text('forge.execution.69', v1=f'{type(exc).__name__}', v3=f'{exc}')
@@ -4523,9 +4683,9 @@ def _process_unlocked(task_id: str, action: str, process_id: str = "", command: 
         return frame_language.text('forge.execution.72', v1=f'{process_id}')
     state = _unit_state(d)
     if action == "poll":
-        log = _tail(d / "command.log", max(500, min(int(tail or 8000), 30000)))
+        log_tail = _tail(d / "command.log", max(500, min(int(tail or 8000), 30000)))
         return _cap(json.dumps({k: v for k, v in state.items() if k not in {"command"}},
-                               ensure_ascii=False, indent=2) + "\n--- log ---\n" + (log or frame_language.text('forge.execution.73')), 32000)
+                               ensure_ascii=False, indent=2) + "\n--- log ---\n" + (log_tail or frame_language.text('forge.execution.73')), 32000)
     if action == "stop":
         # A terminal result that predates this Stop wins. Do not mint an
         # unresolved receipt and then try to signal a reused PID (or a unit
@@ -4703,6 +4863,7 @@ def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = 
         d = _unit_dir(task_id, "verifications", unit_id)
         request = {
             "id": unit_id, "task_id": task_id, "root": str(root),
+            "verification_custody": "check-tree-v1", "root_binding": task.get('root_binding') or {},
             "goal": str(task.get("goal") or ""), "device_id": str(task.get("device_id") or ""),
             "scope": str(task.get("scope") or "self") if remote is not None else "self",
             "checks": checks_dedup,
@@ -4717,6 +4878,9 @@ def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = 
         _atomic_json(req, request)
         try:
             pid = _spawn_runner(REPO / "forge_verify.py", req, d / "supervisor.log")
+        except _RunnerStartedBeforeError as exc:
+            pid = exc.pid
+            log.warning('verification supervisor started with a log-close error: %s', exc)
         except Exception as exc:
             _atomic_json(d / "result.json", {"status": "error", "error": f"{type(exc).__name__}: {exc}"})
             return frame_language.text('forge.execution.94', v1=f'{type(exc).__name__}', v3=f'{exc}')
@@ -4748,8 +4912,8 @@ def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = 
         elif state.get("status") == "unknown":
             result = {**result, "status": "unknown", "liveness": state.get("liveness")}
         logs = []
-        for log in sorted((d / "logs").glob("*.log")) if (d / "logs").is_dir() else []:
-            logs.append(f"--- {log.name} ---\n{_tail(log, max(500, min(int(tail or 12000), 30000)))}")
+        for path in sorted((d / "logs").glob("*.log")) if (d / "logs").is_dir() else []:
+            logs.append(f"--- {path.name} ---\n{_tail(path, max(500, min(int(tail or 12000), 30000)))}")
         return _cap(json.dumps(result, ensure_ascii=False, indent=2) + "\n" + "\n".join(logs), 40000)
     if action == "stop":
         recovered = _windows_stop(d, settle_stop=True)
@@ -4757,21 +4921,31 @@ def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = 
             return recovered
         prior = _read_json(d / "result.json")
         prior_stop = _read_json(d / "stop.json")
-        if (str((prior or {}).get("status") or "") in
-                {"done", "error", "failed", "stalled", "stopped", "passed", "passed_with_skips", "stale"}
-                and not (isinstance(prior_stop, dict) and prior_stop.get("state") == "unresolved")):
+        import forge_verify_remote
+        request = _read_json(d / 'request.json', {}) or {}
+        owning_scope = task.get('scope') or 'self'
+        status = forge_verify_remote.result_status(request, prior or {}, scope=owning_scope)
+        if (status in forge_verify_remote.MATRIX_TERMINAL
+                and not (isinstance(prior_stop, dict) and prior_stop.get("state") in {'pending','unresolved'})):
             _event(task_id, "verification_stopped", verification_id=verification_id,
                    summary=frame_language.text('forge.execution.101', v0=f'{verification_id}'))
             return frame_language.text('forge.execution.102', v0=f'{verification_id}')
         marker = d / "stop-request.json"
         if not marker.is_file():
             _atomic_json(marker, {"requested_at": _now(), "reason": "verify.stop"})
+        if prior and status == 'unknown':
+            note = frame_language.text('forge.integration.proof')
+            _atomic_json(d / 'stop.json', {'state': 'unresolved', 'at': _now(), 'note': note})
+            return f'{verification_id}: {note}'
         # The supervisor owns its checks in PRIVATE process groups. Killing
         # only the supervisor's group cannot establish their exit. It reads
         # this marker and writes one terminal result only after child-group
         # readback; a timeout here leaves the marker as a durable unknown.
+        forge_verify_remote.stop_owned(sys.modules[__name__], d)
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
+            if forge_verify_remote.reconcile_dead_supervisor(sys.modules[__name__], d):
+                return f"{verification_id}: {frame_language.text('forge.integration.settled')}"
             refusal = _read_json(d / "stop.json")
             if isinstance(refusal, dict) and refusal.get("state") == "unresolved":
                 msg = str(refusal.get("note") or frame_language.text('forge.execution.103'))
@@ -4779,8 +4953,7 @@ def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = 
                        summary=f"{verification_id}: {msg}")
                 return frame_language.text('forge.execution.104', v0=f'{verification_id}', v2=f'{msg}')
             completed = _read_json(d / "result.json")
-            if isinstance(completed, dict) and str(completed.get("status") or "") in {
-                    "done", "error", "failed", "stalled", "stopped", "passed", "passed_with_skips", "stale"}:
+            if forge_verify_remote.result_status(request, completed, scope=owning_scope) in forge_verify_remote.MATRIX_TERMINAL:
                 _event(task_id, "verification_stopped", verification_id=verification_id,
                        summary=frame_language.text('forge.execution.105', v0=f'{verification_id}', v2=f"{completed['status']}"))
                 return frame_language.text('forge.execution.106', v0=f'{verification_id}', v2=f"{completed['status']}")
@@ -4913,24 +5086,27 @@ def _snapshot_reviewer_has_no_children(task_id: str, request: dict) -> bool:
 
 @frame_language.pinned
 def _agent_capacity(task_id: str, request: dict, *, units: dict | None = None,
-                    task: dict | None = None) -> str:
+                    task: dict | None = None, new_process: bool = True) -> str:
     task = task if task is not None else (get(task_id) or {})
     def rows_of(kind):
         return units[kind] if units is not None else _units(task_id, kind)
     rows = [r for r in rows_of("agents") if r.get("id") != request.get("id")]
-    active = [r for r in rows if r.get("status") in (_LIVE_UNIT_STATES | {"unknown"})
+    residents = [r for r in rows if r.get("status") in (_LIVE_UNIT_STATES | {"unknown"})
               or (r.get("status") in (_TERMINAL_AGENT_STATES | {"lost"})
                   and not _root_released(task_id, str(r["id"])) and not _writer_ended(
                   _unit_dir(task_id, "agents", str(r["id"]))))]
-    # A waiting worker has NO model/tool execution until its selected child
-    # releases this root. Its slot is transferred only along that exact branch,
-    # never to a sibling/unrelated writer. Ancestry/control fences still apply.
-    active = [row for row in active if not _yielded_to(task_id, str(row["id"]), str(request["id"]))]
-    configured = task.get("max_active_workers")
+    # Legacy handoffs yield only to the selected branch. A parked mesh actor
+    # yields to the same plan; each legacy handoff along the way still applies.
+    active = [row for row in residents if not _yielded_to(task_id, str(row["id"]), str(request["id"]))]
+    configured = task.get('max_active_workers')
     limit = _worker_slots(configured) if configured is not None else None
     if limit is not None and len(active) >= limit:
         return frame_language.text('forge.workers.20', v1=f'{len(active)}', v3=f'{limit}')
     if request.get("role") == "worker":
+        import forge_roots
+        foreign = forge_roots.foreign_writer_reason(sys.modules[__name__], task_id)
+        if foreign:
+            return foreign
         writers = [str(r["id"]) for r in active if r.get("role") == "worker"]
         for kind in ("processes", "verifications"):
             writers.extend(str(r["id"]) for r in rows_of(kind)
@@ -4938,11 +5114,27 @@ def _agent_capacity(task_id: str, request: dict, *, units: dict | None = None,
                                "passed", "passed_with_skips", "stale"}))
         if writers:
             return frame_language.text('forge.workers.21') + ",".join(writers)
-    return ""
+    if new_process and not (task.get('source_update') or task.get('self_review')):
+        import forge_capacity
+        return forge_capacity.launch_reason(row for row in residents
+            if row.get('status') != 'waiting' or not _writer_ended(_unit_dir(task_id, 'agents', row['id'])))
+    return ''
 
 
 def _yielded_to(task_id: str, parent: str, child: str) -> bool:
     handoff = _read_json(_unit_dir(task_id, "agents", parent) / "handoff.json", {}) or {}
+    if handoff.get('state') != 'waiting' and child:
+        plan = forge_swarm.load(_task_dir(task_id))
+        participants = {n.get('agent_id'): n for n in plan.get('nodes', [])}
+        parked = participants.get(parent, {}).get('mesh_wait')
+        if parked and parked.get('agent_id') == parent:
+            seen = set()
+            while child and child not in seen:
+                if child in participants:
+                    return child != parent and not participants[child].get('mesh_cancel')
+                seen.add(child)
+                child = _parent_of(task_id, child)
+            return False
     selected = str(handoff.get("child_unit_id") or "")
     return (handoff.get("state") == "waiting" and bool(selected)
             and _parent_of(task_id, selected) == parent
@@ -5085,6 +5277,21 @@ def _wait_worker_child(task_id: str, parent_path: str, child: str, *, durable: b
             if reason:
                 return _wait_answer(child, "refused", reason)
             observed = _child_wait_result(task_id, child, target)
+            if observed is None:
+                # The waiting parent may itself be preventing this fork. Only
+                # take the root back from a child that has never been launched.
+                import forge_capacity
+                queued = _read_json(target / 'request.json', {}) or {}
+                if (queued.get('status') == 'queued' and not queued.get('supervisor_pid')
+                        and not queued.get('process_identity') and not queued.get('continuation_source')
+                        and str(queued.get('queued_reason')).startswith(forge_capacity.PRESSURE)
+                        and not any((target / name).exists() for name in
+                                    ('result.json', 'checkpoint.json', 'events.jsonl', 'stop.json'))
+                        and _immediate_worker_child(task_id, parent, child, request)
+                        and _read_json(directory / 'handoff.json') == handoff):
+                    _save_worker_handoff(directory, {**handoff, 'state': 'withdrawn', 'at': _now()})
+                    _event(task_id, 'worker_wait_withdrawn', agent_id=parent, child_unit_id=child)
+                    return _wait_answer(child, 'queued', queued['queued_reason'], observation='nonterminal')
             if observed is not None:
                 output, digest = observed
                 if digest:
@@ -5152,6 +5359,7 @@ def _resume_child_wait(task_id: str, directory: Path, request: dict, beat) -> in
 def _launch_agent_unlocked(task_id: str, directory: Path, request: dict, beat) -> int:
     task = get(task_id) or {}
     script = _worker_script(task)
+    request.pop('queued_for_memory', None)
     request.update(status="starting", queued_reason="", supervisor_publication_required=True)
     _atomic_json(directory / "request.json", request)
     try:
@@ -5211,6 +5419,8 @@ def _queued_identities() -> list[Path]:
     published. Restart rebuilds in bounded batches; queued units are re-read and
     admitted only under the task mutex. No new durable index is needed.
     """
+    import forge_liveness
+
     with _QUEUE_OBSERVER_LOCK:
         root = str(TASKS_DIR.resolve())
         state = _QUEUE_OBSERVER
@@ -5250,11 +5460,14 @@ def _queued_identities() -> list[Path]:
             if not isinstance(request, dict):
                 if directory.is_dir():
                     state["unread"].append(directory)
-            elif not (directory / "result.json").exists():
+            else:
+                terminal = forge_liveness.has_terminal_result(directory)
                 # Reuse bounded admission discovery for current liveness; never
                 # scan/read the complete settled history a second time per tick.
-                state["current"][directory] = request
-                if request.get("status") == "queued":
+                if not terminal:
+                    state["current"][directory] = request
+                if (request.get("status") in {"queued", "starting"}
+                        and (not terminal or request.get("resume_of") and request.get("node_id"))):
                     state["queued"].add(directory)
         return sorted(state["queued"])
 
@@ -5265,9 +5478,70 @@ def _queued_dependency_reason(request: dict, by_id: dict) -> str:
     if not nid or request.get("parent_unit_id"):
         return ""
     node = by_id.get(nid)
-    if not node or node.get("agent_id") != request.get("id"):
+    if not node or node.get("mesh_cancel") or node.get("agent_id") != request.get("id"):
         return frame_language.text('forge.workers.27')
     return forge_swarm.dependency_reason(node, by_id)
+
+
+def _recover_swarm_transfers(task_id: str) -> None:
+    """Before changing attempt ownership, close any interrupted Resume publication.
+
+    Only on explicit cancellation/rework under the mutation lock, never every poll.
+    """
+    folder = _task_dir(task_id)
+    plan = forge_swarm.load(folder)
+    if not plan:
+        return
+    rows = [_read_json(p, {}) or {} for p in (folder / 'agents').glob('agent-*/request.json')]
+    pending = [row for row in rows if row.get('resume_of') and row.get('node_id')]
+    changed = False
+    while pending:
+        for row in pending:
+            if _reconcile_swarm_resume(task_id, plan, row):
+                pending.remove(row)
+                changed = True
+                break
+        else:
+            break
+    if changed:
+        forge_swarm.save(folder, plan)
+
+
+def _reconcile_swarm_resume(task_id: str, plan: dict, resumed: dict) -> bool:
+    """Finish the reservation transfer for an already published Resume request."""
+    previous = resumed.get("previous_unit_id")
+    unit = resumed.get("id")
+    if (any(not isinstance(key, str) or not re.fullmatch(r"agent-[A-Za-z0-9_.-]+", key)
+            for key in (previous, unit)) or resumed.get("resume_of") != previous or unit == previous
+            or resumed.get("task_id") != task_id or resumed.get("parent_unit_id")
+            or not resumed.get("node_id")):
+        return False
+    node = next((row for row in plan.get("nodes", []) if row["id"] == resumed["node_id"]), None)
+    if (not node or node.get('mesh_cancel') or node.get("agent_id") != previous
+            or node.get("reserved_agent_id") not in (None, "", previous, unit)):
+        return False  # already committed, or a different attempt owns the node
+    predecessor = _unit_dir(task_id, "agents", previous)
+    original = _read_json(predecessor / "request.json", {}) or {}
+    result_path = predecessor / "result.json"
+    result = _read_json(result_path, {}) or {}
+    actual_digest = _result_identity(result_path)
+    expected_digest = resumed.get("previous_result_sha256")
+    stop = _read_json(predecessor / "stop.json", {}) or {}
+    # Stop can add its terminal note to an already extinct predecessor after
+    # Resume published the successor. The immutable continuation source survives.
+    stop_added_result = (expected_digest == "" and bool(actual_digest)
+                         and result.get("status") == "stopped" and stop.get("state") == "settled"
+                         and stop.get("result_sha256") == actual_digest)
+    if (original.get("id") != previous or (original.get("task_id") != task_id)
+            or any(resumed.get(k) != original.get(k) for k in ("node_id", "parent_unit_id", "role", "root"))
+            or (expected_digest != actual_digest and not stop_added_result)
+            or result.get("status") == "done"):
+        return False
+    node.setdefault("attempts", []).append({k: v for k, v in node.items() if k != "attempts"})
+    node.pop('mesh_wait', None)
+    node.update(agent_id=unit, reserved_agent_id="", status="queued", previous_unit_id=previous,
+                accepted_sha256="", result_sha256="", acceptance="pending")
+    return True
 
 
 def observe_liveness() -> None:
@@ -5279,6 +5553,12 @@ def observe_liveness() -> None:
     with _QUEUE_OBSERVER_LOCK:
         for directory in retired:
             _QUEUE_OBSERVER.get("current", {}).pop(directory, None)
+
+
+def _queue_request(request, reason):
+    import forge_capacity
+    request.update(status='queued', queued_reason=reason,
+                   queued_for_memory=reason.startswith(forge_capacity.PRESSURE))
 
 
 @frame_language.pinned
@@ -5301,8 +5581,16 @@ def tick_queued(task_id: str = "") -> list[dict]:
         try:
             with _mutation_lock(tid, timeout=.1) as beat:
                 requests = []
+                published_successors = []
                 for directory in pending:
                     request = _read_json(directory / "request.json", {}) or {}
+                    if request.get("resume_of") and request.get("node_id"):
+                        published_successors.append(request)
+                    if _unpublished_agent(directory, request) and not (directory / "stop.json").exists():
+                        # The coordinator lock was acquired after the previous publisher
+                        # exited. Without a PID publication, no spawned process could act.
+                        request.update(status="queued", queued_reason="retrying interrupted launch publication")
+                        _atomic_json(directory / "request.json", request)
                     if request.get("status") == "queued" and not (directory / "result.json").exists():
                         requests.append((directory, request))
                     else:
@@ -5313,6 +5601,11 @@ def tick_queued(task_id: str = "") -> list[dict]:
                             if pid is not None:
                                 outcomes.append({"task_id": tid, "agent_id": request["id"],
                                                  "pid": pid, "resumed_wait": True})
+                if published_successors:
+                    plan = forge_swarm.load(_task_dir(tid))
+                    changed = [_reconcile_swarm_resume(tid, plan, request) for request in published_successors]
+                    if any(changed):
+                        forge_swarm.save(_task_dir(tid), plan)
                 if not requests:
                     continue
                 # A single coherent effective graph per drain. Dispositions and
@@ -5327,18 +5620,24 @@ def tick_queued(task_id: str = "") -> list[dict]:
                     return snapshots[aid]
                 plan = forge_swarm.refresh(_task_dir(tid), snapshot)
                 nodes = {node["id"]: node for node in plan.get("nodes", [])}
+                executing = forge_swarm.occupied(plan, queued=False)
                 for directory, request in requests:
                     reason = _admission_reason(tid, str(directory / "request.json"))
                     if (directory / "stop.json").exists():
                         reason = frame_language.text('forge.workers.28')
                     reason = reason or _queued_dependency_reason(request, nodes)
+                    member = request.get('node_id') and not request.get('parent_unit_id')
+                    if not reason and member and forge_swarm.full(plan, executing):
+                        reason = frame_language.text('mesh.full')
                     reason = reason or _agent_capacity(tid, request, units=units, task=task)
                     if reason:
                         if request.get("queued_reason") != reason:
-                            request["queued_reason"] = reason
+                            _queue_request(request, reason)
                             _atomic_json(directory / "request.json", request)
                         continue
                     pid = _launch_agent_unlocked(tid, directory, request, beat)
+                    if member:
+                        executing += 1
                     # Reserve the newly occupied slot/root for later queued
                     # entries in this same snapshot, without rescanning history.
                     units["agents"] = [request if row["id"] == request["id"] else row
@@ -5350,6 +5649,13 @@ def tick_queued(task_id: str = "") -> list[dict]:
             outcomes.append({"task_id": tid, "status": "not_started", "reason": str(exc)})
     with _QUEUE_OBSERVER_LOCK:
         _QUEUE_OBSERVER.get("queued", set()).difference_update(discharged)
+        mesh_tasks = tuple(_QUEUE_OBSERVER.get('tasks', ())) if not task_id else ()
+    for tid in mesh_tasks:
+        if (_task_dir(tid) / 'mesh.pending').is_file():
+            try:
+                forge_mesh_runtime.pump(sys.modules[__name__], tid)
+            except (TimeoutError, OSError, ValueError) as exc:
+                outcomes.append({'task_id': tid, 'status': 'mesh_pending', 'reason': str(exc)})
     return outcomes
 
 
@@ -5390,6 +5696,13 @@ def _resume_agent(task_id: str, agent_id: str, expected_generation: str = "") ->
                 return {"status": "refused", "reason": reason}
         source = _unit_dir(task_id, "agents", agent_id)
         request = _read_json(source / "request.json", {}) or {}
+        stop = _read_json(source / "stop.json", {}) or {}
+        if request.get('node_id') and not original_parent:
+            plan = forge_swarm.load(_task_dir(task_id))
+            if any(n['id'] == request['node_id'] and n.get('mesh_cancel') for n in plan.get('nodes', [])):
+                return {'status': 'refused', 'reason': 'mesh branch cancelled; spawn a new participant'}
+        if stop.get("state") in {"pending", "unresolved"}:
+            return {"status": "refused", "reason": "selected Stop has not settled"}
         progress = forge_runtime.read_progress(source)
         if expected_generation and progress.get("generation") != expected_generation:
             return {"status": "refused", "reason": frame_language.text('forge.workers.30')}
@@ -5404,6 +5717,9 @@ def _resume_agent(task_id: str, agent_id: str, expected_generation: str = "") ->
             if (prior_request.get("previous_unit_id") == agent_id
                     and (prior_request.get("resume_of") == agent_id
                          or prior_request.get("continuation_source"))):
+                plan = forge_swarm.load(_task_dir(task_id))
+                if _reconcile_swarm_resume(task_id, plan, prior_request):
+                    forge_swarm.save(_task_dir(task_id), plan)
                 return {"status": _unit_state(prior_path.parent).get("status") or "unknown",
                         "agent_id": prior_path.parent.name, "previous_unit_id": agent_id,
                         "reason": frame_language.text('forge.workers.32')}
@@ -5431,16 +5747,12 @@ def _resume_agent(task_id: str, agent_id: str, expected_generation: str = "") ->
             _atomic_json(directory / "resume.json", {"schema": 1, "journal": info["journal"],
                 "generation": info["generation"], "checkpoint_sha256": info["checkpoint_sha256"],
                 "authorized": True, "old_writer_ended": True, "task_control_permits": True})
-        resumed["queued_reason"] = _agent_capacity(task_id, resumed) or frame_language.text('forge.workers.35')
+        _queue_request(resumed, _agent_capacity(task_id, resumed) or frame_language.text('forge.workers.35'))
         _atomic_json(directory / "request.json", resumed)
         plan = forge_swarm.load(_task_dir(task_id))
-        for node in plan.get("nodes", []):
-            if node.get("agent_id") == agent_id:
-                node.setdefault("attempts", []).append({k: v for k, v in node.items() if k != "attempts"})
-                node.update(agent_id=unit, status="queued", previous_unit_id=agent_id,
-                            accepted_sha256="", result_sha256="", acceptance="pending")
-                forge_swarm.save(_task_dir(task_id), plan)
-                break
+        _reconcile_swarm_resume(task_id, plan, request)
+        if _reconcile_swarm_resume(task_id, plan, resumed):
+            forge_swarm.save(_task_dir(task_id), plan)
         _event(task_id, "agent_continuation_queued", agent_id=unit, previous_unit_id=agent_id)
         return {"status": "queued", "agent_id": unit, "previous_unit_id": agent_id,
                 "reason": resumed["queued_reason"]}
@@ -5451,12 +5763,10 @@ class _WorkerGenerationChanged(ValueError):
 
 
 @frame_language.pinned
-def _stop_agent_branch(task_id: str, agent_id: str, parent_id: str = "", *, expected_generation: str = "") -> tuple[str, set]:
+def _stop_agent_branch(task_id: str, agent_id: str, parent_id: str = "", *, expected_generation: str = "", pausing=False) -> tuple[str, set]:
     """Shared existing agent Stop path, retaining per-unit immutable history; a changed generation refuses."""
     import forge_recovery
     visited = set()
-    if not _unit_dir(task_id, "agents", agent_id).is_dir():
-        return frame_language.text('forge.workers.36', v1=f'{agent_id}'), visited
     try:
         with _mutation_lock(task_id):
             if expected_generation:
@@ -5466,8 +5776,28 @@ def _stop_agent_branch(task_id: str, agent_id: str, parent_id: str = "", *, expe
                     raise _WorkerGenerationChanged
             # The entire discovered subtree is fixed under the same admission lock.
             # Even an already-finished parent must fence children still running.
+            if parent_id and (agent_id == parent_id or not _in_subtree(task_id, parent_id, agent_id)):
+                return frame_language.text('forge.workers.87'), visited
+            _recover_swarm_transfers(task_id)
+            roots = {agent_id}
+            plan = forge_swarm.load(_task_dir(task_id))
+            changed = False
+            for node in forge_mesh.branch(plan, agent_id):
+                unit = node.get('agent_id')
+                if unit and (_unit_dir(task_id, 'agents', unit) / 'request.json').is_file():
+                    roots.add(unit)  # independently supervised, may itself have legacy children
+                elif not pausing and not node.get('mesh_cancel'):
+                    # There is no physical request to fence or checkpoint to resume.
+                    # Keep this reservation closed even after the caller releases the lock.
+                    node.update(status='stopped', mesh_cancel=dict(state='confirmed',
+                                agent_id=unit or '', node_id=node['id'], by_agent_id=agent_id))
+                    changed = True
+            if changed:
+                forge_swarm.save(_task_dir(task_id), plan)
+            if not changed and not _unit_dir(task_id, 'agents', agent_id).is_dir():
+                return frame_language.text('forge.workers.36', v1=agent_id), visited
             targets = [r["id"] for r in _units(task_id, "agents")
-                       if _in_subtree(task_id, agent_id, r["id"])]
+                       if any(_in_subtree(task_id, target, r['id']) for target in roots)]
             for unit in targets:
                 directory = _unit_dir(task_id, "agents", unit)
                 if forge_recovery.read_recovery(directory) or (directory/'custody-reboot-witness.json').exists():
@@ -5535,7 +5865,11 @@ def _stop_agent_branch(task_id: str, agent_id: str, parent_id: str = "", *, expe
             receipts.append(frame_language.text('forge.workers.40', v0=f'{unit}'))
             continue
         stop_confirmed = False
-        if request.get("status") == "queued" and not request.get("supervisor_pid"):
+        queued_without_pid = request.get("status") == "queued" and not request.get("supervisor_pid")
+        if queued_without_pid or _unpublished_agent(directory, request):
+            if request.get("status") == "starting":
+                request["status"] = "queued"
+                _atomic_json(directory / "request.json", request)
             if not isinstance(prior, dict):
                 prior = {"status": "stopped", "finished": _now(), "never_started": True,
                          "note": frame_language.text('forge.workers.41')}
@@ -5649,6 +5983,7 @@ def _recovery_settlement(task_id: str, action: str) -> dict:
     task = get(task_id) or {}
     closed = False
     if (action == "recover" and not outstanding
+            and not task.get('finish_pending')
             and task.get("status") in LIVE_TASK_STATUSES):
         task.update(status="stopped", finished=_now())
         _save_task(task)
@@ -5726,6 +6061,8 @@ def _control_task(task_id, action, agent_id, expected_generation):
         if not task:
             return {"status": "refused", "reason": frame_language.text('forge.lifecycle.178')}
         if agent_id:
+            if action == 'pause' and not (_unit_dir(task_id, 'agents', agent_id) / 'request.json').is_file():
+                return {'status': 'refused', 'reason': frame_language.text('forge.workers.86', v1=agent_id)}
             import forge_runtime
             progress = forge_runtime.read_progress(_unit_dir(task_id, "agents", agent_id))
             if expected_generation and progress.get("generation") != expected_generation:
@@ -5759,6 +6096,8 @@ def _control_task(task_id, action, agent_id, expected_generation):
     for unit in targets:
         try:
             kwargs = {"expected_generation": expected_generation} if agent_id and expected_generation else {}
+            if action == 'pause':
+                kwargs['pausing'] = True
             message, stopped_units = _stop_agent_branch(task_id, unit, **kwargs)
         except _WorkerGenerationChanged:
             return {"status": "refused", "reason": frame_language.text('forge.workers.57')}
@@ -5766,11 +6105,16 @@ def _control_task(task_id, action, agent_id, expected_generation):
         visited.update(stopped_units)
     # Detached commands/checks are part of group Stop. Unit Stop also owns the
     # jobs recorded from its subtree; legacy task-scoped jobs remain group-owned.
+    scope = {agent_id}
+    if agent_id:
+        scope.update(n['agent_id'] for n in forge_mesh.branch(forge_swarm.load(_task_dir(task_id)), agent_id)
+                     if n.get('agent_id'))
+
     def owned(kind, row):
         if not agent_id:
             return True
         owner = str(row.get("id") if kind == "agents" else row.get("parent_unit_id") or "")
-        return bool(owner) and _in_subtree(task_id, agent_id, owner)
+        return bool(owner) and any(_in_subtree(task_id, target, owner) for target in scope)
 
     for kind, key, fn in (("processes", "process_id", process),
                           ("verifications", "verification_id", verify)):
@@ -5791,6 +6135,16 @@ def _control_task(task_id, action, agent_id, expected_generation):
         value["note"] = frame_language.text('forge.recovery.stopped_recovered')
     _event(task_id, "group_control", summary=f"{action}: {value['status']}")
     return value
+
+
+def _empty_reservation(d: Path) -> bool:
+    return (d.is_dir() and not d.is_symlink()
+            and all(re.fullmatch(r'request\.json\.(?:[0-9]+\.)?[a-z0-9_]+\.tmp', p.name)
+                    and p.is_file() and not p.is_symlink() for p in d.iterdir()))
+
+
+class _DeferredSpawn(str):
+    """Public diagnostic plus an internal retry signal for an unpublished reservation."""
 
 
 @frame_language.pinned
@@ -5826,6 +6180,8 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
         return json.dumps(tick_queued(task_id), ensure_ascii=False)
     if action == "spawn":
         role = str(role or "worker").strip().lower()
+        if parent_id and node_id:
+            return 'Use mesh spawn for a named participant; delegate cannot claim a reservation.'
         if task.get("self_review") and (role != "reviewer" or parent_id):
             return frame_language.text('forge.workers.65')
         if task.get("source_update") and (role != "worker" or parent_id):
@@ -5849,7 +6205,7 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
             with _mutation_lock(task_id) as beat:
                 reason = _admission_reason(task_id, _parent_request_path)
                 if reason:
-                    return frame_language.text('forge.workers.71', v1=f'{reason}')
+                    return _DeferredSpawn(frame_language.text('forge.workers.71', v1=reason))
                 task, root, reason = _task_root(task_id)
                 if reason:
                     return frame_language.text('forge.workers.71', v1=f'{reason}')
@@ -5860,7 +6216,7 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
                         _task_dir(task_id), lambda aid: _agent_snapshot(task_id, aid))
                     nodes = {node["id"]: node for node in current_plan.get("nodes", [])}
                     node = nodes.get(node_id)
-                    if (not node or node.get("agent_id") != unit_id
+                    if (not node or node.get('mesh_cancel') or node.get("agent_id") != unit_id
                             or node.get("status") not in {"starting", "lost"}):
                         return frame_language.text('forge.workers.72')
                     reason = forge_swarm.dependency_reason(node, nodes)
@@ -5868,7 +6224,7 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
                         return frame_language.text('forge.workers.73', v1=f'{reason}')
                 if task.get("source_update") and list((_task_dir(task_id) / "agents").glob("*/request.json")):
                     return frame_language.text('forge.workers.74')
-                if d.exists():
+                if d.exists() and not (node_id and not parent_id and _empty_reservation(d)):
                     return (frame_language.text('forge.workers.75', v1=f'{unit_id}', v3=f"{_unit_state(d).get('status')}"))
                 if not re.fullmatch(r"agent-[0-9a-f]{8}", unit_id):
                     # An old non-minted ID is still readable/duplicate-protected;
@@ -5921,7 +6277,7 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
                     "parent_unit_id": parent_id,
                     # Legacy provenance only; not an authority/lineage input.
                     "spawned_by": str(spawned_by or ""),
-                    "created": _now(), "status": "starting",
+                    "created": _now(), "status": "starting", "supervisor_publication_required": True,
                 }
                 if not task.get("device_id") and task.get("scope", "self") == "self":
                     request["checkout_identity"] = _checkout_identity(task)
@@ -5936,10 +6292,19 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
                     context = _ordinary_worker_context(task, root, parents, sources)
                     request["worker_context"] = context
                     request["goal"] = (context["governing"] or {}).get("goal")
+                    if node_id and not parent_id:
+                        request.update(mesh_version=1, mesh_inputs=forge_mesh_runtime.inputs(
+                            sys.modules[__name__], task_id, node, nodes))
                 req = d / "request.json"
-                reason = _agent_capacity(task_id, request)
+                # After the reservation lock was released, a waiter may have
+                # reclaimed this plan slot. Keep the same attempt in the queue.
+                reason = ''
+                if node_id and not parent_id and forge_swarm.full(current_plan,
+                        forge_swarm.occupied(current_plan, queued=False, exclude=node_id)):
+                    reason = frame_language.text('mesh.full')
+                reason = reason or _agent_capacity(task_id, request)
                 if reason:
-                    request.update(status="queued", queued_reason=reason)
+                    _queue_request(request, reason)
                     _atomic_json(req, request)
                     _event(task_id, "agent_queued", agent_id=unit_id, summary=reason)
                     return frame_language.text('forge.workers.81', v1=f'{unit_id}', v3=f'{role}', v5=f'{reason}')
@@ -5948,7 +6313,9 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
                     pid = _launch_agent_unlocked(task_id, d, request, beat)
                 except Exception as exc:
                     return frame_language.text('forge.workers.82', v1=f'{type(exc).__name__}', v3=f'{exc}')
-        except (TimeoutError, ValueError, ImportError, OSError) as exc:
+        except TimeoutError as exc:
+            return _DeferredSpawn(frame_language.text('forge.workers.83', v1=str(exc)))
+        except (ValueError, ImportError, OSError) as exc:
             return frame_language.text('forge.workers.83', v1=f'{exc}')
         _event(task_id, "agent_spawned", agent_id=unit_id, role=role,
                summary=f"{unit_id} {role}: {brief[:120]}")
@@ -5956,7 +6323,9 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
     d = _unit_dir(task_id, "agents", agent_id)
     if not re.fullmatch(r"agent-[A-Za-z0-9_.-]+", agent_id):
         return frame_language.text('forge.workers.85')
-    if not d.is_dir():
+    if action == "stop":
+        return _stop_agent_branch(task_id, agent_id, parent_id)[0]
+    if not d.is_dir() or _empty_reservation(d):
         return frame_language.text('forge.workers.86', v1=f'{agent_id}')
     if parent_id and (agent_id == parent_id or not _in_subtree(task_id, parent_id, agent_id)):
         return frame_language.text('forge.workers.87')
@@ -6064,15 +6433,23 @@ def agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
             return frame_language.text('forge.workers.98', v1=f'{exc}')
     if action == "wait":
         return _wait_worker_child(task_id, _parent_request_path, agent_id, durable=_durable_wait)
-    if action == "stop":
-        return _stop_agent_branch(task_id, agent_id, parent_id)[0]
     return "action: spawn | poll | stop | pause | resume | tick | disposition | list"
+
+
+def mesh_mail(request_path, after=0):
+    return forge_mesh_runtime.mail(sys.modules[__name__], request_path, after)
+
+
+def mesh_command(task_id, action, args, request_id, request_path):
+    value = forge_mesh_runtime.command(sys.modules[__name__], task_id, action, args, request_id, request_path)
+    return json.dumps(value, ensure_ascii=False)
 
 
 @frame_language.pinned
 def swarm(task_id: str, action: str = "status", plan: str = "", node_id: str = "",
           kind: str = "finding", message: str = "", files: list[str] | None = None,
-          max_parallel: int = 8, result_sha256: str = "") -> str:
+          max_parallel: int | None = None, result_sha256: str = "", _parent_request_path: str = "",
+          *, _mesh_pump: bool = False) -> str:
     """Coordinate fresh-context workers as a persistent dependency graph."""
     task, root, err = _task_root(task_id)
     if err:
@@ -6085,6 +6462,19 @@ def swarm(task_id: str, action: str = "status", plan: str = "", node_id: str = "
         path = _unit_dir(task_id, "agents", aid)
         return _agent_snapshot(task_id, aid) if path.is_dir() else {"status": "lost"}
 
+    if action == 'cast':
+        try:
+            return json.dumps(forge_swarm.cast(json.loads(plan)), ensure_ascii=False)
+        except (ValueError, TypeError) as exc:
+            return frame_language.text('forge.workers.107', v1=str(exc))
+    if action in {'spawn', 'send', 'cancel', 'view', 'read'}:
+        try:
+            args = json.loads(plan or '{}')
+            if not isinstance(args, dict):
+                raise ValueError('plan must be a JSON object')
+            return mesh_command(task_id, action, args, args.pop('request_id', ''), _parent_request_path)
+        except ValueError as exc:
+            return frame_language.text('forge.workers.107', v1=str(exc))
     if action == "checkpoint":
         try:
             value = json.loads(plan or message or "{}")
@@ -6113,7 +6503,9 @@ def swarm(task_id: str, action: str = "status", plan: str = "", node_id: str = "
                 reason = _admission_reason(task_id)
                 if reason:
                     return frame_language.text('forge.workers.104', v1=f'{reason}')
-                forge_swarm.refresh(directory, agent_state)
+                _recover_swarm_transfers(task_id)
+                if forge_swarm.refresh(directory, agent_state).get('started'):
+                    (directory / 'mesh.pending').touch()
                 return forge_swarm.summary(forge_swarm.rework(directory, node_id, message, result_sha256))
         except (ValueError, TimeoutError) as exc:
             return frame_language.text('forge.workers.105', v1=f'{exc}')
@@ -6130,15 +6522,21 @@ def swarm(task_id: str, action: str = "status", plan: str = "", node_id: str = "
         return forge_swarm.summary(created)
     if action == "signal":
         try:
-            row = forge_swarm.signal(directory, node_id=node_id, kind=kind, message=message,
-                                     files=files or [])
-        except ValueError as exc:
-            return frame_language.text('forge.workers.108', v1=f'{exc}')
+            with _mutation_lock(task_id):
+                if _parent_request_path:
+                    decision = _worker_control_unlocked(_parent_request_path)
+                    if not decision["allowed"]:
+                        return frame_language.text('forge.workers.108', v1=decision['reason'])
+                row = forge_swarm.signal(directory, node_id=node_id, kind=kind, message=message,
+                                         files=files or [])
+        except (ValueError, TimeoutError) as exc:
+            return frame_language.text('forge.workers.108', v1=str(exc))
         _event(task_id, "swarm_signal", node_id=node_id, signal_kind=kind,
                summary=f"{kind}: {(message or ','.join(files or []))[:160]}")
         return json.dumps(row, ensure_ascii=False, indent=2)
     if action in {"start", "tick"}:
-        tick_queued(task_id)
+        if not _mesh_pump:
+            tick_queued(task_id)
         launched = []
         with _mutation_lock(task_id):
             reason = _admission_reason(task_id)
@@ -6150,16 +6548,24 @@ def swarm(task_id: str, action: str = "status", plan: str = "", node_id: str = "
             # Both halves of the reservation/crash recovery window are read and
             # committed in ONE task transaction, like status refresh and rework.
             before = json.dumps(current, sort_keys=True)
+            if not _mesh_pump:
+                (directory / 'mesh.pending').touch()
+                current['started'] = True
+                for node in current['nodes']:
+                    if node.get('status') == 'admission_failed':
+                        node.update(status='pending')
+                        node.pop('error', None)
             for node in current.get("nodes") or []:
-                if node.get("status") in {"starting", "lost"} and node.get("agent_id"):
+                if (not node.get('mesh_cancel') and node.get("status") in {"starting", "lost"}
+                        and node.get("agent_id")):
                     unit = _unit_dir(task_id, "agents", str(node["agent_id"]))
-                    if not unit.is_dir():
+                    if not (unit / "request.json").exists():
                         node["reserved_agent_id"] = node["agent_id"]
                         node["status"] = "pending"
                         node["agent_id"] = ""
                         node.pop("finished", None)
             pending_nodes = [n for n in current.get("nodes", [])
-                             if not n.get("agent_id") and n.get("status") == "pending"]
+                             if not n.get('mesh_cancel') and not n.get("agent_id") and n.get("status") == "pending"]
             if pending_nodes:
                 pending_by_id = {str(n["id"]): n for n in pending_nodes}
                 historical = {str(n["id"]): {a.get("agent_id") for a in n.get("attempts", [])}
@@ -6198,18 +6604,26 @@ def swarm(task_id: str, action: str = "status", plan: str = "", node_id: str = "
         for node in ready:
             reserved = node["agent_id"]
             out = agent(task_id, "spawn", brief=node["brief"], role=node["role"],
+                        model=node.get('model') or '',
                         node_id=node["id"], owns=node.get("owns") or [], agent_id=reserved,
                         phase=node.get("phase") or "", success_criteria=node.get("success_criteria") or [],
                         previous_unit_id=node.get("previous_unit_id") or "")
             with _mutation_lock(task_id):
                 live = forge_swarm.load(directory)
                 selected = next((n for n in live.get("nodes", []) if n["id"] == node["id"]), {})
-                if selected.get("agent_id") != reserved:
+                if selected.get("mesh_cancel") or selected.get("agent_id") != reserved:
                     continue  # another transaction owns the new logical attempt
                 unit = _unit_dir(task_id, "agents", reserved)
                 req = _read_json(unit / "request.json", {}) or {}
                 if not unit.is_dir() or req.get("node_id") != node["id"]:
-                    selected.update(status="pending", agent_id="", error=out[:1000])
+                    # A prerequisite can be withdrawn between reservation and launch.
+                    # No request was published: allow a later accepted revision to wake it.
+                    blocked = forge_swarm.dependency_reason(selected, {n['id']: n for n in live['nodes']})
+                    if (blocked or isinstance(out, _DeferredSpawn)) and not req:
+                        selected.update(status='pending', agent_id='', queued_reason=blocked or str(out), dependency_results={})
+                        selected.pop('error', None)
+                    else:
+                        selected.update(status='admission_failed', agent_id='', error=out[:1000])
                     forge_swarm.save(directory, live)
                     continue
                 launched.append(f"{node['id']}→{reserved}")
@@ -6242,7 +6656,7 @@ def swarm(task_id: str, action: str = "status", plan: str = "", node_id: str = "
                          "result": result.get("result", ""), "tool_calls": result.get("tool_calls"),
                          "diff_tail": result.get("diff_tail", "")})
         return _cap(json.dumps(rows, ensure_ascii=False, indent=2), 40000)
-    return "action: plan | start | tick | status | signal | mailbox | compare | rework | checkpoint"
+    return "action: cast | plan | start | tick | status | signal | mailbox | compare | rework | checkpoint | spawn | send | cancel | view"
 
 
 def learn(task_id: str, action: str = "recall", query: str = "", lesson: str = "",
@@ -6483,6 +6897,20 @@ def _state_upstream_line() -> str:
         log.debug("upstream_line упал", exc_info=True)
         return ""
 
+def _finish_status(task):
+    operation = task.get('finish_pending') or task.get('last_finish')
+    if not operation:
+        return []
+    try:
+        receipt = forge_finish.lookup(task, 'finish_operations', operation)
+        if receipt and receipt['forge_task_id'] == task['id']:
+            return [json.dumps({k: v for k, v in receipt.items() if k != 'message'}, ensure_ascii=False),
+                    str(receipt.get('message') or '')[:500]]
+    except (KeyError, TypeError, ValueError):
+        log.warning('Forge receipt unavailable for %s', task.get('id'), exc_info=True)
+    return [frame_language.text('forge.integration.unconfirmed')]
+
+
 def _reviewer_evidence(task_id: str) -> str:
     """Optional adversarial critic evidence from this task, not submit authority.
 
@@ -6532,19 +6960,290 @@ def _reviewer_evidence(task_id: str) -> str:
     return best
 
 
+def _refuse_finish(task_id, operation, message):
+    """Record an observed refusal without changing task status or proposal fate."""
+    task = get(task_id)
+    if not task or not operation['source_call_sha256']:
+        return message
+    row = _record_finish(task, operation, 'refused', message)
+    return forge_finish.Reply(message, row)
+
+
+def _record_finish(task, operation, state, message, **facts):
+    """One card replacement is the linearization point for both outcome and status."""
+    pending = state in {'submitting', 'checkpointing', 'merging'}
+    if task.get('status') in LIVE_TASK_STATUSES and state != 'refused':
+        status = {'closed': 'done', 'merged': 'done', 'already_merged': 'done',
+                  'rejected': 'done', 'running': 'submitted', 'submitting': 'submitted'}.get(state, 'active')
+        task.update(status=status, finished=_now() if status == 'done' else '')
+    row = forge_finish.seal(operation, state, at=_now(), forge_task_id=task['id'],
+                            task_status=task['status'], task_finished_at=task.get('finished', ''),
+                            proposal_id=task.get('proposal_id') or '', message=message, **facts)
+    task.setdefault('finish_operations', {})[operation['operation_id']] = row
+    if state != 'refused' or not task.get('last_finish'):
+        task['last_finish'] = operation
+    if pending:
+        task['finish_pending'] = operation
+    elif state != 'refused':
+        task.pop('finish_pending', None)
+        if state != 'closed' and not task.get('proposal_fate'):
+            task.update(submission_status=state, submission_result=message)
+    _save_task(task)
+    return row
+
+
+def _record_submission(task, operation, row):
+    if (not forge_finish.check(row, operation) or row.get('proposal_id') != task.get('proposal_id')
+            or not forge_finish.proof(row)):
+        return None
+    facts = {k: row[k] for k in ('proposal_status', 'reviewed_commit', 'review_id', 'review_task_id',
+                                 'target_ref', 'target_old', 'tree_sha', 'verification_id',
+                                 'test_status', 'merge_sha') if k in row}
+    return _record_finish(task, operation, row['state'], row.get('message', ''),
+                          submit_receipt_sha256=row['receipt_sha256'], **facts)
+
+
+@contextmanager
+def _finish_lock(task_id, *, recovering=True, submit=True):
+    """Use the same physical custody for publication and recovery as local edits."""
+    from functools import partial
+    import forge_roots
+    task = get(task_id) or {}
+    timeout = .1 if recovering else 120
+    if (task.get('cleanup') != 'git-worktree' or task.get('scope') in {'host', 'windows'}
+            or not (submit or task.get('finish_pending'))):
+        kwargs = {'create_task_dir': False} if recovering else {}
+        with _mutation_lock(task_id, timeout=timeout, **kwargs) as beat:
+            yield beat, None
+        return
+    # Checkpoint stages the entire checkout, even for a subdirectory task. Take
+    # every path in a single transaction, not a nested shared-to-exclusive upgrade.
+    keys = ('root', 'worktree_root', 'source_git')
+    roots = tuple(task.get(k) for k in keys)
+    with forge_roots.transaction(roots[0], STATE_DIR, .1, also=roots[1:]) as fds:
+        with _task_mutation_lock(task_id, timeout, create_task_dir=False) as beat:
+            locked = get(task_id) or {}
+            if roots != tuple(locked.get(k) for k in keys):
+                raise TimeoutError('worktree binding changed during admission')
+            yield beat, partial(_run, pass_fds=fds)
+
+
+def _worktree_occupied(task):
+    import forge_roots
+    for root in (task.get('worktree_root'), task.get('source_git')):
+        if root and (reason := forge_roots.foreign_writer_reason(sys.modules[__name__], task['id'], root=root)):
+            return reason
+    return ''
+
+
+def _recover_finish(task, run=None):
+    """Under the task lock. Never reissue submit, tests, checkpoint, merge or cleanup."""
+    operation = task['finish_pending']
+    prior = forge_finish.lookup(task, 'finish_operations', operation)
+    if (not prior or prior['forge_task_id'] != task['id']
+            or prior['proposal_id'] != (task.get('proposal_id') or '')):
+        return None
+    if prior['state'] == 'submitting':
+        row = selfdev.recover_submission(prior['proposal_id'], operation)
+        return _record_submission(task, operation, row)
+    if run and prior['state'] == 'checkpointing' and not _worktree_occupied(task):
+        # This phase precedes any destination write. The inherited worktree lock
+        # outlives a checkpoint Git child. Do not guess its result or clean up.
+        return _record_finish(task, operation, 'blocked',
+                              frame_language.text('forge.integration.checkpoint'),
+                              checkpoint_outcome='unknown', publication_started=False)
+    if (run and prior['state'] == 'merging' and prior['source_git'] == task.get('source_git')
+            and prior['source_branch'] == task.get('source_branch') and not _worktree_occupied(task)):
+        observed = forge_finish.merged(run, prior['source_git'], prior, historical=True)
+        if observed:
+            sha, head = observed
+            return _record_finish(task, operation, 'merged', frame_language.text('forge.integration.found', sha=sha),
+                                  merge_sha=sha, source=prior['source'], target_old=prior['target_old'],
+                                  source_branch=prior['source_branch'], source_git=prior['source_git'],
+                                  tree_sha=prior['tree_sha'], observed_head=head, historical=head != sha)
+    return None
+
+
+@frame_language.pinned
+def operation_receipt(run_id, call_id, tool, args):
+    """Run WAL reconciliation, including a nested hand's own run and child call ID."""
+    try:
+        if not run_id or not call_id:
+            return None
+        operation = forge_finish.identity(tool, dict(run_id=run_id, call_id=call_id, tool=tool, args=args))
+        if tool == 'proposal' and args.get('action') == 'submit':
+            row = selfdev.recover_submission(str(args['id']).strip(), operation)
+        elif tool == 'coding_session' and str(args.get('action')).strip().lower() == 'finish':
+            task_id = args['task_id'].strip()
+            if not task_id or task_id in {'.', '..'} or Path(task_id).name != task_id:
+                return None
+            task = get(task_id)
+            if not task or task.get('id') != task_id:
+                return None
+            if task.get('finish_pending') == operation:
+                with _finish_lock(task_id) as (_, run):
+                    task = get(task_id)
+                    if not task or task.get('id') != task_id:
+                        return None
+                    if task.get('finish_pending') == operation:
+                        _recover_finish(task, run)
+            row = forge_finish.lookup(task, 'finish_operations', operation)
+            if not row or row.get('forge_task_id') != task_id:
+                return None
+        else:
+            return None
+        return forge_finish.proof(row) if row else None
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError):
+        log.warning('Forge receipt unavailable for %s/%s', run_id, call_id, exc_info=True)
+        return None
+
+
+def _prior_finish(task, operation, run=None):
+    """An interrupted integration fences *new* attempts too, even with no worktree."""
+    previous = forge_finish.lookup(task, 'finish_operations', operation)
+    if previous and forge_finish.proof(previous):
+        return forge_finish.Reply(f"{task['id']}: {previous['task_status']}\n" + previous['message'],
+                                  previous)
+    if task.get('finish_pending'):
+        if task.get('finish_pending') != operation:
+            # Attempt only recovery of the original operation, never use its
+            # receipt to settle a new invocation or discharge a new action.
+            state = 'recovered' if _recover_finish(task, run) else 'unknown'
+            return _refuse_finish(task['id'], operation, frame_language.text('forge.integration.previous', state=state))
+        else:
+            _recover_finish(task, run)
+    previous = forge_finish.lookup(task, 'finish_operations', operation)
+    if task.get('finish_pending'):
+        return forge_finish.Reply(frame_language.text('forge.integration.unconfirmed'),
+                                  forge_finish.lookup(task, 'finish_operations', task['finish_pending']))
+    if previous:
+        return forge_finish.Reply(f"{task['id']}: {previous['task_status']}\n" + previous['message'],
+                                  previous)
+    if task.get('status') not in LIVE_TASK_STATUSES:
+        return _refuse_finish(task['id'], operation, frame_language.text('forge.finish.42', v0=task['id'], v2=task.get('status')))
+    return None
+
+
+def _integrate_worktree(task, operation, title, beat, run):
+    """The workspace transaction is already held; sibling worktrees share a destination."""
+    task_id = task['id']
+    source = task.get('source_git')
+    worktree = task.get('worktree_root')
+    branch = task.get('branch')
+    expected = task.get('source_branch')
+    def blocked(why):
+        return _record_finish(task, operation, 'blocked', frame_language.text('forge.finish.22', v1=why))
+    if not source or not worktree or not branch or not Path(source).is_dir():
+        return blocked(frame_language.text('forge.integration.branch'))
+    if run is None:
+        return blocked(frame_language.text('forge.integration.busy'))
+    if reason := _worktree_occupied(task):
+        return blocked(reason)
+    git = forge_finish.git
+    try:
+        if (_git_root(Path(task['root'])) != Path(worktree).resolve()
+                or _git_root(Path(source)) != Path(source).resolve()
+                or forge_finish.value(run, worktree, 'symbolic-ref', 'HEAD') != 'refs/heads/' + branch):
+            return blocked(frame_language.text('forge.integration.branch'))
+        old = forge_finish.destination(run, source, expected)
+        if not git(run, source, 'rev-parse', '--verify', '-q', 'MERGE_HEAD').returncode:
+            return blocked(frame_language.text('forge.integration.branch'))
+    except ValueError as error:
+        return blocked(str(error))
+    beat(240)
+    _record_finish(task, operation, 'checkpointing', frame_language.text('forge.integration.checkpoint'))
+    cp = _checkpoint_unlocked(task_id, title or f"forge: {task.get('goal') or task_id}", _run_git=run)
+    if not isinstance(cp, CheckpointReply) or cp.checkpoint_status not in {'committed', 'unchanged'}:
+        return blocked(str(cp))
+    try:
+        tip = forge_finish.oid(run, worktree)
+        if tip != cp.sha or forge_finish.destination(run, worktree, branch) != tip:
+            return blocked(frame_language.text('forge.integration.branch'))
+        if (forge_finish.oid(run, source, 'refs/heads/' + branch) != tip
+                or forge_finish.destination(run, source, expected) != old):
+            return blocked(frame_language.text('forge.integration.branch'))
+    except ValueError as error:
+        return blocked(str(error))
+    facts = dict(source=tip, target_old=old, source_branch=expected, source_git=source)
+    included = git(run, source, 'merge-base', '--is-ancestor', tip, old)
+    if included.returncode not in (0, 1):
+        return blocked(frame_language.text('forge.integration.branch'))
+    sha = old
+    if included.returncode:
+        beat(240)
+        try:
+            tree = forge_finish.merge_tree(run, source, old, tip)
+            paths = git(run, source, 'diff-tree', '--no-ext-diff', '--no-textconv', '-r',
+                        '--no-commit-id', '--name-only', '-z', '--no-renames', '--diff-filter=A', old, tree)
+            if paths.returncode or not forge_finish.added_paths_clear(Path(source), paths.stdout):
+                return blocked(frame_language.text('forge.integration.occupied'))
+            if forge_finish.destination(run, source, expected) != old:
+                return blocked(frame_language.text('forge.integration.branch'))
+        except ValueError as error:
+            return blocked(str(error))
+        facts['tree_sha'] = tree
+        intent = _record_finish(task, operation, 'merging', frame_language.text('forge.integration.unconfirmed'), **facts)
+        message = title or f"forge {task_id}: {task.get('goal')}"
+        marker = 'Forge-Operation: ' + operation['operation_id']
+        result = git(run, source, '-c', 'user.name=Praxis', '-c', 'user.email=praxis@local',
+                     'merge', '--no-ff', '--no-overwrite-ignore', '--no-autostash',
+                     '-m', message + '\n\n' + marker, tip, timeout=120)
+        if result.returncode:
+            # Never abort a pre-existing or different merge; an unverified
+            # failure keeps the intent instead of licensing a second merge.
+            if (forge_finish.oid(run, source) == old and
+                    git(run, source, 'rev-parse', '--verify', 'MERGE_HEAD').stdout.strip() == tip):
+                git(run, source, 'merge', '--abort')
+            if forge_finish.destination(run, source, expected) == old:
+                return blocked((result.stderr or result.stdout)[:2000])
+            return intent
+        observed = forge_finish.merged(run, source, intent)
+        if not observed:
+            return intent
+        sha, _ = observed
+    text = frame_language.text('forge.integration.integrated', branch=expected, sha=sha)
+    # Never destroy the only source of evidence before committing the result.
+    receipt = _record_finish(task, operation, 'merged' if included.returncode else 'already_merged',
+                             text, merge_sha=sha, **facts)
+    beat(180)
+    try:
+        # Even clean worktrees may contain ignored, uncommitted files. Do not
+        # instruct Git to destroy such a directory, or force-delete a branch.
+        ignored = git(run, worktree, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')
+        if (not ignored.returncode and not ignored.stdout
+                and forge_finish.destination(run, worktree, branch) == tip
+                and not git(run, source, 'worktree', 'remove', worktree, timeout=60).returncode
+                and forge_finish.oid(run, source, 'refs/heads/' + branch) == tip):
+            git(run, source, 'branch', '-d', branch)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        log.warning('Forge cleanup unconfirmed for %s', task_id, exc_info=True)
+    return receipt
+
+
 @frame_language.pinned
 def _finish_unlocked(task_id: str, title: str = "", review: str = "", checked: str = "",
                      submit: bool = True, survey: dict | None = None, beat=None,
-                     reviewer: str = "") -> str:
+                     reviewer: str = "", review_id: str = "", skip_tests: bool = False, *,
+                     _operation=None, _integration_run=None) -> str:
+    if _operation is None:
+        # Direct internal callers still need the same custody as a tool call.
+        with _finish_lock(task_id, recovering=False, submit=submit) as (pulse, run):
+            return _finish_unlocked(task_id, title, review, checked, submit, survey, beat or pulse,
+                                    reviewer, review_id, skip_tests,
+                                    _operation=forge_finish.identity('coding_session', None),
+                                    _integration_run=run)
+    operation = _operation
+    task = get(task_id)
+    if task and (prior := _prior_finish(task, operation, _integration_run)) is not None:
+        return prior
     task, root, err = _task_root(task_id)
     if err:
-        return err
+        return _refuse_finish(task_id, operation, err)
     assert task is not None and root is not None
     remote = _remote_client(task)
     beat = beat if callable(beat) else (lambda lease_sec=0.0: None)
-    custody = _admission_reason(task_id) or _shared_writer_reason(task_id, '')
-    if custody:
-        return frame_language.text('forge.finish.19') + custody
+    custody=_admission_reason(task_id) or _shared_writer_reason(task_id,'')
+    if custody:return _refuse_finish(task_id, operation, frame_language.text('forge.finish.19') + custody)
     if survey is None:                       # прямой вызов (тест/внутренний путь)
         survey = _finish_survey(task_id, beat=beat)
         if survey.get("error"):
@@ -6556,65 +7255,40 @@ def _finish_unlocked(task_id: str, title: str = "", review: str = "", checked: s
     contract = survey.get("contract") or {}      # 06.10: сводка контракта из осмотра
     unknowns = [str(n) for n in (survey.get("notes") or [])]
     stat_before = str(survey.get("stat_before") or "")
-    git_before = _git_root(root) if remote is None else None
+    task = get(task_id)  # admission may have migrated a legacy task
+    task.update(review=str(review or '').strip(), checked=str(checked or '').strip(), finish_unknowns=unknowns)
     submission = ""
-    new_status = "done"
+    receipt = None
     if remote is not None:
-        submission = (frame_language.text('forge.finish.20', v0=f"{task.get('scope')}"))
+        submission = frame_language.text('forge.finish.20', v0=task.get('scope'))
     elif submit and task.get("proposal_id"):
         if not str(review or "").strip():
-            return frame_language.text('forge.finish.21')
-        # Retain a voluntarily requested critic's evidence. An absent critic or
-        # BLOCKED opinion does not require skip/override for ordinary finish.
-        reviewer_evidence = str(reviewer or "").strip() or _reviewer_evidence(task_id)
+            return _refuse_finish(task_id, operation, frame_language.text('forge.finish.21'))
+        # The frozen Forge receipt is authority; reviewer text is display evidence only.
+        receipt_evidence, selected_review_id = _reviewer_receipt(task_id, review_id)
+        reviewer_evidence = str(reviewer or "").strip() or receipt_evidence
         # Объявленный долгый шаг: внутри submit крутится гейт тестов
         # (PRAXIS_PROPOSAL_TEST_TIMEOUT, по умолчанию 600с), полтора десятка вызовов git и
         # ревью иммунитета моделью. Один вызов, разбить его на удары нечем — поэтому лизинг
         # честно объявляется заранее и считается по срокам самого submit (_submit_lease).
         beat(_submit_lease())
+        _record_finish(task, operation, 'submitting', frame_language.text('forge.integration.unconfirmed'),
+                       review_id=selected_review_id, skip_tests=skip_tests)
         submission = selfdev.submit(str(task["proposal_id"]), title or task.get("goal") or task_id,
                                     why=task.get("goal") or "", review=review, checked=checked,
-                                    reviewer=reviewer_evidence)
+                                    reviewer=reviewer_evidence, review_task_id=task_id,
+                                    review_id=selected_review_id, skip_tests=skip_tests,
+                                    _operation=operation)
         beat()
-        # Only the current producer's receipt can classify this submission.
-        # Missing/legacy text remains unknown, even if it contains success words.
-        outcome = (submission.submission_status
-                   if isinstance(submission, selfdev.SubmitReply) else "unknown")
-        new_status = {"merged": "done", "refused": "active"}.get(outcome, "submitted")
-    elif submit and task.get("cleanup") == "git-worktree":
-        beat(240)          # add -A + commit: свои сроки git-а, до четырёх минут
-        cp = _checkpoint_unlocked(task_id, title or f"forge: {task.get('goal') or task_id}")
-        beat()
-        if not isinstance(cp, CheckpointReply) or cp.checkpoint_status not in {"committed", "unchanged"}:
-            return frame_language.text('forge.finish.22', v1=f'{cp}')
-        source_git_raw = str(task.get("source_git") or "")
-        source_git = Path(source_git_raw) if source_git_raw else None
-        if source_git is None or not source_git.is_dir():
-            return frame_language.text('forge.finish.23')
-        current = _git_text(source_git, "branch", "--show-current").strip()
-        expected = str(task.get("source_branch") or "")
-        if expected and current != expected:
-            return (frame_language.text('forge.finish.24', v1=f'{current}', v3=f'{expected}', v5=f"{task.get('branch')}"))
-        dirty = _git_text(source_git, "status", "--porcelain")
-        if dirty.strip():
-            return (frame_language.text('forge.finish.25', v1=f"{task.get('branch')}", v3=f'{dirty[:3000]}'))
-        branch = str(task.get("branch") or "")
-        beat(180)                                   # merge --no-ff со своим сроком 120с
-        merge = _run(["git", "-C", str(source_git), "-c", "user.name=Praxis", "-c",
-                      "user.email=praxis@local", "merge", "--no-ff", "-m",
-                      title or f"forge {task_id}: {task.get('goal')}", branch], timeout=120)
-        beat()
-        if merge.returncode != 0:
-            _run(["git", "-C", str(source_git), "merge", "--abort"], timeout=30)
-            return (frame_language.text('forge.finish.27')
-                    + _cap((merge.stderr or merge.stdout).strip(), 5000))
-        merged = _git_text(source_git, "rev-parse", "--short", "HEAD").strip()
-        wt_raw = str(task.get("worktree_root") or "")
-        if wt_raw:
-            _run(["git", "-C", str(source_git), "worktree", "remove", "--force", wt_raw], timeout=60)
-        if branch:
-            _run(["git", "-C", str(source_git), "branch", "-D", branch], timeout=30)
-        submission = frame_language.text('forge.finish.28', v1=f'{expected or current}', v3=f'{merged}')
+        receipt = _record_submission(task, operation, getattr(submission, 'receipt', None))
+        if not receipt:
+            return forge_finish.Reply(frame_language.text('forge.integration.unconfirmed') + '\n' + str(submission),
+                                      forge_finish.lookup(task, 'finish_operations', operation))
+    elif submit and task.get('cleanup') == 'git-worktree':
+        receipt = _integrate_worktree(task, operation, title, beat, _integration_run)
+        submission = receipt['message']
+        if receipt['state'] not in {'merged', 'already_merged'}:
+            return forge_finish.Reply(submission, receipt)
         try:
             # Манифест рельсов не должен стареть от дневных мержей: уже третий раз
             # номер строки судьи в soul/rails.md гниёт (16855→16999→17008→17011),
@@ -6628,17 +7302,12 @@ def _finish_unlocked(task_id: str, title: str = "", review: str = "", checked: s
                        summary=frame_language.text('forge.finish.29'))
         except Exception:
             pass  # манифест — зеркало, а не рельс: отказ синка не отменяет мерж
-    task["status"] = new_status
-    task["finished"] = _now() if new_status == "done" else ""
-    task["review"] = str(review or "").strip()
-    task["checked"] = str(checked or "").strip()
-    # Чего мы НЕ знали в момент закрытия — остаётся в записи задачи. Иначе через месяц
-    # «done» будет выглядеть как «всё проверено», хотя демон тогда просто молчал.
-    task["finish_unknowns"] = unknowns
-    _save_task(task)
-    _event(task_id, "task_finished" if new_status == "done" else "task_submitted",
-           summary=title or task.get("goal"), checked=checked, submission=submission[:1000],
-           unknowns=unknowns)
+    if receipt is None:
+        receipt = _record_finish(task, operation, 'closed', submission)
+    new_status = task['status']
+    kind = {'done': 'task_finished', 'submitted': 'task_submitted'}.get(new_status, 'task_submit_blocked')
+    _event(task_id, kind, summary=title or task.get('goal'), checked=checked, submission=submission[:1000],
+           unknowns=unknowns, operation_id=operation['operation_id'], outcome=receipt['state'])
     lesson_note = ""
     try:
         evidence_lesson = ""
@@ -6681,7 +7350,7 @@ def _finish_unlocked(task_id: str, title: str = "", review: str = "", checked: s
         # Вердикт — из единого источника (forge_learning.contract_status), как в уроке.
         verify = contract.get("verify") or {}
         contract_note = (frame_language.text('forge.finish.36', v1=f'{forge_learning.format_contract_status(forge_learning.contract_status(contract))}', v3=f"{verify.get('met', 0)}", v5=f"{verify.get('unmet', 0)}", v7=f"{verify.get('unknown', 0)}"))
-    return _cap("\n".join([
+    return forge_finish.Reply(_cap("\n".join([
         f"{task_id}: {new_status}",
         frame_language.text('forge.finish.37', v1=f"{stat_before.strip() or frame_language.text('forge.finish.38')}"),
         frame_language.text('forge.finish.39', v1=f"{checked or frame_language.text('forge.finish.40')}"),
@@ -6690,12 +7359,15 @@ def _finish_unlocked(task_id: str, title: str = "", review: str = "", checked: s
         lesson_note,
         evidence_note,
         submission,
-    ]).strip(), 16000)
+    ]).strip(), 16000), receipt)
 
 
 @frame_language.pinned
 def finish(task_id: str, title: str = "", review: str = "", checked: str = "",
-           submit: bool = True, reviewer: str = "") -> str:
+           submit: bool = True, reviewer: str = "", review_id: str = "",
+           skip_tests: bool = False, *, _execution=None) -> str:
+    operation = forge_finish.identity('coding_session', _execution)
+    acquired = False
     try:
         # Замок берётся ПЕРВЫМ и только потом идут удалённые вызовы осмотра. Иначе
         # (проверено пробой) занятый замок всё равно отказывает, но три RPC в демон
@@ -6703,16 +7375,25 @@ def finish(task_id: str, title: str = "", review: str = "", checked: str = "",
         # демон в этот момент как раз горел. Держать осмотр под замком стало можно
         # потому, что замок больше не переживает ни смерть держателя, ни его молчание;
         # долгие шаги осмотра объявляются лизингом внутри _finish_survey.
-        with _mutation_lock(task_id, timeout=120) as beat:
+        with _finish_lock(task_id, recovering=False, submit=submit) as (beat, run):
+            acquired = True
             task = get(task_id)
-            if task and task.get("status") not in LIVE_TASK_STATUSES:
-                return frame_language.text('forge.finish.42', v0=f'{task_id}', v2=f"{task.get('status')}")
-            custody = _admission_reason(task_id) or _shared_writer_reason(task_id, '')
+            if task and task.get('id') != task_id:
+                return frame_language.text('forge.integration.identity')
+            if task and (prior := _prior_finish(task, operation, run)) is not None:
+                return prior
+            custody=_admission_reason(task_id) or _shared_writer_reason(task_id,'')
             if custody:
-                return frame_language.text('forge.finish.43') + custody
+                return _refuse_finish(task_id, operation, frame_language.text('forge.finish.43') + custody)
+            plan = forge_swarm.load(_task_dir(task_id))
+            unfinished = [n['id'] for n in plan.get('nodes', []) if not n.get('mesh_cancel') and (
+                (not n.get('agent_id') and n.get('status') in ('pending','admission_failed','blocked_identity','starting'))
+                or (n.get('agent_id') and not (_unit_dir(task_id, 'agents', n['agent_id']) / 'request.json').is_file()))]
+            if plan.get('started') and (unfinished or forge_mesh.pending_stops(plan)):
+                return _refuse_finish(task_id, operation, frame_language.text('forge.integration.swarm', nodes=','.join(unfinished)))
             survey = _finish_survey(task_id, beat=beat)
             if survey.get("error"):
-                return str(survey["error"])
+                return _refuse_finish(task_id, operation, str(survey['error']))
             if survey.get("blocked"):
                 # Блокировка сохраняет задачу active, но доказательство неполноты не должно
                 # жить только в одноразовом ответе finish. Иначе следующий исследователь
@@ -6721,12 +7402,32 @@ def finish(task_id: str, title: str = "", review: str = "", checked: str = "",
                 if task is not None:
                     task["finish_unknowns"] = [str(n) for n in (survey.get("notes") or [])]
                     _save_task(task)
-                return str(survey["blocked"])
+                return _refuse_finish(task_id, operation, str(survey['blocked']))
             beat()          # осмотр кончился — дальше снова мерится тишина, не работа
             return _finish_unlocked(task_id, title=title, review=review, checked=checked,
-                                    submit=submit, survey=survey, beat=beat, reviewer=reviewer)
+                                    submit=submit, survey=survey, beat=beat, reviewer=reviewer,
+                                    review_id=review_id, skip_tests=skip_tests, _operation=operation,
+                                    _integration_run=run)
     except TimeoutError as exc:
-        return frame_language.text('forge.finish.44', v1=f'{exc}')
+        message = frame_language.text('forge.finish.44', v1=str(exc))
+        if acquired:
+            if operation['source_call_sha256']:
+                raise  # Timeout after admission may have observable effects.
+            return message
+        # A busy destination need not prevent recording an exact refusal in
+        # our separate card. Never replace another call or an uncertain result.
+        if (get(task_id) or {}).get('cleanup') == 'git-worktree':
+            try:
+                with _mutation_lock(task_id, timeout=.1, create_task_dir=False):
+                    task = get(task_id)
+                    if task and task.get('id') == task_id:
+                        prior = forge_finish.lookup(task, 'finish_operations', operation)
+                        if not prior:
+                            return _refuse_finish(task_id, operation, message)
+                        return forge_finish.Reply(prior['message'], prior)
+            except TimeoutError:
+                pass  # the worktree itself is occupied; no card-write authority
+        return message
 
 
 @frame_language.pinned
@@ -6757,6 +7458,8 @@ def _abandon_unlocked(task_id: str, reason: str = "", checked: str = "") -> str:
         return (frame_language.text('forge.finish.46'))
     if task.get("status") in {"done", "abandoned"}:
         return frame_language.text('forge.finish.47', v0=f'{task_id}', v2=f"{task.get('status')}")
+    if task.get('finish_pending'):
+        return frame_language.text('forge.integration.unconfirmed')
     _, root, root_err = _task_root(task_id)
     previous = str(task.get("status") or "")
     task["status"] = "abandoned"

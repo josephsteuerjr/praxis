@@ -65,6 +65,7 @@ export function runIsRecent(r: Run, minutes = 30): boolean {
 }
 
 export interface Run {
+  event_seq?: number;
   updated_at?: string;
   id: string;
   kind: string;

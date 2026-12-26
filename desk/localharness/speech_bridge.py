@@ -6,7 +6,7 @@ import copy
 from functools import wraps
 import hashlib
 from . import essential_backup
-from .async_speech import SpeechJobs
+from .async_speech import SpeechJobs, _artifact
 
 DESCRIPTION=('Озвучить текст асинхронно. Вызови один раз и продолжай работу: приложение само '
     'сгенерирует и доставит голос, когда он будет готов. Не жди, не опрашивай результат, '
@@ -93,6 +93,21 @@ def install(agent,tree:Path,config_path:Path,*,boundary,owner,deliver,failed=Non
         value=essential_backup.load(config_path);value['_speech_epoch']=config_path.stat().st_mtime_ns
         return value
     def cancelled(run_id):return boundary.cancelled(agent._runs().manifest(run_id))
+    def window_owner(chat_id):
+        from deskd import rooms
+        if not rooms.is_room(chat_id) or not rooms.archive_path(tree,chat_id).is_file():
+            return None
+        if chat_id != rooms.ROOM_DEFAULT and chat_id not in rooms.load(tree):
+            return None
+        return rooms.owner_stamp(config_path)
+    def resume(job):
+        # No borrowed channel context or fallback to the active room. A
+        # Telegram route needs separate account and send-authority proofs.
+        state=agent._runs().manifest(job['run_id'])
+        context=state.get('context') or {}
+        return (state.get('status')=='done' and context.get('run_id')==job['run_id']
+                and context.get('origin_chat_id')==context.get('delivery_chat_id')==job['chat_id']
+                and window_owner(job['chat_id'])==job['window_owner'])
     def preflight(job):
         guard=getattr(agent,'guard_outbound_reply',None)
         if guard is None:return
@@ -102,11 +117,31 @@ def install(agent,tree:Path,config_path:Path,*,boundary,owner,deliver,failed=Non
             accepted=guard(text,str(convo.get() or '') if convo else '',sink={},ctx=ctx,
                 orient=str(orient.get() or '') if orient else '',tool_trace='')
             if not accepted or accepted.strip()!=text.strip():raise RuntimeError('Speech text not admitted for this recipient')
+        if (getattr(ctx,'owner',False) is True and getattr(ctx,'is_dm',False) is True
+                and getattr(ctx,'chat_id',None)==job['chat_id']):
+            return window_owner(job['chat_id'])
     def delivery(job,audio,check):
         with owner.LOCK,boundary.delivery(agent._runs,job['run_id']) as allowed:
             if not allowed:raise InterruptedError('Speech cancelled before delivery')
             check();return deliver(job,audio,check)
-    service=SpeechJobs(tree,configuration=configuration,cancelled=cancelled,preflight=preflight,delivery=delivery,failed=failed)
+    def reconcile(job):
+        # No original context, staging, synthesis or transport send. Resolve
+        # only the immutable copy already attached to the exact archived row.
+        import transport
+        digest=job['audio']['sha256']
+        if (not isinstance(digest,str) or len(digest)!=64
+                or any(c not in '0123456789abcdef' for c in digest)):
+            raise ValueError('Invalid speech digest')
+        folder=tree/'media/artifacts'/digest[:24]
+        if folder.resolve() != tree.resolve()/'media/artifacts'/digest[:24]:
+            raise ValueError('Invalid speech location')
+        relative=_artifact(job,folder).relative_to(tree).as_posix()
+        desk=transport.Desk(tree,job['chat_id'],'','')
+        mid=desk.deliver_once(job['caption'],key='speech:'+job['id'],media_kind='audio',
+                              media_path=relative,reconcile_only=True,strict_archive=True)
+        return 'window:'+mid
+    service=SpeechJobs(tree,configuration=configuration,cancelled=cancelled,preflight=preflight,
+                       delivery=delivery,failed=failed,resume=resume,reconcile=reconcile)
     agent._application_speech=service
     def speak(text:str,caption:str='')->str:
         ctx=agent._TURN_CHANNEL.get();current=agent.run_context.current_run()

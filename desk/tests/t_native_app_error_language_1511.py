@@ -79,11 +79,15 @@ class NativeAppErrors(unittest.TestCase):
             for frame in ('ru','en','fr','zh'):
                 (self.root/'helene.json').write_text(json.dumps({'lang':ui,'agent':{'frame_language':frame}}),encoding='utf-8')
                 error=words.NativeFileNotFoundError('window_assets','LEGACY '+RAW,path=RAW)
+                # Patch only this module's OS view. Global os.name also selects
+                # pathlib's concrete class. A real Win32 dialog would block CI.
+                darwin_os=Mock(wraps=os);darwin_os.name='posix'
                 with patch.object(python_app,'_main',side_effect=error),patch.object(python_app.sys,'platform','darwin'), \
+                     patch.object(python_app,'os',darwin_os), \
                      patch('subprocess.run') as alert,contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(python_app.main(['--root',str(self.root)]),1)
                 args=alert.call_args.args[0]
                 self.assertEqual(args[-2],words.text('native.app.startup_title',ui,{}))
                 self.assertIn(words.text('native.app.error.window_assets',ui,{'path':RAW}),args[-1])
                 self.assertIn(RAW,args[-1]);self.assertNotIn('LEGACY',args[-1])
-                self.assertIn('LEGACY',python_app.startup_log(self.root).read_text())
+                self.assertIn('LEGACY',python_app.startup_log(self.root).read_text(encoding='utf-8'))

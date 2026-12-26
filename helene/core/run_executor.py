@@ -53,6 +53,7 @@ from run_resume import (
     ResumeEvidenceError,
     ResumePlan,
     ToolCallResume,
+    is_case_return,
     is_hourly_self_run,
     resume_tool_intent,
     validate_checkpoint,
@@ -354,6 +355,7 @@ def _preflight_tool_replay(plan: ResumePlan, callbacks: ResumeExecutorCallbacks)
     needs_replay = False
     has_wrapped_refusal = False
     hourly_run = is_hourly_self_run(plan.context)
+    case_run = is_case_return(plan.context)
     for block, call in zip(blocks, calls):
         if not isinstance(call, ToolCallResume):
             raise ResumeExecutionError("tool replay contains an invalid call plan")
@@ -365,7 +367,7 @@ def _preflight_tool_replay(plan: ResumePlan, callbacks: ResumeExecutorCallbacks)
             raise ResumeExecutionError("tool replay inputs must be objects")
         try:
             name, normalized_input, wrapped = resume_tool_intent(
-                raw_name, raw_input, offered, catalog, state=call.state, hourly_run=hourly_run,
+                raw_name, raw_input, offered, catalog, state=call.state, hourly_run=hourly_run, case_run=case_run,
                 recorded_refusal=(raw_name == call.name == "call" and call.state != "pending_start"),
             )
         except ResumeEvidenceError as exc:
@@ -402,10 +404,10 @@ def _preflight_tool_replay(plan: ResumePlan, callbacks: ResumeExecutorCallbacks)
             needs_replay = True
         else:
             raise ResumeExecutionError(f"unknown tool state {call.state!r}")
-    if has_wrapped_refusal and not plan.hourly_closing_words:
+    if has_wrapped_refusal and not plan.closing_words:
         raise ResumeExecutionError("wrapped refusal requires an accepted closing word in the same batch")
-    if plan.hourly_closing_words and (not hourly_run or needs_pending or needs_replay or plan.outbound):
-        raise ResumeExecutionError("hourly closing proof requires a completed batch without outbound")
+    if plan.closing_words and (not (hourly_run or case_run) or needs_pending or needs_replay or plan.outbound):
+        raise ResumeExecutionError("closing proof requires a completed batch without outbound")
     if callbacks.continue_tool_response is None:
         raise ResumeExecutionError("continue_tool_response callback is required")
     if needs_pending and callbacks.execute_pending_tool is None:

@@ -477,8 +477,13 @@ window.addEventListener('helene:ui-ready',async()=>{
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # A navigation can retire the view after invoke completed.
+                    # No recipient remains; don't log a command failure or reply twice.
+                    self.close_connection = True
 
             def authorized(self):
                 return (self.headers.get("Host") == urlsplit(app.origin).netloc
@@ -862,12 +867,16 @@ def migration_proof(host, root, timeout=60):
     import time
     from localharness import agents
     deadline=time.monotonic()+timeout
-    primary=agents.find(root, agents.BASE_ID)
-    proof = host.readiness(timeout=max(.2,deadline-time.monotonic()), require_runner=True,agent=primary)
-    proof['agents'] = [({k:v for k,v in proof.items() if k!='agents'} if agent.id==primary.id else
-                       host.readiness(timeout=max(.2,deadline-time.monotonic()), require_runner=True, agent=agent))
-                       for agent in agents.raisable(root)]
-    return proof
+    active, held = agents.update_roster(root)
+    if not active:
+        raise RuntimeError('No active profile can confirm migration')
+    proofs = []
+    for agent in active:
+        result = host.readiness(timeout=max(.2,deadline-time.monotonic()), require_runner=True, agent=agent)
+        if result.get('id', agent.id) != agent.id:
+            raise ValueError('Migration profile changed')
+        proofs.append(dict(result, id=agent.id))
+    return dict(proofs[0], agents=proofs, pending_returns=held)
 
 
 def _main(argv=None):
@@ -986,6 +995,17 @@ def _main(argv=None):
             app.session_job=args.session_job
             app.browser_mode=args.browser
             from localharness.session_host import attach,attach_migration
+            if args.migration and not args.agent and not args.session_job:
+                # A returned default profile has no local listener. Only the
+                # update window may select a live peer; keep the saved default.
+                from localharness import agents, owner_stop
+                from localharness.python_controller import Controller
+                if not owner_stop.stopped():
+                    active, held = agents.update_roster(root)
+                    if held and Controller(root, app.event).selected in held:
+                        if not active:
+                            raise RuntimeError('No active profile can confirm migration')
+                        args.agent = active[0].id
             host = (attach_migration(root,program,args.session_job,app.event,app.origin,args.agent,
                                     browser_mode=args.browser,tree=args.session_tree) if args.session_job else
                     attach(root, app.event, app.origin, args.agent, browser_mode=args.browser,

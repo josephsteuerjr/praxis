@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+from decimal import Decimal
 import io
+import json
+import math
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
 import wave
+
+import frame_language
 
 MODEL = "gpt-6.3-astra"
 
@@ -116,7 +121,30 @@ def _sound(samples):
     return {"type": "input_audio", "input_audio": {"format": "wav", "data": base64.b64encode(buf.getvalue()).decode("ascii")}}
 
 
-def prepare(path, question, *, start=0, seconds=12, frames=6, mute=False):
+def _bounds(duration, start, seconds):
+    # Keep a boundary such as .1 + .7 at .8 for detail-window validation.
+    requested = float(Decimal(str(start)) + Decimal(str(seconds)))
+    if duration + .04 < requested and seconds != 12:
+        raise ValueError("clip_interval_unavailable")
+    end = min(requested, duration)
+    if end - start < .04:
+        raise ValueError("clip_out_of_range")
+    return start, end
+
+
+def _frame_bounds(start, end):
+    # The integer timestamps in the report must actually fall in [start, end).
+    return math.ceil(Decimal(str(start)) * 1000000), math.ceil(Decimal(str(end)) * 1000000)
+
+
+def _audio_bounds(offset, start, end):
+    # The full duration of each exported sample must fit in the chosen interval.
+    origin = Decimal(str(offset))
+    return (math.ceil((origin + Decimal(str(start))) * 16000),
+            math.floor((origin + Decimal(str(end))) * 16000))
+
+
+def prepare(path, question, *, start=0, seconds=12, frames=6, mute=False, coverage=None):
     if (type(start) not in (int, float) or not 0 <= start <= 86400
             or type(seconds) not in (int, float) or not .25 <= seconds <= MAX_SECONDS
             or type(frames) is not int or not 1 <= frames <= 12 or type(mute) is not bool
@@ -133,23 +161,31 @@ def prepare(path, question, *, start=0, seconds=12, frames=6, mute=False):
                 raise ValueError("clip_dimensions")
             offset = (clip.start_time or 0) / 1e6
             duration = (clip.duration or 0) / 1e6
-            if duration + .04 < start + seconds and seconds != 12:
-                raise ValueError("clip_interval_unavailable")
-            end = min(start + seconds, duration)
-            if end - start < .04:
-                raise ValueError("clip_out_of_range")
+            start, end = _bounds(duration, start, seconds)
+            first, until = _frame_bounds(start, end)
             if start:
                 clip.seek(int((offset + start) * 1e6))
-            parts = [{"type": "text", "text": f"Clip {start:.3f}–{end:.3f} s."}]
-            n = size = 0
+            parts = [{"type": "text", "text": f"Clip {start}–{end} s."}]
+            timestamps = []
+            size = 0
+            last_slot = -1
             for frame in clip.decode(stream):
                 if frame.time is None:
                     raise ValueError("missing_timestamp")
                 at = frame.time - offset
-                if at >= end or n >= frames:
+                stamp = round(at * 1e6)
+                if stamp >= until:
                     break
-                if at < start + n * (end - start) / frames:
+                if stamp < first:
                     continue
+                if frame.is_corrupt:
+                    raise ValueError("damaged_frame")
+                # A late first frame must not make us spend the rest of the
+                # budget on adjacent frames while catching up to a gap.
+                slot = math.floor((at - start) * frames / (end - start) + 1e-9)
+                if slot <= last_slot:
+                    continue
+                last_slot = slot
                 scale = min(1., 640 / max(frame.width, frame.height))
                 image = frame.reformat(width=max(1, int(frame.width * scale)),
                                        height=max(1, int(frame.height * scale)), format="rgb24")
@@ -159,15 +195,21 @@ def prepare(path, question, *, start=0, seconds=12, frames=6, mute=False):
                 if size > 6 * 1024**2:
                     raise ValueError("clip_payload")
                 url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-                parts.extend([{"type": "text", "text": f"{at:.3f} s"},
+                parts.extend([{"type": "text", "text": f"{stamp / 1e6:.6f} s"},
                               {"type": "image_url", "image_url": {"url": url}}])
-                n += 1
-            if not n:
+                timestamps.append(stamp / 1e6)
+                if len(timestamps) == frames:
+                    break
+            if not timestamps:
                 raise ValueError("clip_empty")
             if not mute and clip.streams.audio:
                 clip.seek(int((offset + start) * 1e6))
-                times = (round((offset + start) * 16000), round((offset + end) * 16000))
+                times = _audio_bounds(offset, start, end)
                 parts.append(_sound(_pcm(clip, interval=times)))
+            if coverage is not None:
+                coverage.update(start_seconds=start, end_seconds=end, duration_seconds=duration,
+                                timestamps_seconds=timestamps, audio_available=bool(clip.streams.audio),
+                                audio_included=bool(not mute and clip.streams.audio))
     parts.append({"type": "text", "text": question.strip()})
     return parts
 
@@ -192,7 +234,6 @@ def _local_client():
 
 def _ask(parts, *, speech=False):
     import llm
-    import frame_language
     messages = [{"role": "system", "content": frame_language.text("media.asr" if speech else "media.clip")},
                 {"role": "user", "content": parts}]
     with _local_client() as client:
@@ -206,6 +247,23 @@ def _ask(parts, *, speech=False):
     return text
 
 
+def _report(answer, video, *, reads=None, usage=None, rejected_windows=None):
+    """Preserve the answer verbatim. Only accepted image batches count as reads."""
+    receipt = {"model": MODEL, "video": video}
+    if reads is None:
+        mode, count = "sample", len(video["timestamps_seconds"])
+    else:
+        receipt.update(reads=reads, usage=usage, rejected_windows=rejected_windows or [])
+        mode, count = ("detail", len(reads)) if reads else ("overview", len(video["overview_seconds"]))
+    receipt["mode"] = mode
+    summary = frame_language.text("media.coverage." + mode, start=video["start_seconds"],
+                                  end=video["end_seconds"], count=count)
+    sound = "audio" if video["audio_included"] else "muted" if video["audio_available"] else "silent"
+    return "\n".join((summary, frame_language.text("media.coverage." + sound),
+                      json.dumps(receipt, ensure_ascii=False, allow_nan=False), answer))
+
+
+@frame_language.pinned
 def read(path, question, *, start=0, seconds=12, frames=None, mute=False, adaptive=False):
     import llm
     base = Path(llm.BASE).resolve()
@@ -229,8 +287,10 @@ def read(path, question, *, start=0, seconds=12, frames=None, mute=False, adapti
             with _open(src, video=True) as clip, _local_client() as client:
                 result = video_adaptive.analyze(client, clip, question, model=MODEL,
                         start=start, seconds=seconds, audio=not mute and prefs.get("audio", True) is True)
-                return result["answer"]
+                return _report(result["answer"], result["video"], reads=result["reads"], usage=result["usage"],
+                               rejected_windows=result["rejected_windows"])
+    coverage = {}
     parts = prepare(file, question, start=start, seconds=seconds,
                     frames=prefs.get("frames", 6) if frames is None else frames,
-                    mute=mute or prefs.get("audio", True) is not True)
-    return _ask(parts)
+                    mute=mute or prefs.get("audio", True) is not True, coverage=coverage)
+    return _report(_ask(parts), coverage)

@@ -583,6 +583,8 @@ def _vector_candidates(query: str, limit: int, scope: str,
     scored = []
     for r in (index or {}).get("records") or []:
         path = str(r.get("path") or str(r.get("id", "")).split("#", 1)[0])
+        if memory_provenance.is_desk_source(path):
+            continue
         if not r.get("vector") or not _scope_allows(r.get("source", ""), r.get("text", ""), scope, path):
             continue
         # Trust classification comes from the canonical path/current claim metadata,

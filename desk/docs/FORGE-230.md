@@ -10,6 +10,20 @@ The runtime owner writes dated `liveness.json` observations bound to `task_id`, 
 
 The viewer retains keyed nodes, selected content and focusable references when a poll changes only observations. Complete arguments/results use existing hash-addressed endpoints; Unicode offsets count code points. A cursor/generation/hash mismatch is an error, not a partial success. A network failure keeps the last tree; changing owner/agent scope aborts reads and discards the former audience's DOM. Details are owner-only over HTTP and the tunnel. Paired/public clients do not receive private text or locators; the older sanitized `/api/forge` projection remains separate.
 
+## Teams, waits and current attempts
+
+`coding_swarm(action="cast", task_id=…, plan='{"team":"trace","brief":"Check both import paths"}')` returns editable assignments. It neither saves a plan nor starts a process. `studio` gives five design perspectives, `trace` four investigative ones and `jury` three advisory ones, all read-only. Change the returned JSON, add other roles or dependency edges, then call `plan` and `start`. These are starting points, not a limit on the number of workers in a role. A reviewer in this plan is not a frozen-source review verdict.
+
+`max_active_workers` on the task and `max_parallel` on the plan are optional positive ceilings. Omitting them on new work enables memory-based admission. Linux uses the tightest visible host/cgroup headroom; Windows uses available physical memory and macOS the packaged psutil adapter. Each new process needs a planning allowance (192 MiB) after a reserve of 10% or 128 MiB, whichever is larger. The scheduler also accounts for siblings still starting. This is a per-task estimate, not a machine-wide quota. When a sample is missing or insufficient, the request keeps its place and its identity in the durable queue. Launching a new writer also requires exclusive access to the physical workspace. Existing explicit ceilings, ordinary editor checks and dedicated update/review routes remain in force.
+
+An ordinary participant can use `mesh` to spawn children, send addressed notes, wait for `any` or `all`, view the roster, read paged answers and cancel descendants. A wait releases its slot, not its journal. Receiving an answer by mail does not accept it as a prerequisite. The coordinator records the decision on the exact `result_sha256` through `coding_agent(action="disposition", …)`. Rework can invalidate dependent results even when the old answers still exist. `coding_swarm` can also `spawn`, `send` or `cancel` with a stable `request_id` in the JSON `plan`; reusing a key with different arguments is refused. `view` and `read` are observations. `admission_failed` requires explicit attention; the automatic queue does not retry a refusal as a new assignment.
+
+Open a team in **Now → Subagents** to see pending assignments and results awaiting a decision. Expand participant details for logical parent, dependency IDs, current wait and physical owner. Only the current attempt inherits the logical plan's state. **Stop branch** still addresses an exact physical ID and observed generation. Descendant custody is checked separately from the existence of an answer. A directory containing only the publisher's temporary request is not yet a worker. A damaged request or a missing request beside existing results remains an error.
+
+## Integration evidence
+
+Check the team completion record separately from individual answers. A closed task is not necessarily a merge. The owner reader uses the shipped verifier for the exact operation and task before displaying a merge SHA or verification ID. An interruption while publishing keeps the result unconfirmed. Recovery may recognize the same two parents, tree and operation marker in the last 256 first-parent commits; it does not issue a second merge. Divergent branches require a Git version supporting `merge-tree --write-tree`. A detached verification matrix retains its launch claim; a repeated delivery cannot create another check tree. See [proposal checks and recovery](PROPOSAL-RECOVERY.md) and [linked work and reporting](WORK_RETURNS_2612.md).
+
 ## Ordinary review is a capability, not a completion permission
 
 Ordinary self-development can finish without a reviewer, skip or BLOCKED override. Critics' actual findings are retained, never rewritten into PASS. `self_review` extends the existing frozen-subject panel to plans, changes and task results; supplied effect descriptions are authored claims, not independently observed effect receipts. Explicit configured automatic self-edit review remains supported; the default is opt-in. Seed guidance is delivered through the existing kit proposal flow, not a silent overwrite of authored Markdown.
@@ -24,10 +38,12 @@ From the repository root, using a dependency-complete Python:
 
 ```text
 python desk/tests/t_forge_activity_230.py
+python desk/tests/t_forge_mesh_2612.py
 python desk/tests/t_forge_owner_220.py
 python desk/tests/t_forge_tree_ui.py
 python desk/tests/t_forge_runner_220.py
 node desk/app/test/forge-panel-220.test.mjs
+node desk/app/test/browser/forge-mesh-2612.browser.mjs path/to/temporary/screenshots
 node desk/app/test/update-admission-230.test.mjs
 node desk/app/test/self-review-192.test.mjs
 ```

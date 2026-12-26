@@ -9,15 +9,35 @@ from __future__ import annotations
 
 import functools
 from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
 from pathlib import Path
+import re
 
 import transport
 import owner_stop
+import boot
 
 log = logging.getLogger("helene.continuity")
+
+
+def is_case_id(agent, wid):
+    # On a downgrade the old core doesn't know this reserved namespace. Never
+    # resume a private return as a free task or discard its waiting material.
+    if boot.local_case_protocol(agent):
+        return agent.work_cases.is_case_id(wid)
+    return isinstance(wid, str) and bool(re.fullmatch('case-[0-9a-f]{32}', wid))
+
+
+def is_desk_id(wid):
+    return isinstance(wid, str) and bool(re.fullmatch('case-desk-[0-9a-f]{32}', wid))
+
+
+def inbox_target(stem):
+    target = stem.partition('__to__')[2].strip()
+    return transport.ROOM_DEFAULT if target in ('', transport.ROOM_LEGACY) else target
 
 
 class Continuity:
@@ -32,6 +52,17 @@ class Continuity:
         self.telegram = telegram
         self.forge_exclusions = frozenset
         self._activation = None
+        self._ingress = ContextVar('helene_case_ingress', default=None)
+        self._telegram_input = ContextVar('helene_telegram_input', default=None)
+
+    @contextmanager
+    def telegram_input(self, *records):
+        """A nested hand cannot narrow the selected batch to its primary ID."""
+        token = self._telegram_input.set(self._telegram_input.get() or records)
+        try:
+            yield
+        finally:
+            self._telegram_input.reset(token)
 
     def telegram_binding(self, room, principal):
         cfg = json.loads(self.config_path.read_text(encoding='utf-8-sig'))
@@ -92,15 +123,43 @@ class Continuity:
     def owner_stamp(self) -> str:
         # Повторная проверка при resume: смена владельца не наследует доверие
         # прежнего. Это provenance локальной установки, не Telegram-id.
-        cfg = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
-        identity = {"installation": str(self.config_path.resolve()),
-                    "owner": cfg.get("owner") or {}}
-        return hashlib.sha256(json.dumps(identity, sort_keys=True,
-                                        ensure_ascii=False).encode("utf-8")).hexdigest()
+        return transport.rooms.owner_stamp(self.config_path)
 
-    def verify_local_owner(self, run_id: str, context) -> None:
+    @contextmanager
+    def owner_note(self, room, ingress_id):
+        """Only the window inbox, not a wake, birth or update with owner=True."""
+        token = self._ingress.set((room, ingress_id))
+        try:
+            yield
+        finally:
+            self._ingress.reset(token)
+
+    def pending_input(self, room=None):
+        """Check both sides of the atomic rename before admitting a return or report."""
+        inbox = self.desks.tree / 'memory/.control/desk_inbox'
+        for folder in (inbox, inbox / 'processed'):
+            try:
+                names = {p.name for p in folder.iterdir()}
+            except FileNotFoundError:
+                continue
+            for name in names:
+                if not name.endswith('.md') or name.startswith('.tmp-'):
+                    continue
+                if folder != inbox and name + '.done' in names:
+                    continue
+                if room is None or inbox_target(name[:-3]) == room:
+                    return True
+        return False
+
+    @staticmethod
+    def render_case(row):
+        from localharness import case_dispatch
+        return case_dispatch.render(row)
+
+    def verify_local_owner(self, run_id: str, context, *, published=None) -> dict:
         room = str(context.delivery_chat_id or "")
-        channel, snapshot = self.agent._load_exact_run_channel(self.agent._runs(), context)
+        channel, snapshot = self.agent._load_exact_run_channel(
+            self.agent._runs(), context, **({'published': published} if published is not None else {}))
         binding = snapshot["authority"].get("helene_local_owner") or {}
         if (not transport.is_room(room) or context.origin_chat_id != room
                 or context.scope != "owner" or context.principal_id != "unknown"
@@ -108,6 +167,7 @@ class Continuity:
                 or binding.get("owner_stamp") != self.owner_stamp()):
             raise self.agent.DurableExecutionError(
                 "local owner binding is absent or changed; explicit adoption is required")
+        return binding
 
     def admits_linked_source(self, run_id, context):
         """Revalidate the originating turn, even if the new worker is roomless."""
@@ -139,11 +199,23 @@ class Continuity:
         def snapshot(**kwargs):
             authority = kwargs["authority"]
             if transport.is_room(str(authority.get("delivery_chat_id") or "")) and authority.get("owner"):
-                kwargs["authority"] = dict(authority, helene_local_owner={
-                    "schema": "helene.local-authority.v1", "owner_stamp": self.owner_stamp()})
+                owner = {"schema": "helene.local-authority.v1", "owner_stamp": self.owner_stamp()}
+                note = self._ingress.get()
+                if (note and authority.get('kind') == 'chat_turn' and authority.get('is_dm')
+                        and note[0] == authority.get('delivery_chat_id')):
+                    owner['ingress_id'] = note[1]
+                kwargs["authority"] = dict(authority, helene_local_owner=owner)
             elif authority.get('owner') and authority.get('is_dm'):
                 kwargs['authority'] = dict(authority, helene_telegram_owner=self.telegram_binding(
                     authority.get('delivery_chat_id'), authority.get('principal_id')))
+            if authority.get('kind') == 'chat_turn' and self._telegram_input.get():
+                import telegram_recovery
+                records = self._telegram_input.get()
+                bound = dict(kwargs['authority'], helene_telegram_inputs=
+                             telegram_recovery.capture_batch(self, authority, records))
+                if 'helene_telegram_owner' not in bound and telegram_recovery.supports(records[0]):
+                    bound['helene_telegram_source'] = telegram_recovery.capture(self, authority, records[0])
+                kwargs['authority'] = bound
             return original_snapshot(**kwargs)
 
         @functools.wraps(original_persist)
@@ -179,6 +251,11 @@ class Continuity:
                         "lease_acquired": False, "effects_started": False}
             owner_stop.require_admission()
             context = agent._runs().context(run_id)
+            if is_desk_id(getattr(context, 'work_id', '')) and (
+                    getattr(agent, 'DESK_PROTOCOL', None) != 1 or not self.desk_ready()):
+                return {'run_id': run_id, 'status': 'not_resumable', 'reason': 'desk_hold',
+                        agent.run_resume.WAIT_NOT_DUE: True,
+                        'lease_acquired': False, 'effects_started': False}
             self.activity(run_id, str(context.delivery_chat_id or ""))
             return original_resume(run_id)
 
@@ -188,10 +265,32 @@ class Continuity:
             if context.principal_id == getattr(agent, "PRAXIS_SELF_PRINCIPAL", "praxis:self"):
                 # Self-owned work has no Telegram sender. Core also checks
                 # linked-work evidence on this path before acquiring a lease.
+                if is_desk_id(getattr(context, 'work_id', '')):
+                    if getattr(agent, 'DESK_PROTOCOL', None) != 1 or not boot.local_case_protocol(agent):
+                        raise agent.DurableExecutionError('desk_return_unavailable')
+                    from localharness import desk_dispatch
+                    desk_dispatch.verify_resume(self, context)
+                elif getattr(context, 'work_alarm_id', ''):
+                    self.alarm_clock.prepare_focus_resume(context)
+                elif is_case_id(agent, getattr(context, 'work_id', '')):
+                    if not boot.local_case_protocol(agent) or not agent.work_cases.enabled():
+                        raise agent.DurableExecutionError('case_return_unavailable')
+                    from localharness import case_dispatch
+                    case_dispatch.verify_resume(self, context)
                 return original_authority(runtime)
             if (transport.is_room(str(context.delivery_chat_id or ""))
                     and runtime.channel.owner and context.principal_id == "unknown"):
                 self.verify_local_owner(runtime.plan.run_id, context)
+                return
+            # Live nested hands share this hook, but unlike resume have no
+            # runtime.snapshot. Only a selected Telegram origin can carry it.
+            saved = getattr(runtime, 'snapshot', None)
+            if saved is None and self._telegram_input.get():
+                _, saved = agent._load_exact_run_channel(manager, context)
+            if saved and ('helene_telegram_source' in saved['authority'] or
+                          'helene_telegram_inputs' in saved['authority']):
+                import telegram_recovery
+                telegram_recovery.verify_live(self, context, runtime.channel, saved)
                 return
             if runtime.channel.owner and runtime.channel.is_dm:
                 self.verify_delivery_owner(runtime.plan.run_id, context)
@@ -263,11 +362,11 @@ class Continuity:
 
     def prepare_telegram_text(self, run_id, room, text, *, media_queue_ids=()):
         """Write the exact plan before any network call; the normal tick can resume it."""
-        from botapi import _chunks, peer_thread
+        from botapi import peer_thread
         peer, topic = peer_thread(str(room))
         chunks = [{'index':index,'text':part,'delivery_key':f'run:{run_id}:chunk:{index}',
                    'sha256':hashlib.sha256(part.encode()).hexdigest(),'reply_to':None}
-                  for index,part in enumerate(_chunks(text))]
+                  for index,part in enumerate(self.agent._split_durable_telegram_text(text))]
         plan = {'schema':self.agent._TELEGRAM_TEXT_PLAN_SCHEMA, 'conversation_id':str(room),
                 'peer_id':str(peer),'topic_id':topic,'chunks':chunks}
         self.agent.run_delivery_started(run_id,chat_id=room,text_chars=sum(len(c['text']) for c in chunks),
@@ -279,25 +378,39 @@ class Continuity:
         return self.deliver_telegram_plan(self.prepare_telegram_text(run_id,room,text))
 
     def deliver_telegram_plan(self, plan):
-        from telegram_receipts import BotApiDeliveryRefused
+        import media_delivery
+        import telegram_recovery
+        from telegram_receipts import BotApiDeliveryRefused, UnknownDelivery
+        from telegram_retry import DeliveryCancelled
         run_id, room = plan['run_id'], str(plan.get('conversation_id') or '')
         try:
             manager = self.agent._runs()
             context = manager.context(run_id)
-            self.verify_delivery_owner(run_id,context)
             if context.delivery_chat_id != room:
-                raise ValueError('Telegram delivery differs from run authority')
-            bot = self.telegram() if self.telegram else None
-            if bot is None or str(bot.owner_id) != room:
-                raise ValueError('The bound owner Telegram transport is unavailable')
-            for chunk in plan.get('pending_chunks') or ():
-                manifest = manager.manifest(run_id)
-                if ((manifest.get('control') or {}).get('action') in ('pause','cancel')
-                        or manifest.get('status') in ('paused','done','failed','cancelled')):
-                    return False
-                self.verify_delivery_owner(run_id,context)
-                receipt = bot.deliver_text(room,str(chunk['text']),str(chunk.get('reply_to') or ''),
-                    run_id=run_id,reply_evidence=True,delivery_key=str(chunk['delivery_key']),receipt_id=True)
+                raise DeliveryCancelled('Telegram delivery differs from run authority')
+            def current():
+                channel, snapshot = self.agent._load_exact_run_channel(manager, context)
+                return telegram_recovery.verify(self, context, channel, snapshot)
+            bot = current()
+            evidence = self.agent._delivery_evidence(run_id)
+            if (evidence['delivery_chat_id'] != room or evidence['text_plan'] is None
+                    or plan.get('chunks') != evidence['text_plan']['chunks']):
+                raise DeliveryCancelled('Telegram delivery plan mismatch')
+            media_delivery.claim_restart(self.agent, run_id)
+            for chunk in evidence['pending_text_chunks']:
+                def authorize():
+                    if current() is not bot:
+                        raise DeliveryCancelled('Telegram transport changed')
+                    telegram_recovery.require_open(self.agent, context, chunk=chunk)
+                authorize()
+                target = chunk.get('reply_to')
+                # The durable core also uses a topic root as its default MTProto
+                # reply target. Bot API carries that as message_thread_id already.
+                if target == evidence['text_plan']['topic_id']:
+                    target = None
+                receipt = bot.deliver_text(room,str(chunk['text']),str(target or ''),
+                    run_id=run_id,reply_evidence=True,delivery_key=str(chunk['delivery_key']),
+                    receipt_id=True,authorize=authorize)
                 if isinstance(receipt,self.agent.DirectSendRefusal):
                     raise BotApiDeliveryRefused(403)
                 self.agent.run_delivery_text_chunk_accepted(run_id,index=int(chunk['index']),
@@ -305,86 +418,52 @@ class Continuity:
             self.agent.run_delivery_text_reconcile(run_id)
             self.agent.run_delivery_finalize_recovered(run_id)
             return True
+        except DeliveryCancelled:
+            log.exception('Telegram result held by transport controls [%s]', run_id)
+            return False
         except Exception as error:
-            self.agent.run_delivery_failed(run_id,error)
+            prior = self.agent._delivery_evidence(run_id)
+            ids = list(prior['message_ids'])
+            if isinstance(error, UnknownDelivery) and ids and prior['pending_text_chunks']:
+                self._partial_notice(run_id, prior, ids)
+            self.agent.run_delivery_failed(run_id,error,observed_message_ids=ids)
             log.exception('Telegram result retained for inspection/recovery [%s]',run_id)
             return False
 
+    def _partial_notice(self, run_id, evidence, ids):
+        """Show one owner-only notice per accepted prefix, no draft or recipient."""
+        try:
+            from localharness import product_notices
+            count = len(ids)
+            if (evidence['accepted_text_indices'] != list(range(count))
+                    or not re.fullmatch('[1-9][0-9]*', ids[0])):
+                return
+            notice = product_notices.recipe('telegram_partial', run=run_id, first=ids[0],
+                        count=count, total=len(evidence['text_plan']['chunks']), next=count+1)
+            self.desks.default.archive(product_notices.legacy(notice), outgoing=False,
+                sender='Hélène', system=True, display_notice=notice,
+                source_id=f'telegram-partial:{run_id}:{count}')
+        except Exception:
+            log.exception('Telegram partial notice unavailable [%s]', run_id)
+
     def deliver_pending_media(self) -> int:
-        """Файлы, которые ход поднял, а доставить не успел. -> сколько ушло.
-
-        ⚑ ЗАЧЕМ ЭТО ЕСТЬ. В ядре очередь медиа разбирает исходящая граница mtproto. В
-        издании её нет: харнесс поднимает свой транспорт, и спул не разбирает НИКТО.
-        Пока ход шёл живьём, файл уезжал конвертом (`_deliver_outbound`); ход, поднятый
-        заново, кладёт файл в спул — и до этой функции он оставался там навсегда, а прогон
-        не мог терминализоваться и поднимался каждые 45 секунд.
-
-        Порядок на каждый файл ровно такой и не иначе: доставить → записать durable-расписку
-        → погасить предмет в спуле → досведение прогона. Расписка ДО гашения: если упадём
-        между ними, предмет вернётся в очередь, а расписка не даст отправить второй раз.
-        Обратный порядок терял бы доказательство доставки.
-        """
+        """Reconcile closed slots too; a held file cannot starve a later run."""
         if self.media_sender is None:
             return 0
+        import media_delivery
         sent = 0
         held = self.forge_exclusions()
-        for plan in self.agent.run_pending_media_deliveries(limit=20 + len(held)):
-            if plan["run_id"] in held:
+        for plan in self.agent.run_pending_media_deliveries(limit=None):
+            run_id = plan['run_id']
+            if run_id in held:
                 continue
-            run_id = plan["run_id"]
-            room = str(plan.get("conversation_id") or "")
+            room = str(plan.get('conversation_id') or '')
             try:
-                manager = self.agent._runs()
-                context = manager.context(run_id)
-                self.verify_delivery_owner(run_id, context)
-                if context.delivery_chat_id != room:
-                    raise ValueError("delivery room differs from run authority")
-                spool = self.agent._media_spool()
                 self.activity(run_id, room)
-                for item in plan.get("items") or ():
-                    control = manager.manifest(run_id).get("control") or {}
-                    if control.get("action") in {"pause", "cancel"}:
-                        break
-                    # Политику спрашиваем ДО попытки: прогон мог уже получить расписку в
-                    # прошлый заход, и повтор был бы вторым файлом человеку.
-                    policy = self.agent.run_delivery_media_retry_policy(run_id, item.queue_id)
-                    if policy == "hold":
-                        continue
-                    if policy in {"ack", "drop"}:
-                        spool.discard(item.queue_id, receipt={"policy": policy})
-                        continue
-                    try:
-                        self.verify_delivery_owner(run_id, context)
-                        self.agent.run_delivery_media_started(run_id,item.queue_id)
-                        receipt = self.media_sender(item, room)
-                        if isinstance(receipt,getattr(self.agent,'DirectSendRefusal',())):
-                            self.agent.run_delivery_media_result(run_id,item.queue_id,ok=False,permanent=True,
-                                error=str(receipt),chat_id=room,path=str(item.path))
-                            spool.discard(item.queue_id,receipt={'policy':'permanent-refusal'})
-                            continue
-                    except Exception as exc:
-                        from telegram_receipts import BotApiDeliveryRefused
-                        # Долг остаётся: предмет в очереди, расписки нет. Следующий заход
-                        # попробует снова — и это правильнее, чем погасить долг по ошибке
-                        # канала и оставить человека без обещанного файла.
-                        self.agent.run_delivery_media_result(
-                            run_id, item.queue_id, ok=False,
-                            **({'permanent':True} if isinstance(exc,BotApiDeliveryRefused) else {}),
-                            error=f"{type(exc).__name__}: {exc}",
-                            chat_id=room, path=str(item.path),
-                            caption=str(getattr(item, "caption", "") or ""))
-                        log.exception("файл запуска не ушёл [%s / %s]", run_id, item.queue_id)
-                        continue
-                    self.agent.run_delivery_media_result(
-                        run_id, item.queue_id, ok=True, message_id=str(receipt),
-                        chat_id=room, path=str(item.path),
-                        caption=str(getattr(item, "caption", "") or ""))
-                    spool.discard(item.queue_id, receipt={"message_id": str(receipt)})
-                    sent += 1
-                    log.info("файл запуска доставлен [%s]: %s", run_id, str(receipt)[:120])
-                self.agent.run_delivery_finalize_recovered(run_id)
+                sent += media_delivery.deliver(self, run_id, room, plan['items'],
+                                               self.media_sender, log)
             except Exception:
-                log.exception("медиа запуска ждёт подтверждения [%s]", run_id)
+                log.exception('Media batch retained [%s]', run_id)
         return sent
 
     def resume_due(self) -> list[dict]:

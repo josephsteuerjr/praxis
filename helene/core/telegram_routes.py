@@ -608,7 +608,7 @@ def topic_of(conversation_id):
     if _SEP not in raw:
         return None
     tail = raw.split(_SEP, 1)[1]
-    return int(tail) if tail.lstrip("-").isdigit() else None
+    return int(tail) if re.fullmatch(r"-?[0-9]{1,19}", tail) else None
 
 
 def place_of(conversation_id) -> str:
@@ -772,6 +772,14 @@ def read_scope(peer_id, topic_id=None) -> ReadScope:
     # В General все ветки — наши; в настоящей теме форума ветка и есть тема.
     word = "thread" if home is None else "topic"
     return ReadScope(False, frozenset(members), word, place)
+
+
+@contextlib.contextmanager
+def locked_read_scope(conversation_id):
+    """Hold the same route lock as the writers during final comparison and link."""
+    peer = room_of(conversation_id)
+    with _LOCK, _process_lock(peer):
+        yield read_scope(peer, topic_of(conversation_id))
 
 
 @frame_language.pinned

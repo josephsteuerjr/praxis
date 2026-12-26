@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -219,7 +220,14 @@ def configure(life, config: dict, *, tree: Path | None = None) -> dict:
     # An offer raised by the old 5500-character budget must not later force a
     # fold of a dialogue that fits the newly configured owner profile.
     if callable(getattr(life, "fold_offers", None)):
-        for place in life.fold_offers():
+        try:
+            offers = life.fold_offers()
+        except OSError:
+            # The context policy is already installed. Do not drop unreadable offers
+            # or block startup: the next scheduling pass rechecks the active room.
+            logging.getLogger(__name__).warning('fold offers unavailable during configuration', exc_info=True)
+            return profile
+        for place in offers:
             if not is_owner_place(place, profile): continue
             rows = life.hot_records(place, profile["hard_at"])
             tokens = sum(token_count(r) for r in rows)

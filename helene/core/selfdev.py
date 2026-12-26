@@ -1,28 +1,9 @@
-"""
-Praxis — контур доказуемых изменений собственного кода.
+"""Proposal checks and exact application for a Git-managed Hélène core.
 
-Смелая правка ядра идёт через отдельную рабочую копию, проверку и откат:
-  start_proposal → git-worktree на ветке proposal/<id> (живой код не трогается)
-  → её правки руками (shell) в этой копии → submit_proposal → тесты гоняются
-  автоматически в песочнице → мёрж её собственного решения → карточка владельцу постфактум
-  → мягкий перезапуск на новом коде (bootguard страхует
-  preflight'ом и откатом, как всегда).
-
-Зоны — классификация риска для её ревью и owner receipt, не разрешения:
-  * protected: крэш-критичные bootguard/selfgit/selfdev/Docker и host-control;
-  * auto: привычная low-risk область из memory/selfdev_policy.json;
-  * review: всё остальное требует особенно внимательного собственного review.
-
-Зелёные и красные проверки остаются доказательством для review и rollback, но
-не становятся скрытым approval gate: завершив собственное ревью, Praxis мёржит решение сама
-во всех зонах и предупреждает владельца постфактум. Таймаут гейта — не доказательство, а его
-отсутствие: мёрж ждёт, пока прогон уложится (24.09, слово владельца: «это уязвимость» — правка,
-из-за которой тест виснет, иначе вливалась как «пропущено»). ``override_reason`` остаётся полезным явным
-объяснением, когда известна причина красного результата, но его отсутствие не делегирует
-решение о мёрже наружу. Immune verdict — второе мнение, а не внешний судья.
-
-Отказ — тоже сигнал: причина отклонения пишется ей в дневник, она её видит.
-Stdlib + git, без новых зависимостей. Модель здесь не зовётся вообще.
+Owner data, the imported code tree and source updates are separate. The model
+submits, polls by proposal id and submits again to apply. Existing blocking
+Python callers use the same receipts. A critic is optional; no prose certifies
+an independent review. A timed-out or incomplete run cannot be overridden.
 """
 
 from __future__ import annotations
@@ -36,9 +17,17 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import uuid
+from functools import wraps
+import threading
+
+import forge_finish
+import forge_runtime
+import forge_roots
+import selfdev_gate as gate
 from pathlib import Path
 
 T = frame_language.text
@@ -60,6 +49,7 @@ INTERRUPT_REQ = CONTROL_DIR / "interrupt.json"
 JOURNAL_DIR = MEM_DIR / "journal"
 
 WT_SUBDIR = ".proposals"           # worktree-копии внутри репо (gitignored)
+_ENV_DECOY = ("# proposal sandbox: пусто, живой .env не подхватывать" + os.linesep).encode('utf-8')
 GIT_TIMEOUT = 60
 # Последовательный прогон всего набора — около 7 минут на пустой машине (23.09);
 # 600 с роняли его под любой нагрузкой. Таймаут держит мёрж, поэтому запас нужен честный.
@@ -67,7 +57,7 @@ TEST_TIMEOUT = int(os.getenv("PRAXIS_PROPOSAL_TEST_TIMEOUT", "1200"))
 
 # High-risk classifier.  It affects receipts/review attention, never authority to merge.
 PROTECTED_PATTERNS = (
-    "bootguard.py", "selfgit.py", "selfdev.py",
+    "bootguard.py", "selfgit.py", "selfdev.py", "selfdev_gate.py",
     "Dockerfile", "docker-compose*",
     # PASS 17.B/C: реестр сервисов и её сторона правок хоста — рельсы уровня машины;
     # предлагать правки можно, авто-мёржить нельзя (боевой hostagent живёт вне репо).
@@ -113,19 +103,41 @@ def _main_branch() -> str:
     return name if name and name != "HEAD" else "master"
 
 
+_local = threading.local()
+
+
+def _serialized(fn):
+    """One process or thread at a time for each ledger and physical checkout.
+
+    Forge may hold its task's worktree lock already. These locks use a
+    separate namespace and are never acquired by test workers.
+    """
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if getattr(_local, 'writing', False):
+            return fn(*args, **kwargs)
+        with forge_roots.transaction(LEDGER, _store().parent):
+            # Profiles sharing a code tree also share its application lock.
+            shared = REPO / '.git'
+            with forge_roots.transaction(REPO if shared.is_dir() else None, shared / 'selfdev'):
+                _local.writing = True
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    del _local.writing
+    return wrapped
+
+
 def _load() -> list[dict]:
-    try:
-        d = json.loads(LEDGER.read_text(encoding="utf-8"))
-        return d if isinstance(d, list) else []
-    except Exception:
-        return []
+    items = forge_runtime._read(LEDGER, [])
+    if not isinstance(items, list) or any(not isinstance(t, dict) or not isinstance(t.get('id'), str)
+                                         for t in items) or len(set(t['id'] for t in items)) != len(items):
+        raise ValueError('invalid_proposal_ledger')
+    return items
 
 
 def _save(items: list[dict]) -> None:
-    LEDGER.parent.mkdir(parents=True, exist_ok=True)
-    tmp = LEDGER.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=0), encoding="utf-8")
-    tmp.replace(LEDGER)
+    forge_runtime.atomic_json(LEDGER, items)
 
 
 def get(pid: str) -> dict | None:
@@ -135,6 +147,7 @@ def get(pid: str) -> dict | None:
     return None
 
 
+@_serialized
 def _update(pid: str, **fields) -> dict | None:
     items = _load()
     for t in items:
@@ -254,6 +267,7 @@ def zone_for(files: list[str]) -> str:
 #  Жизненный цикл предложения
 # --------------------------------------------------------------------------- #
 
+@_serialized
 def begin(reason: str = "") -> dict:
     """Открыть предложение: ветка proposal/<id> + worktree. Живой код не трогается."""
     if not (REPO / ".git").exists():
@@ -266,9 +280,9 @@ def begin(reason: str = "") -> dict:
         return {"ok": False, "msg": T('selfdev.begin.worktree_failed',
                                       error=(r.stderr or '').strip()[:200])}
     try:  # заглушка: чтобы load_dotenv в тестах не дошёл до живого /app/.env (find_dotenv идёт вверх)
-        (wt / ".env").write_text("# proposal sandbox: пусто, живой .env не подхватывать\n",
-                                 encoding="utf-8")
-    except Exception:
+        with (wt / '.env').open('xb') as stream:
+            stream.write(_ENV_DECOY)
+    except OSError:
         log.debug("decoy .env не записался", exc_info=True)
     items = _load()
     items.append({"id": pid, "title": "", "why": (reason or "").strip(),
@@ -303,52 +317,68 @@ def tests_block_merge(tests: dict | None) -> bool:
     return test_status(tests) not in {"passed", "not_run"}
 
 
+def _store():
+    # The shared desktop/server .gitignore already excludes memory/.state.
+    return LEDGER.parent / '.state' / 'selfdev' / 'checks'
+
+
+def _test_view(pid, tests):
+    status = tests['status']
+    if status == 'running':
+        text = T('selfdev.gate.running', verification=tests['verification_id'], pid=pid)
+    elif status == 'timed_out':
+        text = T('selfdev.tests.timeout', seconds=f'{TEST_TIMEOUT}')
+    elif status in ('passed', 'failed'):
+        text = T('selfdev.tests.summary_ok' if status == 'passed' else 'selfdev.tests.summary_failed',
+                 ran=str(tests['counts']['ran']))
+    else:
+        text = T('selfdev.gate.held', pid=pid, state=status, detail=tests.get('detail', ''))
+    return {**tests, 'summary': text}
+
+
+@frame_language.pinned
+@_serialized
 def run_tests(pid: str) -> dict:
-    """Прогнать тесты в worktree предложения (песочница PRAXIS_TEST)."""
-    wt = worktree_path(pid)
-    if not wt.exists():
-        return {"ok": False, "status": "error", "blocking": True,
-                "summary": T('selfdev.tests.no_worktree')}
-    # Чистое окружение (белый список): контейнер живёт с env_file — боевые ключи и ручки
-    # (почта, web_search, evaluator) не должны протекать в прогон и мимо песочницы.
-    baseline = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"}
-    if os.name == 'nt':
-        # CPython's Windows RNG/loader requires the OS directory. Scrubbing
-        # SystemRoot caused a fatal preinitialization error before any test ran.
-        # These are OS/temp paths only, never the parent's API credentials.
-        baseline |= {"SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
-    env = {k: v for k, v in os.environ.items() if k.upper() in baseline}
-    env.setdefault("HOME", "/root")
-    env.setdefault("LANG", "C.UTF-8")
-    env["PRAXIS_TEST"] = "1"
-    env["PYTHONPATH"] = str(wt)
-    # Ребёнок — питон с трубой вместо консоли: без этого на Windows он пишет в cp1251,
-    # и русские имена стендов в отчёте гейта приезжают сюда кашей (замер 12.09).
-    env["PYTHONUTF8"] = "1"
+    """Standalone legacy test or the already composed subject of a submission."""
     try:
-        # The repository-local entrypoint activates the disposable PRAXIS_BASE
-        # before unittest imports any runtime module.  sitecustomize is not a
-        # portable cwd hook and was deliberately retired.
-        r = subprocess.run([sys.executable, str(wt / "praxis_test.py"), "discover", "-q"],
-                           cwd=str(wt), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=TEST_TIMEOUT)
+        candidate = getattr(_local, 'candidate', None)
+        if candidate is None:
+            row = get(pid)
+            if not row or row['status'] not in ('building', 'proposed'):
+                raise ValueError('proposal_not_open')
+            candidate = gate.subject(REPO, worktree_path(pid), pid, TEST_TIMEOUT,
+                                     checkpoint='proposal ' + pid + ': test')
+        tests = gate.verify(_store(), candidate, start=True, background=getattr(_local, 'background', False))
     except subprocess.TimeoutExpired:
-        return {"ok": False, "status": "timed_out", "blocking": True,
-                "summary": T('selfdev.tests.timeout', seconds=f"{TEST_TIMEOUT}")}
-    combined = ((r.stderr or "") + (r.stdout or "")).strip()
-    m = re.search(r"Ran (\d+) tests?", combined)
-    ran = m.group(1) if m else "?"
-    ok = r.returncode == 0
-    # Name what actually failed.  Reading only the last three lines let unrelated
-    # host-agent chatter crowd out both the "Ran N tests" line and every failing
-    # test id, which left her overriding a red verdict she could not inspect.
-    named = [line.strip() for line in combined.splitlines()
-             if line.startswith(("FAIL:", "ERROR:"))]
-    detail = "\n".join(named[:20]) if named else "\n".join(combined.splitlines()[-3:])
-    return {"ok": ok, "status": "passed" if ok else "failed", "blocking": not ok,
-            "summary": (T('selfdev.tests.summary_ok' if ok else 'selfdev.tests.summary_failed',
-                          ran=f"{ran}")
-                        + (f"\n{detail}" if not ok else ""))}
+        tests = dict(ok=False, status='timed_out', blocking=True)
+    except gate._FAILURES as exc:
+        tests = dict(ok=False, status='error', blocking=True, detail=str(exc)[:500])
+    return _test_view(pid, tests)
+
+
+@frame_language.pinned
+@_serialized
+def poll_tests(pid: str) -> str:
+    """Observe one named verification; no implicit apply, staging or new run."""
+    row = get(pid)
+    if not row:
+        return T('selfdev.submit.unknown', pid=pid)
+    tests = row.get('tests') or {}
+    if not tests.get('subject'):
+        return json.dumps({'proposal_id': pid, 'status': 'not_run'})
+    candidate = tests['subject']
+    try:
+        if candidate['proposal_id'] != pid or forge_finish.digest(candidate) != row.get('verification_id'):
+            raise ValueError('verification_subject_changed')
+        tests = _test_view(pid, gate.verify(_store(), candidate))
+        if row['status'] == 'proposed' and tests != row['tests']:
+            _update(pid, tests=tests)
+        current = (row['status'] == 'proposed' and
+                   gate.subject(REPO, worktree_path(pid), pid, TEST_TIMEOUT) == candidate)
+        return json.dumps({'proposal_id': pid, 'current': current, **tests}, ensure_ascii=False)
+    except gate._FAILURES as exc:
+        return json.dumps({'proposal_id': pid, 'current': False, 'status': 'unknown',
+                           'verification_id': row.get('verification_id'), 'detail': str(exc)[:500]}, ensure_ascii=False)
 
 
 # PASS 16.4: «код она ревьюит сама» — submit требует ЕЁ вердикт по диффу.
@@ -412,65 +442,217 @@ def reviewer_gate(reviewer: str) -> dict:
     return {"status": "ok", "note": r, "verdict": v}
 
 
-class SubmitReply(str):
-    """Current submit outcome, separate from localized display or quoted text."""
-    def __new__(cls, text, *, status):
-        if status not in {"merged", "refused", "unknown"}:
-            raise ValueError("invalid submission status")
-        value = super().__new__(cls, text)
+def _submit_record(proposal, operation, state, message):
+    import forge_finish
+    facts = dict(proposal_id=proposal["id"], proposal_status=proposal["status"], message=message)
+    if proposal.get("submit_operation") == operation or state in {"merged", "already_merged"}:
+        tests = proposal.get("tests") or {}
+        facts.update(reviewed_commit=proposal.get("reviewed_commit"),
+                     target_ref=proposal.get("target_ref"), target_old=proposal.get("target_old"),
+                     tree_sha=tests.get("tree_sha"), review_id=proposal.get("review_id"),
+                     review_task_id=proposal.get("review_task_id"), test_status=test_status(tests),
+                     verification_id=proposal.get("verification_id"))
+    if state in {"merged", "already_merged"}:
+        facts["merge_sha"] = proposal.get("merge_commit")
+    return forge_finish.seal(operation, state, **facts)
+
+
+def submission_receipt(pid, operation):
+    """Lookup only. A later manual apply is not evidence that an earlier call merged."""
+    import forge_finish
+    proposal = get(pid) or {}
+    row = forge_finish.lookup(proposal, "submit_operations", operation)
+    if row and row.get("proposal_id") != pid:
+        raise ValueError("proposal receipt belongs to a different subject")
+    return row
+
+
+@frame_language.pinned
+@_serialized
+def recover_submission(pid, operation):
+    row = submission_receipt(pid, operation)
+    if row and row['state'] in {'pending', 'unknown'}:
+        current = get(pid)
+        if (current.get('merge_intent') or {}).get('submit_operation') == operation:
+            _recover_merge(current)
+            row = submission_receipt(pid, operation)
+        elif (row['state'] == 'pending' and not current.get('merge_intent')
+              and current.get('submit_operation') == operation and current['status'] in ('building', 'proposed')):
+            # Older writers saved tests before the running ACK. A poll may
+            # already have replaced them with the final verdict. Never launch
+            # a worker, publish, or borrow another operation's verification.
+            saved = current.get('tests') or {}
+            try:
+                candidate = gate.admitted(_store(), current['verification_id'])
+                if (candidate['proposal_id'] != pid or candidate['repository'] != str(REPO.resolve())
+                        or candidate['commit'] != current['reviewed_commit']
+                        or candidate['target_old'] != current['target_old'] or candidate['target_ref'] != current['target_ref']
+                        or (saved and (saved.get('subject') != candidate
+                                       or saved.get('verification_id') != current['verification_id']))):
+                    return None
+                observed = _test_view(pid, gate.verify(_store(), candidate))
+            except gate._FAILURES:
+                return None
+            if saved and saved.get('status') != 'running' and saved != {**observed, 'summary': saved.get('summary')}:
+                return None
+            if observed['status'] == 'running' or saved.get('status') == 'running':
+                snapshot = saved if saved.get('status') == 'running' else observed
+                row = _running(current, operation, snapshot, candidate).receipt
+            else:
+                # No historical running ACK can be proven, and the verified
+                # tests have settled or lost their owner before publication.
+                reason = T('selfdev.gate.held', pid=pid, state=observed['status'], detail='submit_interrupted')
+                row = _record(current, operation, 'blocked', reason, tests=observed, status='proposed').receipt
+    return row if row and forge_finish.proof(row) else None
+
+
+class SubmitReply(forge_finish.Reply):
+    """Current outcome, independent of arbitrary text and historical reviews."""
+    def __new__(cls, text, *, status, receipt=None):
+        if status not in {'merged', 'refused', 'unknown', 'running'}:
+            raise ValueError('invalid submission status')
+        value = super().__new__(cls, text, receipt)
         value.submission_status = status
         return value
 
 
-@frame_language.pinned
-def submit(pid: str, title: str, why: str = "", review: str = "", checked: str = "",
-           override_reason: str = "", reviewer: str = "") -> str:
-    """Commit, verify, classify and enact Praxis's reviewed decision.
+def _reply(row):
+    status = {'merged': 'merged', 'already_merged': 'merged', 'running': 'running',
+              'pending': 'unknown', 'unknown': 'unknown'}.get(row['state'], 'refused')
+    return SubmitReply(row['message'], status=status, receipt=row)
 
-    PASS 16.4: review — её собственный вердикт по диффу (обязателен; пустой/отписочный —
-    отказ с подсказкой посмотреть proposal_diff); checked — чем проверено (тесты/запуск/глазами).
-    ``override_reason`` is the explicit, durable way to proceed despite red tests.
-    reviewer= is optional independent evidence, not permission. Missing reviewers,
-    legacy skip records and BLOCKED opinions do not hold ordinary submission.
-    Findings remain findings when the author proceeds; existing own-review/test
-    and execution constraints are unchanged. This path never clears an update gate.
-    """
+
+def _record(t, operation, state, message, **fields):
+    row = _submit_record({**t, **fields}, operation, state, message)
+    _update(t['id'], **fields, submit_operations={**t.get('submit_operations', {}), operation['operation_id']: row})
+    return _reply(row)
+
+
+def _running(t, operation, tests, candidate):
+    message = json.dumps(dict(proposal_id=t['id'], proposal_status='proposed', running=True,
+        status='running', verification_id=tests['verification_id'], tree_sha=candidate['tree_sha'],
+        commit=candidate['commit'], message=tests['summary'], critic=t.get('critic', {})), ensure_ascii=False)
+    return _record(t, operation, 'running', message, tests=tests, status='proposed', notified=False, reason='')
+
+
+def _critic(task_id, review_id, candidate, files):
+    """Voluntary Forge evidence. An ID and a free-text verdict are not proof."""
+    if not review_id:
+        return {}
+    info = dict(review_task_id=task_id, review_id=review_id, tree_sha=candidate['tree_sha'], state='stale')
+    try:
+        import forge_review
+        state = forge_review.status(task_id, review_id)
+        directory, record = forge_review._record(task_id, review_id)
+        info['subject_sha256'] = record['subject_sha256']
+        if (record['kind'] != 'review' or not record['review_task_id'] or record['review_task_id'] == task_id
+                or state['subject_sha256'] != record['subject_sha256'] or state['current_eligibility'] != 'current'
+                or state['stale_sources'] or not state['critics'] or any(
+                    c.get('execution') != 'done' or not re.fullmatch('[a-f0-9]{64}', c.get('result_sha256') or '')
+                    for c in state['critics'])):
+            return info
+        frozen = forge_review.validate_snapshot(directory, record['subject_sha256'])
+        rows = frozen['manifests']['candidate']
+        selected = record.get('selected_paths')
+        with gate.snapshot(REPO, candidate['tree_sha'], candidate['target_old']) as (root, names, _):
+            if selected is None:
+                # A whole snapshot can prove a deletion via absence, but must
+                # not omit a private changed file and call the result complete.
+                if not set(files).intersection(names) <= rows.keys():
+                    return info
+                if any(set(Path(path).parts) & forge_review.EXCLUDED for path in files):
+                    return info
+            elif not set(files) <= set(selected):
+                return info
+            if rows != forge_review.inventory(root, selected):
+                return info
+        return {**info, 'state': 'current', 'verdict': state['verdict'],
+                'results': [c['result_sha256'] for c in state['critics']]}
+    except gate._FAILURES as exc:
+        return {**info, 'detail': str(exc)[:250]}
+
+
+_BLOCKING = object()
+
+
+@frame_language.pinned
+@_serialized
+def submit(pid: str, title: str, why: str = '', review: str = '', checked: str = '',
+           override_reason: str = '', reviewer: str = '', review_task_id: str = '',
+           review_id: str = '', skip_tests: bool = False, *, _execution=_BLOCKING, _operation=None) -> str:
+    """Tool calls return running. A new submit applies; a replay observes only."""
+    background = _execution is not _BLOCKING or _operation is not None
+    operation = _operation or forge_finish.identity('proposal', _execution if background else None)
     t = get(pid)
     if not t:
-        return SubmitReply(T('selfdev.submit.unknown', pid=pid), status='refused')
-    if t["status"] not in ("building", "proposed"):
-        return SubmitReply(T('selfdev.submit.closed', pid=pid, status=f"{t['status']}"), status='merged' if t['status'] == 'merged' else 'refused')
+        return _reply(forge_finish.seal(operation, 'blocked', proposal_id=pid,
+                                       message=T('selfdev.submit.unknown', pid=pid)))
+    prior = submission_receipt(pid, operation)
+    if prior:
+        return _reply(recover_submission(pid, operation) or prior)
+    if t.get('merge_intent'):
+        outcome = _recover_merge(t)
+        if not outcome['ok']:
+            return _record(get(pid), operation, 'unknown', outcome['msg'])
+        t = get(pid)
+    if t['status'] not in ('building', 'proposed'):
+        state = 'already_merged' if t['status'] == 'merged' else 'rejected'
+        return _record(t, operation, state, T('selfdev.submit.closed', pid=pid, status=t['status']))
+    problem = _review_problem(review, title, why)
+    if problem or skip_tests is not False:
+        if problem:
+            _deny('proposal_review', 'submit', f'{pid}: {problem}')
+            reason = T('selfdev.submit.review_refused', problem=problem, pid=pid)
+        else:
+            reason = T('selfdev.gate.held', pid=pid, state='not_run', detail='skip_tests')
+        if _operation or _execution is not _BLOCKING:
+            return _record(t, operation, 'blocked', reason)
+        return _reply(_submit_record(t, operation, 'blocked', reason))
+    _record(t, operation, 'pending', T('selfdev.gate.unconfirmed', pid=pid, detail=operation['operation_id']))
+    try:
+        reply = _submit_once(t, title, why, review, checked, override_reason, reviewer,
+                             review_task_id, review_id, operation, background)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        committed = submission_receipt(pid, operation)
+        if committed and forge_finish.proof(committed):
+            return _reply(committed)
+        if (get(pid) or {}).get('merge_intent'):
+            return _record(get(pid), operation, 'unknown', T('selfdev.gate.unconfirmed', pid=pid, detail=str(exc)))
+        return _record(get(pid), operation, 'blocked', T('selfdev.gate.held', pid=pid, state='error', detail=str(exc)))
+    if reply.receipt is not None:
+        return reply
+    if reply.submission_status == 'merged':
+        reply.receipt = submission_receipt(pid, operation)
+        return reply
+    state = {'refused': 'blocked'}.get(reply.submission_status, reply.submission_status)
+    return _record(get(pid), operation, state, str(reply))
+
+
+def _submit_once(t, title, why, review, checked, override_reason, reviewer,
+                 review_task_id, review_id, operation, background):
+    pid = t['id']
     wt = worktree_path(pid)
     if not wt.exists():
         return SubmitReply(T('selfdev.submit.no_worktree', pid=pid), status='refused')
-    problem = _review_problem(review, title, why)
-    if problem:
-        _deny("proposal_review", "submit", f"{pid}: ревью {problem}")
-        return SubmitReply(T('selfdev.submit.review_refused', problem=problem, pid=pid),
-                           status='refused')
-    main = _main_branch()
-
-    _git("add", "-A", cwd=wt)
-    subprocess.run(["git", "-C", str(wt),
-                    "-c", "user.name=Praxis", "-c", "user.email=praxis@local",
-                    "commit", "-q", "-m", f"proposal {pid}: {title.strip() or 'без названия'}"],
-                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
-
-    files = [l.strip() for l in
-             _git("diff", "--name-only", f"{main}...HEAD", cwd=wt).stdout.splitlines() if l.strip()]
+    candidate = gate.subject(REPO, wt, pid, TEST_TIMEOUT, checkpoint=f'proposal {pid}: {title.strip() or pid}')
+    diff = ('diff', '--no-renames', '--no-ext-diff', candidate['target_old'], candidate['tree_sha'])
+    files = [p for p in gate.git(REPO, *diff, '--name-only', '-z').split('\0') if p]
     if not files:
         return SubmitReply(T('selfdev.submit.no_changes'), status='refused')
-    # Optional evidence is recorded BEFORE tests, so a crash or retry cannot
-    # silently erase a critic's disagreement. Empty resubmission keeps history.
-    evidence = list(t.get("reviewer_evidence") or [])
-    if str(reviewer or "").strip():
-        observation = {"text": str(reviewer), **reviewer_gate(reviewer)}
+    evidence = list(t.get('reviewer_evidence') or [])
+    if str(reviewer or '').strip():
+        observation = {'text': str(reviewer), **reviewer_gate(reviewer), 'verified': False,
+                       'supplied_for_tree': candidate['tree_sha']}
         if not evidence or any(evidence[-1].get(k) != v for k, v in observation.items()):
-            evidence.append({"at": _now(), **observation})
+            evidence.append({'at': _now(), **observation})
         _update(pid, reviewer=str(reviewer), reviewer_evidence=evidence)
-    rg = evidence[-1] if evidence else reviewer_gate(str(t.get("reviewer") or ""))
-    # 16.4: кап идентичных диффов — анти-жвачка, не цензура. Изменившийся дифф = новый отпечаток.
-    fp = _fingerprint(_git("diff", f"{main}...HEAD", cwd=wt).stdout)
+    rg = evidence[-1] if evidence and evidence[-1].get('supplied_for_tree') == candidate['tree_sha'] else reviewer_gate('')
+    critic = _critic(review_task_id or t.get('review_task_id'), review_id or t.get('review_id'), candidate, files)
+    history = t.get('critic_history', [])
+    if critic and (not history or history[-1] != critic):
+        history = [*history, critic]
+    reviewed = gate.git(REPO, *diff, '--binary')
+    fp = _fingerprint(reviewed if 'GIT binary patch' in reviewed else gate.git(REPO, *diff))
     same_rejected = [x for x in _load()
                      if x.get("id") != pid and x.get("status") == "rejected"
                      and x.get("fingerprint") == fp]
@@ -480,24 +662,32 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
         _deny("proposal_review", "submit", f"{pid}: кап идентичных диффов ×{len(same_rejected)}")
         return SubmitReply(T('selfdev.submit.same_diff', count=f"{len(same_rejected)}"),
                            status='refused')
-    stat = _git("diff", "--stat", f"{main}...HEAD", cwd=wt).stdout.strip().splitlines()
+    stat = gate.git(REPO, *diff, '--stat').strip().splitlines()
     diffstat = stat[-1].strip() if stat else ""
     # Crash-safe: гейт ниже — минуты, а рестарты штатны (каждый мёрж сам просит рестарт).
     # Титул/ревью фиксируются в леджере ДО гейта: упавший на гейте submit больше не
     # оставляет безымянную building-оболочку при титулованном коммите в ветке.
-    _update(pid, title=title.strip(), why=(why or t.get("why") or "").strip(),
-            review=review.strip(), checked=(checked or "").strip(), fingerprint=fp,
-            files=files, diffstat=diffstat)
-    tests = run_tests(pid)
     zone = zone_for(files)
-    # Keep complete optional evidence beside the author's decision; no PASS is
-    # manufactured from that decision and old result text is never truncated.
-    _update(pid, title=title.strip(), why=(why or t.get("why") or "").strip(),
+    t = _update(pid, title=title.strip(), why=(why or t.get("why") or "").strip(),
             review=review.strip(), checked=(checked or "").strip(), fingerprint=fp,
-            override_reason=override_reason,
-            files=files, diffstat=diffstat, tests=tests, zone=zone,
+            files=files, diffstat=diffstat, reviewed_commit=candidate['commit'],
+            zone=zone, override_reason=override_reason,
             reviewer=str(reviewer or t.get("reviewer") or ""), reviewer_evidence=evidence,
-            status="proposed", notified=False)
+            review_task_id=critic.get('review_task_id', ''), review_id=critic.get('review_id', ''),
+            target_ref=candidate['target_ref'], target_old=candidate['target_old'],
+            submit_operation=operation, critic=critic, critic_history=history,
+            verification_id=forge_finish.digest(candidate), tests=None)
+    _local.candidate, _local.background = candidate, background
+    try:
+        tests = run_tests(pid)
+    finally:
+        del _local.candidate, _local.background
+    # Test observation and its running receipt have a single commit point.
+    running = None
+    if test_status(tests) == 'running':
+        running = _running(t, operation, tests, candidate)
+    else:
+        _update(pid, tests=tests, status='proposed', notified=False, reason='')
     _journal(T('selfdev.journal.review', title=title.strip() or pid, pid=pid,
                review=review.strip()[:300])
              + (" | " + T('selfdev.journal.checked', checked=checked.strip()[:120])
@@ -505,9 +695,12 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
     log.info("proposal %s submitted: zone=%s tests_status=%s files=%d",
              pid, zone, test_status(tests), len(files))
 
+    if running is not None:
+        return running
     if test_status(tests) == "timed_out":
-        # 24.09: таймаут — не «пропущено», а «не проверено». Предложение остаётся
-        # proposed; повторный submit того же id перепрогоняет гейт и мёржит на вердикте.
+        if tests.get('verification_id'):
+            return SubmitReply(T('selfdev.gate.timeout', pid=pid, verification=tests['verification_id']), status='refused')
+        # No request was recorded (e.g. preparing the checkout timed out).
         _journal(T('selfdev.journal.gate_timeout', title=title.strip() or pid, pid=pid,
                    seconds=f"{TEST_TIMEOUT}"))
         return SubmitReply(T('selfdev.submit.gate_timeout', pid=pid, title=title.strip(),
@@ -526,13 +719,16 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
                                         title=title.strip() or pid, pid=pid))
             return SubmitReply(T('selfdev.submit.immunity_block', pid=pid, title=title.strip(),
                                  zone=f"{zone}", state=f"{state0}"), status='refused')
-        res = apply(pid, by="auto", override_reason=override_reason)
+        if state0 not in ('passed', 'failed'):
+            return SubmitReply(T('selfdev.gate.held', pid=pid, state=state0,
+                                 detail=tests.get('detail', '')), status='refused')
+        res = apply(pid, by="auto", override_reason=override_reason, _operation=operation)
         how = T('selfdev.submit.how', zone=f"{zone}")
         if res["ok"]:
             state = test_status(tests)
             if state == "passed":
                 proof = T('selfdev.proof.green')
-                if rg["status"] == "ok" and rg.get("verdict") == "approved":
+                if res.get('critic', {}).get('verdict') == 'clear':
                     proof += ", " + T('selfdev.proof.reviewer_approved')
                 elif rg["status"] == "skip":
                     proof += ", " + T('selfdev.proof.reviewer_skipped', note=rg['note'][:80])
@@ -546,14 +742,21 @@ def submit(pid: str, title: str, why: str = "", review: str = "", checked: str =
                 proof = T('selfdev.proof.red_override', reason=override_reason)
             else:
                 proof = T('selfdev.proof.red_notice')
-            return SubmitReply(T('selfdev.submit.merged', pid=pid, title=title.strip(), how=how,
+            if critic:
+                actual = res['critic']
+                proof += ' ' + T('selfdev.gate.critic', review=actual.get('review_id') or '—',
+                                 state=actual.get('verdict') or actual['state'])
+            return SubmitReply(T('selfdev.submit.merged' , pid=pid, title=title.strip(), how=how,
                                  proof=proof, msg=f"{res['msg']}"), status='merged')
+        if res.get('receipt'):
+            return _reply(res['receipt'])
         return SubmitReply(T('selfdev.submit.merge_failed', pid=pid, how=how,
-                             msg=f"{res['msg']}"), status='unknown')
+                             msg=f"{res['msg']}"), status='unknown' if get(pid).get('merge_intent') else 'refused')
     return SubmitReply(T('selfdev.submit.unknown_zone', pid=pid, title=title.strip(),
                          zone=f"{zone!r}"), status='refused')
 
 
+@_serialized
 def diff_text(pid: str, cap: int | None = 12000) -> str:
     """Полный дифф предложения против основной ветки (для карточки/плитки/её глаз).
 
@@ -634,6 +837,20 @@ def worktree_has_work(pid: str) -> bool:
     return probe.returncode == 0 and bool((probe.stdout or "").strip())
 
 
+def _env_disposable(wt: Path) -> bool:
+    """An ignored name alone never identifies our sandbox marker."""
+    path = wt / '.env'
+    try:
+        st = path.lstat()
+        return (stat.S_ISREG(st.st_mode) and st.st_size == len(_ENV_DECOY)
+                and not getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and path.read_bytes() == _ENV_DECOY)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def _cleanup(pid: str, drop_branch: bool, *, spare_live_work: bool = False) -> bool:
     """Убрать оболочку. -> False, если внутри лежит незакоммиченная работа.
 
@@ -647,6 +864,9 @@ def _cleanup(pid: str, drop_branch: bool, *, spare_live_work: bool = False) -> b
         return False
     wt = worktree_path(pid)
     if wt.exists():
+        if not _env_disposable(wt):
+            log.warning('proposal %s cleanup deferred: .env', pid)
+            return False
         _git("worktree", "remove", "--force", str(wt))
     _git("worktree", "prune")
     if drop_branch:
@@ -670,6 +890,7 @@ def _proposals_at_work() -> frozenset[str]:
 
 
 @frame_language.pinned
+@_serialized
 def reconcile() -> dict:
     """Прибрать осиротевшие building-оболочки; восстановить титулы из бранч-коммитов.
 
@@ -679,6 +900,9 @@ def reconcile() -> dict:
     честной причиной, титулованным возвращается имя + заметка в журнал; повторный
     submit с её ревью остаётся её решением."""
     closed = restored = described = spared = 0
+    for row in _load():
+        if row.get('merge_intent'):
+            _recover_merge(row)
     main = _main_branch()
     at_work = _proposals_at_work()
     for t in [x for x in _load() if x.get("status") == "building"]:
@@ -736,29 +960,100 @@ def reconcile() -> dict:
             "spared": spared}
 
 
-@frame_language.pinned
-def apply(pid: str, by: str = "owner", override_reason: str = "") -> dict:
-    """Merge the reviewed proposal into the live tree and request a soft restart.
+def _recover_merge(t):
+    """A missing receipt is not an instruction to try Git again."""
+    intent = t['merge_intent']
+    pid = t['id']
+    try:
+        candidate = intent['subject']
+        operation = intent['submit_operation']
+        old, source, tree = (candidate[k] for k in ('target_old', 'commit', 'tree_sha'))
+        ref, head = gate.target(REPO)
+        if (ref != candidate['target_ref'] or str(REPO.resolve()) != candidate['repository']
+                or pid != candidate['proposal_id'] or candidate != t['tests']['subject']
+                or forge_finish.digest(candidate) != t['verification_id']):
+            raise ValueError('merge_subject_changed')
+        expected = intent['merge_sha']
+        history = gate.git(REPO, 'log', '--first-parent', '-256', '--format=%H', head).splitlines()
+        if (expected not in history or gate.git(REPO, 'show', '-s', '--format=%P', expected).split() != [old, source]
+                or gate.git(REPO, 'show', '-s', '--format=%T', expected).strip() != tree
+                or not gate.git(REPO, 'show', '-s', '--format=%B', expected).strip().endswith(
+                    '\nForge-Operation: ' + operation['operation_id'])):
+            raise ValueError('merge_not_confirmed')
+        if head == expected and gate.manifest(REPO, gate._names(REPO, tree)) != t['tests']['inputs_sha256']:
+            raise ValueError('integrated_checkout_changed')
+        if gate.target(REPO) != (ref, head):
+            raise ValueError('target_moved')
+    except gate._FAILURES as exc:
+        return {'ok': False, 'msg': T('selfdev.gate.unconfirmed', pid=pid, detail=str(exc))}
+    by = intent['by']
+    fields = dict(status='merged', merge_commit=expected, decided_by=by, notified=by != 'auto',
+                  merge_receipt=intent, merge_intent=None, override_reason=intent['override_reason'])
+    # Atomically bind the operation and SHA *before* cleanup or restart.
+    if intent.get('submit'):
+        previous = submission_receipt(pid, operation)
+        if not previous or previous['state'] not in ('pending', 'unknown'):
+            raise ValueError('merge_operation_missing')
+        receipt = _submit_record({**t, **fields}, operation, 'merged', 'merged: ' + expected)
+        fields['submit_operations'] = {**t['submit_operations'], operation['operation_id']: receipt}
+    _update(pid, **fields)
+    try:
+        if gate.git(worktree_path(pid), 'rev-parse', 'HEAD').strip() == source:
+            gate.clean(worktree_path(pid))
+            # Never force-remove edits. Leave unknown ignored material intact.
+            ignored = gate.git(worktree_path(pid), 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')
+            if (any(path and path != '.env' for path in ignored.split('\0'))
+                    or not _env_disposable(worktree_path(pid))):
+                raise ValueError('uncommitted_ignored_files')
+            if not _git('worktree', 'remove', str(worktree_path(pid))).returncode:
+                _git('update-ref', '-d', 'refs/heads/proposal/' + pid, source)
+    except gate._FAILURES:
+        log.warning('proposal %s cleanup deferred', pid, exc_info=True)
+    actor = T('selfdev.actor.auto') if by == 'auto' else T('selfdev.actor.owner')
+    override = intent['override_reason']
+    _journal(T('selfdev.journal.merged', title=t.get('title') or pid, pid=pid, actor=actor,
+               override=(f'; override: {override}' if override else '')))
+    accepted = request_restart(f'proposal {pid} merged')
+    return {'ok': True, 'merge_sha': expected, 'critic': t.get('critic', {}),
+            'msg': T('selfdev.apply.merged') if accepted else T('selfdev.gate.restart', sha=expected)}
 
-    ``by`` records authorship for the receipt; it is not an approval role. Red tests stay
-    attached to the proposal and the owner notification. Once Praxis called ``submit``
-    with her review, ``by='auto'`` must not turn them into a second person's veto.
-    """
+
+def _checked(t, override_reason):
+    pid = t['id']
+    candidate = gate.subject(REPO, worktree_path(pid), pid, TEST_TIMEOUT)
+    saved = t['tests'] or {}
+    if (candidate != saved.get('subject') or candidate['commit'] != t.get('reviewed_commit')
+            or forge_finish.digest(candidate) != t.get('verification_id') or not t.get('review')):
+        raise ValueError('verification_subject_changed')
+    tests = gate.verify(_store(), candidate)
+    if tests['status'] != 'passed' and not (tests['status'] == 'failed' and override_reason):
+        raise ValueError('verification_' + tests['status'])
+    if saved.get('status') != 'running' and saved != {**tests, 'summary': saved.get('summary')}:
+        raise ValueError('verification_receipt_changed')
+    return candidate, tests
+
+
+@frame_language.pinned
+@_serialized
+def apply(pid: str, by: str = 'owner', override_reason: str = '', *, _operation=None) -> dict:
+    """Both owner and auto apply require the same complete execution evidence."""
     t = get(pid)
     if not t:
-        return {"ok": False, "msg": T('selfdev.apply.unknown', pid=pid)}
-    if t["status"] not in ("proposed", "building"):
-        return {"ok": False, "msg": T('selfdev.apply.closed', status=f"{t['status']}")}
-    override_reason = str(override_reason or "").strip()
-    tests = t.get("tests") or {}
-    # Test evidence is preserved below and in the owner receipt. It does not own the merge:
-    # ``submit`` already carries Praxis's reviewed decision. Keep ``override_reason`` as
-    # explanatory provenance rather than an approval token.
-    # Immune review is a recorded second opinion.  It never owns Praxis's decision.
+        return {'ok': False, 'msg': T('selfdev.apply.unknown', pid=pid)}
+    if t.get('merge_intent'):
+        return _recover_merge(t)
+    if t['status'] != 'proposed':
+        return {'ok': False, 'msg': T('selfdev.apply.closed', status=t['status'])}
+    override_reason = str(override_reason or '').strip()
+    try:
+        candidate, tests = _checked(t, override_reason)
+    except gate._FAILURES as exc:
+        return {'ok': False, 'msg': T('selfdev.gate.held', pid=pid, state='blocked', detail=str(exc))}
     if by == "auto":
         try:
             import immune
-            verdict, why = immune.review(diff_text(pid, cap=None), message=t.get("title") or "",
+            reviewed = gate.git(REPO, 'diff', '--no-ext-diff', '--binary', candidate['target_old'], candidate['tree_sha'])
+            verdict, why = immune.review(reviewed, message=t.get("title") or "",
                                          reason=t.get("why") or "")
         except Exception:
             log.warning("иммунитет не отработал на %s — считаю warn", pid, exc_info=True)
@@ -769,38 +1064,62 @@ def apply(pid: str, by: str = "owner", override_reason: str = "") -> dict:
                                         title=f"{t.get('title') or pid}", pid=pid,
                                         why=f"{why}"))
             log.warning("иммунитет %s на %s: %s", verdict, pid, (why or "")[:120])
-    # незакоммиченное живое (если есть) — снапшотим, чтобы мёрж не съел её текущие правки
-    if _git("status", "--porcelain").stdout.strip():
-        _git("add", "-A")
-        subprocess.run(["git", "-C", str(REPO), "-c", "user.name=Praxis",
-                        "-c", "user.email=praxis@local", "commit", "-q", "-m",
-                        f"snapshot before merge {pid}"], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
-    title = t.get("title") or "без названия"
-    r = _git("merge", "--no-ff", "-m", f"proposal {pid}: {title} (merged by {by})", t["branch"])
-    if r.returncode != 0:
-        _git("merge", "--abort")
-        msg = (r.stderr or r.stdout or "").strip()[:200]
-        _update(pid, reason=T('selfdev.apply.conflict', msg=msg))
-        return {"ok": False, "msg": T('selfdev.apply.conflict', msg=msg)}
-    _cleanup(pid, drop_branch=True)
-    _update(pid, status="merged", decided_by=by, notified=(by != "auto"),
-            override_reason=override_reason)
-    actor = T('selfdev.actor.auto') if by == "auto" else T('selfdev.actor.owner')
-    shown = t.get("title") or T('selfdev.untitled')
-    _journal(T('selfdev.journal.merged', title=shown, pid=pid, actor=actor,
-               override=(f"; override: {override_reason}" if override_reason else "")))
-    request_restart(f"proposal {pid} merged")
-    log.info("proposal %s merged by %s", pid, by)
-    return {"ok": True, "msg": T('selfdev.apply.merged')}
+    try:
+        # The optional opinion may have taken minutes. Recheck after it.
+        critic = _critic(t.get('review_task_id'), t.get('review_id'), candidate, t['files'])
+        history = t.get('critic_history', [])
+        if critic and (not history or history[-1] != critic):
+            history = [*history, critic]
+        old, source, tree = (candidate[k] for k in ('target_old', 'commit', 'tree_sha'))
+        gate.current_inputs(REPO, candidate, tests)
+        added = gate.git(REPO, 'diff', '--no-renames', '--diff-filter=A', '--name-only', '-z', old, tree)
+        if not forge_finish.added_paths_clear(REPO, added):
+            raise ValueError('destination_occupied')
+        operation = _operation or forge_finish.identity('proposal', None)
+        title = t.get('title') or pid
+        message = f"proposal {pid}: {title} (merged by {by})\n\nForge-Operation: {operation['operation_id']}"
+        sha = gate.git(REPO, 'commit-tree', tree, '-p', old, '-p', source, '-m', message).strip()
+        if _checked(t, override_reason) != (candidate, tests):
+            raise ValueError('candidate_changed')
+        intent = dict(subject=candidate, merge_sha=sha, by=by, override_reason=override_reason,
+                      submit_operation=operation, submit=_operation is not None)
+    except gate._FAILURES as exc:
+        return {'ok': False, 'msg': T('selfdev.gate.held', pid=pid, state='blocked', detail=str(exc))}
+    try:
+        t = _update(pid, merge_intent=intent, critic=critic, critic_history=history,
+                    tests=_test_view(pid, tests))
+        if gate.target(REPO) != (candidate['target_ref'], old):
+            raise ValueError('target_moved_before_application')
+    except gate._FAILURES as exc:
+        # This process still owns both locks and has not called merge. Only
+        # here can we retire the intent without proof of publication.
+        msg = T('selfdev.gate.held', pid=pid, state='blocked', detail=str(exc))
+        result = {'ok': False, 'msg': msg}
+        t = get(pid)
+        if t and t.get('merge_intent') == intent:
+            if _operation is None:
+                _update(pid, merge_intent=None)
+            else:
+                result['receipt'] = _record(t, operation, 'blocked', msg, merge_intent=None).receipt
+        return result
+    try:
+        # Publish the precomputed two-parent commit, never recompute its tree.
+        gate.git(REPO, 'merge', '--ff-only', '--no-overwrite-ignore', sha)
+    except gate._FAILURES:
+        # Even a timeout may have published. Keep the intent until proven.
+        log.warning('proposal %s merge dispatch unconfirmed', pid, exc_info=True)
+    return _recover_merge(t)
 
 
 @frame_language.pinned
+@_serialized
 def reject(pid: str, reason: str = "", by: str = "owner") -> dict:
     """Отклонить: копия и ветка убираются, причина — ей в дневник (отказ — тоже сигнал)."""
     t = get(pid)
     if not t:
         return {"ok": False, "msg": T('selfdev.apply.unknown', pid=pid)}
+    if t.get('merge_intent'):
+        return {'ok': False, 'msg': T('selfdev.gate.unconfirmed', pid=pid, detail='merge_intent')}
     if t["status"] in ("merged", "rejected"):
         return {"ok": False, "msg": T('selfdev.apply.closed', status=f"{t['status']}")}
     _cleanup(pid, drop_branch=True)
@@ -859,12 +1178,14 @@ def list_text() -> str:
     return "\n".join(out)
 
 
-def request_restart(reason: str) -> None:
+def request_restart(reason: str) -> bool:
     try:
         CONTROL_DIR.mkdir(parents=True, exist_ok=True)
-        RESTART_REQ.write_text(f"{_now()} {reason}".strip(), encoding="utf-8")
+        forge_runtime._atomic_bytes(RESTART_REQ, f"{_now()} {reason}".strip().encode())
+        return True
     except Exception:
         log.warning("restart_request не записался", exc_info=True)
+        return False
 
 
 def restart_requested() -> str:

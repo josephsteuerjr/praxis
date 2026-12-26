@@ -11,9 +11,11 @@ import agent
 import frame_language
 import tool_language
 import tool_text_en
+import work_hand
 from test_tool_language_1511 import structural
 
 SUPPLIERS=(('mount','fence','MOUNT_TOOL'),('self_review','self_review_integration','TOOL'),
+ ('scheduled_email','mail_pilot','_TOOL'),
  ('kit','kit_proposals','_TOOL'),('inspection','update_inspection','TOOL'),
  ('source_update','source_update','TOOL'),('update_server','updates','TOOL'),
  ('update_desktop','updates','TOOL_DESK'))
@@ -31,6 +33,8 @@ def sources():
     with tempfile.TemporaryDirectory(prefix='helene-schema-appearance-') as root:
         appearance.install(subject,Path(root))
     result['appearance']=subject.OWNER_TOOLS[0]
+    result['local_work']=copy.deepcopy(work_hand.TOOL)
+    result['local_agenda']=copy.deepcopy(work_hand.AGENDA)
     return result
 
 
@@ -38,8 +42,8 @@ class NativeCatalogLanguages(unittest.TestCase):
     def test_all_exact_actual_suppliers_are_covered_with_distinct_update_variants(self):
         actual=sources();rules={rule['variant']:rule for variants in tool_language.native_registry().values() for rule in variants}
         self.assertEqual(set(actual),set(rules))
-        self.assertEqual(tool_language.native_coverage(list(actual.values())),{'reviewed':8,'missing':[]})
-        self.assertEqual(sum(len(row['descriptions']) for row in rules.values()),29)
+        self.assertEqual(tool_language.native_coverage(list(actual.values())),{'reviewed':11,'missing':[]})
+        self.assertEqual(sum(len(row['descriptions']) for row in rules.values()),49)
         for label,tool in actual.items():
             self.assertEqual(tool_language.fingerprint(tool),rules[label]['sha256'],label)
             self.assertTrue(tool_language.known(tool))
@@ -61,7 +65,10 @@ class NativeCatalogLanguages(unittest.TestCase):
                             purpose=frame_language.text(rules[label]['purpose'])
                             self.assertEqual(agent._hand_purpose(raw),purpose)
                             self.assertEqual(agent._hand_purpose(result),purpose)
-                            with patch.object(agent,'BASE_TOOLS',[raw]):
+                            # The stock no-argument agenda is in OWNER_TOOLS. Test
+                            # the local variant in its place, not two tools of one name.
+                            slot='OWNER_TOOLS' if label=='local_agenda' else 'BASE_TOOLS'
+                            with patch.object(agent,slot,[raw]):
                                 catalog={tool['name']:tool for tool in agent.catalog_tools_for(agent.ChannelContext(owner=True))}
                             self.assertEqual(catalog[raw['name']],result)
                             authored=copy.deepcopy(raw);authored['description']=RAW

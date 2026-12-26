@@ -47,16 +47,18 @@ def max_chars() -> int:
 def situation(ctx=None, *, kind: str = "") -> str:
     """The actual run/channel situation; direct calls default to an ordinary chat."""
     run_kind = str(kind or "").strip()
+    forge_task = False
     if not run_kind:
         try:
             import run_context
             current = run_context.current_run()
             run_kind = str(getattr(current, "kind", "") or "")
+            forge_task = bool(getattr(current, "forge_task_id", ""))
         except Exception:
             run_kind = ""
     if run_kind in {"heartbeat", "wake"}:
         return "wake"
-    if run_kind in {"task_window", "coding_window", "forge_event", "lookaround"}:
+    if forge_task or run_kind in {"task_window", "coding_window", "forge_event", "lookaround"}:
         return "work"
     if ctx is not None and not bool(getattr(ctx, "is_dm", True)):
         return "group"
@@ -70,7 +72,7 @@ def validate_metadata(data: dict) -> dict:
     result = {}
     for key in ("purpose", "trigger"):
         value = data.get(key)
-        if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
+        if not isinstance(value, str) or not value.strip() or value.splitlines() != [value]:
             raise ValueError(key)
         result[key] = value.strip()
     domains = data.get("domains")
@@ -84,26 +86,37 @@ def validate_metadata(data: dict) -> dict:
     return result
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
 def metadata(folder: Path) -> dict:
     """Read one skill's metadata; absent legacy metadata means ``always``."""
     folder = Path(folder)
     path = folder / METADATA_NAME
     try:
-        if not path.exists() and not path.is_symlink():
-            return {"purpose": "", "trigger": "", "domains": ["always"], "legacy": True}
-        if folder.is_symlink() or path.is_symlink() or not path.is_file():
+        if any(_linked(p) for p in (folder.parent.parent, folder.parent, folder, path)):
             raise ValueError("symlink")
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return {"purpose": "", "trigger": "", "domains": ["always"], "legacy": True}
+        if not path.is_file():
+            raise ValueError("not_a_file")
         data = json.loads(path.read_text(encoding="utf-8"))
         return validate_metadata(data)
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) and str(exc) else type(exc).__name__
         return {"error": f"metadata:{reason}", "domains": []}
 
 
 def _skill_dirs(skills_dir: Path) -> list[Path]:
     try:
-        dirs = [p for p in Path(skills_dir).iterdir()
-                if not p.name.startswith((".", "_")) and p.is_dir()]
+        skills_dir = Path(skills_dir)
+        if _linked(skills_dir.parent) or _linked(skills_dir):
+            return []
+        dirs = [p for p in skills_dir.iterdir() if not p.name.startswith(".")
+                and not _linked(p) and p.is_dir()]
     except OSError:
         return []
     return sorted(dirs, key=lambda p: (p.name.casefold(), p.name))
@@ -119,29 +132,33 @@ def entries(skills_dir: Path, *, include_kit: bool = True) -> list[dict]:
     for folder in _skill_dirs(skills_dir):
         path = folder / RESIDENT_NAME
         meta = metadata(folder)
+        if folder.name.startswith("_") and meta.get("legacy"):
+            continue
+        skill_file = skills_dir / f"{folder.name}.md"
         row = {"slug": folder.name,
                "path": f"soul/skills/{folder.name}/{RESIDENT_NAME}",
-               "skill_file": (skills_dir / f"{folder.name}.md").is_file(),
+               "skill_file": not _linked(skill_file) and skill_file.is_file(),
                "text": "", "refused": "", "domains": meta.get("domains", []),
                "purpose": meta.get("purpose", ""), "trigger": meta.get("trigger", "")}
         if meta.get("legacy"):
             row["legacy"] = True
         try:
-            if not path.exists() and not path.is_symlink():
+            if not _linked(path) and not path.exists():
                 continue
             if meta.get("error"):
                 row["refused"] = meta["error"]
-            elif folder.is_symlink() or path.is_symlink():
+            elif _linked(path):
                 row["refused"] = "symlink"
             elif not path.is_file():
                 row["refused"] = "not_a_file"
             else:
-                row["text"] = path.read_text(encoding="utf-8", errors="ignore").rstrip()
+                row["text"] = path.read_text(
+                    encoding="utf-8", errors="ignore" if meta.get("legacy") else "strict").rstrip()
             row["materials"] = sorted(
                 p.name for p in folder.iterdir()
                 if p.name not in {RESIDENT_NAME, METADATA_NAME} and not p.name.startswith(".")
-                and p.is_file() and not p.is_symlink())
-        except OSError as exc:
+                and not _linked(p) and p.is_file())
+        except (OSError, UnicodeError) as exc:
             row["refused"] = type(exc).__name__
             row["text"] = ""
             row.setdefault("materials", [])
@@ -159,12 +176,18 @@ def entries(skills_dir: Path, *, include_kit: bool = True) -> list[dict]:
             for lang in frame_language.LANGUAGES:
                 candidate = Path(root) / ('soul' if lang == 'ru' else f'soul.{lang}') / 'skills/living-prose/resident.md'
                 try:
+                    if any(_linked(p) for p in (candidate.parents[2], candidate.parents[1], candidate.parent, candidate)):
+                        continue
                     shipped.append(candidate.read_text(encoding='utf-8').rstrip())
                 except (OSError, UnicodeError):
                     continue
             if own['text'] in shipped:
                 translated = _kit_entry(root, frame_language.language())
                 if translated:
+                    # Translate shipped prose, never replace a home's authored visibility policy.
+                    if not own.get('legacy'):
+                        translated.update({key: own[key] for key in ('purpose', 'trigger', 'domains')})
+                        translated.pop('legacy', None)
                     translated['home_path'] = own['path']
                     rows[rows.index(own)] = translated
     # The optional product feature works on upgrades without installing text
@@ -241,19 +264,19 @@ def render(skills_dir: Path, *, limit: int | None = None,
 
 def fingerprint(skills_dir: Path) -> str:
     """Отпечаток для кэша возможностей: появление, правка и удаление постоянной части."""
-    parts = [frame_language.fingerprint()]
+    parts = [frame_language.fingerprint(), situation()]
     for folder in _skill_dirs(skills_dir):
         path = folder / RESIDENT_NAME
-        try:
-            st = path.stat()
-        except OSError:
+        found = False
+        for file in (path, folder / METADATA_NAME):
+            try:
+                st = file.lstat()
+            except OSError:
+                continue
+            found = True
+            parts.append(f"{folder.name}/{file.name}:{st.st_mtime_ns}:{st.st_size}")
+        if not found:
             continue
-        parts.append(f"{folder.name}:{st.st_mtime_ns}:{st.st_size}")
-        try:
-            meta = (folder / METADATA_NAME).stat()
-            parts.append(f"{folder.name}:meta:{meta.st_mtime_ns}:{meta.st_size}")
-        except OSError:
-            parts.append(f"{folder.name}:meta:0")
         try:
             parts.append(str(folder.stat().st_mtime_ns))
         except OSError:

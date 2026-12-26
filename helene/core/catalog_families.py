@@ -15,7 +15,8 @@ def _required(**values):
 def proposal(action: str, id: str = "", reason: str = "", title: str = "",
              why: str = "", review: str = "", checked: str = "",
              override_reason: str = "", reviewer: str = "",
-             risk_action: str = "list", pattern: str = "") -> str:
+             risk_action: str = "list", pattern: str = "", review_task_id: str = "",
+             review_id: str = "") -> str:
     import agent as a
     if action == "start":
         return a.tool_start_proposal(reason)
@@ -26,11 +27,11 @@ def proposal(action: str, id: str = "", reason: str = "", title: str = "",
         return a.tool_proposal_diff(id)
     if action == "submit":
         _required(id=id, title=title)
-        return a.tool_submit_proposal(id, title, why, review, checked, override_reason, reviewer)
+        evidence = {"review_task_id": review_task_id, "review_id": review_id} if review_task_id or review_id else {}
+        return a.tool_submit_proposal(id, title, why, review, checked, override_reason, reviewer, **evidence)
     if action == "test":
-        # This is the existing current-open-proposal route, not an arbitrary id.
         if id:
-            raise PreflightRefusal("test uses the current open proposal; omit id")
+            return a.selfdev.poll_tests(id.strip())
         return a.workshop.run_tests("self")
     if action == "risk":
         if risk_action not in {"list", "add", "remove"}:
@@ -93,17 +94,19 @@ def schema(name, description, properties, required=()):
 
 PROPOSAL_TOOL = schema("proposal",
     "Work on your own core through a separate proposal worktree: start, inspect diff, "
-    "test the current open proposal, submit with evidence/reviewer or explicit override, list. "
+    "test polls checks by id. submit starts checks; submit again to apply the tested revision. list shows proposals. "
     "risk manages advisory low-risk patterns; it does not grant authority or replace review.", {
         "action": field("Operation", enum=["start", "diff", "test", "submit", "list", "risk"]),
-        "id": field("Proposal id for diff or submit; test uses the current open proposal"),
+        "id": field("Proposal id for diff, submit or test; without id, test uses the current open proposal"),
         "reason": field("Why to open a new proposal"),
         "title": field("Submit: concise change title"),
         "why": field("Submit: purpose and expected behavior"),
         "review": field("Submit: review evidence"),
         "checked": field("Submit: actual verification evidence"),
         "override_reason": field("Submit: explicit reason to override an advisory result"),
-        "reviewer": field("Submit: independent reviewer verdict and provenance"),
+        "reviewer": field("Submit: informal reviewer note; not a verified verdict."),
+        "review_task_id": field("Submit: optional Forge task containing the review."),
+        "review_id": field("Submit: optional exact review ID from that task."),
         "risk_action": field("risk: list (default), add or remove a pattern", enum=["list", "add", "remove"]),
         "pattern": field("risk add/remove: exact path pattern"),
     }, ["action"])

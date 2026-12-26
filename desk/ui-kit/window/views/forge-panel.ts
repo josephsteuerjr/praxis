@@ -7,6 +7,8 @@ import {workActivity,rememberDisclosure,type WorkActivity,type Reviewer} from '.
 export interface ForgeRef { kind: "payload" | "result" | "request"; sha256: string; size_bytes?: number }
 export interface ForgeUnit {
   id: string; parent_unit_id?: string; depth?: number; ancestry_unknown?: boolean;
+  node_id?: string; queued_reason?: string; queued_for_memory?: boolean;
+  mesh?: {id:string; parent?:string; deps:string[]; stop_pending?:boolean; stale?:boolean; wait?:{mode:'any'|'all'; targets:string[]}};
   role?: string; model?: string; subtask?: string; status?: string; request_status?: string;
   custody?: string; current_disposition?: string; stale_dispositions?: number;
   recovery?: {available: boolean; witness_recorded: boolean; diagnostic?: {code:string; line?:number; offset?:number; journal_sha256?:string}};
@@ -15,7 +17,11 @@ export interface ForgeUnit {
   result_ref?: ForgeRef; request_ref?: ForgeRef; payload_refs?: Record<string, ForgeRef>;
   liveness?: {state: string; observed_at?: string; basis?: string; error?:string}; process_liveness?: string;
 }
-export interface ForgeTask { id: string; kind?: string; goal?: string; status?: string; agents: ForgeUnit[]; max_active_workers?: number; control?: {action?: string} }
+export interface ForgeTask {
+  id: string; kind?: string; goal?: string; status?: string; agents: ForgeUnit[]; max_active_workers?: number; control?: {action?: string};
+  team?: {unavailable?:boolean; pending?:string[]; awaiting?:string[]; stops?:string[]; max_parallel?:number|null};
+  finish?: {state?:string; merge_sha?:string; verification_id?:string; receipt_sha256?:string};
+}
 interface EventRow { seq: number; kind: string; at?: string; tool?: string; generation?: string; iteration?: number; call_id?: string; input_ref?: ForgeRef; output_ref?: ForgeRef; receipt?: ExecutionReceipt; outcome?: string; target?: string; model?: string; model_requested?: string; summary?: boolean; reason?: string; error?: string; attempt?: number; retry?: boolean; partial_not_dispatched?: boolean }
 interface EventPage { events: EventRow[]; next_offset: number; next_after_seq: number; has_more: boolean; pending_tail?: boolean; generation: string }
 interface PayloadPage { sha256: string; text: string; offset: number; total_chars: number; next_offset: number | null }
@@ -73,7 +79,48 @@ interface ModelActionView { details: HTMLDetailsElement; title: HTMLElement; sta
 interface ActionView { details: HTMLDetailsElement; title: HTMLElement; state: HTMLElement; time: HTMLElement; mark:HTMLElement; body:HTMLElement; data:ToolDetail; key:string;
   input?:ForgeRef; output?:ForgeRef; modelOutput?:ForgeRef; payloads:Map<string,{text:string;offset:number;total:number;more:boolean;busy:boolean;error?:string}> }
 
-interface TaskView { details: HTMLDetailsElement; title: HTMLElement; state: HTMLElement; goal: HTMLElement; controls: HTMLElement; commands: HTMLElement; units: HTMLElement; views: Map<string, UnitView>; task: ForgeTask }
+interface TaskView { details: HTMLDetailsElement; title: HTMLElement; state: HTMLElement; goal: HTMLElement; progress: HTMLElement; controls: HTMLElement; commands: HTMLElement; units: HTMLElement; views: Map<string, UnitView>; task: ForgeTask }
+
+function teamProgress(task: ForgeTask) {
+  const team = task.team, finish = task.finish;
+  const lines: string[] = [];
+  if (team?.unavailable) lines.push(uiText('forge.mesh.unknown'));
+  if (team?.pending) {
+    const limits = [task.max_active_workers, team.max_parallel].filter((n): n is number => typeof n === 'number' && n > 0);
+    lines.push(limits.length ? uiText('forge.mesh.width', {n:String(Math.min(...limits))}) : uiText('forge.mesh.auto'));
+    if (team.pending.length) lines.push(uiText('forge.mesh.held', {ids:team.pending.join(', ')}));
+    if (team.awaiting?.length) lines.push(uiText('forge.mesh.waiting', {ids:team.awaiting.join(', ')}));
+    if (team.stops?.length) lines.push(uiText('forge.mesh.pending') + ': ' + team.stops.join(', '));
+  }
+  if (finish?.state) {
+    switch (finish.state) {
+      case 'merged': case 'already_merged':
+        lines.push(uiText('forge.mesh.merge', {sha:finish.merge_sha || '—'})); break;
+      case 'running': lines.push(uiText('forge.mesh.check', {id:finish.verification_id || '—'})); break;
+      case 'pending': lines.push(uiText('forge.mesh.progress')); break;
+      case 'blocked': case 'rejected': case 'refused': lines.push(uiText('forge.mesh.refused')); break;
+      case 'closed': lines.push(uiText('forge.mesh.closed')); break;
+      default: lines.push(uiText('forge.mesh.invalid'));
+    }
+  }
+  return lines.join('\n');
+}
+
+function meshProgress(unit: ForgeUnit) {
+  const mesh = unit.mesh, lines: string[] = [];
+  if (mesh) {
+    lines.push(uiText('forge.mesh.node', {id:mesh.id}));
+    if (mesh.parent) lines.push(uiText('forge.mesh.parent', {id:mesh.parent}));
+    if (mesh.deps.length) lines.push(uiText('forge.mesh.deps', {ids:mesh.deps.join(', ')}));
+    if (mesh.wait) lines.push(mesh.wait.mode === 'any'
+      ? uiText('forge.mesh.any', {ids:mesh.wait.targets.join(', ')})
+      : uiText('forge.mesh.all', {ids:mesh.wait.targets.join(', ')}));
+    if (mesh.stale) lines.push(uiText('forge.mesh.stale'));
+    if (mesh.stop_pending) lines.push(uiText('forge.mesh.pending'));
+  }
+  if (unit.queued_reason) lines.push(uiText('forge.mesh.queue', {reason:unit.queued_reason}));
+  return lines.join(' · ');
+}
 
 /** Whether a worker is at work right now: running, waiting to start, or seen alive a moment ago —
  * the rule the channel's view cache keeps its short lease by. A unit that only waits for an unproven
@@ -185,7 +232,8 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
     const terminal = ["done", "completed", "cancelled", "abandoned"].includes(task.status || "");
     const row = el("div", "forge-actions");
     for (const [action, title] of (standard ? [["pause", uiText("ui.ui.kit.window.views.forge.panel.6aab9e2cb4")], ["stop", unit ? uiText("ui.ui.kit.window.views.forge.panel.f09a4f6adc") : uiText("ui.ui.kit.window.views.forge.panel.47d3bf45cf")], ["resume", uiText("ui.ui.kit.window.views.forge.panel.07c7b8b814")]] : [])) {
-      const b = button(title, () => { const [task, unit] = current(); void control(task, unit, action, feedback); });
+      const caption = action === 'stop' && unit?.node_id ? uiText('forge.mesh.branch') : title;
+      const b = button(caption, () => { const [task, unit] = current(); void control(task, unit, action, feedback); });
       // Core remains the authority for safe continuation/old generation fences.
       b.disabled = terminal && action === "resume";
       row.append(b);
@@ -461,7 +509,9 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
     view.modelSummary.textContent=[unit.role || uiText("ui.ui.kit.window.views.forge.panel.3728896b36"),unit.model || uiText("ui.ui.kit.window.views.forge.panel.b70c30266d")].join(' · ');
     const acceptance=(task.kind || 'work')==='work' && unit.status==='done' && unit.result_ref
       ? unit.current_disposition ? ACCEPTED[unit.current_disposition] : uiText("ui.ui.kit.window.views.forge.panel.5e479184d8") : '';
-    view.stateSummary.textContent = unit.liveness?.error ? uiText('forge.liveness.unreadable') : acceptance || label(unit.status);
+    view.stateSummary.textContent = unit.liveness?.error ? uiText('forge.liveness.unreadable') :
+      unit.mesh?.stop_pending ? uiText('forge.mesh.pending') : unit.mesh?.stale ? uiText('forge.mesh.stale') :
+      unit.queued_for_memory ? uiText('forge.mesh.ram') : acceptance || label(unit.status);
     view.stateSummary.title = view.stateSummary.textContent;
     view.elapsed.textContent=unitDuration(unit);view.elapsed.title=uiText("ui.ui.kit.window.views.forge.panel.fae2ac42fb");
     view.stateSummary.setAttribute('data-state', unit.status || 'unknown');
@@ -477,6 +527,8 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
         line: String(unit.recovery.diagnostic.line ?? '—'), offset: String(unit.recovery.diagnostic.offset ?? '—')}) : uiText('forge.history.refused')) +
         ' · ' + unit.recovery.diagnostic.code + (unit.recovery.diagnostic.journal_sha256 ? '\nSHA-256 '+unit.recovery.diagnostic.journal_sha256 : '') : '') +
       (unit.stale_dispositions ? uiText("ui.ui.kit.window.views.forge.panel.bba46ad410", {p0: String(unit.stale_dispositions)}) : "");
+    const mesh = meshProgress(unit);
+    if (mesh) view.meta.textContent = mesh + '\n' + view.meta.textContent;
     view.brief.textContent = unit.subtask || uiText("ui.ui.kit.window.views.forge.panel.0d6bd2b100");
     // Controls keep their in-flight feedback while the next observation arrives.
     if (!view.controls.firstChild) controls(() => [view.task, view.unit], view.controls);
@@ -502,14 +554,18 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
         const assignment = document.createElement('details'); assignment.className = 'forge-assignment';
         assignment.append(el('summary', '', uiText("ui.ui.kit.window.views.forge.panel.630837fadc")), goal); body.append(assignment);
       } else body.append(goal);
-      body.append(actions, commands, units); details.append(summary, body); host.append(details);
-      view = { details, title, state, goal, controls: actions, commands, units, views: new Map(), task }; tasks.set(task.id, view);
+      const progress = el('p', 'forge-brief forge-team-progress');
+      body.append(progress, actions, commands, units); details.append(summary, body); host.append(details);
+      view = { details, title, state, goal, progress, controls: actions, commands, units, views: new Map(), task }; tasks.set(task.id, view);
     }
     if (view.details.parentNode !== host) host.append(view.details);
     view.task = task;
     view.title.textContent = options.compact ? shortGoal(task.goal || task.id) : (task.goal || task.id).split("\n")[0];
     view.state.textContent = uiText("ui.ui.kit.window.views.forge.panel.819b636e71", {p0: String(label(task.status)), p1: String(task.control?.action === "pause" ? uiText("ui.ui.kit.window.views.forge.panel.600d141940") : ""), p2: String(task.agents.length)});
     view.goal.textContent = task.goal || task.id;
+    view.progress.textContent = teamProgress(task);
+    view.progress.hidden = !view.progress.textContent;
+    view.progress.title = task.finish?.receipt_sha256 ? `SHA-256 ${task.finish.receipt_sha256}` : '';
     if (!view.controls.firstChild) controls(() => [view!.task, undefined], view.controls);
     updateRecoveryControls(view.task, undefined, view.controls);
     const present = new Set(task.agents.map(a => a.id));

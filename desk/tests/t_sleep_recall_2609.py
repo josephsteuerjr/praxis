@@ -212,6 +212,9 @@ class RecallCare(unittest.TestCase):
         self.build_raises = False
         fts = types.ModuleType("memory_fts")
         fts.refresh_requested = lambda memory_dir: self.requested
+        self.projection = 'group.v2-flat.v1'
+        fts._meta = lambda database: {'edition_projection': self.projection}
+        fts.request_refresh = mock.Mock()
         idx = types.ModuleType("memory_index")
         idx.MEM_DIR = self.mem
         idx.build = self._build
@@ -233,6 +236,14 @@ class RecallCare(unittest.TestCase):
         self._db()
         self.assertEqual(runner._recall_care_once(), "idle")
         self.assertEqual(self.built, 0)
+
+    def test_old_projection_requests_an_upgrade_before_build(self):
+        self._db()
+        self.projection = ''
+        self.assertEqual(runner._recall_care_once(), 'built')
+        sys.modules['memory_fts'].request_refresh.assert_called_once_with(
+            memory_dir=self.mem, reason='edition-projection-upgrade')
+        self.assertEqual(self.built, 1)
 
     def test_request_or_missing_database_builds(self):
         self.assertEqual(runner._recall_care_once(), "built", "базы нет — строим")

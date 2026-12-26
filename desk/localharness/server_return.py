@@ -662,15 +662,23 @@ def cancel(config_path):
                            'скачанное сохранено.' if state['phase'] != 'started' else 'Возврат отменён.'}
 
 
+def pending_marker(config_path, cfg, program=None):
+    """Validate the return receipt without releasing the owner's launch hold."""
+    marker = cfg.get('return_pending')
+    if marker:
+        row = transfer.saved_transfer(config_path)
+        if (cfg.get('mode') != 'local' or not row.get('returned') or
+                row.get('phase') != 'server-stopped' or row.get('id') != marker):
+            raise ReturnError(_caption(program or Path(config_path).parent, 'invalid_receipt'))
+    return marker
+
+
 def release_pending(config_path, program=None):
     """Only the explicit resume of this returned profile clears its start hold."""
     with transfer.custody(config_path):
         cfg = _config(config_path)
-        if not cfg.get('return_pending'):
+        if not pending_marker(config_path, cfg, program):
             return
-        row = transfer.saved_transfer(config_path)
-        if cfg.get('mode') != 'local' or not row.get('returned') or row.get('phase') != 'server-stopped' or row['id'] != cfg['return_pending']:
-            raise ReturnError(_caption(program or Path(config_path).parent, 'invalid_receipt'))
         del cfg['return_pending']
         transfer.carry._write_config(config_path, cfg)
 

@@ -61,6 +61,7 @@ PORT_DEFAULTS: dict[str, str] = {
     # Only an explicit, direct acceptance in the source conversation links
     # a new Forge task. Ordinary starts and next-hour selections stay ordinary.
     "PRAXIS_LINKED_WORK": "pilot-v2",
+    "PRAXIS_CONTINUITY": "1",  # ordinary commitments in the owner's local rooms
     "PRAXIS_WORK_CONTINUATIONS": "8",
     "PRAXIS_CHAT_REPLY_HAND": "on",
     # ⚠ 17.09, ПО ЗАМЕРУ. Её прошлые реплики в ленте кадра лежали обычной прозой — это
@@ -1777,6 +1778,14 @@ def safe_knobs(cfg: dict, tree: Path | None = None) -> dict[str, str]:
     """
     return {k: ("задан" if looks_secret(k, v) else v)
             for k, v in env_knobs(cfg, tree).items()}
+
+
+def local_case_protocol(agent) -> bool:
+    """Probe the selected core, never import a missing module from another tree."""
+    cases = getattr(agent, 'work_cases', None)
+    return (getattr(agent, 'LOCAL_CASE_PROTOCOL', None) == 1
+            and getattr(cases, 'PROTOCOL', None) == 1
+            and cases is sys.modules.get('work_cases'))
 
 
 def apply_env(knobs: dict[str, str], *, where: str) -> None:

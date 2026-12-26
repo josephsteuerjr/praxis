@@ -9,7 +9,9 @@ to increase their count: a rule must change a concrete action.
 `write_skill(name, content, purpose, trigger, domains, resident, from_note)`
 saves the skill to `soul/skills/<slug>.md` and its metadata to `<slug>/skill.json`.
 `slug` is a stable address; a short Latin name works across platforms.
-Every parameter is required:
+A new skill requires `name`, `content`, `purpose` and `trigger`.
+To edit it, I send `name` and only the fields I want to change. When adding
+metadata to an older skill that has none, I provide `purpose` and `trigger`.
 
 - `purpose`: the useful result this skill provides;
 - `trigger`: when to open it BEFORE the first action and what skipping the read
@@ -25,7 +27,12 @@ After calling, I inspect the file, `skill.json` and the trigger entry in
 `resident.md` without metadata stays in `always`; an update does not rewrite
 personal files by itself.
 
-Calling `write_skill` again replaces the whole file. I read the previous
+To change where a rule appears, I use `write_skill(name="sample", domains=["wake"])`.
+Either `resident=''` or `domains=[]` deletes the resident guidance but keeps the skill.
+To restore it, I provide both `resident` and `domains`. I keep private details out
+of the rule: any audience in the selected situation can see it.
+
+Only explicit `content` replaces the entire skill file. I read the previous
 text first and preserve what recovery needs. For a small body-only change,
 `edit(action="replace")` reduces risk; purpose, trigger, domains and residency
 change through `write_skill` so metadata cannot drift. I do not assume a Git

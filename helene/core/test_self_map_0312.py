@@ -509,7 +509,7 @@ class SelfMap(unittest.TestCase):
         agent_source = Path(agent.__file__).read_text(encoding='utf-8')
         runs_source = Path(runs_prune.__file__).read_text(encoding='utf-8')
         facts = [
-            ('twenty product levers', len(knobs) == 20),
+            ('21 product levers', len(knobs) == 21),
             ('80', knobs['PRAXIS_LAST_N'] == '80'),
             ('5500', memory_life.TAPE_CHARS == 5500),
             ('a room tape without a character ceiling', memory_life.GROUP_TAPE_CHARS == 0),
@@ -541,7 +541,7 @@ class SelfMap(unittest.TestCase):
         for language in frame_language.LANGUAGES:
             with frame_language.use(language):
                 whole = self_map.body_map()
-            for number in ('80', '5 500', '6000', '40 000', '64 000', '128 000', '48 000', '96 000', '45', '20'):
+            for number in ('21', '80', '5 500', '6000', '40 000', '64 000', '128 000', '48 000', '96 000', '45', '20'):
                 self.assertIn(number, whole, (language, number))
 
 

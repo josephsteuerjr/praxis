@@ -8,10 +8,42 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
 import threading
 import time
 
 log = logging.getLogger(__name__)
+
+
+def _repair_worker():
+    # A preserved core may predate the separate permission. Never call its
+    # idle worker on the strength of the emergency policy alone.
+    try:
+        import epoch_repair
+    except ModuleNotFoundError as exc:
+        if exc.name != 'epoch_repair':
+            log.warning('epoch repair dependency unavailable', exc_info=True)
+        return None
+    return epoch_repair if callable(getattr(epoch_repair, 'early_repair_enabled', None)) else None
+
+
+def refresh_cooldown():
+    return float(os.getenv('PRAXIS_REFRESH_COOLDOWN_SEC', '600') or 600)
+
+
+def runtime_knobs():
+    """Effective startup permissions for the existing System table; no raw env values."""
+    worker = _repair_worker()
+    knobs = {'PRAXIS_EPOCH_EARLY_REPAIR': '0'}
+    if worker is not None:
+        import frame_epoch
+        knobs['PRAXIS_EPOCH_ARCHIVE_EARLY'] = '1' if os.getenv('PRAXIS_EPOCH_ARCHIVE_EARLY', '1') == '1' else '0'
+        knobs['PRAXIS_EPOCH_REPAIR'] = '1' if worker.enabled() else '0'
+        if (refresh_cooldown() > 0
+                and frame_epoch.enabled() and frame_epoch.rooms() and frame_epoch.max_chars()
+                and worker.early_repair_enabled()):
+            knobs['PRAXIS_EPOCH_EARLY_REPAIR'] = '1'
+    return knobs
 
 
 class RefreshCare:
@@ -30,7 +62,7 @@ class RefreshCare:
         return self
 
     def request(self, chat_id):
-        if self.cooldown <= 0:
+        if not self.cooldown > 0:
             return False
         place = str(self.life.place_key(chat_id))
         with self._condition:
@@ -57,11 +89,10 @@ class RefreshCare:
         return not alive
 
     def _pay(self, place, chat=None):
-        # Normal desktop archives remain author-owned. Only a saved epoch
-        # with the separate repair policy explicitly enabled may use its
-        # existing recap worker. One queued room per maintenance pass.
-        if getattr(self.life, "__name__", "") == "memory_life":
-            import epoch_repair
+        # Early recap is opt-in, even when repair of refused wakes is enabled.
+        # Refresh of already stale compacts is a separate operation below.
+        epoch_repair = _repair_worker() if getattr(self.life, "__name__", "") == "memory_life" else None
+        if epoch_repair is not None:
             chat = str(place if chat is None else chat)
             try:
                 epoch_repair.offer_saved_archive_check(chat)

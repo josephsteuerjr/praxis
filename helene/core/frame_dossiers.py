@@ -49,6 +49,9 @@ def project(*, ctx, messages, additions, private_in_rooms):
     key = {'source': selected['source'], 'generation': selected['generation'],
            'audience': continuation.audience_key(ctx),
            'admission': selected.get('admission'), 'private_in_rooms': bool(private_in_rooms)}
+    # Desk's hot_bounds is a tuple, which JSON reopens as a list. Compare
+    # the persisted form, or each turn forgets prior versions and revocations.
+    key = json.loads(continuation._json(key))
     # Separate immutable admission boundaries keep prior private snapshots
     # addressable without even loading them in a newly admitted audience.
     path = Path(selected['cache_root']) / (_sha(selected['chat']) + '.dossiers.' + _sha(key) + '.json')

@@ -22,6 +22,7 @@ import weakref
 from pathlib import Path
 from typing import Callable, Iterable
 
+import frame_language
 import memory_provenance
 from self_model import FileLock
 from forge_runtime import atomic_json as _atomic_json
@@ -200,12 +201,31 @@ def _fold_pressure(hot: list[dict], *, place: str | int | None,
             "unrelievable": unrelievable, "never_foldable": len(never)}
 
 
+class FoldOffersUnavailable(OSError):
+    """The offer book is unknown, not empty. No edit may replace it."""
+
+
+def _unique_offer_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate offer field')
+    return fields
+
+
 def _fold_offers_read() -> dict:
     try:
-        data = json.loads(_FOLD_OFFERS.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        raw = _FOLD_OFFERS.read_text(encoding='utf-8')
+    except FileNotFoundError:
         return {}
+    except (OSError, UnicodeError) as exc:
+        raise FoldOffersUnavailable(_FOLD_OFFERS.name) from exc
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_offer_fields)
+        if not isinstance(data, dict) or not all(isinstance(row, dict) for row in data.values()):
+            raise ValueError('expected place to offer mapping')
+        return data
+    except (ValueError, RecursionError) as exc:
+        raise FoldOffersUnavailable(_FOLD_OFFERS.name) from exc
 
 
 #: 26.09 (ревью W1 S7): чтение-правка-запись файла предложений — под своим замком. Рука
@@ -236,11 +256,31 @@ def _fold_offer_age_h(place: str | int) -> float:
     return max(0.0, (_dt.datetime.now(_dt.timezone.utc) - since).total_seconds() / 3600.0)
 
 
-def _fold_offers_write(data: dict) -> None:
+def _fold_offers_write(data: dict) -> bool:
     _FOLD_OFFERS.parent.mkdir(parents=True, exist_ok=True)
     tmp = _FOLD_OFFERS.with_suffix(f".json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, _FOLD_OFFERS)
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+        os.replace(tmp, _FOLD_OFFERS)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
+
+
+@contextlib.contextmanager
+def _edit_fold_offers():
+    # Place guards alone cannot serialize a book shared by different rooms.
+    try:
+        with _FOLD_OFFERS_LOCK, FileLock(_FOLD_OFFERS.with_suffix('.lock')):
+            data = _fold_offers_read()
+            edited = data.copy()
+            yield edited
+            if edited != data and not _fold_offers_write(edited):
+                raise FoldOffersUnavailable(_FOLD_OFFERS.name)
+    except FoldOffersUnavailable:
+        raise
+    except (OSError, UnicodeError) as exc:
+        raise FoldOffersUnavailable(_FOLD_OFFERS.name) from exc
 
 
 def fold_offers() -> dict:
@@ -249,63 +289,66 @@ def fold_offers() -> dict:
 
 
 def _note_fold_offer(place: str | int, plan: dict, *, hard: bool = False,
-                     pressure: dict | None = None) -> None:
+                     pressure: dict | None = None) -> bool:
     key = str(place)
     lo, hi, hard_hi, _cap = hot_bounds(key)
-    with _FOLD_OFFERS_LOCK:
-        data = _fold_offers_read()
-        prev = data.get(key) if isinstance(data.get(key), dict) else None
-        now = _utc_iso()
-        row = {"place": key, "count": int(plan.get("count") or 0),
-               "tokens": int(plan.get("tokens") or 0), "fold": int(plan.get("fold") or 0),
-               "keep": lo, "hi": hi, "hard_hi": hard_hi,
-               "hard": bool(hard),
-               "reason": str(plan.get("reason") or ""),
-               "since": (prev or {}).get("since") or now, "updated": now}
-        if isinstance(pressure, dict):
-            row["pressure"] = dict(pressure)
-        data[key] = row
-        _fold_offers_write(data)
+    try:
+        with _edit_fold_offers() as data:
+            prev = data.get(key)
+            now = _utc_iso()
+            row = {"place": key, "count": int(plan.get("count") or 0),
+                   "tokens": int(plan.get("tokens") or 0), "fold": int(plan.get("fold") or 0),
+                   "keep": lo, "hi": hi, "hard_hi": hard_hi,
+                   "hard": bool(hard),
+                   "reason": str(plan.get("reason") or ""),
+                   "since": (prev or {}).get("since") or now, "updated": now}
+            if isinstance(pressure, dict):
+                row["pressure"] = dict(pressure)
+            data[key] = row
+    except FoldOffersUnavailable:
+        log.warning('fold offer not saved for %s', key, exc_info=True)
+        return False
     if prev is None:
         log.info("свёртка предлагается [%s]: горячих %s — жду руку memory_compact(fold) "
                  "или ночное решение голоса", key, plan.get("count"))
+    return True
 
 
 def reject_fold(place: str | int, reason: str = "") -> bool:
     """Снять предложение свёртки с причиной (решение голоса). -> было ли предложение."""
-    with _FOLD_OFFERS_LOCK:
-        data = _fold_offers_read()
-        key = str(place)
-        if key not in data:
-            return False
-        data.pop(key, None)
-        _fold_offers_write(data)
+    if not _remove_fold_offer(place):
+        return False
     append_event("fold_offer", chat_id=place, text=f"отклонено голосом: {reason or 'без причины'}",
                  source="night_memory")
     return True
 
 
+def _remove_fold_offer(place: str | int) -> bool:
+    with _edit_fold_offers() as data:
+        return data.pop(str(place), None) is not None
+
+
 def clear_fold_offer(place: str | int) -> bool:
-    with _FOLD_OFFERS_LOCK:
-        data = _fold_offers_read()
-        if str(place) not in data:
-            return False
-        data.pop(str(place), None)
-        _fold_offers_write(data)
-        return True
+    """Best effort only: failing to dismiss a hint cannot undo a published recap."""
+    try:
+        return _remove_fold_offer(place)
+    except FoldOffersUnavailable:
+        log.warning('fold offer not cleared for %s', place, exc_info=True)
+        return False
 
 
 def fold_now(place: str | int) -> dict:
-    """Свернуть горячее окно места по её воле (рука memory_compact fold) — принудительно,
-    как на жёстком пороге. Предложение снимается, если свёртка случилась или сворачивать
-    нечего; при `state_changed` (окно сдвинулось под рукой) оно остаётся — повод не исчез."""
-    out = compact_if_due(place, force=True)
-    if out.get("author_required"):
-        return out
-    if str(out.get("reason") or "") != "state_changed":
-        clear_fold_offer(adopt_place(place))
-        clear_fold_offer(place)
-    return out
+    """Legacy request: never overwrite or dismiss an author's pending offer."""
+    try:
+        if str(place_key(place)) in _fold_offers_read():
+            return {"ok": False, "author_required": True, "folded": 0,
+                    "reason": "acting_author_required"}
+    except FoldOffersUnavailable:
+        return {"ok": False, "author_required": True, "folded": 0, "offered": False,
+                "reason": "fold_offers_unavailable"}
+    return compact_if_due(place, force=True)
+
+
 EPISODE_GAP_SEC = max(60.0, float(os.getenv("PRAXIS_EPISODE_GAP_MIN", "45") or 45) * 60.0)
 TIER_LO = max(1, int(os.getenv("PRAXIS_COMPACT_TIER_LO", "4") or 4))
 TIER_HI = max(TIER_LO + 1, int(os.getenv("PRAXIS_COMPACT_TIER_HI", "8") or 8))
@@ -829,7 +872,13 @@ def append_event(kind: str, *, chat_id: str | int | None = None, actor: str = "P
     }
     if dedupe_key:
         rec["dedupe_key"] = str(dedupe_key)
-    _append_record(rec)
+    # A direct life writer must not fit a revision between the publishing
+    # peer's final drift check and its atomic link. record_message is nested.
+    if rec['kind'] == 'conversation_message' and chat_id is not None:
+        with _state_write_guard(chat_id):
+            _append_record(rec)
+    else:
+        _append_record(rec)
     return rec
 
 
@@ -1136,15 +1185,13 @@ def get_event(event_id: str) -> dict | None:
 # Derived exact-key lookups over the existing day-file cache. A changed day is
 # re-indexed; unchanged historical days are never filtered/copied/sorted per ingress.
 # No durable state or new authority: all keys refer to immutable JSONL rows.
-_EVENT_LOOKUPS = {}
-_EVENT_LOOKUPS_LOCK = threading.RLock()
-
-
 def _lookup_day_locked(path):
     """Materialize one day under _EVENT_LOOKUPS_LOCK, always stat before reading."""
     st = path.stat()  # an unreadable source is not proof of no duplicate
     stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     key = str(path)
+    if not events_cache_enabled():
+        _EVENT_LOOKUPS.pop(key, None)  # the switch also applies to already-warm days
     cached = _EVENT_LOOKUPS.get(key)
     if cached is None or cached[0] != stamp:
         ids, dedupe, native = {}, {}, {}
@@ -1591,7 +1638,7 @@ def _shared_epoch_root(chat_id, place, tape_peer, whole_topic):
 
 def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
                    tape_peer: str | int | None = None, _joins=None,
-                   whole_topic=None) -> dict:
+                   whole_topic=None, botapi_account=None, revisions=None) -> dict:
     """One coherent read of uncovered bytes and independently proved coverage.
 
     Absence in hot is not evidence of a fold. State-only/changed residuals and
@@ -1627,7 +1674,18 @@ def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
             import room_revisions
             view, messages = room_revisions.read(place, tape_peer)
         events_at = time.perf_counter()
-        presentable, coverage, _legacy = _both_graphs(place, members=members, _ordinary=True)
+        if botapi_account is None:
+            presentable, coverage, _legacy = _both_graphs(place, members=members, _ordinary=True)
+        else:
+            # Desktop holds the transport's archive guard over the whole snapshot.
+            # A compact can be historical coverage without being safe to display
+            # to the current account/topic. Filter *every* leaf, including ancestors.
+            evidence = memory_provenance.claim_evidence_index(MEM_DIR)
+            _, includes = group_compact_scope(str(chat_id), botapi_account=botapi_account)
+            eligible = _botapi_ids(str(chat_id), botapi_account, revisions, evidence, includes)
+            scoped = {key: evidence[key] for key in ('events', 'compacts', 'places')}
+            scoped['current_event_ids'] = eligible
+            presentable, coverage, _legacy = _both_graphs(place, members=members, evidence=scoped)
         graphs_at = time.perf_counter()
         # Last read of shared state. Events, parsed graphs and hot rows are
         # detached from the stores; projecting this cut need not block writers.
@@ -1719,6 +1777,9 @@ def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
                     covered_event_ids=sorted(covered),
                     current_event_ids=sorted(current_ids),
                     summary=summary)
+    if botapi_account is not None:
+        snapshot['botapi_origin'] = (str(chat_id), botapi_account)
+        snapshot['botapi_event_ids'] = sorted(eligible.intersection(current_ids))
     if shared:
         snapshot["shared_room"] = shared
     if tape_peer is None:
@@ -2229,7 +2290,7 @@ def _write_compact(chat_id, result: dict, *, tier: int, depth: int,
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".md.tmp")
-        tmp.write_text(rendered, encoding="utf-8")
+        tmp.write_bytes(rendered.encode("utf-8"))
         tmp.replace(path)
     return meta
 
@@ -2333,7 +2394,8 @@ def _read_compact_candidate(path: Path, chat_id: str | int, *, full_text: bool =
     return meta, text if full_text else recap
 
 
-def _compact_candidates(compact_id: str, chat_id: str | int | None = None) -> list[tuple[dict, str]]:
+def _compact_candidates(compact_id: str, chat_id: str | int | None = None, *,
+                        full_text: bool = False) -> list[tuple[dict, str]]:
     if not _COMPACT_ID_RE.fullmatch(str(compact_id or "")) or not COMPACTS_DIR.exists():
         return []
     # Компакт одного места мог быть записан под ключом ветки — ищем по всем ключам
@@ -2350,7 +2412,8 @@ def _compact_candidates(compact_id: str, chat_id: str | int | None = None) -> li
             if type(declared) is not str:
                 continue
             bound_chat = declared
-        item = _read_compact_candidate(path, bound_chat)
+        item = (_read_compact_candidate(path, bound_chat, full_text=True) if full_text
+                else _read_compact_candidate(path, bound_chat))
         if item[0]:
             out.append(item)
     return out
@@ -2458,13 +2521,19 @@ def tape_window(rows: list[dict], max_chars: int | None = None) -> list[dict]:
 
 
 def plan_hot_fold(hot: list[dict], *, force: bool = False, tape_chars: int | None = None,
-                  place: str | int | None = None, physical_pressure: dict | None = None) -> dict:
+                  place: str | int | None = None, physical_pressure: dict | None = None,
+                  target_keep: int | None = None) -> dict:
     """`tape_chars` — потолок ленты в знаках для ЭТОГО места (13.09: группе свой рычаг);
     None — общий TAPE_CHARS, 0 — давления по знакам нет. `place` — чьё окно: комнате
     свои пороги (`hot_bounds`, 25.09), без места — прежние HOT_*.
-    physical_pressure includes retained rows that cannot become fold sources."""
+    physical_pressure includes retained rows that cannot become fold sources.
+    target_keep overrides the count target for an accepted offer, not the
+    current pressure thresholds or the existing token/character safety rules.
+    """
     tape_limit = TAPE_CHARS if tape_chars is None else max(0, int(tape_chars))
     lo, hi, hard_hi, token_cap = hot_bounds(place)
+    if target_keep is not None:
+        lo = target_keep
     selectable = len(hot)
     token_rows = [int(x.get("tokens") or estimate_tokens(x.get("line", ""))) for x in hot]
     count = physical_pressure["count"] if physical_pressure else selectable
@@ -2650,15 +2719,12 @@ def _discard_unprovable_compact(meta: dict, where: str) -> bool:
 def _tier_fold_own_leaves(meta: dict) -> frozenset[str] | None:
     """События свёртки, если они видны из её собственной шапки; иначе None.
 
-    У первого яруса листья названы прямо (`source_event_ids`). У верхних они лежат
-    через детей — их поднимает `_tier_fold_leaves` по индексу доказательств.
+    A rolling compact may have its own events AND earlier leaves via a predecessor,
+    even in tier 1. In that case only full resolution can prove disjointness.
     """
-    events = meta.get("source_event_ids")
-    if events:
-        return frozenset(str(x) for x in events)
     if meta.get("source_compact_ids"):
         return None
-    return frozenset()
+    return frozenset(str(x) for x in (meta.get('source_event_ids') or ()))
 
 
 def _tier_fold_leaves(meta: dict, evidence_ref: list) -> frozenset[str] | None:
@@ -2838,16 +2904,18 @@ def _complete_authored_fold_request(chat: str, compact_id: str, folded: int, hot
         previous = json.loads(control_receipt.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
-    if previous.get("room") == chat and previous.get("state") in ("requested", "running"):
+    if isinstance(previous, dict) and previous.get("room") == chat and previous.get("state") in ("requested", "running"):
         receipt = {**previous, "state": "done", "compact_id": compact_id,
                    "folded": folded, "hot": hot, "at": _utc_iso(),
                    "note": "Авторская выжимка записана и прочитана обратно; исходники сохранены."}
-        temporary = control_receipt.with_suffix(".tmp")
-        temporary.write_text(json.dumps(receipt, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(control_receipt)
+        try:
+            _atomic_json(control_receipt, receipt)
+        except OSError:
+            log.warning('could not close legacy fold receipt for %s', chat, exc_info=True)
 
 
-def _plan_authored_hot(rows: list[dict], pressure: dict, place: str, *, force: bool = False) -> dict:
+def _plan_authored_hot(rows: list[dict], pressure: dict, place: str, *,
+                       force: bool = False, target_keep: int | None = None) -> dict:
     """Plan against the physical hot set, including legally unselectable residuals.
 
     The planner also learns which limits no fold can hold (`pressure["unrelievable"]`,
@@ -2855,6 +2923,8 @@ def _plan_authored_hot(rows: list[dict], pressure: dict, place: str, *, force: b
     """
     options = ({"physical_pressure": pressure}
                if pressure["count"] != len(rows) or pressure.get("unrelievable") else {})
+    if target_keep is not None:
+        options["target_keep"] = target_keep
     plan = plan_hot_fold(rows, force=force, tape_chars=pressure["tape_chars"], place=place, **options)
     # Edition tapes can be backed by either desktop rows or Telegram life
     # events. Offer the author an early batch without granting a model call or
@@ -2902,16 +2972,22 @@ def compact_if_due(chat_id: str | int, *, force: bool = False) -> dict:
         pressure = _fold_pressure(physical, place=chat_id, tape_chars=tape_chars_for(chat_id),
                                   tier_due=tier_due, force=force)
         plan = _plan_authored_hot(rows, pressure, chat_id, force=force)
-        offered = bool(plan.get("due") or pressure["hard"] or tier_due or force
-                       or pressure["count"] >= pressure["hi"])
-        if offered:
-            _note_fold_offer(chat_id, {**plan, "count": pressure["count"], "tokens": pressure["tokens"]},
-                             hard=bool(plan.get("hard")),
-                             pressure=pressure)
+        due = bool(plan.get("due") or pressure["hard"] or tier_due or force
+                   or pressure["count"] >= pressure["hi"])
+        if due:
+            saved = bool(_note_fold_offer(
+                chat_id, {**plan, "count": pressure["count"], "tokens": pressure["tokens"]},
+                hard=bool(plan.get("hard")), pressure=pressure))
         else:
-            clear_fold_offer(chat_id)
-        return {"ok": True, "folded": 0, "hot": len(state.get("hot") or []),
-                "offered": offered,
+            try:
+                _remove_fold_offer(chat_id)
+                saved = True
+            except FoldOffersUnavailable:
+                log.warning('could not reconcile fold offers for %s', chat_id, exc_info=True)
+                saved = False
+        return {"ok": saved, "folded": 0, "hot": len(physical),
+                "offered": due and saved, "offer_due": due,
+                **({"reason": "fold_offers_unavailable"} if not saved else {}),
                 "author_required": True, "plan": plan, "tiers": [], "degraded_tiers": []}
 
 
@@ -3201,7 +3277,7 @@ def _foldable_hot_rows(messages, current_event_ids, covered_events
 
 def _rebuild_state_locked(chat_id: str | int, *, persist: bool = True,
                           _capture: _RevisionProjection | None = None,
-                          evidence: dict | None = None) -> dict:
+                          evidence: dict | None = None, draft: bool = False) -> dict:
     """Implementation of :func:`rebuild_state` under the exact-place state guard."""
     chat_id = str(chat_id)
     # Состав места, на котором мы сейчас пересоберём курсор, закрепляется в журнале.
@@ -3218,7 +3294,8 @@ def _rebuild_state_locked(chat_id: str | int, *, persist: bool = True,
         import room_revisions
         view, messages = room_revisions.read(chat_id, chat_id.partition("__topic__")[0], _capture)
     else:
-        messages = iter_events(chat_id=chat_id, kinds={"conversation_message"}, strict=not persist,
+        # Drafts may use cached rows; only a complete fresh comparison can publish.
+        messages = iter_events(chat_id=chat_id, kinds={"conversation_message"}, strict=not (persist or draft),
                                **({"_capture": _capture} if _capture is not None else {}))
     if view is not None:
         current_event_ids = view.current
@@ -4260,15 +4337,12 @@ def list_compacts(chat_id: str | int | None, *, tier: int | None = None, limit: 
 
 def read_compact(compact_id: str, chat_id: str | int | None = None) -> dict:
     """Одна свёртка целиком: шапка, суть и полный текст файла."""
-    candidates = _compact_candidates(compact_id, chat_id)
+    candidates = _compact_candidates(compact_id, chat_id, full_text=True)
     if len(candidates) != 1:
         return {"ok": False, "reason": "unknown_compact"}
-    meta, recap = candidates[0]
-    try:
-        text = (BASE / str(meta.get("path"))).read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return {"ok": False, "reason": "compact_unreadable"}
-    return {"ok": True, "meta": _compact_row(meta), "recap": recap, "text": text}
+    meta, text = candidates[0]
+    return {"ok": True, "meta": _compact_row(meta), "recap": _compact_recap(text),
+            "open_threads": _compact_section(text, "Открытые нити"), "text": text}
 
 
 def _replace_recap(text: str, summary: str, open_threads: list[str] | None) -> str:
@@ -4324,7 +4398,7 @@ def rewrite_compact_text(compact_id: str, summary: str, *, chat_id: str | int | 
         # 25.09 (ревью V4 F13): читать ПОД замком — иначе два переписывания одного id
         # (рука и фоновый refold) теряют одно: второе кладёт в историю свой старый текст.
         try:
-            old_text = path.read_text(encoding="utf-8")
+            old_text = path.read_bytes().decode("utf-8")
         except (OSError, ValueError):
             return {"ok": False, "reason": "compact_unreadable"}
         try:
@@ -4332,14 +4406,14 @@ def rewrite_compact_text(compact_id: str, summary: str, *, chat_id: str | int | 
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
         history.parent.mkdir(parents=True, exist_ok=True)
-        history.write_text(old_text, encoding="utf-8")
+        history.write_bytes(old_text.encode("utf-8"))
         tmp = path.with_suffix(".md.tmp")
-        tmp.write_text(new_text, encoding="utf-8")
+        tmp.write_bytes(new_text.encode("utf-8"))
         tmp.replace(path)
         fresh_meta, fresh_recap = _read_compact_candidate(path, chat)
         if not fresh_meta or fresh_meta != meta or fresh_recap != summary:
             # Шапка обязана остаться прежней байт в байт — иначе откат, свёртка не меняется.
-            path.write_text(old_text, encoding="utf-8")
+            path.write_bytes(old_text.encode("utf-8"))
             return {"ok": False, "reason": "header_changed"}
         history_rel = history.relative_to(BASE).as_posix()
         append_event(
@@ -4492,30 +4566,370 @@ def _latest_frontier_compact(candidates: Iterable[dict]) -> dict | None:
 
 
 
+def _previous_compact_for_fold(chat: str, state: dict, *, accepting_offer: bool,
+                               evidence: dict | None = None) -> dict | None:
+    meta = _latest_frontier_compact(state.get("frontier") or ())
+    if meta is None:
+        if accepting_offer:
+            # Preserve the stale-offer refusal, but never promote a historical
+            # artifact (or an invalid graph) to a current rolling source.
+            coverage, _ = _canonical_compact_graph(chat, presentable=False)
+            consumed = {cid for item, _ in coverage.values() for cid in item["source_compact_ids"]}
+            stale = _latest_frontier_compact(item for cid, (item, _) in coverage.items()
+                                            if cid not in consumed)
+            if stale:
+                return {"id": stale["id"], "error": "previous_compact_needs_refresh"}
+        return None
+    compact_id = str(meta["id"])
+    read = read_compact(compact_id, chat)
+    if not read.get("ok"):
+        return {"id": compact_id, "error": "previous_compact_unavailable"}
+    if evidence is None:
+        evidence = memory_provenance.claim_evidence_index(MEM_DIR)
+    resolved = memory_provenance.compact_evidence(compact_id, evidence)
+    if not resolved.get("valid"):
+        return {"id": compact_id, "error": "previous_compact_needs_refresh"}
+    return {
+        "id": compact_id,
+        "recap": read["recap"],
+        "open_threads": read["open_threads"],
+        "sha256": hashlib.sha256(read["text"].encode("utf-8")).hexdigest(),
+        "event_count": len(resolved.get("leaves") or []),
+        "first_ts": resolved.get("first_ts") or "",
+        "last_ts": resolved.get("last_ts") or "",
+        "tier": int(meta.get("tier") or 1),
+        "depth": int(meta.get("depth") or 1),
+        "continued": bool(meta.get("continued")),
+    }
+
+
+def _save_fold_selection(payload: dict) -> str:
+    """Under the place guard. A draft is not coverage; it can be prepared again."""
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    selection = hashlib.sha256(raw).hexdigest()
+    path = STATE_DIR / "authored" / (selection + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists() or path.read_bytes() != raw:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(path)
+    return selection
+
+
+_GROUP_KEY = re.compile(r"-[1-9][0-9]*(?:__topic__[1-9][0-9]{0,18})?")
+# Installed by the active Desktop transport. Acquire this *before* state:
+# archive writers also hold Rooms._record_lock while projecting to life.
+botapi_archive_guard = None
+
+
+def group_compact_scope(wake: str, *, botapi_account=None):
+    """The wake can be narrower than its historical, append-only place binding."""
+    import telegram_routes as routes
+    peer, topic = routes.room_of(wake), routes.topic_of(wake)
+    scope = routes.read_scope(peer, topic)
+
+    def includes(origin, mid):
+        if botapi_account is not None:
+            # Desk archives use actual topic keys, not inferred reply branches.
+            # UNKNOWN is not authority to merge siblings from an old binding.
+            return (routes.room_of(origin) == peer and
+                    (origin == wake or routes.topic_of(origin) in (scope.members or ())))
+        return (routes.room_of(origin) == peer and
+                (scope.whole_room or origin == wake or (topic == mid and mid is not None)
+                 or routes.topic_of(origin) in (scope.members or ())))
+
+    return scope, includes
+
+
+def _botapi_ids(wake, account, revisions, evidence, includes):
+    """Join the peer's flat archive to immutable life identities under the Desk guard.
+
+    A deletion or pending correction can precede the life append. A source number
+    alone, even with identical text, does not prove account, author or revision.
+    """
+    if (not isinstance(account, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', account)
+            or not isinstance(revisions, dict) or not isinstance(revisions.get('owner_id'), str)
+            or not isinstance(revisions.get('blocked'), (set, frozenset))):
+        raise ValueError('botapi_scope_unavailable')
+    peer = wake.partition('__topic__')[0]
+    belongs = _publication_belongs(place_key(wake))
+    archive, seen = {}, set()
+    try:
+        paths = list((MEM_DIR / 'groups').iterdir())
+    except FileNotFoundError:
+        return frozenset()
+    for path in paths:
+        if (path.suffix != '.jsonl' or not _GROUP_KEY.fullmatch(path.stem)
+                or path.stem.partition('__topic__')[0] != peer):
+            continue
+        if path.is_symlink():
+            raise ValueError('botapi_archive_unavailable')
+        admitted = (path.stem not in revisions['blocked'] and belongs(path.stem)
+                    and includes(path.stem, None))
+        with path.open(encoding='utf-8') as stream:
+            for raw in stream:
+                if not raw.strip():
+                    continue
+                row = json.loads(raw)
+                if not isinstance(row, dict):
+                    raise ValueError('botapi_archive_unavailable')
+                if row.get('source') != 'botapi' or row.get('telegram_account') != account:
+                    continue
+                native = str(row.get('source_message_id') or '')
+                if not re.fullmatch(r'[1-9][0-9]*', native):
+                    continue
+                if native in seen:
+                    archive.pop(native, None)  # ambiguous even across topic paths
+                    continue
+                seen.add(native)
+                audience = row.get('source_audience')
+                if (not admitted or not isinstance(audience, dict) or audience.get('chat') != path.stem
+                        or audience.get('is_dm') is not False or audience.get('owner') is not False
+                        or audience.get('owner_id') != revisions['owner_id']):
+                    continue
+                rev, pending = revisions.get(native, (0, 0))
+                if (pending or rev < 0 or rev != row.get('revision', 0)
+                        or bool(rev) != bool(row.get('edited')) or row.get('deleted')
+                        or row.get('system')
+                        or type(row.get('outgoing')) is not bool or type(row.get('text')) is not str):
+                    continue
+                sender = row.get('sender_name') or '?'
+                line = row['text'] if row['outgoing'] else f"{sender}: {row['text']}".strip()
+                sid = f'{native}:edit:{rev}' if rev else native
+                archive[native] = (path.stem, sid, sender, 'out' if row['outgoing'] else 'in', line)
+    # Only the ordinary evidence reader has a per-peer shortlist. Publication
+    # and explicit proofs use the full election. Neither list authorizes display.
+    current = evidence['current_event_ids']
+    by_peer = evidence.get('_botapi_by_peer')
+    scope = f'botapi:{account}:{peer}'
+    candidates = current if by_peer is None else by_peer.get(scope, ())
+    allowed = set()
+    for eid in candidates:
+        if eid not in current:
+            continue
+        event = evidence['events'][eid]
+        if event.get('source') != 'botapi' or (event.get('meta') or {}).get('is_dm') is not False:
+            continue
+        key = memory_provenance.telegram_message_key(event)
+        if key and key[0] == scope and archive.get(str(key[1])) == (
+                event['chat_id'], event['source_id'], event['actor'], event['direction'], event['text']):
+            allowed.add(eid)
+    return frozenset(allowed)
+
+
+def _group_rows(hot, lineage, includes) -> dict[int, dict]:
+    """Native numbers are addresses only when the current Telegram lineage proves them."""
+    numbered = {}
+    for row in hot:
+        if row.get("unprovable") or row.get("state_residual"):
+            continue
+        head = str(row.get("source_id") or "").partition(":")[0]
+        if not head.isdecimal():
+            continue
+        mid = int(head)
+        if mid > 0 and row.get("id") in lineage.get(mid, ()) and includes(row.get("chat"), mid):
+            numbered[mid] = row
+    return dict(sorted(numbered.items()))
+
+
+def group_compact_rows(chat_id: str | int, snapshot: dict, *, lineage=None,
+                       botapi_account=None, revisions=None) -> dict[int, dict]:
+    """Current fold candidates on the already-read epoch; never scan life again per turn.
+
+    A whole-room tape can include another canonical place. Reading that place
+    does not entitle a write to cover it. Prepare/write also prove peer-wide
+    freshness, including any later revisions outside this tape.
+    """
+    wake = str(chat_id)
+    if not _GROUP_KEY.fullmatch(wake):
+        return {}
+    hot = snapshot["hot"]
+    if snapshot.get("shared_room"):
+        belongs = _publication_belongs(snapshot["place"])
+        hot = [row for row in hot if belongs(row.get("chat"))]
+    _, includes = group_compact_scope(wake, botapi_account=botapi_account)
+    if botapi_account is not None:
+        if snapshot.get('botapi_origin') != (wake, botapi_account):
+            return {}
+        allowed = set(snapshot['botapi_event_ids'])
+        lineage = {}
+        for row in hot:
+            if row.get('id') in allowed and not row.get('state_residual'):
+                mid = int(row['source_id'].partition(':')[0])
+                lineage.setdefault(mid, []).append(row['id'])
+    elif lineage is None:
+        lineage = {}
+        current = set(snapshot["current_event_ids"])
+        telegram_rows = snapshot.get('telegram_rows')
+        if telegram_rows is None:
+            telegram_rows = epoch_telegram_rows(snapshot['events'], wake.partition('__topic__')[0])
+        for mid, eid, _, _ in telegram_rows:
+            if eid in current:
+                lineage.setdefault(mid, []).append(eid)
+    return _group_rows(hot, lineage, includes)
+
+
+def _group_fold_view(wake: str, state: dict, evidence: dict, *, botapi_account=None,
+                     revisions=None) -> tuple[dict, list, tuple]:
+    """Re-elect the exact range and its scoped predecessor from one proof."""
+    scope, includes = group_compact_scope(wake, botapi_account=botapi_account)
+    peer = wake.partition('__topic__')[0]
+    if botapi_account is not None:
+        allowed = _botapi_ids(wake, botapi_account, revisions, evidence, includes)
+        peer = f'botapi:{botapi_account}:{peer}'
+    else:
+        allowed = evidence['current_event_ids']
+    lineage = {}
+    for row in state["hot"]:
+        eid = row.get("id")
+        if eid in allowed:
+            key = memory_provenance.telegram_message_key(evidence["events"][eid])
+            if key and key[0] == peer:
+                lineage.setdefault(key[1], []).append(eid)
+    # A later forum split does not rewrite old bindings. A mixed predecessor
+    # remains intact on its own branch, not rolled into a different topic.
+    def in_scope(eid):
+        event = evidence['events'][eid]
+        key = memory_provenance.telegram_message_key(event)
+        return eid in allowed and key and key[0] == peer and includes(event['chat_id'], key[1])
+
+    frontier = []
+    for meta in state["frontier"]:
+        resolved = memory_provenance.compact_evidence(meta["id"], evidence)
+        if resolved.get('valid') and all(map(in_scope, resolved['leaves'])):
+            frontier.append(meta)
+    return _group_rows(state["hot"], lineage, includes), frontier, scope
+
+
+def _group_refusal(reason, **facts):
+    return {"ok": False, "reason": reason, "error": reason, **facts}
+
+
+@contextlib.contextmanager
+def _group_archive(wake, account):
+    if account is None:
+        yield None
+        return
+    with contextlib.ExitStack() as stack:
+        try:
+            if (not isinstance(account, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', account)
+                    or botapi_archive_guard is None):
+                raise ValueError('botapi_scope_unavailable')
+            revisions = stack.enter_context(botapi_archive_guard(account, wake))
+        except (ValueError, OSError):
+            revisions = None
+        yield revisions
+
+
+def group_compact_prepare(place: str | int, from_id: int, to_id: int, *, botapi_account=None) -> dict:
+    """Read the inclusive native-ID interval, with no count, size or pressure cut.
+
+    Gaps and non-prefix ranges are legal. Only the explicitly listed, current
+    canonical event IDs can leave hot memory. The wake's key is part of the draft.
+    """
+    wake = str(place)
+    if not _GROUP_KEY.fullmatch(wake):
+        return _group_refusal("group_place_required")
+    if type(from_id) is not int or type(to_id) is not int or not 0 < from_id <= to_id:
+        return _group_refusal("invalid_message_range")
+    chat = str(place_key(wake))
+    with _group_archive(wake, botapi_account) as revisions, _state_write_guard(chat), _WRITE_LOCK:
+        if botapi_account is not None and not isinstance(revisions, dict):
+            return _group_refusal('botapi_scope_unavailable')
+        evidence = memory_provenance.claim_evidence_index(MEM_DIR)
+        state = _rebuild_state_locked(chat, persist=False, evidence=evidence, draft=True)
+        try:
+            rows, frontier, _ = _group_fold_view(wake, state, evidence,
+                                                botapi_account=botapi_account, revisions=revisions)
+        except (OSError, ValueError):
+            return _group_refusal('compact_evidence_unavailable')
+        if from_id not in rows or to_id not in rows:
+            candidates = [mid for mid in rows if from_id <= mid <= to_id]
+            return _group_refusal("range_endpoint_unavailable", total=len(rows),
+                                  available_within=[candidates[0], candidates[-1]] if candidates else [],
+                                  available_overall=[min(rows), max(rows)] if rows else [],
+                                  missing=sorted({from_id, to_id}.difference(rows)))
+        selected = [(mid, row) for mid, row in rows.items() if from_id <= mid <= to_id]
+        previous = _previous_compact_for_fold(chat, {"frontier": frontier},
+                                              accepting_offer=False, evidence=evidence)
+        if previous and previous.get("error"):
+            return _group_refusal(previous["error"], previous_compact_id=previous["id"])
+        payload = {"place": chat, "group_wake": wake, "botapi_account": botapi_account,
+                   "kind": "hot", "from_id": from_id,
+                   "to_id": to_id, "inputs": [row for _, row in selected], "tier": 1,
+                   "depth": 1, "continued": True, "previous_compact": previous}
+        messages = [{"id": mid, "event_id": row["id"], "source_id": row["source_id"],
+                     "chat": row["chat"], "ts": row["ts"], "actor": row["actor"],
+                     "direction": row["direction"], "line": row["line"]} for mid, row in selected]
+        return {"ok": True, "snapshot": _save_fold_selection(payload), "place": chat,
+                "from_id": from_id, "to_id": to_id, "previous": previous, "messages": messages,
+                "total": len(rows), "count": len(selected), "remaining": len(rows) - len(selected)}
+
+
+def group_compact_write(place: str | int, snapshot: str, text: str, *, botapi_account=None) -> dict:
+    """Publish only a draft for this wake. Never turn a stale draft into a fresh plan."""
+    if not _GROUP_KEY.fullmatch(str(place)):
+        return _group_refusal("group_place_required")
+    if not isinstance(snapshot, str) or not isinstance(text, str):
+        return _group_refusal("text_and_selection_required")
+    with _group_archive(str(place), botapi_account) as revisions:
+        if botapi_account is not None and not isinstance(revisions, dict):
+            return _group_refusal('botapi_scope_unavailable', folded=0, retained_text=text)
+        result = _apply_selected_fold(place, snapshot, text, group_range=True,
+                                      botapi_account=botapi_account, revisions=revisions)
+    if not result.get("ok"):
+        result["error"] = result["reason"]
+    return result
+
+
+@frame_language.pinned
 def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: str = "",
-                          source_kind: str = "auto", budget_chars: int = 48000) -> dict:
+                          source_kind: str = "auto", budget_chars: int = 48000,
+                          view_chars: int | None = None) -> dict:
     """Expose complete sources, never generate a recap.
 
     Explicit hot mode bypasses refresh debt and the legacy helper planner, not
     source/conflict checks. Auto puts physical hard hot pressure before historical
     refresh; an explicit compact_id retains its exact target. Larger batches are
-    opt-in; existing defaults stay put. A single source (two for tiers) may exceed
-    the hint, never be clipped.
+    opt-in; existing defaults stay put. Offer mode remeasures the current hot prefix
+    against the offered keep target. A rolling fold budgets the complete linked
+    predecessor and includes at least one new source; for tiers the minimum is two.
+    These minima may exceed the hint, never be clipped. With a tool view limit,
+    rolling refuses without a selection if even that minimum cannot fit.
+    Predecessor files stay unchanged as history.
     """
-    if source_kind not in {"auto", "hot"}:
+    if source_kind not in {"auto", "hot", "offer"}:
         return {"ok": False, "reason": "invalid_source_kind", "sources": []}
     if source_kind == "hot" and compact_id:
         return {"ok": False, "reason": "hot_conflicts_with_compact_id", "sources": []}
+    if source_kind == "offer" and compact_id:
+        return {"ok": False, "reason": "offer_conflicts_with_compact_id", "sources": []}
     budget = max(1, min(96000, int(budget_chars)))
     chat = str(adopt_place(chat_id))
     with _state_write_guard(chat), _WRITE_LOCK:
+        if source_kind == "offer":
+            try:
+                offer = _fold_offers_read().get(chat)
+            except FoldOffersUnavailable:
+                return {"ok": False, "reason": "fold_offers_unavailable", "sources": []}
+            if offer is None:
+                return {"ok": False, "reason": "no_fold_offer", "sources": []}
         state = _rebuild_state_locked(chat)
         physical = list(state.get("hot") or [])
         hot = _current_fold_inputs(physical, chat)
         pressure = _fold_pressure(physical, place=chat, tape_chars=tape_chars_for(chat))
-        plan = ({"fold": max(0, len(hot) - 1), "continued": True}
-                if source_kind == "hot" else
-                _plan_authored_hot(hot, pressure, chat))
+        if source_kind == "offer":
+            saved_keep = offer.get("keep")
+            target_keep = saved_keep if type(saved_keep) is int and saved_keep > 0 else pressure["keep"]
+            plan = _plan_authored_hot(hot, pressure, chat, target_keep=target_keep)
+            if not plan.get("due") or not int(plan.get("fold") or 0):
+                return {"ok": True, "reason": str(plan.get("reason") or "not_due_anymore"),
+                        "sources": [], "hot": len(physical), "target_keep": target_keep}
+        else:
+            target_keep = None
+            plan = ({"fold": max(0, len(hot) - 1), "continued": True}
+                    if source_kind == "hot" else
+                    _plan_authored_hot(hot, pressure, chat))
         kind = "hot"
         rows = hot[:int(plan.get("fold") or 0)]
         hot_first = source_kind == "auto" and pressure["hard"] and not compact_id
@@ -4552,21 +4966,28 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
             else:
                 plan = plan_hot_fold(hot, force=True, tape_chars=tape_chars_for(chat), place=chat)
                 rows = hot[:int(plan.get("fold") or 0)]
+        if not rows:
+            return {"ok": True, "reason": "nothing_to_fold", "sources": [], "hot": len(physical),
+                    "pressure": pressure}
+        previous = (_previous_compact_for_fold(chat, state, accepting_offer=source_kind == "offer")
+                    if kind == "hot" else None)
+        if previous and previous.get("error"):
+            return {"ok": False, "reason": previous["error"],
+                    "previous_compact_id": previous["id"], "sources": []}
         selected = []
-        used = 0
+        source_sizes = [len(json.dumps(previous, ensure_ascii=False)) if previous else 0]
+        used = source_sizes[0]
         minimum = 2 if candidate else 1
-        count_cap = 500 if source_kind == "hot" else 100
-        for row in rows[:max(minimum, min(count_cap, int(limit or 50)))]:
+        count_cap = (500 if source_kind == "hot" else len(rows)
+                     if source_kind == "offer" and not limit else 100)
+        requested = int(limit or (len(rows) if source_kind == "offer" else 50))
+        for row in rows[:max(minimum, min(count_cap, requested))]:
             size = len(json.dumps(row, ensure_ascii=False))
             if len(selected) >= minimum and used + size > budget:
                 break
             selected.append(row)
             used += size
-        if not selected:
-            # `pressure` едет и здесь: если предел закрыт несвёртываемыми строками
-            # (`unrelievable`, издание 03.12.2026), автор спрашивает — и видит почему.
-            return {"ok": True, "reason": "nothing_to_fold", "sources": [], "hot": len(physical),
-                    "pressure": pressure}
+            source_sizes.append(used)
         payload = {"place": chat, "kind": kind, "inputs": selected,
                    "continued": bool(plan.get("continued") or len(selected) < len(rows)),
                    "tier": 1, "depth": 1}
@@ -4582,24 +5003,56 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
                            continued=bool(len(chosen) < len(candidate["sources"]) or
                                           any(row.get("continued") for row in chosen)),
                            sources=chosen)
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        selection = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        path = STATE_DIR / "authored" / (selection + ".json")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(raw, encoding="utf-8")
-            tmp.replace(path)
-        result = {"ok": True, "selection": selection, "place": chat, "kind": kind,
+        if previous:
+            payload["previous_compact"] = previous
+        # Keep the reading instructions in the start of the inline projection,
+        # even if the very first source or the predecessor is larger than it.
+        result = {"ok": True, "selection": "0" * 64, "place": chat, "kind": kind,
+                  "instruction": frame_language.text('memory.fold.rolling' if previous else 'memory.fold.prepare'),
                   "sources": selected, "shown_complete": True,
                   "source_chars": used, "budget_chars": budget,
                   "over_size_hint": used > budget,
                   "remaining_unselected": len(rows) - len(selected), "hot": len(physical),
                   "pressure": pressure,
-                  "selection_cause": ("hard_hot_before_refresh" if hot_first else kind),
-                  "instruction": "Read every selected source; write your own recap in this turn, then fold with this selection and text. Only this selection is covered; surrounding whitespace is normalized."}
+                  "selection_cause": ("hard_hot_before_refresh" if hot_first else kind)}
         if kind == "hot":
             result["hot_after_if_no_new_events"] = len(physical) - len(selected)
+        if source_kind == "offer":
+            result.update(offer_fold=len(rows), target_keep=target_keep,
+                          selected_count=len(selected))
+        if previous:
+            result["previous_compact"] = previous
+            if view_chars is not None:
+                # Reserve the whole predecessor and at least one new source.
+                # The durable tool view measures the serialized response, not
+                # only its source fields. The digest placeholder is exact width.
+                def use_prefix(count: int) -> int:
+                    result.update(sources=selected[:count], source_chars=source_sizes[count],
+                                  over_size_hint=source_sizes[count] > budget,
+                                  remaining_unselected=len(rows) - count,
+                                  hot_after_if_no_new_events=len(physical) - count)
+                    if source_kind == "offer":
+                        result["selected_count"] = count
+                    return len(json.dumps(result, ensure_ascii=False))
+
+                if use_prefix(len(selected)) > view_chars:
+                    smallest = use_prefix(1)
+                    if smallest > view_chars:
+                        return {"ok": False, "reason": "previous_compact_exceeds_tool_view",
+                                "previous_compact_id": previous["id"], "sources": [],
+                                "source_chars": source_sizes[1], "budget_chars": budget,
+                                "required_view_chars": smallest, "view_chars": view_chars}
+                    low, high = 1, len(selected)
+                    while high - low > 1:
+                        middle = (low + high) // 2
+                        if use_prefix(middle) <= view_chars:
+                            low = middle
+                        else:
+                            high = middle
+                    use_prefix(low)
+                    payload.update(inputs=result["sources"], continued=bool(
+                        plan.get("continued") or low < len(rows)))
+        result["selection"] = _save_fold_selection(payload)
         return result
 
 def prepare_repair_fold(chat_id: str | int, *, budget_chars: int | None = None) -> dict:
@@ -4630,14 +5083,7 @@ def prepare_repair_fold(chat_id: str | int, *, budget_chars: int | None = None) 
         payload = {"place": chat, "kind": "hot", "inputs": selected,
                    "continued": True, "tier": 1, "depth": 1,
                    "purpose": "owner_authorized_availability_repair"}
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        selection = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        path = STATE_DIR / "authored" / (selection + ".json")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(raw, encoding="utf-8")
-            tmp.replace(path)
+        selection = _save_fold_selection(payload)
         return {"ok": True, "selection": selection, "place": chat, "kind": "hot",
                 "sources": selected, "shown_complete": True, "source_chars": used,
                 "budget_chars": budget, "hot": len(hot),
@@ -4683,10 +5129,11 @@ def _publication_belongs(place: str):
 
 
 def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
-                         provenance: dict | None = None) -> dict:
+                         provenance: dict | None = None, group_range: bool = False,
+                         botapi_account=None, revisions=None) -> dict:
     """Validate and commit one exact source selection; never silently replan."""
-    # Preparation already adopts the place. A failed apply may retain append-only aliases,
-    # but never rewrites existing bindings.
+    # Only legacy preparation already adopts the place. A failed apply may
+    # retain append-only aliases, but never rewrites existing bindings.
     chat = str(place_key(chat_id))
     summary = str(text or "").strip()
     if re.search(r"^## ", summary, re.M):
@@ -4700,13 +5147,17 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
         payload = json.loads(raw)
     except (OSError, ValueError):
         return {"ok": False, "reason": "selection_unavailable", "folded": 0}
-    if hashlib.sha256(raw.encode("utf-8")).hexdigest() != selection or payload.get("place") != chat:
+    if (not isinstance(payload, dict) or hashlib.sha256(raw.encode("utf-8")).hexdigest() != selection
+            or payload.get("place") != chat
+            or payload.get('botapi_account') != botapi_account
+            or payload.get("group_wake") != (str(chat_id) if group_range else None)):
         return {"ok": False, "reason": "selection_mismatch", "folded": 0}
     inputs = payload["inputs"]
     ids = [str(row["id"]) for row in inputs]
-    with _state_write_guard(chat):
+    with _state_write_guard(chat), _WRITE_LOCK:
         try:
-            evidence, snapshot_stamp = memory_provenance.publication_evidence_index(MEM_DIR)
+            scope = dict(place=chat, belongs=_publication_belongs(chat)) if group_range else {}
+            evidence, snapshot_stamp = memory_provenance.publication_evidence_index(MEM_DIR, **scope)
             state = _rebuild_state_locked(chat, persist=False, evidence=evidence)
         except memory_provenance.PublicationEvidenceChanged:
             # Never publish this read. Only a fresh proof can permit a later attempt.
@@ -4728,6 +5179,20 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                 positions = {rid: n for n, rid in enumerate(group["target_ids"])}
                 if live == inputs and not any(positions[rid] in already for rid in ids):
                     conflict = None
+        elif group_range:
+            # A delayed backfill WITHIN the named interval changes the reading.
+            # New tail messages only change the remaining count. Include the
+            # absence of a predecessor in the comparison (two first drafts).
+            try:
+                numbered, frontier, read_scope = _group_fold_view(
+                    str(chat_id), state, evidence, botapi_account=botapi_account, revisions=revisions)
+            except (ValueError, OSError):
+                return _group_refusal('compact_evidence_unavailable', folded=0, retained_text=summary)
+            live = [row for mid, row in numbered.items()
+                    if payload["from_id"] <= mid <= payload["to_id"]]
+            conflict = None if live == inputs else {"kind": "changed_range"}
+            if not conflict and not payload.get("previous_compact") and frontier:
+                conflict = {"kind": "new_predecessor"}
         elif payload["kind"] == "hot":
             live = _current_fold_inputs(list(state.get("hot") or []), chat, evidence=evidence)
             conflict = _prefix_conflict(inputs, live)
@@ -4762,7 +5227,7 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                     or previous.get("last_ts") != previous_resolution.get("last_ts")):
                 return {"ok": False, "reason": "previous_compact_needs_refresh", "folded": 0,
                         "retained_text": summary, "previous_compact_id": previous_id}
-            frontier_tip = _latest_frontier_compact(state.get("frontier") or ())
+            frontier_tip = _latest_frontier_compact(frontier if group_range else state["frontier"])
             if not frontier_tip or frontier_tip["id"] != previous_id:
                 return {"ok": False, "reason": "previous_compact_changed", "folded": 0,
                         "retained_text": summary, "previous_compact_id": previous_id}
@@ -4844,7 +5309,14 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                                 for key in expected_scope)):
                             raise ValueError("canonical bindings changed before publication")
                         # Bindings are append-only aliases; a link failure never rewrites their history.
-                        os.link(staged, target)
+                        if group_range:
+                            import telegram_routes
+                            with telegram_routes.locked_read_scope(str(chat_id)) as latest:
+                                if latest != read_scope:
+                                    return _group_refusal('room_scope_changed', folded=0, retained_text=summary)
+                                os.link(staged, target)
+                        else:
+                            os.link(staged, target)
         except memory_provenance.PublicationEvidenceChanged:
             # A late append requires a fresh proof, never publication on a stale
             # snapshot. Preserve the authored error contract and the model text.
@@ -4859,7 +5331,10 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
             # grouping and verbatim source anchors, never another model's prose.
             # Tiers contain compact IDs, not events; refresh repairs old coverage
             # and must not manufacture duplicate episodes for historical inputs.
-            _write_episodes(chat, meta["id"], inputs, [], payload["continued"])
+            # Telegram numbers restore message order for the author, but an
+            # edit timestamp can be much later. Episodes group by event time.
+            timeline = sorted(inputs, key=lambda r: r["ts"]) if group_range else inputs
+            _write_episodes(chat, meta["id"], timeline, [], payload["continued"])
         if payload["kind"] == "refresh":
             # Existing reader validates exact replacement coverage; old immutable
             # compacts remain as history, never deleted or passed to a helper.
@@ -4876,9 +5351,10 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                     "path": meta["path"], "source_ids": ids, "recap": summary,
                     "hot": len(state["hot"]), "remaining_count": current["remaining_count"],
                     "surface": "episodic_memory_not_current_tool_history"}
+        consumed_ids = set(ids)
         state["hot" if payload["kind"] == "hot" else "frontier"] = [
             row for row in state["hot" if payload["kind"] == "hot" else "frontier"]
-            if str(row.get("id")) not in set(ids)
+            if str(row.get("id")) not in consumed_ids
             or (payload["kind"] == "hot" and row.get("state_residual"))]
         if previous:
             state["frontier"] = [row for row in state["frontier"]
@@ -4890,10 +5366,15 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                      meta={"compact_id": meta["id"], "tier": tier, "selection": selection,
                            **({"repair_provenance": provenance} if provenance else {})})
         _save_state(state)
-        clear_fold_offer(chat)
+        _complete_authored_fold_request(chat, meta["id"], len(ids), len(state["hot"]))
+        if not group_range:
+            clear_fold_offer(chat)
         applied = {"ok": True, "folded": len(ids), "compact_id": meta["id"], "path": meta["path"],
                    "source_ids": ids, "hot": len(state["hot"]), "recap": summary,
                    "surface": "episodic_memory_not_current_tool_history"}
+        if group_range:
+            applied.update(remaining=len(numbered) - len(ids), from_id=payload["from_id"],
+                           to_id=payload["to_id"])
         if previous:
             applied.update(merged_compact_id=str(previous["id"]), history_preserved=True)
         return applied

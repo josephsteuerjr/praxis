@@ -1,5 +1,25 @@
 # Source and package bindings
 
+## Hélène 3.7.0
+
+The [v3.7.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.0)
+points to `56301dc21d15c33a77ae69c8915f11afdf18bb13`. Its
+[source archive](https://github.com/josephsteuerjr/praxis/releases/download/v3.7.0/Helene-3.7.0-source.zip)
+has SHA-256 `0ae6b97fbe786567c34b82c1638a4928c4d6a2b7ef49e2d3076f8033893b279f`.
+The [release](https://github.com/josephsteuerjr/praxis/releases/tag/v3.7.0)
+provides the platform packages and checksums.
+
+At this sync, the 3069 files in `helene/`, `release/`, `.github/` and
+`desk/` outside `desk/praxis-window/` match the tag in content and Git mode.
+The embedded Relay sources and build configuration are under
+[`release/embedded-relay/`](release/embedded-relay/).
+The standalone cloud snapshot has its own [record](RELAY-SOURCE.json).
+
+Use the tag to reproduce a package. The build takes its shared base from
+`praxis/` before applying `helene/core/`. On `main`, this base follows the
+[cloud mirror](CORE-SOURCE.json) described below. The cloud snapshot,
+the Praxis window and the server application retain their separate histories.
+
 ## Hélène 3.6.0
 
 The [v3.6.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.6.0)

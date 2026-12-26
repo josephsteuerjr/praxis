@@ -75,6 +75,7 @@ details.forge-task, details.forge-unit {
 .forge-compact .forge-task > summary::before { content: '›'; color: var(--ink-3); }
 .forge-compact .forge-task[open] > summary::before { content: '⌄'; }
 .forge-compact .forge-assignment { display: block; margin: 5px 0; }
+.forge-compact .forge-team-progress { margin: 6px 0 10px; color: var(--ink-2); font: 400 13px/1.5 var(--sans); }
 .forge-compact .forge-task > .fold-body { padding: 0; }
 .forge-compact .forge-unit > summary {
   display: flex; align-items: baseline; gap: 8px; min-height: 36px; padding: 8px 2px;

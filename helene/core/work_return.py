@@ -28,6 +28,7 @@ from typing import NamedTuple
 
 import run_context
 import work_lifecycle as work
+import work_barrier as barrier
 import work_receipts
 from forge_outcome import Outcome
 from work_receipts import _writer_free
@@ -78,12 +79,20 @@ def _journal(manager, run_id):
     return cache[key]
 
 
+def request_scan(base):
+    """A ready card may have no pending publication. This is only a local hint."""
+    _next_scan.pop(str(base), None)
+
+
 def scan_due(base):
-    # Bound repair overhead when there is no journal activity.
+    # A busy or debounced tick may never enter the pump. Don't spend the
+    # idle scan interval on that check while there are cards to inspect.
     if not work.enabled() or time.monotonic() < _next_scan.get(str(base), 0):
         return False
+    if work.roots(base):
+        return True
     _next_scan[str(base)] = time.monotonic() + 60
-    return bool(work.roots(base))
+    return False
 
 
 class TemporarilyStopped(work.Conflict):
@@ -187,6 +196,9 @@ def _verify_membership(claim, row):
                     and len(events) == len(wakes) == len(set(wakes)) == len(keys)
                     and isinstance(bundle.get("outcomes"), list) and len(bundle["outcomes"]) == len(keys),
                     "linked reservation membership changed")
+        expected = barrier.bundle_fields(row, keys)
+        work._check(bundle.get("barrier_id") == expected.get("barrier_id")
+                    and all(bundle.get(k) == v for k, v in expected.items()), "barrier scope changed")
         for key, event, wake, outcome in zip(keys, events, wakes, bundle["outcomes"]):
             item = row["results"][key]
             fact = item["fact"]
@@ -194,6 +206,7 @@ def _verify_membership(claim, row):
             # Use the original ID, including the pre-publication recovery ID.
             publication = event["id"]
             work._check(fact["key"] == key and isinstance(outcome, dict)
+                        and (not item.get("barrier_id") or outcome == _outcome(item))
                         and outcome.get("sha256") == fact["result_sha"] and outcome.get("item") == fact["item"]
                         and event == dict(_event(item), id=publication)
                         and (publication == "recovered-" + key or publication in item["publications"])
@@ -407,9 +420,10 @@ def _exact_supplements(messages, due):
 def _input_exact(path, claim, calls, call_id, captured=None):
     """The saved input of one call presents exactly what the claim issued by then."""
     first, request, output = calls[call_id]
-    messages = _artifact(path, request)["messages"]
+    payload = _artifact(path, request)
+    messages = payload["messages"]
     if captured is not None:
-        captured.update(messages=messages, seq=request["seq"])
+        captured.update(messages=messages, seq=request["seq"], tools=payload.get("tools"))
     if not _exact_bundle(messages, claim) or json.loads(claim["bundle"]).get("keys") != claim["keys"]:
         return False
     due = _due(claim, calls, call_id)
@@ -646,8 +660,9 @@ def _complete_journal(manager, run_id, manifest):
     """A truncated log is not evidence of the absence of output or tools."""
     events = list(_journal(manager, run_id))
     work._check(events and events[0]["kind"] == "run_created"
-                and len(events) == manifest["event_seq"]
-                and all(e["run_id"] == run_id and e["seq"] == i for i, e in enumerate(events, 1)),
+                and type(manifest["event_seq"]) is int and len(events) == manifest["event_seq"]
+                and all(e["run_id"] == run_id and type(e["seq"]) is int and e["seq"] == i
+                        for i, e in enumerate(events, 1)),
                 "incomplete run journal")
     return events
 
@@ -779,6 +794,8 @@ def _reconcile(base, row, manager, selected):
             if k == winner:
                 continue
             old = row["results"][k]
+            work._check(not old.get("barrier_id") or not row["return_barrier"]["ready_revision"],
+                        "cannot replace a ready barrier member")
             if not work.replaceable(row, k):
                 # A closed card can record a correction of the same assignment
                 # without reopening it. Neither its old proof nor the author's
@@ -795,6 +812,9 @@ def _reconcile(base, row, manager, selected):
             if old["expected"]:
                 work._check(work_receipts.matches_target(old["fact"], fresh), "assignment changed")
                 paused = row["author_phase"] in work.PAUSED
+                if old.get("barrier_id"):
+                    active.update(barrier_id=old["barrier_id"], muted=True)
+                    paused = True
                 active.update(expected=True, wait_goal=old["wait_goal"], paused=paused,
                               muted=bool(paused or row["author_phase"] in work.CLOSED or active.get("quiet")))
         if len(keys) > 1 and active.get("expected") and work.satisfy_condition(row, fresh):
@@ -802,6 +822,7 @@ def _reconcile(base, row, manager, selected):
     work._check(chosen == set(selected), "unexpected reconciliation selection")
     if not unresolved:
         row.pop("reconciliation")
+        barrier.refresh(base, row)
 
 
 @_cached_evidence
@@ -915,6 +936,9 @@ def _source_state(base, row, key):
         return None  # Retry the same evidence on a later pass.
     return bool(Outcome.read(fresh).can_finish_wait
                 and fresh.get("root") == row["root_id"] and fresh.get("key") == key
+                and (not row["results"][key].get("barrier_id")
+                     or (Outcome.read(fresh) == Outcome.read(fact)
+                         and bool(fresh.get("quiet")) == bool(fact.get("quiet"))))
                 and work_receipts.matches_target(fact, fresh)
                 and all(fresh.get(k) == fact.get(k) for k in
                         ("kind", "target", "revision", "result_sha", "status", "verdict")))
@@ -941,22 +965,25 @@ def _unchanged(base, row, keys):
     return all(_source_state(base, row, key) is True for key in keys)
 
 
+def _outcome(item):
+    fact = item["fact"]
+    return {"item": fact["item"], "wait_goal": item.get("wait_goal", ""), "status": fact["status"],
+            **({"stand": fact["task_id"], "review_id": fact["review_id"],
+                "candidate_sha256": fact["candidate_sha256"]}
+               if fact["status"] == "passed_unbound" else {}),
+            **Outcome.read(fact).fields(), "sha256": fact["result_sha"]}
+
+
 def _bundle(row, root, run_id, keys, version):
     """One reservation line: machine identity and the authored scope of the card."""
     return json.dumps({"root": root, "run_id": run_id, "keys": keys,
                        "work_id": row["id"], "revision_at_claim": version,
+                       **barrier.bundle_fields(row, keys),
+                       **({"report_required": row["report"]["delivery"]["state"] == "owed"}
+                          if row.get("report") else {}),
                        "last_decision": work.last_decision(row),
                        "author": {k:row[k] for k in ("goal", "criteria", "bounds", "next_move", "reason")},
-                       "outcomes": [{"item": row["results"][k]["fact"]["item"],
-                                     "wait_goal": row["results"][k].get("wait_goal", ""),
-                                     "status": row["results"][k]["fact"]["status"],
-                                     **({"stand": row["results"][k]["fact"]["task_id"],
-                                         "review_id": row["results"][k]["fact"]["review_id"],
-                                         "candidate_sha256": row["results"][k]["fact"]["candidate_sha256"]}
-                                        if row["results"][k]["fact"]["status"] == "passed_unbound" else {}),
-                                     **Outcome.read(row["results"][k]["fact"]).fields(),
-                                     "sha256": row["results"][k]["fact"]["result_sha"]}
-                                    for k in keys]},
+                       "outcomes": [_outcome(row["results"][k]) for k in keys]},
                       ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -967,11 +994,11 @@ def reserve(base, root, manager, wake_key):
             return None
         if row.get("claim"):
             return row["claim"]
-        eligible = [(k, i) for k, i in row["results"].items() if work.eligible(i)]
+        eligible = barrier.page(row, [k for k, i in row["results"].items() if work.eligible(i)])
         if not eligible:
             return None
         # The general pump uses a page of 50. Leave overflow pending for the next run.
-        keys = [k for k, _ in eligible[:50] if not _record_poll(base, row, k, manager)]
+        keys = barrier.page(row, [k for k in eligible if not _record_poll(base, row, k, manager)])
         if not keys or row["phase"] in work.STOPPED or not _current(base, row, keys):
             return None
         events = [_event(row["results"][k]) for k in keys]
@@ -1070,8 +1097,8 @@ def _arrivals_possible(row, reserved):
 def _observe_arrivals(base, root, row, wake_key):
     """Awaited results that reached the journal or the disk while the turn ran.
 
-    Only a first result of an awaited target is taken here. A conflict, a loss or
-    a refinement is left to the ordinary pass, so this boundary never holds the card.
+    Only the first result of an awaited target is taken here. A barrier may
+    also finish with a confirmed loss. Leave other signals to the ordinary pass.
     """
     from core import events
     observed = {}
@@ -1091,11 +1118,14 @@ def _observe_arrivals(base, root, row, wake_key):
     def take(event):
         try:
             fact = work_receipts.resolve(base, event)
+            if (fact.get("reason") == "lost"
+                    and row["waits"].get(fact.get("target"), {}).get("barrier_id")):
+                fact = confirmed_loss(base, event) or fact
             if (fact.get("kind") == "signal" or fact.get("root") != root
                     or not Outcome.read(fact).can_finish_wait or not accept(fact)):
                 return
-            work.observe(base, fact, publication=event["id"], wake=wake_key(event))
-            observed[event["id"]] = (event, fact["key"])
+            if work.observe(base, fact, publication=event["id"], wake=wake_key(event)) is not None:
+                observed[event["id"]] = (event, fact["key"])
         except Exception:
             log.debug("arrival left for the ordinary pass [%s]", root, exc_info=True)
 
@@ -1216,6 +1246,7 @@ def _join(base, row, ctx, manager, call_id, root, wake_key, messages=None):
         valid = [key for key in supplement["keys"] if key not in inline
                  and work.eligible(row["results"][key]) and not _foreign_pending(manager, row, key)
                  and _unchanged(base, row, [key])]
+        valid = barrier.page(row, valid)
         dropped.extend(key for key in supplement["keys"] if key not in valid)
         if not valid:
             continue
@@ -1233,12 +1264,17 @@ def _join(base, row, ctx, manager, call_id, root, wake_key, messages=None):
         retained.append(current)
     claim["supplements"] = retained
     reserved = set(work.claim_keys(claim))
+    candidates = [key for key, item in row["results"].items()
+                  if key not in reserved and key not in inline and work.eligible(item)]
+    if row.get("return_barrier"):
+        candidates = barrier.page(row, candidates, len(candidates))
     fresh = []
-    for key, item in row["results"].items():
-        if (len(fresh) < SUPPLEMENT_PAGE and key not in reserved and key not in inline
-                and work.eligible(item) and not _foreign_pending(manager, row, key)
-                and _unchanged(base, row, [key])):
+    for key in candidates:
+        if len(fresh) >= SUPPLEMENT_PAGE:
+            break
+        if not _foreign_pending(manager, row, key) and _unchanged(base, row, [key]):
             fresh.append(key)
+    fresh = barrier.page(row, fresh, SUPPLEMENT_PAGE)
     added = []
     if fresh:
         events = [_event(row["results"][key]) for key in fresh]
@@ -1776,6 +1812,8 @@ def confirmed_loss(base, event):
 def repair(base, root):
     """Check exact outstanding targets only. No fabricated event on signal or failure."""
     row = work.read(base, root)
+    if work.closing(row):
+        return
     for target, wait in row["waits"].items():
         fact = work_receipts.recover(base, wait["task_id"], wait["agent_id"])
         if wait["kind"] == "verify" and fact.get("reason") == "missing_report":
@@ -1791,6 +1829,15 @@ def repair(base, root):
             if (Outcome.read(fresh).can_finish_wait and
                     (fresh["key"] == old["key"] or work_receipts.refines(base, old, fresh))):
                 work.observe(base, fresh)
+
+
+    # A transient read error may have held the last member. Never wake on partial bytes.
+    b = row.get("return_barrier")
+    if b and row["waits"].keys().isdisjoint(b["targets"]) and (not b["ready_revision"] or row.get("resume_barrier")):
+        with work.work_store._Lock(work._location(base, root)):
+            current = work.read(base, root)
+            if not work.closing(current) and barrier.refresh(base, current):
+                work._save(base, current, "barrier_recheck")
 
 
 def ordinary_page(base, excluded, *, kinds=None):
@@ -1835,6 +1882,7 @@ def pump_pass(base, manager, selected, turn, wake_key, prefer_ordinary=False):
     import forge
     if not events.enabled():
         return set(), False
+    _next_scan[str(base)] = time.monotonic() + 60
     roots = set(work.roots(base))
     # Keep failures scoped to one linked root. An unreadable bound card is
     # not evidence that its publication belongs to a new ordinary run.
@@ -1884,8 +1932,8 @@ def pump_pass(base, manager, selected, turn, wake_key, prefer_ordinary=False):
             # Only the verified result can attest a stop or prior inline delivery.
             if not work.enabled() or not events.enabled():
                 continue
-            work.observe(base, fact, publication=event["id"], wake=wake_key(event))
-            owned[event["id"]] = (root, fact["key"])
+            if work.observe(base, fact, publication=event["id"], wake=wake_key(event)) is not None:
+                owned[event["id"]] = (root, fact["key"])
         except work.AssignmentChanged:
             # Retain this publication without blocking unrelated waits on the same root.
             continue
@@ -1910,16 +1958,19 @@ def pump_pass(base, manager, selected, turn, wake_key, prefer_ordinary=False):
     queue = []
     for root in roots - damaged:
         try:
-            queue.append((work.read(base, root)["updated_at"], root))
+            row = work.read(base, root)
+            queue.append((row["updated_at"], root, row["claim"]["run_id"] if work.closing(row) else None))
         except Exception:
             damaged.add(root)
             log.exception("linked card unavailable [%s]", root)
-    for _, root in sorted(queue):
+    for _, root, closing_run in sorted(queue):
         if not work.enabled() or not events.enabled():
             break
         try:
             # A surviving named timer retains ownership through cancelled-claim recovery.
             if any(key.startswith("forge:" + root + ":") for key in selected):
+                continue
+            if closing_run and capture(base, root, manager, closing_run) != "done":
                 continue
             sync_polls(base, root, manager)
             repair(base, root)
@@ -1940,7 +1991,7 @@ def pump_pass(base, manager, selected, turn, wake_key, prefer_ordinary=False):
             with work.work_store._Lock(work._location(base, root)):
                 current = work.read(base, root)
                 supplied = _SUPPLIED.pop((here, root), {})
-                if current is None or current.get("reconciliation"):
+                if current is None or current.get("reconciliation") or work.closing(current):
                     continue
                 def can_retire(item):
                     return item.get("settled") or (
@@ -2152,6 +2203,8 @@ def _poll_proof(manager, inline, shown=None, *, fact=None, calls=None, before=No
 def sync_polls(base, root, manager, *, deciding=False):
     with work.work_store._Lock(work._location(base, root)):
         row = work.read(base, root)
+        if work.closing(row):
+            return
         reserved = work.claim_keys(row.get("claim"))
         for key, item in row["results"].items():
             if key in reserved or item.get("settled") or not item.get("polls"):

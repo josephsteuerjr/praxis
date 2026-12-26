@@ -2,6 +2,17 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Plugin } from "vite";
 
+// Both /tg/ and the legacy /m/ entry bootstrap the desktop renderer after
+// authentication. An empty #app builds successfully but has no #view.
+export function programShell(): Plugin {
+  return {name:'shared-program-shell', transformIndexHtml: {order:'pre', handler(html) {
+    const desktop=readFileSync(new URL('../app/index.html',import.meta.url),'utf8');
+    const body=desktop.match(/<body>([\s\S]*?)<\/body>/)?.[1];
+    if(!body || !body.includes('id="view"')) throw Error('Desktop shell markup missing');
+    return html.replace(/<body>[\s\S]*?<\/body>/,()=>'<body>'+body+'</body>');
+  }}};
+}
+
 // Превью против чужого канала (Praxis на VPS): адрес, ключ и имя
 // агента приходят из среды dev-сервера — HELENE_DEV_BASE, HELENE_DEV_KEY,
 // HELENE_DEV_AGENT — и подставляются в страницу как window.DESK_CONFIG_OVERRIDE.

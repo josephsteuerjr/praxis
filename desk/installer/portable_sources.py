@@ -130,12 +130,17 @@ def frontend_inputs(source):
     return dict(sorted(result.items()))
 
 
-def frontend_outputs(source):
-    result = {}
+def _built_frontends(source):
     for frontend in FRONTS:
         entries = scan(Path(source) / 'desk' / frontend / 'dist', strict=True)
-        if 'index.html' not in entries:
+        if 'index.html' not in entries or not entries['index.html'].data.strip():
             raise ValueError('Missing built frontend index: ' + frontend)
+        yield frontend, entries
+
+
+def frontend_outputs(source):
+    result = {}
+    for frontend, entries in _built_frontends(source):
         result.update({'desk/' + frontend + '/dist/' + n: e.identity() for n, e in entries.items()})
     return dict(sorted(result.items()))
 
@@ -217,7 +222,8 @@ def compose_core(source):
     return selected, origins
 
 
-def application(source):
+def application_sources(source):
+    """Runtime sources before attaching the three generated browser clients."""
     source = Path(source)
     desk = source / 'desk'
     selected, origins = {}, {}
@@ -249,10 +255,6 @@ def application(source):
     for name in ('python_app.py', 'python_migrate.py', 'deskapp.py', 'helene_setup.py', 'windows_start.py', 'first_start_window.py'):
         if 'app/' + name not in selected:
             raise ValueError('Missing portable application entry: ' + name)
-    for frontend, destination in FRONTS.items():
-        for name, entry in scan(desk / frontend / 'dist', strict=True).items():
-            dest = 'app/' + destination + '/' + name
-            selected[dest], origins[dest] = entry, 'desk/' + frontend + '/dist/' + name
     if (desk / 'server').is_dir():
         for name, entry in scan(desk / 'server').items():
             selected['server/' + name], origins['server/' + name] = entry, 'desk/server/' + name
@@ -273,4 +275,13 @@ def application(source):
         p = source / source_name
         if p.is_file():
             selected[destination], origins[destination] = Entry(p.read_bytes()), source_name
+    return selected, origins
+
+
+def application(source):
+    selected, origins = application_sources(source)
+    for frontend, entries in _built_frontends(source):
+        for name, entry in entries.items():
+            dest = 'app/' + FRONTS[frontend] + '/' + name
+            selected[dest], origins[dest] = entry, 'desk/' + frontend + '/dist/' + name
     return selected, origins

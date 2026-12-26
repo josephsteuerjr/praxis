@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import threading
 import time
 import uuid
@@ -66,6 +67,49 @@ def _archive_generation(path):
     except FileNotFoundError:
         return None
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _report_generation(path, stream=None):
+    """The exact local archive, not a file reached via a moved link or open handle."""
+    for item in (path.parent.parent, path.parent, path):
+        st = item.lstat()
+        if stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & 1024:
+            raise ValueError('Redirected report archive')
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError('Invalid report archive')
+    if stream is not None and not os.path.samestat(st, os.fstat(stream.fileno())):
+        raise ValueError('Replaced report archive')
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _inspect_media(archive, room, key, text, media_path, media_kind):
+    """Recovery needs a unique receipt in an intact owner archive, not a tolerant tail."""
+    before = _report_generation(archive)
+    mid, found = rooms.delivery_id(key), None
+    with archive.open('rb') as source:
+        if _report_generation(archive, source) != before:
+            raise ValueError('Changed media archive')
+        for line in source:
+            if not line.endswith(b'\n'):
+                raise ValueError('Unfinished media archive line')
+            if not line.strip():
+                continue
+            row = json.loads(line.decode('utf-8'), object_pairs_hook=rooms._unique_fields,
+                             parse_constant=rooms._invalid_number)
+            if not isinstance(row, dict):
+                raise ValueError('Invalid media archive line')
+            if row.get('delivery_key') != key and row.get('message_id') != mid:
+                continue
+            # Validate media separately, then the common owner receipt fields.
+            envelope = row.copy()
+            if (found is not None or envelope.pop('media_path', None) != media_path
+                    or envelope.pop('media_kind', None) != media_kind
+                    or not rooms.report_entry(envelope, room, key, text)):
+                raise ValueError('Conflicting archive receipt')
+            found = row
+        if _report_generation(archive, source) != before:
+            raise ValueError('Changed media archive')
+    return found
 
 
 def _remember_incoming(key, generation):
@@ -409,25 +453,55 @@ class Desk:
         return out
 
     # ------------------------------------------------------------ доставка
-    def deliver_once(self, text: str, *, key: str, media_path: str = "", media_kind: str = "") -> str:
-        """Принять конкретную доставку один раз, даже после рестарта процесса."""
+    @staticmethod
+    def delivery_id(key: str) -> str:
+        return rooms.delivery_id(key)
+
+    def deliver_once(self, text: str, *, key: str, media_path: str = "", media_kind: str = "",
+                     reconcile_only: bool = False, authorize=None, strict_archive: bool = False,
+                     on_report_generation=None) -> str:
+        """Принять конкретную доставку один раз, даже после рестарта процесса.
+
+        strict_archive: свежая попытка с обязательным маркером в authorize не может
+        усыновить чужую запись или заново создать архив удалённой комнаты.
+        Сверка после маркера требует единственную квитанцию для этой аудитории.
+        """
         if not key:
             raise ValueError("delivery key must not be empty")
         body = str(text)
         now = dt.datetime.now(dt.timezone.utc)
         archive = self.tree / "memory" / "groups" / (self.stream + ".jsonl")
-        message_id = "helene-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+        message_id = self.delivery_id(key)
+        new_only = strict_archive and not reconcile_only
+        report = strict_archive and not media_path and not media_kind
+        if new_only and authorize is None:
+            raise ValueError('Archive delivery needs authorization')
         with _path_lock(archive):
-            archive.parent.mkdir(parents=True, exist_ok=True)
             existing = None
-            if archive.exists():
-                with archive.open(encoding="utf-8", errors="replace") as source:
+            if report:
+                before = _report_generation(archive)
+                with archive.open('rb') as source:
+                    if _report_generation(archive, source) != before:
+                        raise ValueError('Changed report archive')
+                    state, existing = rooms.inspect_report(source, self.stream, key, body)
+                    if state == 'conflict' or (new_only and existing is not None):
+                        raise ValueError('Conflicting archive receipt')
+                    if _report_generation(archive, source) != before:
+                        raise ValueError('Changed report archive')
+            elif strict_archive:
+                existing = _inspect_media(archive, self.stream, key, body, media_path, media_kind)
+                if new_only and existing is not None:
+                    raise ValueError('Conflicting archive delivery')
+            else:
+                archive.parent.mkdir(parents=True, exist_ok=True)
+            if not strict_archive and archive.exists():
+                with archive.open(encoding='utf-8', errors='replace') as source:
                     for line in source:
                         try:
                             row = json.loads(line)
                         except ValueError:
                             continue
-                        if row.get("delivery_key") == key:
+                        if isinstance(row, dict) and row.get("delivery_key") == key:
                             existing = row
                             break
             if existing is not None:
@@ -435,9 +509,16 @@ class Desk:
                         or existing.get('media_path', '') != media_path
                         or existing.get('media_kind', '') != media_kind):
                     raise ValueError("delivery key already belongs to different content")
+                if strict_archive and (existing.get('system') or existing.get('source_audience') != {
+                        'chat': self.stream, 'is_dm': True, 'owner': True}):
+                    raise ValueError('Archive audience mismatch')
+                if reconcile_only and existing.get('message_id') != message_id:
+                    raise ValueError('Archive receipt does not match the delivery key')
                 message_id = existing["message_id"]
                 now = dt.datetime.fromisoformat(existing["timestamp"])
             else:
+                if reconcile_only:
+                    raise ValueError('Missing archive receipt for a previous delivery attempt')
                 from deskd import freeze
                 if freeze.blocked(self.tree,self.stream):
                     raise ValueError("Room frozen")
@@ -453,14 +534,31 @@ class Desk:
                     row.update(media_path=media_path, media_kind=media_kind,
                                **artifacts.metadata(self.tree, media_path))
                 data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
-                with archive.open("ab+") as sink:
+                opener = (lambda name, flags: os.open(name, flags & ~os.O_CREAT)) if new_only else None
+                with open(archive, 'ab+', opener=opener) as sink:
+                    if report and _report_generation(archive, sink) != before:
+                        raise ValueError('Changed report archive')
                     if sink.tell():
                         sink.seek(-1, os.SEEK_END)
                         if sink.read(1) != b"\n":
                             data = b"\n" + data
+                    if authorize is not None:
+                        authorize()
+                    if report and _report_generation(archive, sink) != before:
+                        raise ValueError('Changed report archive')
                     sink.write(data)
                     sink.flush()
                     os.fsync(sink.fileno())
+                    if report and _report_generation(archive, sink)[2] != before[2] + len(data):
+                        raise ValueError('Unexpected report archive size')
+            if report and on_report_generation is not None:
+                # Windows can publish the final write timestamp on close. Bind
+                # the generation here, before registry/life updates release us.
+                observed = _report_generation(archive)
+                if (observed != before if existing is not None else
+                        observed[:3] != (*before[:2], before[2] + len(data))):
+                    raise ValueError('Changed report archive')
+                on_report_generation(observed)
         _registry(self.tree, self.stream, archive)
         self.life(body, direction="out", actor=self.agent_name, source_id=key, now=now)
         self.last_delivery_id, self.last_delivery_key = str(message_id), str(key)
@@ -749,6 +847,15 @@ def install(agent_mod, desks: Desks) -> None:
         desk = desks.find(name_or_username)
         return desk.stream if desk is not None else None
 
+    def _owner_read(chat_ref, limit=30):
+        ctx = agent_mod._TURN_CHANNEL.get()
+        if not getattr(ctx, 'owner_audience', False):
+            raise ValueError('owner_window_required')
+        target = desks.find(chat_ref)
+        if target is None:
+            raise ValueError('window_room_unavailable')
+        return '\n'.join(target.lines(max(1, int(limit))))
+
     _honest_group_context(agent_mod, desks.tree)
 
     hooks["reply"] = _reply
@@ -756,9 +863,11 @@ def install(agent_mod, desks: Desks) -> None:
     hooks["send_file"] = _send_file
     hooks["fetch_context"] = _fetch_context
     hooks["read_chat"] = _read_chat
+    hooks["read_other_chat"] = _owner_read
     hooks["search_chats"] = _search_chats
     hooks["search_private_messages"] = _search_private_messages
     hooks["get_id"] = _get_id
+    hooks["find_telegram_id"] = _get_id
     hooks["resolve_entity"] = _get_id
     # Сенсор транспорта для сторожа тишины: локальное окно всегда «на связи», и
     # окна намеренного разрыва (как у Telegram при перелогине) здесь не бывает.

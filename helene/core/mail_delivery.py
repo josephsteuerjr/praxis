@@ -9,6 +9,7 @@ _REASON_FIELDS = frozenset({'reason', 'reason_clipped', 'reason_limit'})
 _MESSAGE_FIELDS = frozenset({'to', 'subject', 'attached', 'refused'})
 _FIELDS = {
     'not_configured': frozenset(),
+    'withheld': frozenset(),
     'bad_address': frozenset({'to'}),
     'attachment_unreadable': frozenset({'path'}) | _REASON_FIELDS,
     'attachment_cap': frozenset({'total', 'cap', 'paths'}),
@@ -52,6 +53,8 @@ def _t(key, **values):
 
 
 def _render(kind: str, data: dict) -> str:
+    if kind == 'withheld':
+        return '{"mail_delivery":"not_sent","kind":"withheld"}'
     reason = reason_text(**{key: data[key] for key in _REASON_FIELDS}) if 'reason' in data else ''
     if kind in {'accepted', 'accepted_close', 'unknown'}:
         attached = data['attached']
@@ -106,6 +109,10 @@ class DeliveryResult(str):
                                'caption_error': type(error).__name__, 'data': data},
                               ensure_ascii=False)
         return _restore(kind, data, text)
+
+    @property
+    def kind(self) -> str:
+        return self._kind
 
     @property
     def outcome(self) -> str:

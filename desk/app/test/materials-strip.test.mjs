@@ -13,7 +13,7 @@ import { strict as assert } from "node:assert";
 import './fixtures/ru-localization.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "..", "..", "ui-kit", "window", "views", "anatomy.ts"), "utf8");
+const source = readFileSync(join(here, "..", "..", "ui-kit", "window", "views", "anatomy.ts"), "utf8").replace(/\r\n/g, "\n");
 
 // --- вырезаем блок материалов: от словаря классов до INTRO.
 const FROM = "const RETENTION_CLASS_RU";

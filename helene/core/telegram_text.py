@@ -85,6 +85,20 @@ def split_text(text: str, limit: int = 3800) -> tuple[str, ...]:
                     # Prefer finishing the span if it fits, otherwise move the
                     # whole span into the next chunk. Never emit an empty chunk.
                     split_at = end if end <= hard_end else begin
+        if not text[start:split_at].strip():
+            # A full-width code span moved to the next message can leave
+            # only a paragraph break here. Borrow one visible character
+            # from the preceding message without splitting the code span.
+            if chunks:
+                prev = chunks[-1]
+                edge = len(prev.rstrip()) - 1
+                if (edge > 0 and prev[:edge].strip() and
+                        units[split_at] - units[start - len(prev) + edge] <= limit):
+                    start -= len(prev) - edge
+                    chunks[-1] = prev[:edge]
+            if not text[start:split_at].strip():
+                # Never start a send with a plan Telegram cannot accept.
+                raise ValueError('Telegram text contains an unsendable whitespace block')
         chunks.append(text[start:split_at])
         start = split_at
     return tuple(chunks)

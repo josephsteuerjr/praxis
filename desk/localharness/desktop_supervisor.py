@@ -693,6 +693,18 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                         else:
                             active.pop(key)
                             events[key] = {"state": "exited", "code": code}
+                            if spec.role == 'runner' and not stopped():
+                                from localharness import proposal_recovery
+                                try:
+                                    recovery = proposal_recovery.record_exit(
+                                        spec.log.parent, spec.env['HELENE_CONFIG'], child.pid, code)
+                                    if recovery:
+                                        print(f"[python-supervisor] {key} proposal-recovery.json: "
+                                              f"{recovery['state']} {recovery['previous_ready'] or ''}",
+                                              file=sys.stderr, flush=True)
+                                except (OSError, ValueError, TypeError, KeyError) as exc:
+                                    print(f'[python-supervisor] {key} recovery unavailable: {exc}',
+                                          file=sys.stderr, flush=True)
                 seq += 1
                 actions = policy.tick({"seq": seq, "now_ms": int((time.monotonic() - started) * 1000),
                                        "children": events})

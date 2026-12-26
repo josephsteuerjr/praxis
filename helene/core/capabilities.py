@@ -505,7 +505,17 @@ def _rows_lines(rows: list[dict]) -> list[str]:
         if row.get("orphan"):
             lines.append(frame_language.text('skills.orphan_row', title=row['title'], path=path))
         else:
-            lines.append(f"- {row['title']} · {path} — {row['line']}")
+            line = row['line']
+            if 'trigger' in row:
+                resident = row.get('resident') or {}
+                domains = ', '.join(row['domains']) if resident else ''
+                if resident.get('disabled'):
+                    domains = frame_language.text('skills.disabled')
+                elif resident.get('refused'):
+                    domains = frame_language.text('skills.not_in_frame', reason=resident['refused'])
+                line = frame_language.text('skills.navigation_rule', purpose=row['purpose'],
+                                           trigger=line, domains=domains or frame_language.text('skills.residency_off'))
+            lines.append(f"- {row['title']} · {path} — {line}")
     return lines
 
 
