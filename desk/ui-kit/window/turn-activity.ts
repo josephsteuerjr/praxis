@@ -73,24 +73,28 @@ function mountSteps(host: HTMLElement, raw: boolean) {
           note.className = "activity-json-note";
           note.hidden = true;
           el.append(label, payload, note);
-          let requested = "";
+          let requested: { id: string } | undefined;
           let full: SavedResult | undefined;
           let failed = false;
           const paint = () => {
             if (!el.open) return;
             const ref = current.ref;
-            if (ref && requested !== ref.id) {
-              requested = ref.id;
+            if (requested?.id !== ref?.id) {
+              requested = undefined;
               full = undefined;
               failed = false;
+            }
+            if (ref && !requested) {
+              const ticket = { id: ref.id };
+              requested = ticket;
               void api<SavedResult>(`/api/run/${encodeURIComponent(run)}/result/${encodeURIComponent(ref.id)}`)
                 .then(value => {
-                  if (requested !== ref.id) return;
+                  if (requested !== ticket) return;
                   full = value;
                   failed = typeof value?.text !== "string";
                   paint();
                 }, () => {
-                  if (requested !== ref.id) return;
+                  if (requested !== ticket) return;
                   failed = true;
                   paint();
                 });
@@ -110,7 +114,14 @@ function mountSteps(host: HTMLElement, raw: boolean) {
           };
           let current = step;
           el.addEventListener("toggle", () => {
-            if (!el.open && failed) requested = "";
+            if (!el.open) {
+              requested = undefined;
+              full = undefined;
+              failed = false;
+              payload.textContent = "";
+              note.hidden = true;
+              return;
+            }
             paint();
           });
           row = { el, label, update: value => {
@@ -142,6 +153,8 @@ interface Receipt {
   paint: ReturnType<typeof mountSteps>;
   rows: Step[];
   detail?: RunDetail;
+  eventSeq?: number;
+  empty?: boolean;
   anchor?: HTMLElement;
   source?: string;
   status?: string;
@@ -241,11 +254,23 @@ function receipt(id: string): Receipt {
     if (node.open) {
       selected = id;
       if (!value.reading && id !== active && (!value.detail || !terminal(value.status))) void refresh(id);
-    } else if (selected === id) selected = "";
+    } else {
+      if (selected === id) selected = "";
+      releaseClosed(id, value);
+    }
     paintSide();
   });
   receipts.set(id, value);
   return value;
+}
+
+// The message can outlive hundreds of large tool results. Keep its status and
+// freshness cursor, then re-read the exact run when the owner expands it.
+function releaseClosed(id: string, value: Receipt) {
+  if (!value.detail || id === active || id === selected || value.node.open) return;
+  value.detail = undefined;
+  value.rows = [];
+  value.paint(id, value.rows);
 }
 
 function terminal(status?: string) {
@@ -257,7 +282,7 @@ function observedStatus(id: string, value: Receipt) {
   const listed = run?.terminal_status || run?.status;
   if (!listed || terminal(value.status)) return value.status;
   // Without a cursor a legacy catalog cannot overrule a direct observation.
-  if ((run?.event_seq ?? -1) > (value.detail?.manifest?.event_seq ?? -1)) return listed;
+  if ((run?.event_seq ?? -1) > (value.eventSeq ?? -1)) return listed;
   return value.status || listed;
 }
 
@@ -280,8 +305,9 @@ function place(id: string, value: Receipt): void {
   const label = own ? t("ui.ui.kit.window.views.frame.2558660870", { p0: caption }) : caption;
   if (value.label.textContent !== label) value.label.textContent = label;
   value.node.dataset.live = String(live);
-  value.node.hidden = !live && !uncertain && !!value.detail && !value.rows.length && !terminal(status);
+  value.node.hidden = !live && !uncertain && !!value.empty && !terminal(status);
   if (value.node.hidden && selected === id) selected = "";
+  releaseClosed(id, value);
   value.paint(id, value.rows);
   if (own) {
     // This is a live status, never a reply to a previous owner message.
@@ -396,12 +422,14 @@ async function refresh(run: string): Promise<void> {
   try {
     const detail = await api<RunDetail>(`/api/run/${encodeURIComponent(run)}`);
     if (scope !== ticket.scope || receipts.get(run) !== value || value.reading !== ticket || detail.id !== run) return;
-    if ((detail.manifest?.event_seq ?? Infinity) < (value.detail?.manifest?.event_seq || 0)) return;
+    if ((detail.manifest?.event_seq ?? Infinity) < (value.eventSeq ?? 0)) return;
     if (terminal(value.status) && !terminal(detail.manifest?.status)) return;
     value.status = detail.manifest?.status;
     if (terminal(value.status)) clocks.get(scope)?.closed.add(run);
     value.detail = detail;
+    value.eventSeq = detail.manifest?.event_seq ?? value.eventSeq;
     value.rows = steps(detail);
+    value.empty = !value.rows.length;
     if (live && run === active && terminal(value.status)) { sync(); return; }
     scroll.preserve(() => place(run, value));
     paintSide();

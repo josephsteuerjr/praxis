@@ -17,7 +17,7 @@ jobs:
       matrix:
         target: ${{ fromJSON(inputs.target == 'all' && '["windows-x86_64","macos-arm64","macos-x86_64","debian-x86_64","fedora-x86_64","server-linux-arm64"]' || format('["{0}"]', inputs.target)) }}
     name: ${{ matrix.target }}
-    runs-on: ${{ fromJSON('{"windows-x86_64":"windows-2025","macos-arm64":"macos-15","macos-x86_64":"macos-26-intel","debian-x86_64":"ubuntu-24.04","fedora-x86_64":"ubuntu-24.04","server-linux-arm64":"ubuntu-24.04"}')[matrix.target] }}
+    runs-on: ${{ fromJSON('{"windows-x86_64":"windows-2025","macos-arm64":"macos-26","macos-x86_64":"macos-26-intel","debian-x86_64":"ubuntu-24.04","fedora-x86_64":"ubuntu-24.04","server-linux-arm64":"ubuntu-24.04"}')[matrix.target] }}
     timeout-minutes: 75
     env:
       TARGET: ${{ matrix.target }}

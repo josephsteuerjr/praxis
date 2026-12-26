@@ -49,7 +49,14 @@ def compile_relay(source, work, target, server):
                 info = zipfile.ZipInfo(path.relative_to(src).as_posix())
                 z.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     env = dict(os.environ, CARGO_TARGET_DIR=str(work / "rust"), CARGO_INCREMENTAL="0")
-    log = subprocess.check_output(["cargo", "test", "--lib", "--locked"], cwd=src, env=env)
+    # Relay's test fixtures share process state. Use its standalone CI order;
+    # keep the names of failures visible even when no passport can be written.
+    tests = subprocess.run(["cargo", "test", "--lib", "--locked", "--", "--test-threads=1"],
+                           cwd=src, env=env, stdout=subprocess.PIPE)
+    log = tests.stdout
+    if tests.returncode:
+        print(log.decode("utf8", "replace"), flush=True)
+        tests.check_returncode()
     print(log.decode("utf8", "replace").splitlines()[-2:])
     cmd = ["cargo", "build", "--release", "--locked"]
     build = work / "rust"
