@@ -192,7 +192,8 @@
 }
 #app.claude-layout #head > button.chip:hover:enabled { border-color: currentColor; }
 #app.claude-layout #head > button.chip:disabled { opacity: .55; cursor: wait; }
-@media (max-width: 1180px) {
+/* Measure the centre, not the viewport: both side panes may be open. */
+@container (max-width: 740px) {
   #app.claude-layout #head > button.chip:not([hidden]) {
     width: 32px;
     flex-shrink: 0;
@@ -200,12 +201,29 @@
     font-size: 0;
     padding: 0;
   }
+  #app.claude-layout #head .room-control span { position: absolute; width: 1px; height: 1px; overflow: hidden; }
 }
 #app.claude-layout #head .head-side { display: none !important; }
 #app.claude-layout .head-kicker { display: none; }
+/* A quiet second line, not a second toolbar. It shares the title's available
+   width, so a long diagnosis never moves the emergency or navigation keys. */
+#app.claude-layout #head #state {
+  max-width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  gap: 6px;
+  color: var(--ink-3);
+  font: 400 12px/1.4 var(--sans);
+  font-variant-numeric: tabular-nums;
+}
+#app.claude-layout #state .state-dot { width: 6px; height: 6px; }
+#app.claude-layout #state[data-level="off"] .state-dot { background: var(--ink-3); }
+#app.claude-layout #head #state[data-level="error"] { color: var(--err); }
 #app.claude-layout .head-title,
 #app.claude-layout .head-title.hand {
   margin: 0;
+  padding: 0;
   color: var(--ink);
   font: 550 13px/1.5 var(--sans);
   letter-spacing: 0;
@@ -376,9 +394,6 @@
   transform: rotate(45deg);
 }
 #app.claude-layout .worker-choice[aria-pressed=true]::after { transform: rotate(135deg); }
-#app.claude-layout #panel .worker-archive { overflow-wrap: anywhere; padding: 4px 10px; }
-#app.claude-layout #panel .worker-archive summary { cursor: pointer; padding: 6px 0; }
-#app.claude-layout #panel .worker-archive div { white-space: pre-line; }
 #app.claude-layout #panel .worker-warning {
   padding-inline-start: 10px; border-inline-start: 2px solid var(--accent);
   line-height: 1.45; margin: 8px 0 12px; overflow-wrap: anywhere; color: var(--ink-2);
@@ -609,4 +624,21 @@
   #app.claude-layout #main:not([data-view="talk"]) #head { padding-inline: 8px; }
   #app.claude-layout #view { padding-inline: 14px; }
   #app.claude-layout #main[data-view="talk"] #view { padding-inline: 18px; }
+}
+
+@container (max-width: 480px) {
+  #app.claude-layout #main #head,
+  #app.claude-layout #main:not([data-view="talk"]) #head { gap: 4px; padding-inline: 6px; }
+  #app.claude-layout #head :is(.room-control, .top-tools) { gap: 2px; }
+  #app.claude-layout #head .room-control button { width: 32px; height: 32px; }
+  #app.claude-layout #head :is(.edge-button, .rail-item) { width: 27px; }
+}
+@media (max-width: 369px) {
+  #app.claude-layout { --head-h: 84px; }
+  #app.claude-layout #main #head,
+  #app.claude-layout #main:not([data-view="talk"]) #head {
+    height: var(--head-h); min-height: var(--head-h); flex-wrap: wrap;
+  }
+  #app.claude-layout #head .top-tools { flex-basis: 100%; justify-content: space-between; }
+  #app.claude-layout #head .top-tools button { width: 44px; }
 }

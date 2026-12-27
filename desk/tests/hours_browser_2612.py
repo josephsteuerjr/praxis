@@ -35,11 +35,11 @@ def check(browser,output,width,lang):
     assert page.get_by_text(words['hour.event.done'],exact=False).first.inner_text().count(',') == 1
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
     if width>600:
-        box=page.locator('.worker-archive').first
-        box.locator('summary').wait_for();assert not box.evaluate('el=>el.open')
-        box.locator('summary').click();page.wait_for_timeout(1700)
-        assert box.evaluate('el=>el.open && el.scrollWidth<=el.clientWidth+1')
-        assert 'liveness.json' in box.inner_text() and 'agent-99112233' in box.inner_text()
+        # 3.7.1: archive details now live with the participant, never in active steps.
+        page.locator('#panel .activity-empty').first.wait_for()
+        page.wait_for_timeout(1700)
+        assert not page.locator('#panel .worker-archive').count()
+        assert 'agent-99112233' not in page.locator('#panel').inner_text()
     page.screenshot(path=output/f'{browser.browser_type.name}-{width}-{lang}.png')
     assert not errors,errors
     page.close()

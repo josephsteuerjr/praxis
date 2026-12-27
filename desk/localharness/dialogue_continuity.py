@@ -34,6 +34,32 @@ def identity(row):
     return (str(source), row.get('direction')) if source is not None and str(source) else None
 
 
+def update_event(row):
+    """Only local installation events belong in both history and the model tape."""
+    return (row.get('system') is True and row.get('kind') == 'update'
+            and row.get('outgoing') is False and row.get('sender_name') == 'Hélène'
+            and re.fullmatch(r'update-[0-9a-f]{24}-installed', str(row.get('source_id'))) is not None)
+
+
+def archived_update(tree, source_id):
+    """The original installation letter may have left both the tail and hot memory."""
+    try:
+        stream = (tree / 'memory/groups/window.jsonl').open('rb')
+    except FileNotFoundError:
+        return None
+    with stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue  # As in Desk.archive, skip torn earlier records.
+            if (isinstance(row, dict) and row.get('source_id') == source_id
+                    and update_event(row) and not row.get('deleted')
+                    and row.get('source_audience') == {'chat': 'window', 'is_dm': True, 'owner': True}):
+                return row
+    return None
+
+
 def reconcile(rows, lines, *, is_room=False, is_dm=True, birth=False, recover_missing=True):
     live = list(rows)
     archived = []
@@ -41,7 +67,8 @@ def reconcile(rows, lines, *, is_room=False, is_dm=True, birth=False, recover_mi
     for line in lines:
         try: row = json.loads(line)
         except (TypeError, ValueError): continue
-        if not isinstance(row, dict) or row.get('system'): continue
+        if not isinstance(row, dict): continue
+        if row.get('system') and not (is_room and update_event(row)): continue
         source = (row.get('source_message_id') or row.get('source_id')
                   or row.get('delivery_key') or row.get('message_id'))
         if row.get('deleted'):

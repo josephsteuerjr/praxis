@@ -135,6 +135,7 @@ def _append_jsonl(path: Path, row: dict, *, incoming_source_id: str = "") -> boo
     """
     line = json.dumps(row, ensure_ascii=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
+    terminated = True
     with _path_lock(path):
         # Recovery may perceive the same inbox note again before its turn is
         # checkpointed/ACKed. Only incoming stable identities are idempotent;
@@ -151,6 +152,7 @@ def _append_jsonl(path: Path, row: dict, *, incoming_source_id: str = "") -> boo
             try:
                 with path.open(encoding="utf-8", errors="replace") as src:
                     for existing in src:
+                        terminated = existing.endswith('\n')
                         try:
                             saved = json.loads(existing)
                         except ValueError:
@@ -162,8 +164,12 @@ def _append_jsonl(path: Path, row: dict, *, incoming_source_id: str = "") -> boo
             except FileNotFoundError:
                 pass
         with path.open("a", encoding="utf-8", newline="\n") as sink:
-            sink.write(line)
+            # A process can die halfway through the preceding write. Never
+            # glue the recovered event to the incomplete JSON fragment.
+            sink.write(line if terminated else '\n' + line)
             sink.flush()
+            if row.get('kind') == 'update' and incoming_source_id:
+                os.fsync(sink.fileno())
         if incoming_source_id:
             _remember_incoming(key, _archive_generation(path))
     return True
@@ -336,7 +342,7 @@ class Desk:
             _registry(self.tree, self.stream, archive)
 
     def life(self, text: str, *, direction: str, actor: str, source_id: str,
-             now: dt.datetime | None = None) -> None:
+             now: dt.datetime | None = None, required: bool = False) -> None:
         """Реплика — событие жизни (kind=conversation_message) в ЕЁ памяти дерева.
 
         Так же, как это делает живой транспорт: восприятие пишет память, кадр читает
@@ -344,6 +350,8 @@ class Desk:
         собирался бы из пустоты.
         """
         if self._life is None:
+            if required:
+                raise RuntimeError('Update event is waiting for life memory')
             return
         if direction == "out" and text == "":
             return
@@ -354,6 +362,8 @@ class Desk:
                 source_id=source_id, is_dm=True, ts=moment.timestamp(),
                 dedupe_key=f"window:{source_id}:{direction}")
         except Exception:
+            if required:
+                raise
             log.exception("событие жизни не записалось (ход продолжается)")
 
     def retire_birth_note(self, sender: str, prefix: str | tuple[str, ...]) -> int:
@@ -438,12 +448,13 @@ class Desk:
         Иначе переименование агента в настройках переписывало авторство всей
         прошлой переписки, включая ход, где он представился прежним именем.
 
-        Служебные плашки продукта (`system`) в ленту модели не идут: их пишет
-        харнесс, а не агент, и подписаны они не им.
+        Обычные плашки интерфейса не попадают в ленту. Записка об установке
+        адресована также агенту и остаётся входящей строкой от Hélène.
         """
+        from localharness.dialogue_continuity import update_event
         out = []
         for row in self.rows(limit):
-            if row.get("system"):
+            if row.get("system") and not (self.stream == ROOM_DEFAULT and update_event(row)):
                 continue
             who = str(row.get("sender_name") or "").strip() or (
                 self.agent_name if row.get("outgoing") else self.speaker)

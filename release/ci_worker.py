@@ -55,6 +55,15 @@ def main():
                         if not file.is_dir() and member.external_attr>>16&0o111:
                             file.chmod(0o755)
                 probe=Path(z.extract("Helene/tree/room_identity.py",work/"smoke"))
+                if target == 'windows-x86_64':
+                    runtime_dir = work/'smoke/Helene/runtime'
+                    git = runtime_dir/'git/cmd/git.exe'
+                    env = {k:v for k,v in os.environ.items() if k.upper() in ('WINDIR','SYSTEMROOT','COMSPEC','PATHEXT','TEMP','TMP')}
+                    win = Path(env['SYSTEMROOT'])
+                    env.update(PATH=os.pathsep.join(map(str,(runtime_dir,git.parent,win/'System32',win))),
+                               HOME=str(work),GIT_CONFIG_NOSYSTEM='1',GIT_ALLOW_PROTOCOL='file')
+                    for args in [('init','--bare','sample.git'),('clone','--local','--no-hardlinks','sample.git','copy')]:
+                        subprocess.run([git,*args],cwd=work,env=env,check=True)
                 browser = b"playwright==" in z.read("Helene/app/requirements-desk.txt")
                 acceptance = (
                     "import av, io, wave; assert av.__version__ == '18.0.0'; "

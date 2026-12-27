@@ -1,4 +1,4 @@
-import { t as uiText, locale, UiError } from "../lang/lang";
+import { t as uiText, tWire, locale, UiError } from "../lang/lang";
 // Текст и форматы — одна копия на окно, установщик, телефон и мини-апп.
 // Ни строчки DOM: всё здесь можно прогнать в node (app/test/*).
 
@@ -64,6 +64,7 @@ export function runControlNote(value: unknown): string {
 }
 
 const NOTICE_FIELDS: Record<string, readonly string[]> = {
+  update:["previous","version"],
   telegram_partial:["run","first","count","total","next"],
   speech_failed:[], speech_unknown:[], turn_incomplete:[], files_pending:["count","run"],
   paused:["run"], turn_failed:["run"], turn_cut:["run"], run_in_doubt:["run"], run_stopped:["run"], road_wait:["run","reason"], turn_cut_continue:["run","attempt","limit","chars","preview"], silence:["agent"], silence_reason:["agent","reason"],
@@ -79,7 +80,11 @@ export function systemNoticeText(value: unknown): string {
   const fields=NOTICE_FIELDS[r.kind];
   if(Object.keys(values).length!==fields.length||fields.some(key=>!Object.hasOwn(values,key))
     ||Object.values(values).some(v=>typeof v!=="string"&&(typeof v!=="number"||!Number.isFinite(v))))return "";
-  return uiText("notice."+r.kind,values as Record<string,string|number>);
+  const caption = uiText("notice."+r.kind,values as Record<string,string|number>);
+  if (r.kind !== "update") return caption;
+  // Keep old letters tied to their release. Never fetch prose from a channel.
+  const changes = tWire("update.changes."+values.version, "");
+  return changes ? caption + "\n" + changes : caption;
 }
 
 /** Consecutive self turns share a quiet line per local day and outcome.

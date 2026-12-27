@@ -22,6 +22,7 @@ import ast
 import json
 import os
 import re
+import runpy
 import sys
 import tempfile
 import unittest
@@ -275,13 +276,22 @@ class TechnicalMessage(unittest.TestCase):
         found(r'getenv\("PRAXIS_TAPE_CHARS", "5500"\)', core, 'лента: 5500')
         self.assertIn('5500', title['room_tape'])
 
-        # Stock skills in four languages; the scroll fix has its own stand; glm-5.4 is sighted in both twins.
+        # Stock skills in four languages; the scroll fix has its own stand.
         for kit in ('soul', 'soul.en', 'soul.fr', 'soul.zh'):
             self.assertTrue((DESK / 'resources' / kit / 'skills/INDEX.md').is_file(), kit)
         self.assertTrue((DESK / 'app/test/scroller-quiet-remeasure.test.mjs').is_file() and (DESK / 'ui-kit/feed/scroller.ts').is_file())
-        for twin in (DESK.parent / 'helene/core/llm.py', DESK.parent / 'praxis/llm.py'):
-            if twin.is_file():
-                found(r"_SIGHTED_EXACT_IDS = frozenset\(\{[^}]*'glm-5\.4'", twin.read_text(encoding='utf-8'), twin.name)
+
+    def test_glm54_image_support_in_both_twins(self):
+        goal = next(g for g in manifest()['goals'] if g['id'] == 'vision_glm54')
+        for frame in fl.LANGUAGES:
+            self.assertIn('glm-5.4', in_frame(goal, frame), frame)
+        # Importing `llm` twice would exercise the same cached module.
+        for twin in ('helene/core/llm.py', 'praxis/llm.py'):
+            with self.subTest(twin=twin):
+                accepts_images = runpy.run_path(str(DESK.parent / twin))['accepts_images']
+                self.assertIs(accepts_images(model='glm-5.4'), True)
+                self.assertIs(accepts_images(model='glm-5.3'), False)
+                self.assertIs(accepts_images(model='glm-5.4-text-only'), False)
 
 
 if __name__ == '__main__':

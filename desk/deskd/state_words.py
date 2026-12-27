@@ -11,6 +11,7 @@ FIELDS={
  'action.restart':(), 'action.settings':(), 'action.key':(), 'action.configure':(), 'action.signin':(),
  'alarm.reader_state':(), 'alarm.reader_pulse':(), 'alarm.restart_loop':('count',),
  'alarm.debt':('minutes','count'), 'alarm.long_silence':('minutes',), 'alarm.defer_storm':('count',),
+ 'alarm.inbox':('minutes',),
 }
 
 

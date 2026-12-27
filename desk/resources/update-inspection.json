@@ -1,5 +1,5 @@
 {
-  "version": "3.4.0",
+  "version": "3.7.1",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -21,11 +21,11 @@
   "goals": [
     {
       "id": "runtime",
-      "title": "Работоспособность после обновления: память читается, ход отвечает, доступные руки на месте; обновление не трогает твои правки, навыки и настройки",
+      "title": "После обновления доступны память, инструменты и настройки. Уточни, какая версия запущена.",
       "titles": {
-        "en": "Health after the update: memory is read, a turn answers, the available hands are in place; the update leaves your own edits, skills and settings alone",
-        "fr": "Bon fonctionnement après la mise à jour : la mémoire se lit, un tour répond, les mains disponibles sont en place ; la mise à jour ne touche ni tes modifications, ni tes compétences, ni tes réglages",
-        "zh": "更新后的运行状况：记忆可读、回合有响应、可用的手都在；更新不动你自己的修改、技能和设置"
+        "en": "Check that memory, tools and settings are available after the update and identify the running version.",
+        "fr": "Vérifie que la mémoire, les outils et les réglages restent disponibles et identifie la version en cours.",
+        "zh": "检查更新后的记忆、工具和设置是否可用，确认当前运行的版本。"
       }
     },
     {
@@ -66,11 +66,11 @@
     },
     {
       "id": "claude_window",
-      "title": "В чате текущий статус раскрывает шаги под сообщением. Справа те же шаги открывают JSON, а значок файлов открывает дерево и предпросмотр. Кадр и Навыки открываются своими кнопками. На узком экране чат занимает всю ширину. Проверь переходы, сохранение позиции чтения и остановку хода",
+      "title": "В шапке чата виден статус агента. В настройках можно повторить прерванную загрузку обновления или убрать отменённую попытку. Проверь наличие этих действий без запуска установки.",
       "titles": {
-        "en": "In chat, the live status opens the steps under the message. In the right panel the same steps open JSON, and the Files button opens the tree and preview. Frame and Skills open from their own buttons. On a narrow screen, chat uses the full width. Check navigation, reading position and stopping a turn",
-        "fr": "Dans la conversation, le statut en cours déroule les étapes sous le message. À droite, les mêmes étapes ouvrent le JSON et le bouton Fichiers ouvre l’arborescence et l’aperçu. Cadre et Compétences ont chacun leur bouton. Sur un écran étroit, la conversation occupe toute la largeur. Vérifie la navigation, la position de lecture et l’arrêt d’un tour",
-        "zh": "聊天中的实时状态在消息下方展开步骤。右侧面板的相同步骤可展开 JSON，文件按钮可打开文件树和预览。上下文帧和技能有各自的按钮。窄屏上聊天区域占满宽度。请检查页面切换、阅读位置和停止轮次"
+        "en": "The chat header shows agent status. Settings can retry an interrupted update download or dismiss a cancelled attempt. Check for these actions without starting an installation.",
+        "fr": "L’en-tête du chat affiche l’état de l’agent. Les réglages permettent de relancer un téléchargement interrompu ou de masquer une tentative annulée. Vérifie ces options sans lancer d’installation.",
+        "zh": "聊天顶部显示智能体状态。设置中可以重试中断的更新下载或移除已取消的下载记录。请检查这些操作是否可用，不要启动安装。"
       }
     },
     {
@@ -183,11 +183,11 @@
     },
     {
       "id": "vision_glm54",
-      "title": "`glm-5.4` — зрячая модель: вложенные картинки предлагаются ей на Z.ai Messages (проверено живьём 03.12). Список зрячих моделей теперь один во всём коде и держится тестом. Проверь на картинке в своей роли",
+      "title": "`glm-5.4` — зрячая модель: вложенные картинки предлагаются ей на Z.ai Messages (проверено живьём 03.12). Проверь на картинке в своей роли",
       "titles": {
-        "en": "`glm-5.4` is a sighted model: attached pictures are offered to it on Z.ai Messages (live-verified on 03.12). The list of sighted models is now one across the code and is held by a test. Check with a picture on your role",
-        "fr": "`glm-5.4` est un modèle voyant : les images jointes lui sont proposées sur Z.ai Messages (vérifié en conditions réelles le 03.12). La liste des modèles voyants n'en est plus qu'une dans tout le code, et un test la tient. Vérifie avec une image sur ton rôle",
-        "zh": "`glm-5.4` 是能看见图像的模型：在 Z.ai Messages 上会向它提供附带的图片（03.12 实测确认）。能看见图像的模型清单现在在整个代码里是同一份，并由测试守住。用一张图片在你的角色上确认"
+        "en": "`glm-5.4` is a sighted model: attached pictures are offered to it on Z.ai Messages (live-verified on 03.12). Check with a picture on your role",
+        "fr": "`glm-5.4` est un modèle voyant : les images jointes lui sont proposées sur Z.ai Messages (vérifié en conditions réelles le 03.12). Vérifie avec une image sur ton rôle",
+        "zh": "`glm-5.4` 是能看见图像的模型：在 Z.ai Messages 上会向它提供附带的图片（03.12 实测确认）。用一张图片在你的角色上确认"
       }
     },
     {
@@ -201,12 +201,17 @@
     },
     {
       "id": "compatibility",
-      "title": "Совместимость новой версии с собственными правками, памятью, навыками и настройками",
+      "title": "Проверь совместимость с местными правками и навыками. При чистой замене кода правки не переносятся автоматически.",
       "titles": {
-        "en": "Compatibility of the new version with your own edits, memory, skills and settings",
-        "fr": "Compatibilité de la nouvelle version avec tes propres modifications, ta mémoire, tes compétences et tes réglages",
-        "zh": "新版本与你自己的修改、记忆、技能和设置的兼容性"
+        "en": "Check compatibility with local edits and skills. A clean code replacement does not migrate edits automatically.",
+        "fr": "Vérifie la compatibilité avec les modifications locales et les compétences. Le remplacement par le code d’origine ne reporte pas automatiquement les modifications.",
+        "zh": "检查与本地修改和技能的兼容性。全新替换代码不会自动迁移本地修改。"
       }
     }
+  ],
+  "current_goals": [
+    "runtime",
+    "claude_window",
+    "compatibility"
   ]
 }

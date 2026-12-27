@@ -33,21 +33,32 @@ def update_agent_confirm(owner,id,sourceMode=None):
     return request(owner.current().tree,'confirm',root=owner.root,identity=id,source_mode=sourceMode,by='window')
 
 
-def cancel_waiting(owner):
+def cancel_waiting(owner, identity=None):
     """Revoke only a pending review continuation, never interrupt a file switch."""
     target = os.path.normcase(str(owner.root.resolve()))
     with _update_guard:
         pending = _waiting_updates.get(target)
-        if pending is not None:
-            pending.set()
-        return pending is not None
+        if pending is None or (identity is not None and identity != pending[0]):
+            return False
+        pending[1].set()
+        return True
 
 
-def update_cancel(owner):
+def update_cancel(owner, id=None):
     from . import desktop_update_request as jobs
-    job = jobs.status(owner.current().tree)
+    tree = owner.current().tree
+    job = jobs.status(tree)
+    if id is not None:
+        if id and job.get('state') not in jobs.ACTIVE and cancel_waiting(owner, id):
+            return {'ok': True, 'id': id, 'cancel_requested': True}
+        if not id or job.get('id') != id:
+            raise ValueError('No matching active job')
+        # The exact job's cancellation predicate observes the marker. Do not
+        # signal the installation-wide legacy waiter for another profile.
+        result = jobs.request(tree, 'cancel', root=owner.root, identity=id, by='observer')
+        return {'ok': True, 'id': id, 'cancel_requested': True, 'job_state': result['state']}
     if job.get('state') in jobs.ACTIVE:
-        jobs.request(owner.current().tree, 'cancel', root=owner.root, identity=job['id'], by='window')
+        jobs.request(tree, 'cancel', root=owner.root, identity=job['id'], by='window')
         cancel_waiting(owner)
         return {'ok': True, 'id': job['id'], 'cancel_requested': True}
     if not cancel_waiting(owner):
@@ -55,9 +66,50 @@ def update_cancel(owner):
     return {'ok': True}
 
 
+def update_reset(owner, id):
+    from .desktop_update_request import request
+    result = request(owner.current().tree, 'reset', root=owner.root, identity=id, by='window')
+    return {'ok': True, 'id': result['id']}
+
+
+def _controls(job, stage):
+    from . import desktop_update_request as jobs
+    stopping = bool(job.get('cancel_requested') or jobs.cancelled(job['tree'], job['id']))
+    cancellable = stage in ('attention', 'waiting_review', 'waiting_agent') or jobs.download_only(job)
+    return {**jobs.download_actions(job), 'cancel_requested': stopping,
+            'can_cancel': bool(job['state'] in jobs.ACTIVE and cancellable and not stopping)}
+
+
+def _download_counters(root, job):
+    from . import program_state, update_transfer
+    from .update_progress import status
+    # The final progress publication may be missing after a process exit.
+    # Receipt and cache are optional evidence, never an admission condition.
+    try:
+        measured = status(root, operation_id=job['id']) or {}
+    except (OSError, ValueError):
+        measured = {}
+    counters = {}
+    if measured.get('stage') == 'downloading':
+        counters = {k: measured[k] for k in ('asset', 'bytes', 'total_bytes') if k in measured}
+    url = job.get('download_url')
+    if not isinstance(url, str):
+        return counters
+    try:
+        name = _archive_name(root, urllib.parse.urlsplit(url))
+        if counters.get('asset', name) == name:
+            target = program_state.directory(root, 'downloads', create=False) / name
+            size = update_transfer.partial_size(target, job.get('download_sha256') or job.get('resolved_download_sha256'))
+            if size is not None:
+                counters.update(asset=name, bytes=size)
+    except (OSError, ValueError):
+        return counters  # Cannot establish a newer checkpoint. Keep the measured one.
+    return counters
+
+
 def update_progress(owner):
     from .update_progress import status
-    from .desktop_update_request import status as job_status
+    from .desktop_update_request import download_only, status as job_status
     tree=owner.current().tree
     job=job_status(tree)
     incoming=False
@@ -69,10 +121,18 @@ def update_progress(owner):
             and reference.get('program')==job.get('program') and reference.get('incoming')==str(owner.root.resolve()))
     current=(job.get('program')==str(owner.root.resolve()) and job.get('from_version')==version(owner.root))
     if job.get('id') and job.get('tree')==str(tree.resolve()) and (current or incoming):
+        if job['state'] == 'cancelled' and job.get('dismissed_at'):
+            return None
         # Admission owns the identity for downloads too. An old cancelled
         # overview must never hide a new failure or prevent closing that job.
-        value=(None if job['state'] in ('cancelled','attention','superseded','completed') else
+        # A proposal is not work, even if its recorded phase is 'requested'.
+        project_state = job['state'] in ('awaiting','declined','cancelled','attention','superseded','completed')
+        value=(None if project_state else
             status(owner.root) if incoming else status(owner.root,operation_id=job['id']))
+        if incoming and value and value.get('stage') in ('', 'downloading'):
+            # A switched programme can report native installer progress, but
+            # its latest download does not belong to the incoming handoff.
+            value = None
         if value:
             if incoming:value={**value,'receipt_id':value['id'],'id':job['id']}
             if job.get('operation')!='restore_upstream':
@@ -82,17 +142,30 @@ def update_progress(owner):
                     if current is not None and current.get('parent_job_id')==job['id']:
                         value={**value,'source_update':current}
                 except (OSError,ValueError,KeyError,TypeError):pass
-            return {**value,'job_state':job['state']}
-        stage=job['state'] if job['state'] in ('cancelled','attention','superseded','completed') else job.get('phase',job['state'])
+            return {**value, 'job_state':job['state'], **_controls(job, value['stage'])}
+        stage=job['state'] if project_state else job.get('phase',job['state'])
         restoring=job.get('operation')=='restore_upstream'
         noun='Восстановление' if restoring else 'Обновление'
         labels={'confirmed':'Задание принято','running':'Подготавливаю восстановление' if restoring else 'Подготавливаю обновление',
                 'cancelled':noun+' отменено','attention':noun+' требует внимания',
                 'superseded':'Прежнее задание заменено','completed':noun+' завершено'}
-        return {'id':job['id'],'target':str(owner.root.resolve()),'stage':stage,
+        controls = _controls(job, stage)
+        details = {key: job[key] for key in ('error_code', 'http_status') if key in job}
+        if controls['can_reset']:
+            details.update(_download_counters(owner.root, job))
+        return {**details, **controls, 'id':job['id'],'target':str(owner.root.resolve()),'stage':stage,
                 'job_state':job['state'],'label':labels.get(job['state'],noun+' · '+job['state']),
                 'error':job.get('error','')}
     value = status(owner.root)
+    # An unbound pointer can outlive a legacy IPC download or belong to a
+    # different profile. Only an admitted job above owns a download. Leave
+    # the shared receipt untouched for its owner and any subsequent install.
+    if value and value.get('stage') in ('', 'downloading'):
+        value = None
+    if download_only(job):
+        # A carried profile may retain a request for another programme.
+        if not value or value.get('id') == job.get('id'):
+            return None
     if value:
         from .source_update_activity import activity
         try:
@@ -114,7 +187,10 @@ def update_start(owner, url, sha256=None, sourceMode=None):
 
 def update_resume(owner,id):
     from . import desktop_update_request as jobs
-    return jobs.request(owner.current().tree,'resume',root=owner.root,identity=id)
+    from . import owner_stop
+    if getattr(owner, 'exiting', False) or owner.stop.is_set() or owner_stop.stopped():
+        raise InterruptedError('Owner stopped update')
+    return jobs.request(owner.current().tree,'resume',root=owner.root,identity=id,by='window')
 
 
 
@@ -235,27 +311,38 @@ def _download(url, target, expected='', progress=None):
     return download(download_http, url, target, expected, progress)
 
 
-def update_download(owner,url,sha256=None,extensions=None):
-    parsed=urllib.parse.urlsplit(url)
+def _archive_name(root, parsed):
     name=Path(urllib.parse.unquote(parsed.path)).name
     from .python_platform import asset_name, target, distribution
-    selected=target(owner.root)
-    flavor=distribution(owner.root)
+    selected=target(root)
+    flavor=distribution(root)
     ending=asset_name('',selected,flavor).removeprefix('Helene-')
     release=name[len('Helene-'):-len(ending)] if name.startswith('Helene-') and name.endswith(ending) else ''
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?',release) or name != asset_name(release,selected,flavor):
         raise ValueError('Expected an update archive for this application target')
+    return name
+
+
+def update_download(owner,url,sha256=None,extensions=None):
+    parsed=urllib.parse.urlsplit(url)
+    name=_archive_name(owner.root, parsed)
     from . import program_state
     folder=program_state.directory(owner.root,'downloads')
     from .update_progress import Progress
     job = getattr(owner, 'update_job', None)
     operation=job['id'] if job else uuid.uuid4().hex
-    report=None if getattr(owner,'prefetch_only',False) else Progress(program_state.progress(owner.root,operation),operation,owner.root,event=owner.event)
+    report=None if getattr(owner,'prefetch_only',False) else Progress(program_state.progress(owner.root,operation),
+        operation,owner.root,event=owner.event,cancelled=getattr(owner, 'update_cancelled', None) if job else None)
     if report:report.phase('downloading')
     selected=installed_extensions(owner.root) if extensions is None else extensions
     if not isinstance(selected,list) or any(s not in EXTENSION_ASSETS for s in selected):raise ValueError('Unknown extension selection')
     progress=report or getattr(owner,'prefetch_progress',None)
-    result=_download(url,folder/name,sha256 or asset_sha(url),progress)
+    if not sha256:
+        sha256 = asset_sha(url)
+        if job and job.get('download_url') == url:
+            from .desktop_update_request import checkpoint
+            checkpoint(owner, job, resolved_download_sha256=sha256)
+    result=_download(url,folder/name,sha256,progress)
     components=[]
     cache=folder/'components'/name.removesuffix('.zip');cache.mkdir(parents=True,exist_ok=True)
     from . import component_downloads
@@ -340,28 +427,37 @@ def _update_install(owner,path,forceExtensions=False,sourceMode=None):
     if archive.suffix.lower()!='.zip' or not archive.is_file():
         raise ValueError('Choose a Hélène update ZIP')
     job = getattr(owner, 'update_job', None)
+    operation=job['id'] if job else uuid.uuid4().hex
     if job and job.get('staging'):
         destination=Path(job['staging'])
     else:
-        identity=job['id'] if job else uuid.uuid4().hex
-        destination=(program_state.staging(owner.root,identity,folder_switch=True)
-                     if sourceMode=='clean' else program_state.staging(owner.root,identity))
-    if not program_state.staging_belongs(owner.root,destination):
+        destination=(program_state.staging(owner.root,operation,folder_switch=True)
+                     if sourceMode=='clean' else program_state.staging(owner.root,operation))
+    if job and job.get('release_move') is not None:
+        if sourceMode!='clean' or not job.get('staging'):
+            raise ValueError('Durable update staging identity differs')
+        destination=program_state.resume_release(owner.root,destination,operation,job['release_move'])
+    if program_state.temporary_stage(owner.root,destination):
+        if destination.name not in ('.helene-update-'+operation,'Helene-update-'+operation):
+            raise ValueError('Durable update staging identity differs')
+    elif sourceMode!='clean' or program_state.release_operation(owner.root,destination)!=operation:
         raise ValueError('Durable update staging identity differs')
     if sourceMode=='clean':
         from .clean_update import roots
         roots(owner.root,destination/'Helene')
-    resumed = bool(job and job.get('staging') and (destination/'extraction.json').is_file())
-    destination.mkdir(exist_ok=resumed)
+    receipt_path=program_state.helper_directory(destination/'Helene')/'extraction.json'
+    resumed = bool(job and job.get('staging') and receipt_path.is_file())
+    if job and not resumed and job.get('release_move') is not None:
+        raise ValueError('Retained extraction does not match the admitted package')
+    if not resumed:destination.mkdir()
     if job:
         from .desktop_update_request import checkpoint
-        checkpoint(owner, job, staging=str(destination), phase='preparing' if resumed else 'unpacking')
+        checkpoint(owner, job, staging=str(destination), phase='preparing' if resumed else 'unpacking',release_move=None)
     from .update_progress import Progress
-    operation=destination.name.removeprefix('.helene-update-').removeprefix('Helene-update-')
     progress=Progress(program_state.progress(owner.root,operation),operation,owner.root,event=owner.event)
     if resumed:
         from .package_notice import read
-        state = read(destination / 'extraction.json')
+        state = read(receipt_path)
         if state.get('archive_sha256') != job['archive_sha256']:
             raise ValueError('Retained extraction does not match the admitted package')
         return _prepare_handoff(owner, destination, state['verified'], progress, forceExtensions, sourceMode)
@@ -369,7 +465,9 @@ def _update_install(owner,path,forceExtensions=False,sourceMode=None):
     receipt=archive.with_name(archive.name+'.download.json')
     if receipt.is_file():
         value=json.loads(receipt.read_text(encoding='utf-8'))
-        if value.get('progress'):
+        # An admitted job already has its own receipt. The cache may have been
+        # written by another profile; do not attach to it or unlink our own.
+        if value.get('progress') and not job:
             previous=Path(value['progress']).resolve()
             if not program_state.progress_belongs(owner.root,previous):
                 raise ValueError('Download progress receipt differs')
@@ -409,10 +507,17 @@ def _update_install(owner,path,forceExtensions=False,sourceMode=None):
         if not job or not prepared_update.take(owner.root,destination,archives,job['archive_sha256']):
             for item in archives:
                 verified.update(_extract(item,destination,progress,verify=sourceMode!='clean'))
+        extraction={'archive_sha256':job['archive_sha256'],'verified':verified} if job else None
+        scratch=destination
+        if sourceMode=='clean':
+            from .python_platform import require_runtime
+            require_runtime(destination/'Helene',owner.root)
+            destination=program_state.release_stage(owner.root,destination,operation,owner=owner,extraction=extraction)
         if job:
-            from .package_notice import write
-            write(destination / 'extraction.json', {'archive_sha256':job['archive_sha256'], 'verified':verified})
-            checkpoint(owner, job, phase='staged')
+            if destination==scratch:
+                from .package_notice import write
+                write(destination/'extraction.json',extraction)
+            checkpoint(owner, job, staging=str(destination), phase='staged',release_move=None)
         return _prepare_handoff(owner,destination,verified,progress,forceExtensions,sourceMode)
     except BaseException as exc:
         progress.phase('failed',error=str(exc),previous_application_open=True)
@@ -587,8 +692,10 @@ def _prepare_code(old,new_root,progress,sourceMode=None,forceExtensions=False,ca
         before_review = selected()
         cancelled = cancelled or threading.Event()
         target = os.path.normcase(str(old.resolve()))
+        receipt = getattr(progress, 'value', None)
+        waiter = (receipt.get('id') if isinstance(receipt, dict) else None, cancelled)
         with _update_guard:
-            _waiting_updates[target] = cancelled
+            _waiting_updates[target] = waiter
         try:
             from .agent_source_update import AgentResolutionPending
             from .package_notice import read
@@ -619,7 +726,7 @@ def _prepare_code(old,new_root,progress,sourceMode=None,forceExtensions=False,ca
             raise
         finally:
             with _update_guard:
-                if _waiting_updates.get(target) is cancelled:
+                if _waiting_updates.get(target) is waiter:
                     _waiting_updates.pop(target, None)
         if cancelled.is_set():
             raise RuntimeError('Update review was cancelled; previous application remains open')
@@ -643,8 +750,8 @@ def _discard_extraction(owner, destination):
     import shutil
     from .update_io import remove_created_file
     destination = Path(destination)
-    from .program_state import staging_belongs
-    if not staging_belongs(owner.root,destination):
+    from .program_state import temporary_stage
+    if not temporary_stage(owner.root,destination):
         raise ValueError('Unexpected update extraction directory')
     def readonly(function, path, failure):
         if function is not os.unlink or not isinstance(failure[1], PermissionError):
@@ -659,9 +766,10 @@ def _launch_handoff(owner, destination, new_root, interpreter, progress):
     from . import session_exit
     if getattr(owner,'exiting',False) or session_exit.requested(owner.root):
         raise InterruptedError('Owner exited before update handoff')
-    folder = owner.root.resolve().parent
-    # Copy the helper outside the live installation before replacing its files.
-    helper = destination / 'python_source_updater.py'
+    from .program_state import helper_directory
+    # The clean switch keeps the new programme, unlike the disposable overlay.
+    scratch = helper_directory(new_root)
+    helper = scratch / 'python_source_updater.py'
     shutil.copy2(new_root/'app/localharness/python_source_updater.py',helper)
     admission_name='updater-admitted-'+uuid.uuid4().hex+'.json'
     argv=[str(interpreter),str(helper),'--old',str(owner.root),'--new',str(new_root),
@@ -675,7 +783,7 @@ def _launch_handoff(owner, destination, new_root, interpreter, progress):
     browser_mode=job.get('browser_mode',False) if job else getattr(owner,'browser_mode',False)
     if browser_mode:argv.append('--browser')
     # Verified input ZIPs remain a reusable cache, not disposable updater output.
-    log=destination/'update.log'
+    log=scratch/'update.log'
     with log.open('ab') as output:
         from .update_process import python_launch
         argv,cwd=python_launch(argv,destination)
@@ -683,7 +791,7 @@ def _launch_handoff(owner, destination, new_root, interpreter, progress):
             stdout=output,stderr=subprocess.STDOUT,
             creationflags=background_flags(),
             start_new_session=os.name!='nt')
-    admitted = await_admission(child,destination,owner.root,receipt_name=admission_name)
+    admitted = await_admission(child,scratch,owner.root,receipt_name=admission_name)
     if job:
         checkpoint(owner, job, phase='handoff', helper=admitted)
     predicate = getattr(owner, 'update_cancelled', None)

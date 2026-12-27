@@ -831,10 +831,18 @@ def worktree_has_work(pid: str) -> bool:
     Некоммитнутое — это работа. Уборщик не имеет права её оценивать.
     """
     wt = worktree_path(pid)
-    if not wt.exists():
+    try:
+        wt.stat()
+    except FileNotFoundError:
         return False
-    probe = _git("-C", str(wt), "status", "--porcelain")
-    return probe.returncode == 0 and bool((probe.stdout or "").strip())
+    except OSError:
+        return True
+    try:
+        probe = _git("-C", str(wt), "status", "--porcelain", "--untracked-files=all")
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    # An unreadable directory may produce a warning with a zero exit status.
+    return bool(probe.returncode or probe.stderr or probe.stdout)
 
 
 def _env_disposable(wt: Path) -> bool:
@@ -860,17 +868,21 @@ def _cleanup(pid: str, drop_branch: bool, *, spare_live_work: bool = False) -> b
     Разница ровно в том, кто распорядился: человек или расписание.
     """
     if spare_live_work and worktree_has_work(pid):
-        log.warning("selfdev: оболочку %s не трогаю — в её worktree есть правки", pid)
+        log.warning("selfdev: не подтверждена чистота worktree %s", pid)
         return False
     wt = worktree_path(pid)
     if wt.exists():
         if not _env_disposable(wt):
             log.warning('proposal %s cleanup deferred: .env', pid)
             return False
-        _git("worktree", "remove", "--force", str(wt))
-    _git("worktree", "prune")
-    if drop_branch:
-        _git("branch", "-D", f"proposal/{pid}")
+        # Recheck at removal: a writer may have arrived since status.
+        flags = () if spare_live_work else ("--force",)
+        if _git("worktree", "remove", *flags, str(wt)).returncode:
+            return False
+    if _git("worktree", "prune").returncode:
+        return False
+    if drop_branch and _git("branch", "-D", f"proposal/{pid}").returncode:
+        return False
     return True
 
 
@@ -914,7 +926,11 @@ def reconcile() -> dict:
         if pid in at_work or worktree_has_work(pid):
             spared += 1
             continue
-        if _git("rev-parse", "--verify", "-q", branch).returncode != 0:
+        branch_status = _git("rev-parse", "--verify", "-q", branch).returncode
+        if branch_status not in (0, 1):
+            spared += 1
+            continue
+        if branch_status == 1:
             if not _cleanup(pid, drop_branch=False, spare_live_work=True):
                 spared += 1
                 continue

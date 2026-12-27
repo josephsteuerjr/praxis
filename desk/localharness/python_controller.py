@@ -54,6 +54,7 @@ class Controller:
         self.publishers = {}
         self.transfer_lock=threading.Lock()
         self.resume_lock=threading.Lock()
+        self.update_watch_lock=threading.Lock()  # old download may still be closing on engine restart
         self.status_lock=threading.Lock()
         self.owner_status=None
         self.status_seen=0.0

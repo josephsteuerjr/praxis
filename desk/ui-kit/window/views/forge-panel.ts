@@ -15,7 +15,7 @@ export interface ForgeUnit {
   started?: number; created?: string; finished?: string;
   observation?: { generation?: string; phase?: string; tool?: string; observed_at?: string; iteration?: number };
   result_ref?: ForgeRef; request_ref?: ForgeRef; payload_refs?: Record<string, ForgeRef>;
-  liveness?: {state: string; observed_at?: string; basis?: string; error?:string}; process_liveness?: string;
+  liveness?: {state: string; observed_at?: string; basis?: string; error?:string; archived_error?:boolean}; process_liveness?: string;
 }
 export interface ForgeTask {
   id: string; kind?: string; goal?: string; status?: string; agents: ForgeUnit[]; max_active_workers?: number; control?: {action?: string};
@@ -527,6 +527,7 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
         line: String(unit.recovery.diagnostic.line ?? '—'), offset: String(unit.recovery.diagnostic.offset ?? '—')}) : uiText('forge.history.refused')) +
         ' · ' + unit.recovery.diagnostic.code + (unit.recovery.diagnostic.journal_sha256 ? '\nSHA-256 '+unit.recovery.diagnostic.journal_sha256 : '') : '') +
       (unit.stale_dispositions ? uiText("ui.ui.kit.window.views.forge.panel.bba46ad410", {p0: String(unit.stale_dispositions)}) : "");
+    if (live?.archived_error) view.meta.textContent += '\n' + uiText('forge.liveness.archived', {id: task.id + '/' + unit.id});
     const mesh = meshProgress(unit);
     if (mesh) view.meta.textContent = mesh + '\n' + view.meta.textContent;
     view.brief.textContent = unit.subtask || uiText("ui.ui.kit.window.views.forge.panel.0d6bd2b100");

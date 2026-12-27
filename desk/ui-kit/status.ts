@@ -8,6 +8,7 @@ const fields:Record<string,readonly string[]>={
   'action.restart':[],'action.settings':[],'action.key':[],'action.configure':[],'action.signin':[],
   'alarm.reader_state':[],'alarm.reader_pulse':[],'alarm.restart_loop':['count'],
   'alarm.debt':['minutes','count'],'alarm.long_silence':['minutes'],'alarm.defer_storm':['count'],
+  'alarm.inbox':['minutes'],
 };
 const record=(value:unknown):Record<string,unknown>|null=>value!==null&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:null;
 const literal=(value:unknown)=>typeof value==='string'?value:'';
@@ -34,6 +35,28 @@ export function agentStatePhrase(value:unknown):string{
   const row=record(value),view=record(row?.display_phrase),kind=literal(view?.kind);
   return (kind.startsWith('action.')||kind.startsWith('alarm.')?'':statusWords(view))||literal(row?.phrase);
 }
+
+/** Activity can refine a live turn, never replace sleep, a warning or a later turn. */
+export function headerPhrase(state: {
+  level: string;
+  display_phrase?: unknown;
+  runner?: { alive: boolean; busy: boolean; run: string };
+  activity?: { run_id: string; phase: string } | null;
+}): string {
+  const {runner, activity} = state;
+  // The longer caption starts with “Connected”; clipping there would invert the message.
+  if (record(state.display_phrase)?.kind === 'paused' && statusWords(state.display_phrase)) {
+    return uiText('ui.ui.kit.autonomy.7c68889f13');
+  }
+  if (state.level === 'live' && runner?.alive && runner.busy && runner.run &&
+      runner.run !== 'sleep' && activity?.run_id === runner.run) {
+    if (activity.phase === 'model') return uiText('ui.ui.kit.window.main.e497673800');
+    if (activity.phase === 'tool') return uiText('ui.ui.kit.window.main.33639ee7ba');
+    return uiText('ui.ui.kit.window.main.0232a30541');
+  }
+  return agentStatePhrase(state) || uiText('status.reader_failed');
+}
+
 export function stateActionLabel(value:unknown):string{
   const row=record(value),view=record(row?.display_label);
   return (literal(view?.kind).startsWith('action.')?statusWords(view):'')||literal(row?.label);

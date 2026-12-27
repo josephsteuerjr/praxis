@@ -282,7 +282,8 @@ def _staging_producers(job, old, trees):
     from .program_state import staging_belongs
     try:staging = _plain(job['staging'])
     except (OSError, ValueError, TypeError):return [], ['unidentified-staging'], {}
-    if not staging_belongs(old, staging):return [], ['staging-leaves-old-programme-scope'], {}
+    operation=('recovery-' if job.get('operation')=='restore_upstream' else '')+str(job.get('id') or '')
+    if not staging_belongs(old, staging,operation=operation):return [], ['staging-leaves-old-programme-scope'], {}
     target = staging/'Helene/code-transition-plan.json'
     record = read(_plain(target))
     if not isinstance(record.get('plans'), list):return [], ['staging-producer-manifest-missing'], {}

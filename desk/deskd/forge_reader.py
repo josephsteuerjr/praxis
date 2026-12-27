@@ -236,6 +236,9 @@ def live_workers(tree: Path) -> dict:
             incomplete = True
     result = {"workers": workers, "incomplete": incomplete, "valid_ms": valid_ms}
     if "history" in index:
+        # Keep the legacy whole-snapshot flag for API clients. A damaged
+        # archive hint alone is not a failure to read today's workers.
+        result["workers_incomplete"] = incomplete
         history = index["history"]
         result["history"] = []
         if not isinstance(history, list):
@@ -297,6 +300,11 @@ def _unit(folder: Path, task_id: str) -> dict:
         liveness = {'state': 'unknown', 'basis': 'no_owner_observation'}
     if live_error is not None:
         liveness = live_error
+    # The coordinator archives a damaged observation before replacing it.
+    # The marker stays with the participant even after it leaves the live index.
+    marker = folder / 'liveness-error.json'
+    if not marker.is_symlink() and marker.is_file():
+        liveness['archived_error'] = True
     try:
         observed=dt.datetime.fromisoformat(str(liveness.get('observed_at')).replace('Z','+00:00'))
         fresh=-5<=(dt.datetime.now(dt.timezone.utc)-observed).total_seconds()<15

@@ -12,4 +12,6 @@
 .source-mode-card:focus-within{outline:2px solid var(--accent);outline-offset:3px}
 .source-mode-card:has(input:disabled){opacity:.6;cursor:default}
 .source-mode-cards:disabled .source-mode-card{cursor:default}
+.update-progress-row:has(.receipt:not(:empty),button:not([hidden])){margin-block:10px}
+.update-progress-row>.receipt{flex-basis:100%}
 @media(max-width:560px){#view .settings .source-mode-cards .choice.source-mode-grid{grid-template-columns:minmax(0,1fr)}}

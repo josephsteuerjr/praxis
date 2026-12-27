@@ -180,20 +180,33 @@ def restore_owned(owner,*,operation=''):
         if target in python_updates._update_targets:
             raise RuntimeError('Python update is already preparing or handed off for this installation')
         python_updates._update_targets.add(target)
-    new=None;progress=None
+    new=None;progress=None;scratch_id=None
     try:
         _require_owner(owner)
         progress=Progress(program_state.progress(root,operation),operation,root,event=getattr(owner,'event',None))
         progress.phase('preparing',label='Возвращаю чистые исходники')
         if job:
             from .desktop_update_request import checkpoint
-            checkpoint(owner,job,phase='preparing',
-                staging=str(program_state.staging(root,'recovery-'+operation,folder_switch=True)),progress=str(progress.path))
-        new=stage(root,operation,check=lambda:_require_owner(owner),progress=progress,folder_switch=True)
-        _require_owner(owner)
+            temporary=program_state.staging(root,'recovery-'+operation,folder_switch=True)
+            if job.get('staging') and Path(job['staging'])!=temporary:
+                # The former staging name became free when this job moved to
+                # the permanent folder. Never rebuild or launch a second copy.
+                raise ValueError('Restore differs from the admitted clean installation job')
+            checkpoint(owner,job,phase='preparing',staging=str(temporary),progress=str(progress.path))
+        if job and job.get('release_move') is not None:
+            new=program_state.resume_release(root,temporary,'recovery-'+operation,job['release_move'])/'Helene'
+        else:
+            new=stage(root,operation,check=lambda:_require_owner(owner),progress=progress,folder_switch=True)
+            scratch_id=program_state._file_id(new.parent)
+            _require_owner(owner)
+            new=program_state.release_stage(root,new.parent,'recovery-'+operation,owner=owner)/'Helene'
+        if job:checkpoint(owner,job,staging=str(new.parent),release_move=None)
         return python_updates._prepare_handoff(owner,new.parent,{},progress,False,sourceMode='clean')
     except BaseException as exc:
-        if new is not None and new.parent.exists():python_updates._discard_extraction(owner,new.parent)
+        if (new is not None and scratch_id and not (job and job.get('release_move'))
+                and new.parent.exists() and program_state.temporary_stage(root,new.parent)
+                and program_state._file_id(new.parent)==scratch_id):
+            python_updates._discard_extraction(owner,new.parent)
         with python_updates._update_guard:python_updates._update_targets.discard(target)
         if progress:progress.phase('failed',error=str(exc),previous_application_open=True)
         raise

@@ -36,6 +36,9 @@ const makeObserver=new Function('shell',`
  ${controls}
  const pythonUpdate=true,activityScope=()=> 'private-selected',settingsScope='private-selected';
  const updOut={isConnected:true,textContent:'new admission'},cancelUpdate={},dlBtn={},restoreUpstream={},timers=[];
+ const feedOut={},resumeUpdate={},resetUpdate={},refreshUpdate={},checkUpdate={},showDetail=()=>{};
+ const modeChoice={configure(){}},showMode=()=>{},loadSourceModes=async()=>{},clearTimeout=()=>{};
+ let sourceMode;
  const setTimeout=(fn,ms)=>timers.push({fn,ms}),renderSettingsWork=()=>{},humanError=e=>({text:e.message});
  let progressUpdate;
  ${poller}
@@ -87,5 +90,5 @@ errors[1].resolve({id:'accepted-restore',stage:'requested',label:'Current queued
 errors[0].reject(Error('old read failed'));await oldError;
 assert.equal(orderedError.updOut.textContent,'Current queued Restore','an older request error cannot replace newer progress');
 assert.match(frame,/observedUpdateId = admitted\?\.state === 'admitted' \? admitted\.operation_id/);
-assert.match(frame,/Задание принято\. Ход восстановления появится здесь\./);
+assert.match(frame,/Восстанавливаем чистый код текущей версии\. Выбор режима обновления на это не влияет\./);
 console.log('Restore progress: operation identity and ordered generations, unbound/bound overlap, new submission invalidation, lost reply/rejoin, matching completion and stale error PASS');
