@@ -420,9 +420,11 @@ class FoldRunReceiptsAndBusy(RaceBase):
 
     def test_exception_receipt_and_busy_cleared(self):
         self.seed(); prepared = self.prepare(); before = self.hot_ids()
-        with mock.patch.object(ml, "_write_compact", side_effect=OSError("injected writer refusal")):
-            with self.assertRaisesRegex(OSError, "injected writer refusal"):
-                ml.apply_authored_fold(ROOM, prepared["selection"], "retained author text")
+        with mock.patch.object(ml, "_write_compact", side_effect=OSError("injected writer refusal")) as writer:
+            refusal = ml.apply_authored_fold(ROOM, prepared["selection"], "retained author text")
+        writer.assert_called_once()
+        self.assertEqual(refusal, dict(ok=False, reason="compact_readback_failed", folded=0,
+                                       retained_text="retained author text"))
         self.assertEqual(self.hot_ids(), before)
         self.assertFalse(self.coverage_counts())
         out = ml.apply_authored_fold(ROOM, prepared["selection"], "explicit retry after repair")

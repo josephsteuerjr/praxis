@@ -3908,5 +3908,14 @@
   "sleep.handover.choice": "夜间工作的两个阶段之间，你可以先处理一轮等待中的对话。对话内容和紧急程度未知。只回答 TAKE 或 STAY。TAKE 表示现在处理，随后继续工作；STAY 表示留在常规队列中。",
   "sleep.handover.wait": "已完成阶段：{stage}。已等待秒数：{seconds}。来源：{kind}（window 表示所有者窗口，owner_dm 表示所有者私聊，dm 表示其他私聊，group 表示群内有人直接发来消息）。",
   "work.desk.window": "你回到了自己的笔记。用 work(action=show) 阅读，决定下一步并用 work 记录决定。没有人等着接收报告。用 task_control(done) 附上依据并结束本轮。",
-  "native.updates.changes.3.7.1": "Hélène 系统消息 · {previous} → {version}\n3.7.0 · 任务和承诺的回复集中在工作视图中。聊天中新增唤醒历史。智能体可以在个人桌面上记下想法，自行决定何时回顾。\n3.7.1 · 从启动开始，顶部会显示智能体状态。可在设置中继续中断的下载或移除已取消的更新记录。使用全新代码更新时，新文件夹名称会包含版本号。\n用户的聊天中也会显示这份摘要。它不授予任何新权限。检查时只读取本地数据，不要进行更改、调用外部服务或重新安装。"
+  "native.updates.changes.3.7.1": "Hélène 系统消息 · {previous} → {version}\n3.7.0 · 任务和承诺的回复集中在工作视图中。聊天中新增唤醒历史。智能体可以在个人桌面上记下想法，自行决定何时回顾。\n3.7.1 · 从启动开始，顶部会显示智能体状态。可在设置中继续中断的下载或移除已取消的更新记录。使用全新代码更新时，新文件夹名称会包含版本号。\n用户的聊天中也会显示这份摘要。它不授予任何新权限。检查时只读取本地数据，不要进行更改、调用外部服务或重新安装。",
+  "schema.tool.memory_check.description": "只读检查每日事件日志中可能阻止记忆压缩的损坏。仅返回日期和问题，不返回消息。未发现问题不代表摘要已经过验证，也不能恢复丢失的事件。",
+  "schema.tool.purpose.memory_check": "只读检查每日事件日志",
+  "schema.tool.memory_repair.description": "仅修复单份事件日志中已证实可无损修复的格式错误。先阅读 preview 的结果。apply 会保存备份；仅当修复后的文件未再更改时才能执行 undo。若可能有数据丢失，请停止并寻找完整原件，切勿编造事件。",
+  "schema.tool.memory_repair.action": "preview（默认）：只读预览。apply：执行预览的修复。undo：从备份还原。",
+  "schema.tool.memory_repair.day": "memory_check 返回的日志日期（YYYY-MM-DD），不可传入文件路径。",
+  "schema.tool.memory_repair.token": "preview 时省略。apply 时原样传入 preview 返回的 token，undo 时原样传入 apply 返回的 token。",
+  "schema.tool.purpose.memory_repair": "预览、执行或撤销无损日志修复",
+  "memory.health.private": "仅可在与所有者的私聊中使用 memory_check 和 memory_repair。",
+  "native.updates.changes.3.7.2": "Hélène 系统消息 · {previous} → {version}\n3.7.0 · 任务和承诺的回复集中在工作视图中。聊天中新增唤醒历史。智能体可以在个人桌面上记下想法，自行决定何时回顾。\n3.7.1 · 从启动开始，顶部会显示智能体状态。可在设置中继续中断的下载或移除已取消的更新记录。使用全新代码更新时，新文件夹名称会包含版本号。\n3.7.2 · 记忆压缩失败时，智能体可以定位损坏的日志记录。在私聊中，智能体可以检查记忆，备份后修复记录分隔符。关闭唤醒卡片时会释放已渲染的步骤。\n用户的聊天中也会显示这份摘要。它不授予任何新权限。检查时只读取本地数据，不要进行更改、调用外部服务或重新安装。"
 }

@@ -3908,5 +3908,14 @@
   "sleep.handover.choice": "882284bcb3c97f54",
   "sleep.handover.wait": "e9fb8bc919787147",
   "work.desk.window": "83a4b7ecc0f3dc68",
-  "native.updates.changes.3.7.1": "ac351362f2c4209c"
+  "native.updates.changes.3.7.1": "ac351362f2c4209c",
+  "schema.tool.memory_check.description": "6b9840633caf1583",
+  "schema.tool.purpose.memory_check": "ef7b28ca7cefac98",
+  "schema.tool.memory_repair.description": "b0fc53d37ff5e934",
+  "schema.tool.memory_repair.action": "a13e454bbec55ab0",
+  "schema.tool.memory_repair.day": "9f012363ed49e8b7",
+  "schema.tool.memory_repair.token": "c2ecd277c228e238",
+  "schema.tool.purpose.memory_repair": "db010bc9f82fdea5",
+  "memory.health.private": "dbe537765d13d080",
+  "native.updates.changes.3.7.2": "8cd9741a59969a0d"
 }

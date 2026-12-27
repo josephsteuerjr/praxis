@@ -1992,6 +1992,58 @@ def _fold_review_complete(manager, run_id: str, selection: str) -> bool:
     return False
 
 
+def _memory_health_turn(ctx, *, dispatch=False) -> bool:
+    """The owner's private chat, not a group, an own hour or a saved schema.
+
+    Do not reread a potentially large snapshot for every catalog projection.
+    Before touching any journal revalidate the installed owner's binding, as
+    for scheduled mail. A native window has no numeric Telegram principal.
+    """
+    current = run_context.current_run()
+    if (ctx is None or ctx is not _TURN_CHANNEL.get() or not ctx.owner or not ctx.owner_audience
+            or ctx.praxis_self or not ctx.chat_id or ctx.telegram_group_source or ctx.telegram_root_group
+            or getattr(current, 'kind', None) != 'chat_turn' or getattr(current, 'scope', None) != 'owner'
+            or getattr(current, 'origin_chat_id', None) != str(ctx.chat_id)
+            or getattr(current, 'delivery_chat_id', None) != str(ctx.chat_id)
+            or getattr(current, 'principal_id', None) != (_active_principal_id() or 'unknown')
+            or not _is_human_owner()):
+        return False
+    continuity = globals().get('_helene_continuity')
+    if continuity is not None:
+        clock = getattr(continuity, 'alarm_clock', None)
+        return bool(clock and (not dispatch or clock.admits_owner(current, ctx)))
+    # Standalone core: the actual private peer must be the configured owner.
+    return str(ctx.chat_id) == _active_principal_id()
+
+
+def _memory_health_refusal() -> str:
+    return _noted('refused', json.dumps(dict(ok=False, status='refused',
+        reason='private_owner_turn_required', hint=frame_language.text('memory.health.private')),
+        ensure_ascii=False))
+
+
+@frame_language.pinned
+def tool_memory_check() -> str:
+    if not _memory_health_turn(_TURN_CHANNEL.get(), dispatch=True):
+        return _memory_health_refusal()
+    import memory_health
+    result = memory_health.check()
+    # A completed scan can diagnose damage. It never confirms a repair.
+    outcome = 'ok' if result['status'] in ('clean', 'damaged') else 'failed'
+    return _noted(outcome, json.dumps(result, ensure_ascii=False))
+
+
+@frame_language.pinned
+def tool_memory_repair(day: str, action: str = 'preview', token: str = '') -> str:
+    if not _memory_health_turn(_TURN_CHANNEL.get(), dispatch=True):
+        return _memory_health_refusal()
+    import memory_health
+    result = memory_health.repair(action=action, day=day, token=token)
+    outcome = {'preview': 'ok', 'applied': 'confirmed', 'undone': 'confirmed',
+               'unverified': 'in_doubt', 'refused': 'refused'}.get(result['status'], 'unknown')
+    return _noted(outcome, json.dumps(result, ensure_ascii=False), result.get('day', ''))
+
+
 @frame_language.pinned
 def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text: str = "",
                         tier: int | None = None, since: str = "", limit: int = 0, selection: str = "",
@@ -2027,6 +2079,8 @@ def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text
                                        'instruction': frame_language.text('memory.fold.read_pages'),
                                        'retained_text': text}, ensure_ascii=False)
             out = memory_life.apply_authored_fold(where, selection, text)
+        if out.get('next_step') == 'memory_check' and not _memory_health_turn(_TURN_CHANNEL.get()):
+            out = _private_check_hint(out)
         return json.dumps(out, ensure_ascii=False)
     if op == "list":
         if not where:
@@ -2113,6 +2167,13 @@ def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text
     return frame_language.text('memory.result.compact_action')
 
 
+def _private_check_hint(out: dict) -> dict:
+    # A bad day can belong to a completely unrelated conversation.
+    safe = dict(out, next_step='private_owner_check', hint=frame_language.text('memory.health.private'))
+    safe.pop('evidence_issue', None)
+    return safe
+
+
 def _group_compact_result(out: dict) -> str:
     tool_report.note(outcome='ok' if out.get('ok') is True else 'refused')
     return json.dumps(out, ensure_ascii=False, separators=(',', ':'))
@@ -2155,6 +2216,8 @@ def tool_compact_write(snapshot: str, text: str) -> str:
     if result.get('ok'):
         # The recap is already in the call; its source IDs live in the compact.
         result = {k: v for k, v in result.items() if k not in {'recap', 'source_ids'}}
+    elif result.get('next_step') == 'memory_check':
+        result = _private_check_hint(result)
     elif result.get('proof_changed'):
         result = dict(result, hint=frame_language.text('memory.group.changed'))
     return _group_compact_result(result)
@@ -3799,7 +3862,10 @@ def tool_my_capabilities() -> str:
                 offered = [str(t.get("name") or "") for t in catalog]
             except Exception:
                 offered = None   # лучше промолчать о руках, чем соврать про них
-        return capabilities.describe(_active_scope(), offered=offered)
+        description = capabilities.describe(_active_scope(), offered=offered)
+        if _MEMORY_HEALTH_NAMES.issubset(offered or ()) and _memory_health_turn(ctx):
+            description += '\n' + frame_language.text('memory.health.private')
+        return description
     except Exception as e:
         log.warning("my_capabilities упал", exc_info=True)
         return frame_language.text('control.result.capabilities_error', error=type(e).__name__)
@@ -7313,6 +7379,8 @@ TOOL_IMPL = {
     'journal': tool_journal,
     'manage_notes': tool_manage_notes,
     'memory_compact': tool_memory_compact,
+    'memory_check': tool_memory_check,
+    'memory_repair': tool_memory_repair,
     'compact_prepare': tool_compact_prepare,
     'compact_write': tool_compact_write,
     'stay_silent': tool_stay_silent,
@@ -8803,6 +8871,31 @@ MEMORY_COMPACT_TOOL = {
 }
 
 
+MEMORY_CHECK_TOOL = {
+    'name': 'memory_check',
+    'description': ('Check daily event journals for damage that can block memory compaction. '
+                    'Read only. Returns days and issues, not messages. A clean result does not '
+                    'verify recaps or recover lost events.'),
+    'input_schema': dict(_obj({}, []), additionalProperties=False),
+}
+
+MEMORY_REPAIR_TOOL = {
+    'name': 'memory_repair',
+    'description': ('Repair only provably lossless formatting defects in one event journal. '
+                    'Read preview first. Apply saves a backup; undo requires an unchanged repaired file. '
+                    'If data may be missing, stop and seek an intact original. Never invent events.'),
+    'input_schema': dict(_obj({
+        'day': {'type': 'string', 'description': 'Journal day from memory_check (YYYY-MM-DD), never a file path.'},
+        'action': {'type': 'string', 'enum': ['preview', 'apply', 'undo'],
+                   'description': 'preview (default): inspect without writing. apply: perform the previewed repair. undo: restore the backup.'},
+        'token': {'type': 'string', 'description': 'Omit for preview. For apply use the exact token from preview; for undo use the token from apply.'},
+    }, ['day']), additionalProperties=False),
+}
+
+_MEMORY_HEALTH_TOOLS = (MEMORY_CHECK_TOOL, MEMORY_REPAIR_TOOL)
+_MEMORY_HEALTH_NAMES = frozenset(t['name'] for t in _MEMORY_HEALTH_TOOLS)
+
+
 COMPACT_PREPARE_TOOL = {
     'name': 'compact_prepare',
     'description': (
@@ -9820,6 +9913,8 @@ def _hands_contract_text(ctx: 'ChannelContext | None' = None) -> str:
                              'compact_prepare, compact_write' if group and n == 'memory_compact' else n
                              for n in names) + "."
                          for label, names in HAND_GROUPS)
+    if _memory_health_turn(ctx):
+        families += '\n' + frame_language.text('memory.health.private')
     if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2" and not work_desk.is_desk(
             getattr(run_context.current_run(), 'work_id', None)):
         families += "\n" + frame_language.text("work.schema") + " " + frame_language.text("work.wait")
@@ -9881,6 +9976,8 @@ def _bind_tool_catalog(ctx: "ChannelContext", override: list | None = None, *,
     if tools is None:
         tools = catalog_tools_for(ctx, include_profile=False)
     unavailable = {'memory_compact'} if _ordinary_telegram_group(ctx) else _GROUP_COMPACT_NAMES
+    if not _memory_health_turn(ctx):
+        unavailable = unavailable | _MEMORY_HEALTH_NAMES
     catalog = {t["name"]: t for t in tools if isinstance(t, dict) and t.get("name")
                and "type" not in t and t['name'] not in unavailable}
     token = _TOOL_CATALOG.set(catalog)
@@ -12904,7 +13001,7 @@ def _desk_in_trace(trace):
 def _tool_trace_line(name: str, call_input: dict, out, *, execution=None) -> str:
     """Строка сводки одного тул-колла ТЕКУЩЕГО хода — что голос реально вызвала и увидела.
     Она нужна для точной причинности и outbound data-authority; основной контекст хода не режет."""
-    if name in _GROUP_COMPACT_NAMES:
+    if name in _GROUP_COMPACT_NAMES or name in _MEMORY_HEALTH_NAMES:
         # This trace re-enters the next turn; never replay the private draft,
         # source text or snapshot as standing context.
         try:
@@ -12913,7 +13010,7 @@ def _tool_trace_line(name: str, call_input: dict, out, *, execution=None) -> str
             receipt = None
         if not isinstance(receipt, dict):
             return f'{name}: unknown'
-        facts = {k: receipt[k] for k in ('ok', 'reason', 'from_id', 'to_id', 'folded', 'remaining')
+        facts = {k: receipt[k] for k in ('ok', 'status', 'reason', 'from_id', 'to_id', 'folded', 'remaining')
                  if k in receipt}
         return f'{name}: {facts}'
     safe_input = _durable_tool_input(name, call_input)
@@ -12956,6 +13053,7 @@ _READ_ONLY_TOOLS = frozenset(['code_outline',
  'fs_search',
  'list_active_runs',
  'mail_read',
+ 'memory_check',
  'my_agenda',
  'my_capabilities',
  'read_log',
@@ -12997,6 +13095,8 @@ def _tool_has_side_effect(name: str, call_input: dict) -> bool:
         return action not in {"list", "status"}
     if name == "memory_graph":
         return action not in {"look", "path"}
+    if name == 'memory_repair':
+        return call_input.get('action', 'preview') != 'preview'
     if name == "manage_identity":
         return action != "status"
     if name == "coding_inspect":
@@ -19713,6 +19813,8 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     if _ordinary_telegram_group(ctx):
         tools = [t for t in tools if t.get('name') != 'memory_compact']
         tools.extend(_GROUP_COMPACT_TOOLS)
+    elif _memory_health_turn(ctx):
+        tools.extend(_MEMORY_HEALTH_TOOLS)
     case_access = work_cases.available(run_context.current_run()) or work_hand.desk_access(run_context.current_run())
     if case_access or work_hand.private_agenda(run_context.current_run()):
         tools = [work_hand.AGENDA if t is MY_AGENDA_TOOL else t for t in tools]

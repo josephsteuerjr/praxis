@@ -103,13 +103,13 @@ export function bindRunReset(box: HTMLElement): void {
   }
 }
 
-export async function runDetail(runId: string, fresh = false): Promise<RunDetail | undefined> {
+export async function runDetail(runId: string, fresh = false, current?: () => boolean): Promise<RunDetail | undefined> {
   if (!fresh) {
     const cached = S.evCache.get(runId) as RunDetail | undefined;
     if (cached) return cached;
   }
   const d = await api<RunDetail>("/api/run/" + encodeURIComponent(runId));
-  S.evCache.set(runId, d);
+  if (!current || current()) S.evCache.set(runId, d);
   return d;
 }
 
@@ -120,14 +120,18 @@ export function bindRuns(box: HTMLElement, _redraw: () => void, openRoom: (key: 
     const id = node.dataset.ev!;
     const head = node.querySelector<HTMLButtonElement>(".ev-head")!;
     const steps = node.querySelector<HTMLElement>(".ev-steps")!;
+    let generation = 0;
     const load = () => {
+      // An earlier opening may finish after a later one, even for the same row.
+      const ticket = ++generation;
+      const current = () => ticket === generation && steps.isConnected && !steps.hidden;
       steps.innerHTML = uiText("ui.ui.kit.window.runlist.45f2d8405e");
-      void runDetail(id).then(
+      void runDetail(id, false, current).then(
         (d) => {
-          if (steps.isConnected) steps.innerHTML = d ? stepsHTML(d) : uiText("ui.ui.kit.window.runlist.aca03f4417");
+          if (current()) steps.innerHTML = d ? stepsHTML(d) : uiText("ui.ui.kit.window.runlist.aca03f4417");
         },
         (e) => {
-          if (steps.isConnected) steps.innerHTML = uiText("ui.ui.kit.window.runlist.0c7b96ae7e", {p0: String(esc(humanError(e).text))});
+          if (current()) steps.innerHTML = uiText("ui.ui.kit.window.runlist.0c7b96ae7e", {p0: String(esc(humanError(e).text))});
         },
       );
     };
@@ -138,6 +142,7 @@ export function bindRuns(box: HTMLElement, _redraw: () => void, openRoom: (key: 
       head.setAttribute("aria-expanded", String(open));
       steps.hidden = !open;
       if (open) load();
+      else steps.replaceChildren();
     });
     if (S.evOpen.has(id)) load();
   }

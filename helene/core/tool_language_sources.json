@@ -163,6 +163,14 @@
     "raw": "e44d5fc37ac9f5038fdb7ea8b10da9c6fa23efbb9bc6a98f32cbd93b4d1972eb",
     "english": "e44d5fc37ac9f5038fdb7ea8b10da9c6fa23efbb9bc6a98f32cbd93b4d1972eb"
   },
+  "memory_check": {
+    "raw": "5976daade9f366c78190bb944084a16164fca2dd1d6690614b094cbffa8b688f",
+    "english": "5976daade9f366c78190bb944084a16164fca2dd1d6690614b094cbffa8b688f"
+  },
+  "memory_repair": {
+    "raw": "4d7dcfc935215444a3be21903fb597b68b98288ff3e1fc3b183a6d04f57a4208",
+    "english": "4d7dcfc935215444a3be21903fb597b68b98288ff3e1fc3b183a6d04f57a4208"
+  },
   "memory_compact": {
     "raw": "81733af378005389fcda72a303674f1a6df127c5286e5f61420d7edcba784597",
     "english": "d5d000a5f23f524e971ce11fe7c33a44c60d2452c2cedd2e90a5f0430da939b8"
