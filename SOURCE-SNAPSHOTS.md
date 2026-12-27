@@ -1,5 +1,25 @@
 # Source and package bindings
 
+## Hélène 3.7.2
+
+The [v3.7.2 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.2)
+points to `a9cf492385970f2776f07f2bb44d62bf7c3694b2`. Its
+[source archive](https://github.com/josephsteuerjr/praxis/releases/download/v3.7.2/Helene-3.7.2-source.zip)
+has SHA-256 `066f8ce052b051a9efe37f2c4f29be549beb0e43ad33261e3147c0c7e372aa6d`.
+The [release](https://github.com/josephsteuerjr/praxis/releases/tag/v3.7.2)
+provides the platform packages and checksums.
+
+At this sync, the 3087 files in `helene/`, `release/`, `.github/` and
+`desk/` outside `desk/praxis-window/` match the tag in content and Git mode.
+The embedded Relay sources and build configuration are under
+[`release/embedded-relay/`](release/embedded-relay/).
+The standalone cloud snapshot has its own [record](RELAY-SOURCE.json).
+
+Use the tag to reproduce a package. The build takes its shared base from
+`praxis/` before applying `helene/core/`. On `main`, this base follows the
+[cloud mirror](CORE-SOURCE.json) described below. The cloud snapshot,
+the Praxis window and the server application retain their separate histories.
+
 ## Hélène 3.7.1
 
 The [v3.7.1 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.1)
@@ -115,7 +135,7 @@ modes, line endings, anonymized comments and the retained mirror additions.
 This snapshot includes the Forge ensemble, agent-authored group summaries and
 Continuity 4.5. It excludes private state, runtime gitlinks and unpublished
 proposals. Synchronizing these files did not change or restart the server.
-Use `v3.7.1` for Hélène, which includes its own personal desk implementation.
+Use `v3.7.2` for Hélène, which includes its own personal desk implementation.
 
 ## Historical desk and desktop bindings from 30 November 2026
 

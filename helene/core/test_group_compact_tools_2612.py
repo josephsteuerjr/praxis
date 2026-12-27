@@ -91,6 +91,15 @@ class GroupCompactTools(unittest.TestCase):
             prepare.assert_not_called()
             write.assert_not_called()
 
+    def test_shared_turn_does_not_name_another_journal(self):
+        failure = dict(ok=False, reason='compact_evidence_unavailable', folded=0, retained_text=RAW,
+                       evidence_issue=dict(day='2000-01-01', line=42, reason='nul_gap'), next_step='memory_check')
+        with channel(DESK, read=True), mock.patch.object(agent.memory_life, 'group_compact_write', return_value=failure):
+            reply = json.loads(agent.TOOL_IMPL['compact_write']('snapshot', RAW))
+        self.assertNotIn('evidence_issue', reply)
+        self.assertEqual(reply['retained_text'], RAW)
+        self.assertEqual(reply['next_step'], 'private_owner_check')
+
     def test_frame_language_changes_help_not_arguments_or_receipts(self):
         draft = {'ok': True, 'snapshot': 'secret-draft', 'count': 1, 'messages': [{'line': RAW * 400}]}
         saved = {'ok': True, 'folded': 1, 'compact_id': 'saved', 'remaining': 5}

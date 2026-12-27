@@ -13,6 +13,7 @@ import datetime as _dt
 import frame_language
 import hashlib
 import hmac
+import io
 import itertools
 import json
 import marshal
@@ -666,6 +667,7 @@ def _valid_event(row: dict[str, Any], path: Path) -> bool:
             or not _EVENT_KIND_RE.fullmatch(row["kind"])
             or not _nonempty_string(row.get("stream"), limit=300)
             or not _nonempty_string(row.get("actor"), limit=1000)
+            or type(row.get("direction")) is not str
             or row.get("direction") not in {"in", "out", "internal"}
             or not text_valid
             or not _nonempty_string(row.get("source"), limit=200)
@@ -1209,6 +1211,42 @@ class PublicationEvidenceChanged(ValueError):
     """The canonical file set changed while assembling a publication proof."""
 
 
+class EventJournalError(ValueError):
+    """Public failure facts only: a filename need not actually be a calendar day."""
+
+    def __init__(self, path: Path, line: int, reason: str):
+        try:
+            day = _dt.date.fromisoformat(path.stem).isoformat()
+        except ValueError:
+            day = ''
+        self.issue = {'day': day if day == path.stem else '', 'line': line, 'reason': reason}
+        super().__init__(self.issue)
+
+
+def _publication_event_rows(path: Path, data: bytes, *, offset: int = 0) -> Iterable[dict[str, Any]]:
+    """The same strict proof for whole days and concurrent appends. Count physical LF rows."""
+    first = data.count(b'\n', 0, offset) + 1
+    stream = io.BytesIO(data)
+    stream.seek(offset)
+    for number, raw in enumerate(stream, first):
+        if b'\x00' in raw:
+            raise EventJournalError(path, number, 'nul_gap')
+        try:
+            line = raw.decode('utf-8')
+            if not raw.endswith(b'\n'):
+                raise EventJournalError(path, number, 'missing_final_lf')
+            if not line.strip():
+                continue
+            row = _json_object(line)
+        except UnicodeDecodeError:
+            raise EventJournalError(path, number, 'invalid_utf8') from None
+        except RecursionError:
+            raise EventJournalError(path, number, 'invalid_json') from None
+        if not row:
+            raise EventJournalError(path, number, 'invalid_json')
+        yield row
+
+
 def publication_evidence_index(memory_dir: str | Path, *, place=None, belongs=None) -> tuple[dict[str, Any], tuple]:
     """Fresh complete read for publication only; never seed the tolerant read cache."""
     root = Path(memory_dir).resolve()
@@ -1228,18 +1266,9 @@ def publication_evidence_index(memory_dir: str | Path, *, place=None, belongs=No
             if len(raw) < size:
                 raise PublicationEvidenceChanged('journal shortened during proof')
             raw = raw[:size]
-        text = raw.decode("utf-8", errors="strict")
         if path.suffix == ".jsonl":
-            data = raw
-            if data and not data.endswith(b"\n"):
-                raise ValueError(f"unterminated canonical event row: {path}")
-            read_events[path.as_posix()] = (len(data), hashlib.sha256(data).hexdigest())
-            for line in text.split("\n"):
-                if not line.strip():
-                    continue
-                row = _json_object(line)
-                if not row:
-                    raise ValueError(f"undecodable canonical event row: {path}")
+            read_events[path.as_posix()] = (len(raw), hashlib.sha256(raw).hexdigest())
+            for row in _publication_event_rows(path, raw):
                 # Even a readable but unindexable revision may supersede a
                 # proven event. Its own ID must not become a proven source.
                 if telegram_message_key(row) is not None:
@@ -1250,8 +1279,10 @@ def publication_evidence_index(memory_dir: str | Path, *, place=None, belongs=No
                 event_counts[eid] = event_counts.get(eid, 0) + 1
                 if _valid_event(row, path):
                     events[eid] = row
-        elif path.suffix == ".md":
-            read_compacts[path.as_posix()] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            continue
+        text = raw.decode("utf-8", errors="strict")
+        if path.suffix == ".md":
+            read_compacts[path.as_posix()] = hashlib.sha256(raw).hexdigest()
             counts, candidates = _compact_file_index(path, root, text=text)
             if not counts:
                 raise ValueError(f"unidentifiable canonical compact: {path}")
@@ -1287,10 +1318,6 @@ def publication_evidence_index(memory_dir: str | Path, *, place=None, belongs=No
     return proof, stamp  # the final check must examine the entire tail again
 
 
-class _PublicationTorn(RuntimeError):
-    """Файл жизни меняли, пока его читали: прочитать ещё раз, а не решить на обрывке."""
-
-
 def publication_place_scope(places: dict[str, str] | None, place: str) -> frozenset[str]:
     """Ключи, которые карта мест относит к месту: их события и свёртки — собственные источники места."""
     key = str(place)
@@ -1305,35 +1332,17 @@ def _publication_appended_rows(path: Path, read: tuple[int, str] | None) -> list
     Прежний текст сверяется по длине и отпечатку: совпал — новый файл отличается только
     хвостом, и разбирать нужно его. Переписанный файл почленно не разобрать — он останавливает
     публикацию, как прежде останавливало любое изменение. Оборванная последняя строка или
-    недокодированный хвост — файл дописывают прямо сейчас: `_PublicationTorn`.
+    недекодируемый хвост могут ещё дописывать: `publication_drift` повторит проверку.
     """
-    try:
-        data = path.read_bytes()
-        data.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as failure:
-        raise _PublicationTorn(f"{path.name}: {failure}") from failure
+    data = path.read_bytes()
+    length = 0
     if read is not None:
         length, digest = read
         if len(data) < length or hashlib.sha256(data[:length]).hexdigest() != digest:
             raise ValueError(f"canonical events file rewritten before publication: {path.name}")
-        if length and not data[:length].endswith(b"\n"):
-            raise _PublicationTorn(f"unterminated canonical event row: {path.name}")
-        data = data[length:]
-    try:
-        tail = data.decode("utf-8")
-    except UnicodeDecodeError as failure:
-        raise _PublicationTorn(f"{path.name}: {failure}") from failure
-    if tail and not tail.endswith("\n"):
-        raise _PublicationTorn(f"unterminated canonical event row: {path.name}")
-    rows: list[dict[str, Any]] = []
-    for line in tail.split("\n"):
-        if not line.strip():
-            continue
-        row = _json_object(line)
-        if not row:
-            raise _PublicationTorn(f"undecodable canonical event row: {path.name}")
-        rows.append(row)
-    return rows
+        if length and not data.endswith(b'\n', 0, length):
+            raise EventJournalError(path, data.count(b'\n', 0, length) + 1, 'missing_final_lf')
+    return list(_publication_event_rows(path, data, offset=length))
 
 
 def _publication_drift_once(root: Path, evidence: dict[str, Any], stamp: tuple, place: str,
@@ -1447,8 +1456,10 @@ def publication_drift(memory_dir: str | Path, evidence: dict[str, Any], stamp: t
         try:
             return _publication_drift_once(Path(memory_dir).resolve(), evidence, stamp,
                                            str(place), belongs)
-        except (OSError, _PublicationTorn) as failure:
+        except (OSError, EventJournalError) as failure:
             if attempt + 1 >= tries:
+                if isinstance(failure, EventJournalError):
+                    raise
                 raise ValueError("canonical evidence changed during publication proof "
                                  f"({failure})") from failure
             _time.sleep(0.02 * (attempt + 1))

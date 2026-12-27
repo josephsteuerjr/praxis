@@ -752,6 +752,22 @@ def _jsonl_line(text: str) -> str:
             .replace("\x85", "\\u0085"))
 
 
+@contextlib.contextmanager
+def _event_write_guard(path: Path):
+    """Serialize append and atomic repair across processes, even across a day-file replace."""
+    from keat_epoch import exclusive
+
+    with _WRITE_LOCK:
+        # Always lock the same sidecar, not the inode a repair may replace.
+        directory = path.parent / '.journal-locks'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        lock = directory / (path.stem + '.lock')
+        if lock.resolve() != path.parent.resolve() / directory.name / lock.name:
+            raise OSError('unsafe event lock')
+        with exclusive(lock, timeout=30.0):
+            yield
+
+
 def _append_record(record: dict) -> None:
     """Single O_APPEND write: short records do not interleave across praxis/mailbot."""
     path = _event_file(_epoch(record.get("ts")) or None)
@@ -761,7 +777,7 @@ def _append_record(record: dict) -> None:
     flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
-    with _WRITE_LOCK:
+    with _event_write_guard(path):
         try:
             before = path.stat()
         except FileNotFoundError:
@@ -1001,6 +1017,9 @@ def _event_file_records(path: Path, *, strict: bool = False) -> list[dict]:
             data = source.read(stat.st_size)
             lines = data.decode(
                 "utf-8", errors="strict" if strict else "ignore").split("\n")
+    except UnicodeDecodeError as error:
+        line = data.count(b'\n', 0, error.start) + 1
+        raise memory_provenance.EventJournalError(path, line, 'invalid_utf8') from None
     except FileNotFoundError:
         return []
     except (OSError, UnicodeError):
@@ -1009,14 +1028,15 @@ def _event_file_records(path: Path, *, strict: bool = False) -> list[dict]:
         return []
     records: list[dict] = []
     complete = True
-    for line in lines:
+    for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
             rec = json.loads(line)
-        except Exception as exc:
+        except Exception:
             if strict:
-                raise ValueError(f"corrupt canonical event row in {path}") from exc
+                reason = 'nul_gap' if '\x00' in line else 'invalid_json'
+                raise memory_provenance.EventJournalError(path, number, reason) from None
             complete = False
             continue
         if isinstance(rec, dict):
@@ -2329,8 +2349,12 @@ def _read_compact_candidate(path: Path, chat_id: str | int, *, full_text: bool =
         expected_dir = _compact_dir(expected_chat).resolve()
         if target.parent != expected_dir:
             return {}, ""
-        with (staged_at or target).open(encoding="utf-8", newline="" if full_text else None) as handle:
+        # A recap with CRLF must survive both staged readback and the next
+        # rolling selection byte-for-byte. Keep the old bare-CR section boundary.
+        with (staged_at or target).open(encoding="utf-8", newline="") as handle:
             text = handle.read()
+        if not full_text and '\r' in text:
+            text = re.sub(r'\r(?!\n)', '\n', text)
         relative = target.relative_to(BASE.resolve()).as_posix()
     except (OSError, UnicodeError, ValueError):
         return {}, ""
@@ -5159,6 +5183,9 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
             scope = dict(place=chat, belongs=_publication_belongs(chat)) if group_range else {}
             evidence, snapshot_stamp = memory_provenance.publication_evidence_index(MEM_DIR, **scope)
             state = _rebuild_state_locked(chat, persist=False, evidence=evidence)
+        except memory_provenance.EventJournalError as error:
+            return {"ok": False, "reason": "compact_evidence_unavailable", "folded": 0,
+                    "evidence_issue": error.issue, "next_step": "memory_check", "retained_text": text}
         except memory_provenance.PublicationEvidenceChanged:
             # Never publish this read. Only a fresh proof can permit a later attempt.
             return {"ok": False, "reason": "compact_evidence_unavailable", "folded": 0,
@@ -5317,6 +5344,9 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                                 os.link(staged, target)
                         else:
                             os.link(staged, target)
+        except memory_provenance.EventJournalError as error:
+            return {"ok": False, "reason": "compact_readback_failed", "folded": 0,
+                    "evidence_issue": error.issue, "next_step": "memory_check", "retained_text": text}
         except memory_provenance.PublicationEvidenceChanged:
             # A late append requires a fresh proof, never publication on a stale
             # snapshot. Preserve the authored error contract and the model text.

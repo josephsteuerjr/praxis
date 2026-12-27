@@ -25,7 +25,8 @@ class ToolLanguages(unittest.TestCase):
     def test_pending_stock_english_fallback_stays_exact(self):
         names=('BASE_TOOLS','SHARED_CONTEXT_TOOLS','OWNER_TOOLS','WEB_READ_TOOL','WEB_FIND_TOOL',
                'SEND_EMAIL_TOOL','CHECK_EMAIL_TOOL','MAIL_READ_TOOL','MAIL_DRAFT_TOOL',
-               'TASK_CONTROL_TOOL','DESCRIBE_TOOL','CALL_TOOL','COMPACT_PREPARE_TOOL','COMPACT_WRITE_TOOL')
+               'TASK_CONTROL_TOOL','DESCRIBE_TOOL','CALL_TOOL','COMPACT_PREPARE_TOOL','COMPACT_WRITE_TOOL',
+               'MEMORY_CHECK_TOOL','MEMORY_REPAIR_TOOL')
         stock={}
         for name in names:
             value=getattr(agent,name)

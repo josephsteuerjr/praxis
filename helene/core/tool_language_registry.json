@@ -4414,6 +4414,67 @@
     ],
     "purpose": "schema.tool.purpose.compact_write"
   },
+  "memory_check": {
+    "sha256": "5976daade9f366c78190bb944084a16164fca2dd1d6690614b094cbffa8b688f",
+    "descriptions": [
+      {
+        "path": [
+          "description"
+        ],
+        "key": "schema.tool.memory_check.description",
+        "present": true,
+        "source": "Check daily event journals for damage that can block memory compaction. Read only. Returns days and issues, not messages. A clean result does not verify recaps or recover lost events."
+      }
+    ],
+    "purpose": "schema.tool.purpose.memory_check"
+  },
+  "memory_repair": {
+    "sha256": "4d7dcfc935215444a3be21903fb597b68b98288ff3e1fc3b183a6d04f57a4208",
+    "descriptions": [
+      {
+        "path": [
+          "description"
+        ],
+        "key": "schema.tool.memory_repair.description",
+        "present": true,
+        "source": "Repair only provably lossless formatting defects in one event journal. Read preview first. Apply saves a backup; undo requires an unchanged repaired file. If data may be missing, stop and seek an intact original. Never invent events."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "day",
+          "description"
+        ],
+        "key": "schema.tool.memory_repair.day",
+        "present": true,
+        "source": "Journal day from memory_check (YYYY-MM-DD), never a file path."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "action",
+          "description"
+        ],
+        "key": "schema.tool.memory_repair.action",
+        "present": true,
+        "source": "preview (default): inspect without writing. apply: perform the previewed repair. undo: restore the backup."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "token",
+          "description"
+        ],
+        "key": "schema.tool.memory_repair.token",
+        "present": true,
+        "source": "Omit for preview. For apply use the exact token from preview; for undo use the token from apply."
+      }
+    ],
+    "purpose": "schema.tool.purpose.memory_repair"
+  },
   "memory_compact": {
     "sha256": "81733af378005389fcda72a303674f1a6df127c5286e5f61420d7edcba784597",
     "descriptions": [

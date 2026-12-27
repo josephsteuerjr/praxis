@@ -27,10 +27,10 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 
 ## Reading the source
 
-This branch combines Hélène 3.7.1 with the Praxis cloud snapshot from
+This branch combines Hélène 3.7.2 with the Praxis cloud snapshot from
 26 December 2026 UTC. For the exact sources of the published packages, use
-[the v3.7.1 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.1) or
-[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.7.1/Helene-3.7.1-source.zip).
+[the v3.7.2 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.2) or
+[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.7.2/Helene-3.7.2-source.zip).
 
 | Path | Source |
 | --- | --- |
@@ -45,6 +45,14 @@ This branch combines Hélène 3.7.1 with the Praxis cloud snapshot from
 The desktop build starts with `praxis/` and applies `helene/core/` on top.
 The shared files in `main` include later cloud changes. See the
 [source bindings](SOURCE-SNAPSHOTS.md) for the exact versions.
+
+## Included in 3.7.2
+
+In a private chat, owners can ask the agent to check memory journals and
+preview repairs for simple formatting errors. The agent backs up the original
+before applying a repair. Missing messages need separate recovery.
+Closing a wake card now frees its rendered steps. Reopen it to see them again.
+[Release notes, update cautions and downloads](https://github.com/josephsteuerjr/praxis/releases/tag/v3.7.2).
 
 ## Included in 3.7.1
 

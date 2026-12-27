@@ -39,7 +39,7 @@ class Letter(unittest.TestCase):
         self.home = Path(folder.name).resolve()
         self.tree = self.home/'data'; self.tree.mkdir()
         self.old = programme(self.home/'Helene-update-0123', '3.7.0')
-        self.new = programme(self.home/'Helene 3.7.1', '3.7.1')
+        self.new = programme(self.home/'Helene 3.7.2', '3.7.2')
 
     def test_clean_first_start_and_unrelated_import_are_quiet(self):
         notice.observe(self.tree, self.new, {})
@@ -53,7 +53,7 @@ class Letter(unittest.TestCase):
         for folder in (True, False):
             tree = self.tree/str(folder); tree.mkdir()
             programme(self.old, '3.7.0'); notice.observe(tree, self.old, {})
-            new = self.new if folder else programme(self.old, '3.7.1')
+            new = self.new if folder else programme(self.old, '3.7.2')
             for state in ('prepared', 'new_app_started', 'failed_before_retirement', 'completed'):
                 switch(self.old, new, tree, state)
                 path = new/'python-migration.json'
@@ -68,7 +68,7 @@ class Letter(unittest.TestCase):
             row.update(state='retirement_incomplete', startup_proof={'tree': str(tree), 'channel_pid': 123})
             notice.write(path, row); notice.observe(tree, new, {})
             request = notice.pending(tree)
-            self.assertEqual((request['from_version'], request['to_version']), ('3.7.0', '3.7.1'))
+            self.assertEqual((request['from_version'], request['to_version']), ('3.7.0', '3.7.2'))
             notice.mark(tree, request, done=True)
             notice.observe(tree, new, {})
             self.assertIsNone(notice.pending(tree))
@@ -209,10 +209,10 @@ def probe(phase):
         visible = [r for r in readers.chat_tail('window') if r.get('kind') == 'update']
         assert len(visible)==1 and visible[0]['system'] and not visible[0]['outgoing'], visible
         row = visible[0]
-        assert row['display_notice']['values'] == {'previous':'3.7.0','version':'3.7.1'}
+        assert row['display_notice']['values'] == {'previous':'3.7.0','version':'3.7.2'}
         assert row['sender_name'] == 'Hélène'
         with frame_language.use('fr'):
-            exact = frame_language.text('native.updates.changes.3.7.1',previous='3.7.0',version='3.7.1')
+            exact = frame_language.text('native.updates.changes.3.7.2',previous='3.7.0',version='3.7.2')
         assert exact in row['text'] and any(exact in line for line in desk.lines()), row
         assert 'UNTRUSTED_CHANNEL_DESCRIPTION' not in row['text']
         hot = [item['source_id'] for item in memory_life.hot_records('window') if exact in item['line']]

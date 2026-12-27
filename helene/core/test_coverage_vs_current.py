@@ -1482,11 +1482,11 @@ class TestAddressedRefreshAdversarial(_AuthoredRefreshBase):
         original_rebuild = ml._rebuild_state_locked
         crashed = []
 
-        def crash_after_receipt(chat):
+        def crash_after_receipt(chat, **kwargs):
             if self._receipts():
                 crashed.append(str(chat))
                 raise RuntimeError("simulated crash after durable receipt")
-            return original_rebuild(chat)
+            return original_rebuild(chat, **kwargs)
 
         ml._rebuild_state_locked = crash_after_receipt
         try:
