@@ -295,7 +295,9 @@ class MediaHandoff(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(requested["status"], "paused")
                             self.assertEqual(requested["control"]["action"], "cancel")
 
-                        clock[0] += 29.999
+                        # New uploads are due immediately. Even across restart
+                        # the original staging time remains the lower bound.
+                        clock[0] -= 0.001
                         self.assertFalse(await runner._attempt_queued_media(
                             -704, recovered, ctx=ctx,
                         ))
@@ -380,8 +382,7 @@ class MediaHandoff(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(requested["status"], "paused")
                 self.assertEqual(requested["control"]["action"], "cancel")
-                # Due already: rejection must be cancellation, not zen pause.
-                clock[0] += 30.0
+                self.assertTrue(spool.ready(item.queue_id, now=clock[0]))
                 ctx = agent.ChannelContext(
                     chat_id="-704", is_dm=False, known=True,
                     _scope_override="group",

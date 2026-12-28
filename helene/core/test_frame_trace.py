@@ -489,7 +489,11 @@ class ProductionRecordsTheMismatchAndKeepsGoing(FrameBase):
         self.assertFalse(meta["honesty"]["ok"])
         self.assertEqual(meta["honesty"]["zone"], "dynamic")
         dynamic = seen["system"][1]["text"]
-        self.assertEqual(meta["honesty"]["at"], len(dynamic),
+        # Hélène can append more dynamic sections after the damaged mark.
+        # Locate the real insertion in the captured frame, not its final end.
+        damaged = next(r for r in seen['sections'] if r['name'] == broken.target)
+        insertion = damaged['offset'] + damaged['chars'] - len(broken.EXTRA)
+        self.assertEqual(meta["honesty"]["at"], insertion,
                          "первое расходящееся смещение названо неверно")
         self.assertEqual(meta["honesty"]["marked_chars"],
                          len(dynamic) + len(_Corrupted.EXTRA))

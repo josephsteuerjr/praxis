@@ -312,10 +312,15 @@ class TestCanonicalArchive(TempGroupMemory):
         }
         with group_context.archive_path("-1001").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(invalid) + "\n")
+            stream.write('null\n[]\n')
+            stream.write(json.dumps(dict(invalid, peer_id="-1002", topic_id=11, message_id=1)) + "\n")
         group_context._KEY_CACHE.clear()
         mapped = group_context.rebuild_projection("-1001")
         self.assertEqual(mapped["message_count"], 1)
-        self.assertNotIn("must be ignored", group_context.context("-1001", topic_id=11))
+        rendered = group_context.context("-1001", topic_id=11)
+        self.assertIn("valid", rendered)
+        self.assertNotIn("must be ignored", rendered)
+        self.assertEqual([row["text"] for row in group_context.iter_records("-1001", message_id=1)], ["valid"])
 
     def test_cross_topic_bundle_is_map_plus_marked_matches(self):
         self.add("-1001", 11, 1, "current seed", title="Current")
@@ -927,12 +932,15 @@ class TestDeletedIncoming(TempGroupMemory, unittest.IsolatedAsyncioTestCase):
             timestamp="2026-07-14T12:06:00Z",
         ))
         self.add("-1001", 11, 41, "first backfilled body", reply=11)
-        self.add("-1001", 22, 41, "independent topic body", reply=22)
+        # Telegram IDs are peer-global, not reusable independently in each topic.
+        self.add("-1001", 22, 41, "stale copy", reply=22)
+        self.add("-1001", 22, 42, "independent topic body", reply=22)
 
         first = group_context.context("-1001", topic_id=11, limit=10)
         second = group_context.context("-1001", topic_id=22, limit=10)
         self.assertIn(frame_language.text('helper.group_context.epoch_occurrence_row.1387'), first)
         self.assertNotIn("first backfilled body", first)
+        self.assertNotIn("stale copy", second)
         self.assertIn("independent topic body", second)
         self.assertNotIn(frame_language.text('helper.group_context.epoch_occurrence_row.1387'), second)
 

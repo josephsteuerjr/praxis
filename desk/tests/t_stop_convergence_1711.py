@@ -90,8 +90,14 @@ class Convergence(unittest.TestCase):
         self.assertTrue(handle.ended.is_set())
 
     def test_distinct_pending_cancellation_still_conflicts(self):
+        handle=self.registry.track(self.run,Handle())
         self.manager.request_cancel(self.run,actor='other-authority',reason='different decision')
         with self.assertRaises(RunConflict):self.manager.request_cancel(self.run,actor='desk:owner',reason='device Stop')
+        control.interrupt(self.root,by='device',scope=self.run,reason='device Stop')
+        self.assertEqual(self.consume()['failed'],[{'run_id':self.run,'error':'RunConflict'}])
+        self.registry.once()
+        self.assertTrue(handle.ended.wait(1))
+        self.assertEqual(self.manager.manifest(self.run)['control']['requested_by'],'other-authority')
 
     def test_old_gesture_never_cancels_newer_run(self):
         control.interrupt(self.root,by='device',scope=self.run)

@@ -133,7 +133,8 @@ class CriticRecovery(unittest.TestCase):
             rt.atomic_json(frozen / "subject.json", subject)
             sh = review.digest((frozen / "subject.json").read_bytes())
             rt.atomic_json(tasks / OWNER / "task.json", dict(id=OWNER,status="active",max_active_workers=1,root=str(files)))
-            script = Path(forge._review_adapter_module("self_review").__file__).resolve()
+            # Forge's multi-side subject is not the app updater's single manifest.
+            script = forge._typed_review_script()
             task = forge.self_review_task(CHILD, str(frozen), sh, str(script))
             task.update(coordinator_task_id=OWNER, coordinator_review_id=RID)
             forge._save_task(task)

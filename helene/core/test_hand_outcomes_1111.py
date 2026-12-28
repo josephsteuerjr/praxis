@@ -99,7 +99,8 @@ class MemoryCompact(unittest.TestCase):
     def test_unknown_action_is_refused(self):
         with Slot() as report:
             text = agent.tool_memory_compact("nope", place="1")
-        self.assertIn('action: prepare / fold / list / read / rewrite', text)
+        actions = agent.MEMORY_COMPACT_TOOL['input_schema']['properties']['action']['enum']
+        self.assertCountEqual(text.split('action: ', 1)[1].rstrip('.').split(' / '), actions)
         self.assertEqual(outcome(report), "refused")
 
 

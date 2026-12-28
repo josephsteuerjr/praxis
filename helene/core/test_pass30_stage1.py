@@ -636,8 +636,12 @@ class SafetyPointTests(unittest.TestCase):
             self.assertIsNotNone(sha)
             listed = self._git("ls-tree", "-r", "--name-only", sha).stdout.split()
             self.assertIn("a.py", listed)
-            for name in ("big.bin", "backups/auto.zip", "status.json"):
+            for name in ("big.bin", "backups/auto.zip"):
                 self.assertNotIn(name, listed)
+            # The private index starts at HEAD, not at the staged deletion.
+            # Neither the ignored update nor the deletion belongs to the backup.
+            self.assertEqual(self._git("show", f"{sha}:status.json").stdout, "{}")
+            self.assertEqual((self.tmp / "status.json").read_text(encoding="utf-8"), '{"tick": 2}')
             self.assertEqual(self._git("show", f"{sha}:a.py").stdout, "x = 5\n")
             self.assertEqual(self._git("diff", "--cached", "--name-status").stdout, before,
                              "the real index is untouched")

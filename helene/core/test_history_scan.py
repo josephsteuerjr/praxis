@@ -415,10 +415,12 @@ class TestPrivateFreeze(unittest.TestCase):
 
             root = parent / "root"
             root.mkdir(mode=0o777)
+            root.chmod(0o777)  # Make tightening observable even under the battery's private umask.
             payload = history_scan._canonical_jsonl(result.corpus)
             digest = hashlib.sha256(payload).hexdigest()
             victim = parent / "victim"
             victim.write_bytes(b"victim")
+            victim.chmod(0o644)
             (root / f"{digest}.jsonl").symlink_to(victim)
             with self.assertRaises(history_scan.HistoryScanError):
                 history_scan.freeze_corpus(result, root=root)
@@ -434,6 +436,7 @@ class TestPrivateFreeze(unittest.TestCase):
             digest = hashlib.sha256(payload).hexdigest()
             victim = parent / "victim"
             victim.write_bytes(payload)
+            victim.chmod(0o644)
             destination = root / f"{digest}.jsonl"
             os.link(victim, destination)
             with self.assertRaises(history_scan.HistoryScanError):

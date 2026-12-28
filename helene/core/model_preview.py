@@ -31,7 +31,7 @@ _ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '"': '"', '\\
 def observe(callback, *, interval: float = INTERVAL):
     state = None
     if callable(callback):
-        state = {'callback': callback, 'interval': float(interval), 'last': 0.0}
+        state = {'callback': callback, 'interval': float(interval)}
         _reset(state)
     token = _OBSERVER.set(state)
     try:
@@ -45,7 +45,8 @@ def active() -> bool:
 
 
 def _reset(state: dict) -> None:
-    state.update({'text': '', 'thinking': '', 'reply_args': '', 'text_chars': 0, 'thinking_chars': 0})
+    state.update({'text': '', 'thinking': '', 'reply_args': '', 'text_chars': 0, 'thinking_chars': 0,
+                  'last': None})
 
 
 def restart() -> None:
@@ -97,7 +98,7 @@ def feed(kind: str, fragment) -> None:
     else:
         return
     now = time.monotonic()
-    if now - state['last'] >= state['interval']:
+    if state['last'] is None or now - state['last'] >= state['interval']:
         state['last'] = now
         reply = partial_text_field(state['reply_args'])
         snapshot = {'text': state['text'], 'thinking': state['thinking'], 'reply': reply[-LIMIT:],

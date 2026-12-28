@@ -30,8 +30,10 @@ REPO = Path(__file__).resolve().parent
 # supplied by the exact checkout/snapshot, when an installed tree is absent.
 SKILL_ROOTS = [REPO / 'soul/skills']
 if not SKILL_ROOTS[0].is_dir():
-    edition = Path(os.environ.get('HELENE_TEST_SOURCE_ROOT', str(REPO.parents[1])))
-    SKILL_ROOTS = [edition / 'desk/resources' / name / 'skills'
+    app = Path(os.environ.get('HELENE_TEST_APP', REPO.parent / 'app'))
+    if not app.is_dir():
+        app = Path(os.environ.get('HELENE_TEST_SOURCE_ROOT', REPO.parents[1])) / 'desk'
+    SKILL_ROOTS = [app / 'resources' / name / 'skills'
                    for name in ('soul', 'soul.en', 'soul.fr', 'soul.zh')]
 DEAD = re.compile(r"\b(?:fs_edit|coding_edit)\b")
 SHADOWS = ("editor", "workshop", "forge", "hands", "edit_batch", "forge_script")

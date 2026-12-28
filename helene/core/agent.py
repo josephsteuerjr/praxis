@@ -6004,9 +6004,17 @@ def _task_inspect(task_id: str, action: str = "status", path: str = "",
                         query: str = "", glob: str = "**/*", start: int = 1,
                         end: int = 0, start_char: int = 0,
                         expected_sha256: str = "") -> str:
-    return forge.inspect(task_id, action=action, path=path, query=query, glob=glob,
-                         start=start, end=end, start_char=start_char,
-                         expected_sha256=expected_sha256)
+    backend = forge.inspect
+    options = dict(action=action, path=path, query=query, glob=glob, start=start, end=end)
+    if start_char or expected_sha256:
+        # An older backend may handle ordinary reads, never a partial or
+        # revision-bound one. Check binding before calling; never retry a read.
+        options.update(start_char=start_char, expected_sha256=expected_sha256)
+        try:
+            inspect.signature(backend).bind(task_id, **options)
+        except (TypeError, ValueError):
+            return forge.InspectReply(frame_language.text('forge.inspect_no_paging'), 'refused')
+    return backend(task_id, **options)
 
 
 def tool_coding_run(task_id: str, command: str, cwd: str = ".", timeout: int = 600) -> str:

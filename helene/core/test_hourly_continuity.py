@@ -51,7 +51,7 @@ class HourlyContinuityTests(unittest.TestCase):
         }))
         for target, attr, value in (
             (social_pulse, "STATE_PATH", self.path),
-            (runner, "_ONE_MIND", asyncio.Lock()),
+            (runner, "_ONE_MIND", runner._OneMind()),
             (runner.client, "is_connected", lambda: True),
             (runner.telegram_followups.LEDGER, "context", lambda: ""),
             (mailroom, "list_open", lambda: [

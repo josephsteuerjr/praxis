@@ -20,6 +20,12 @@ from test_work_receipts_1612 import ROOT, WORKER, save
 OTHER = "agent-91929394"
 
 
+def _utc_stamp(day, hour, minute, second, microsecond=0):
+    # Agenda displays the machine's local wall clock, but the store records UTC.
+    local = datetime(2026, 12, day, hour, minute, second, microsecond)
+    return local.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 class Pilot(TestCase):
     def setUp(self):
         self.h = h = f.Work("test_actual_worker_event_and_repair_return_once")
@@ -59,7 +65,7 @@ class Pilot(TestCase):
         class Clock(datetime):
             @classmethod
             def now(cls, tz=timezone.utc):
-                return cls(2026, 12, 15, 22, 3, tzinfo=timezone.utc).astimezone(tz)
+                return cls(2026, 12, 16, 2, 3).astimezone(tz)
         import work_overview  # Cache the real datetime class before replacing the clock.
         with patch("datetime.datetime", Clock), run_context.bind_run(self.h.owner):
             result = agent.tool_my_agenda()
@@ -84,7 +90,8 @@ class Pilot(TestCase):
         awaited = h.worker()
         token = json.loads(h.wait())["target"]
         self.assertIn("Решение о продолжении не записано.", self._overview())
-        with patch.object(work.work_store, "_now", return_value="2026-12-15T20:49:59.201Z"):
+        paused_at = _utc_stamp(16, 0, 49, 59, 201000)
+        with patch.object(work.work_store, "_now", return_value=paused_at):
             self.assertIn("deferred", h.choice("defer", resume_on=token))
         other = h.worker(OTHER)
         work.observe(h.base, receipts.resolve(h.base, other))
@@ -108,7 +115,7 @@ class Pilot(TestCase):
         self.assertIn("Версия отклонена. Проверка с пропусками относится к этой версии.", after)
         claim = h.reserve()
         self.assertEqual(json.loads(claim["bundle"])["last_decision"],
-                         {"action":"defer", "revision":3, "at":"2026-12-15T20:49:59.201Z", "condition":"met"})
+                         {"action":"defer", "revision":3, "at":paused_at, "condition":"met"})
 
     def test_return_after_midnight_dates_the_original_pause(self):
         import work_overview
@@ -123,16 +130,16 @@ class Pilot(TestCase):
         h = self.h
         h.worker()
         h.wait()
-        with patch.object(work.work_store, "_now", return_value="2026-12-14T20:49:04Z"):
+        with patch.object(work.work_store, "_now", return_value=_utc_stamp(15, 0, 49, 4)):
             self.assertIn("deferred", h.choice("defer"))
         text = self._overview()
         self.assertIn("Отложено тобой 15.12.2026 в 00:49.", text)
         self.assertNotIn("Условие возврата", text)
-        with patch.object(work.work_store, "_now", return_value="2026-12-15T21:55:00Z"):
+        with patch.object(work.work_store, "_now", return_value=_utc_stamp(16, 1, 55, 0)):
             h.choice("resume", call="resume")
         self.assertIn("Ты возобновила работу в 01:55.", self._overview())
         self.assertNotIn("Отложено тобой", self._overview())
-        with patch.object(work.work_store, "_now", return_value="2026-12-15T21:58:00Z"):
+        with patch.object(work.work_store, "_now", return_value=_utc_stamp(16, 1, 58, 0)):
             h.choice("continue", call="go")
         self.assertIn("Ты решила продолжить в 01:58.", self._overview())
         self.assertNotIn("возобновила", self._overview())

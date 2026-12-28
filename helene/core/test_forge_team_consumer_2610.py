@@ -44,6 +44,13 @@ def reply(text):
                                  blocks=[{"type": "text", "text": text}])
 
 
+def assert_yielded(task_id, parent, child, path):
+    pp = forge._unit_dir(task_id, 'agents', parent) / 'request.json'
+    denied = forge.edit(task_id, 'write', path=path, content='overlap', _parent_request_path=str(pp))
+    reason = forge.frame_language.text('forge.workers.15', v1=parent, v3=child)
+    assert denied == forge.frame_language.text('forge.edit.20', v1=reason), denied
+
+
 def deep_provider(request,results):
     """Three editing generations share ONE slot; another branch must wait."""
     brief,root,step=request['brief'],Path(request['root']),len(results)
@@ -68,10 +75,8 @@ def deep_provider(request,results):
     if brief=='deep-leaf':
         if step==0:
             parent=request['parent_unit_id'];grandparent=forge._parent_of(request['task_id'],parent)
-            for ancestor in (parent,grandparent):
-                pp=forge._unit_dir(request['task_id'],'agents',ancestor)/'request.json'
-                denied=forge.edit(request['task_id'],'write',path='unsafe-deep.txt',content='overlap',_parent_request_path=str(pp))
-                assert 'передал владение' in denied,denied
+            assert_yielded(request['task_id'], parent, request['id'], 'unsafe-deep.txt')
+            assert_yielded(request['task_id'], grandparent, parent, 'unsafe-deep.txt')
             peers=[r for r in forge._units(request['task_id'],'agents') if r.get('brief')=='deep-peer']
             assert len(peers)==1 and peers[0]['status']=='queued',peers
             return tool('edit',action='replace',path='deep.txt',old='RM',new='RML')
@@ -134,7 +139,7 @@ def provider(*args, **kwargs):
             # remains inside the actual blocking delegate tool until child exit.
             return tool("delegate", action="wait", agent_id=child)
         settled = json.loads(results[2])
-        assert settled["status"] == "settled", settled
+        assert settled["status"] == "settled" and settled["result"]["status"] == "done", settled
         assert settled["result"]["result"] == "child complete", settled
         if step == 3:
             return tool("delegate", action="disposition", agent_id=child,
@@ -144,10 +149,7 @@ def provider(*args, **kwargs):
         return reply("parent consumed exact child result")
     if brief == "nested-child":
         if not step:
-            pp = forge._unit_dir(request["task_id"], "agents", request["parent_unit_id"]) / "request.json"
-            denied = forge.edit(request["task_id"], "write", path="unsafe.txt", content="no",
-                                _parent_request_path=str(pp))
-            assert "передал владение" in denied, denied
+            assert_yielded(request['task_id'], request['parent_unit_id'], request['id'], 'unsafe.txt')
             return tool("edit", action="replace", path="serial.txt", old="P", new="PC")
         return reply("child complete")
     raise AssertionError("unexpected test brief: " + brief)
@@ -155,7 +157,10 @@ def provider(*args, **kwargs):
 
 def cold_provider(brief, wire):
     system = wire["system"]
-    root = Path(re.search(r"^Exact task workspace address: (.*)$", system, re.M).group(1))
+    # process_entry sets the synthetic root from the real worker request. The
+    # provider must see that same path, regardless of the frame language.
+    root = forge.BASE
+    assert forge.frame_language.text('worker.context.address', v0=str(root)) in system.splitlines(), system
     with (root / (brief + ".wire")).open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(dict(pid=os.getpid(), system=system, messages=wire["messages"]),
                                 ensure_ascii=False) + "\n")
@@ -501,8 +506,18 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
                              log.read() + forge._tail(middle / "supervisor.log", 4000)
                              + forge._tail(parent / "supervisor.log", 4000))
         if outage:
-            self.assert_start_gap_held(middle, pre[middle], args)
-            return
+            self.assert_start_gap_held(middle, pre[middle])
+            if outage is True:
+                # The lost coordinator also left a Pause. No automatic retry
+                # until explicit Resume, even with a valid child receipt.
+                for _ in range(3):
+                    self.assertEqual(forge.tick_queued(self.tid), [])
+                self.assertEqual(forge.control(self.tid, 'resume')['status'], 'resumed')
+            # The unpublished process was fenced before journal admission.
+            # A fresh coordinator can now finish the *same* wait, once.
+            probe = subprocess.run(args, capture_output=True, timeout=16,
+                                   env={**os.environ, 'PRAXIS_STAND_UNPUBLISHED': '0'})
+            self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         self.assertEqual(self.wait_result(aid)["result"], "parent settled")
         self.assertEqual((self.root / "serial.txt").read_text(), "PMLMP")
         self.assertEqual({p.name for p in units.iterdir()}, {aid, middle.name, leaf_id})
@@ -511,6 +526,9 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
             self.assertEqual(len(wire), 6)
             self.assertEqual([row["pid"] for row in wire[:3]], [pids[unit]] * 3)
             self.assertNotEqual(wire[3]["pid"], pids[unit])
+            owner = forge._read_json(unit / 'request.json')
+            self.assertEqual([row['pid'] for row in wire[3:]], [owner['supervisor_pid']] * 3)
+            self.assertTrue(owner['process_identity']['birth'])
             self.assertEqual(wire[0]["system"], wire[3]["system"])
             self.assertEqual(wire[0]["messages"][0], wire[3]["messages"][0])
             self.assertIn("STAND-EXACT-WORK", wire[3]["system"])
@@ -529,7 +547,7 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
         if os.environ.get("PRAXIS_STAND_ROLLBACK") == "1":
             self.rehearse_post_drain_rollback(units)
 
-    def assert_start_gap_held(self, middle, checkpoint, args):
+    def assert_start_gap_held(self, middle, checkpoint):
         deadline = time.monotonic() + 6
         while "Continuation refused" not in forge._tail(middle / "supervisor.log"):
             self.assertFalse((middle / "result.json").exists(), "unowned process published a false terminal outcome")
@@ -541,10 +559,10 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
                             ("launch or acceptance is unconfirmed", "wait restart refused")), state)
         self.assertFalse((middle / "result.json").exists())
         self.assertEqual((middle / "checkpoint.json").read_bytes(), checkpoint)
-        cmd = [*args[:2], "--inspect-held-queue", *args[3:]]
-        env = {**os.environ, 'PRAXIS_STAND_EXPECT_PAUSE': str(int((middle.parent.parent / 'control.json').exists()))}
-        probe = subprocess.run(cmd, capture_output=True, timeout=5, env=env)
-        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        starting = forge._read_json(middle / 'request.json')
+        self.assertEqual(starting['status'], 'starting')
+        self.assertFalse(starting.get('supervisor_pid') or starting.get('process_identity'))
+        self.assertEqual(starting['wait_launch_id'], forge._read_json(middle / 'resume.json')['wait_launch_id'])
         self.assertEqual((self.root / "serial.txt").read_text(), "PML")
         self.assertEqual(len((self.root / "cold-middle.wire").read_text(encoding="utf-8").splitlines()), 3)
 
@@ -569,16 +587,10 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
     test_nested_writer_executes_and_parent_consumes_without_concurrency = None
 
 
-def recover_queue(root: Path, parent: str, *, held=False) -> int:
+def recover_queue(root: Path, parent: str) -> int:
     forge.BASE = root
     forge.TASKS_DIR = root / "memory" / ".forge" / "tasks"
     with worker_environment(), contextlib.ExitStack() as stack:
-        if held:
-            if os.environ.get('PRAXIS_STAND_EXPECT_PAUSE') == '1':
-                assert forge.control("code-12345678", "resume")["status"] == "resumed"
-            for _ in range(3):
-                assert forge.tick_queued() == []
-            return 0
         if os.environ.get("PRAXIS_STAND_UNPUBLISHED") == "1":
             spawn = forge._spawn_runner
             def lose_coordinator(*call):
@@ -662,8 +674,8 @@ class Bootstrap(unittest.TestCase):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--request":
         raise SystemExit(process_entry(Path(sys.argv[2])))
-    if len(sys.argv) == 4 and sys.argv[1] in {"--recover-queue", "--inspect-held-queue"}:
-        raise SystemExit(recover_queue(Path(sys.argv[2]), sys.argv[3], held=sys.argv[1] == "--inspect-held-queue"))
+    if len(sys.argv) == 4 and sys.argv[1] == "--recover-queue":
+        raise SystemExit(recover_queue(Path(sys.argv[2]), sys.argv[3]))
     if len(sys.argv) == 3 and sys.argv[1] == "--older-probe":
         raise SystemExit(older_probe(Path(sys.argv[2])))
     unittest.main()

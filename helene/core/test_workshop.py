@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import agent
@@ -85,21 +86,18 @@ class TestZones(Base):
         self.assertIn("через предложение", workshop.fs_write("newcore.py", "x = 1"))
 
     def test_core_with_pid_writes_into_worktree(self):
-        wt = self.tmp / ".proposals" / "abc123"
+        self.enterContext(mock.patch.object(selfdev, 'REPO', self.tmp))
+        wt = selfdev.worktree_path('abc123')
         wt.mkdir(parents=True)
         (wt / "core.py").write_text("VALUE = 1\n", encoding="utf-8")
-        orig = selfdev.worktree_path
-        selfdev.worktree_path = lambda pid: self.tmp / ".proposals" / pid
-        try:
-            out = workshop.fs_edit("core.py", "VALUE = 1", "VALUE = 42", proposal_id="abc123")
-            self.assertIn('Исправлен файл', out)
-            self.assertIn("VALUE = 42", (wt / "core.py").read_text(encoding="utf-8"))
-            self.assertEqual((self.tmp / "core.py").read_text(encoding="utf-8"),
-                             "VALUE = 1\n", "живое ядро не тронуто")
-            out = workshop.fs_write("../escape.py", "x", proposal_id="abc123")
-            self.assertIn("вне worktree", out)
-        finally:
-            selfdev.worktree_path = orig
+        out = workshop.fs_edit("core.py", "VALUE = 1", "VALUE = 42", proposal_id="abc123")
+        self.assertIn('Исправлен файл', out)
+        self.assertIn("VALUE = 42", (wt / "core.py").read_text(encoding="utf-8"))
+        self.assertEqual((self.tmp / "core.py").read_text(encoding="utf-8"),
+                         "VALUE = 1\n", "живое ядро не тронуто")
+        out = workshop.fs_write("../escape.py", "x", proposal_id="abc123")
+        self.assertIn("вне worktree", out)
+        self.assertFalse((wt.parent / 'escape.py').exists())
 
     def test_credential_names_are_ordinary_files(self):
         self.assertIn("SECRET=x", workshop.fs_read(".env"))

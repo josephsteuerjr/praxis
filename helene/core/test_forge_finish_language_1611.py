@@ -25,7 +25,8 @@ class FinishLanguage(unittest.TestCase):
         row = forge.get(self.task)
         row.update(scope='host', source_git=str(self.root))
         forge._save_task(row)
-        fake = SimpleNamespace(call=Mock(return_value=response),
+        fake = SimpleNamespace(root_context=forge.serverd_client.root_context,
+            call=Mock(return_value=response),
             workspace_inspect=Mock(side_effect=lambda root, action, **kw:
                 json.dumps({'changed':[RAW]}) if action=='impact' else RAW))
         return fake

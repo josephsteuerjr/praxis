@@ -751,7 +751,9 @@ def _config() -> dict:
     mtime = _config_stamp()
     if mtime is None:
         if _CACHE["cfg"] is None or _CACHE["mtime"] is not None:
-            _CACHE.update(mtime=None, cfg=_from_env())
+            # A first worker binds this exact route to its checkpoint. Give it
+            # the same framework protocols that save_config and a cold reader see.
+            _CACHE.update(mtime=None, cfg=_normalize(_from_env()))
             try:
                 if os.environ.get('PRAXIS_LLM_READ_ONLY_CONFIG') != '1':
                     save_config(_CACHE["cfg"])
@@ -768,7 +770,7 @@ def _config() -> dict:
     except Exception:
         log.warning("llm: llm.json не разобрался — работаю на последнем хорошем", exc_info=True)
         if _CACHE["cfg"] is None:
-            _CACHE.update(mtime=mtime, cfg=_from_env())
+            _CACHE.update(mtime=mtime, cfg=_normalize(_from_env()))
         else:
             _CACHE["mtime"] = mtime
         return _CACHE["cfg"]

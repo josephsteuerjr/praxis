@@ -423,7 +423,7 @@ def note_hand(name: object) -> None:
     границы потока, что у её слова о конце хода, и по той же причине.
     """
     text = str(name or "").strip()
-    if not text or text == "say":
+    if not text or text in ("say", "preview_reply"):
         return
     slot = _slot(_run_key(), create=True)
     if slot is None:
@@ -436,7 +436,7 @@ def note_hand(name: object) -> None:
 
 
 def hands_called(run_id: str = "") -> tuple[str, ...]:
-    """Какие руки были в этом прогоне (без самой `say`)."""
+    """Какие руки были в этом прогоне (без самого просмотра черновика)."""
     slot = _slot(str(run_id or "") or _run_key())
     return tuple((slot or {}).get("hands") or ())
 

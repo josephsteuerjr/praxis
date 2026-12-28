@@ -222,6 +222,17 @@ class Delivery(unittest.TestCase):
         self.assertEqual(f.states(), {'$one': 'held'})
         self.assertFalse(f.sent)
 
+    def test_invalid_put_receipt_does_not_authorize_replay_after_restart(self):
+        f = self.f
+        f.receipt = {'event_id': ['$invalid']}
+        with self.assertRaisesRegex(ValueError, 'Missing delivery receipt'):
+            f.sync()
+        self.restart()
+        f.sync()
+        self.assertEqual(f.states(), {'$one': 'unknown'})
+        self.assertIsNone(self.outbox()['accepted'])
+        self.assertEqual((len(f.sent), len(f.calls)), (1, 1))
+
     def test_duplicate_receipt_cannot_close_second_intent(self):
         f = self.f
         f.sync(event('two'))

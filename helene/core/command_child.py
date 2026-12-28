@@ -49,6 +49,7 @@ def main(path):
     except OSError as exc:
         print(f'command launch failed: {exc}',file=sys.stderr)
         leader=None;code=127
+    foreground_error = None
     while True:
         if parent_fd is not None and select.select([parent_fd],[],[],0)[0]:stopping=True
         empty=False
@@ -60,8 +61,12 @@ def main(path):
             if pid==leader:
                 code=os.waitstatus_to_exitcode(status)
                 temporary=directory/'foreground.tmp'
-                temporary.write_text(json.dumps({'nonce':request['nonce'],'exit_code':code}))
-                temporary.replace(directory/'foreground.json')
+                try:
+                    temporary.write_text(json.dumps({'nonce':request['nonce'],'exit_code':code}))
+                    temporary.replace(directory/'foreground.json')
+                except OSError as exc:
+                    # The diagnostic is optional. Reaping all descendants isn't.
+                    foreground_error = type(exc).__name__
         if empty:break
         stop_file=directory/'stop'
         if stop_file.exists() and stop_file.read_text()==request['nonce']:stopping=True
@@ -82,6 +87,8 @@ def main(path):
         time.sleep(.02)
     value={'nonce':request['nonce'],'settled':True,'exit_code':code if code is not None else 127,
            'stopped':stopping,'subreaper_pid':os.getpid()}
+    if foreground_error:
+        value['foreground_record_error'] = foreground_error
     temporary=directory/'settled.tmp'
     temporary.write_text(json.dumps(value))
     temporary.replace(directory/'settled.json')

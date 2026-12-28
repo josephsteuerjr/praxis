@@ -975,8 +975,9 @@ def worktree_has_work(pid: str) -> bool:
     except OSError:
         return True
     try:
+        gate.proposal(REPO, wt, pid)
         probe = _git('-C', str(wt), 'status', '--porcelain', '-z', '--ignored', '--untracked-files=all')
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return True
     # An unreadable directory may produce a warning with a zero exit status.
     # Ignore only our own marker. _cleanup verifies its exact bytes again.
@@ -1020,6 +1021,11 @@ def _cleanup(pid: str, drop_branch: bool, *, spare_live_work: bool = False) -> b
 def _remove_worktree(pid, drop_branch, *, force):
     wt = worktree_path(pid)
     if wt.exists():
+        try:
+            gate.proposal(REPO, wt, pid)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            log.warning('proposal %s cleanup deferred: unconfirmed worktree', pid, exc_info=True)
+            return False
         if not _env_disposable(wt):
             log.warning('proposal %s cleanup deferred: .env', pid)
             return False
@@ -1027,8 +1033,8 @@ def _remove_worktree(pid, drop_branch, *, force):
         flags = ("--force",) if force else ()
         if _git("worktree", "remove", *flags, str(wt)).returncode:
             return False
-    if _git("worktree", "prune").returncode:
-        return False
+    # `remove` unregisters this exact worktree. Pruning would affect unrelated
+    # registrations (e.g. another drive temporarily absent from this machine).
     if drop_branch and _git("branch", "-D", f"proposal/{pid}").returncode:
         return False
     return True

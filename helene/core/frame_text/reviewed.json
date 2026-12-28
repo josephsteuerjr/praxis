@@ -505,7 +505,7 @@
   "helper.mtproto_runner._direct_outbox_result.4146.2": "69220b58c86b6f1a",
   "helper.mtproto_runner._direct_outbox_result.4147": "5fc639e1ffcb0e83",
   "helper.mtproto_runner._direct_outbox_result.4147.2": "95f1de59b7c29c95",
-  "helper.mtproto_runner._direct_outbox_result.4149": "c68dbb7a1ef3ecf5",
+  "helper.mtproto_runner._direct_outbox_result.4149": "8b4bf3284207b7df",
   "helper.mtproto_runner._direct_outbox_result.4154": "291639f35398c696",
   "helper.mtproto_runner._direct_tool_execution.4095": "4ca962fc6ef97b57",
   "helper.mtproto_runner._direct_tool_execution.4102": "aeb126d013d9e966",
@@ -3558,7 +3558,7 @@
   "selfmap.head": "3d894678376a745b",
   "selfmap.read": "865c440475902512",
   "selfmap.turn": "f085f9dc4220c715",
-  "selfmap.frame": "6f9834057a1d8c5e",
+  "selfmap.frame": "8ef6ab8ee1f51680",
   "selfmap.memory": "f9147adf35d37c05",
   "selfmap.harness": "67c682797f76d76d",
   "selfmap.hands": "37e32df9fab373ba",
@@ -4056,5 +4056,14 @@
   "forge.battery.changed": "101e75ed8082baa9",
   "forge.battery.goal": "4ab9ab179dffe5f8",
   "forge.battery.unconfirmed": "411bfb00073cf017",
-  "forge.battery.contract": "db3b1efcdfd48608"
+  "forge.battery.contract": "db3b1efcdfd48608",
+  "native.updates.changes.3.8.1": "274a394f83a8dc42",
+  "forge.inspect_no_paging": "b0f1ec71a1b6ed9b",
+  "reply.wrong_chat": "13291bbf74e21967",
+  "reply.no_topics": "5c6b2b92bee15240",
+  "reply.deleted": "2605cd023ec74437",
+  "reply.wrong_topic": "0e2aed2e3c6c3008",
+  "telegram.freeze_check_failed": "300173f727f566b6",
+  "moderation.review.facts": "4c74da6d6ac60bca",
+  "forge.verify.borrowed": "2b059781b49533cc"
 }

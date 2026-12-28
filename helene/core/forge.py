@@ -2605,6 +2605,7 @@ def start_host(goal: str, target: str, priority: str = "normal",
     task = {
         "id": task_id, "goal": goal, "target": target, "source_root": target,
         "root": target, "scope": "host", "backend": serverd_client.PROTOCOL,
+        "root_binding": probe.get("root_binding") or {},
         "isolation": "host-direct", "cleanup": "none", "proposal_id": "", "branch": "",
         "base_commit": str(probe.get("head") or ""), "source_git": str(probe.get("git_root") or ""),
         "source_branch": "", "worktree_root": "", "priority": _norm_priority(priority),
@@ -2682,7 +2683,11 @@ def _remote_client(task: dict):
 
 @contextmanager
 def _remote_observations(task: dict):
-    """Attach body calls to this Forge task without changing host/self backends."""
+    """Pin the inspected host root or Windows device for this call only."""
+    if task.get('scope') == 'host':
+        with serverd_client.root_context(task.get('root_binding') or {}):
+            yield
+        return
     if task.get("scope") == "windows":
         with body_client.observation_context(task):
             yield
@@ -3734,6 +3739,11 @@ def _unit_state(path: Path) -> dict:
         return {**request, "id": request.get("id") or path.name,
                 "status": "unknown", "liveness": frame_language.text('forge.workers.1')}
     if isinstance(result, dict):
+        if path.parent.name == 'processes' and request.get('remote'):
+            import forge_remote_run
+            scope = (get(path.parents[1].name) or {}).get('scope') or 'self'
+            projected = forge_remote_run.project_result(path, request, result, scope=scope)
+            return {**request, **projected, 'id': request.get('id') or path.name}
         pid = int(request.get("supervisor_pid") or 0)
         local = _RUNNERS.get(pid)
         if local is not None:
@@ -7272,6 +7282,7 @@ def _finish_survey(task_id: str, beat=None) -> dict:
             active[kind] += 1
     active_remote_ops = []
     remote_ops_unknown = False
+    unresolved_host_ops = False
     if task.get("scope") == "host":
         beat(lease)
         op_result = serverd_client.call(
@@ -7314,9 +7325,23 @@ def _finish_survey(task_id: str, beat=None) -> dict:
             else:
                 detail = frame_language.text('forge.finish.14', v1=f'{len(malformed_rows)}')
             notes.append(frame_language.text('forge.finish.15', v1=f'{detail}'))
-        active_remote_ops = [row for row in operation_rows
-                             if isinstance(row, dict)
-                             and row.get("status") in {"starting", "running", "finishing"}]
+        # live_only retains unproven exits, including operations without a local
+        # Forge unit. They aren't known running, nor is the list itself incomplete.
+        import forge_remote_run
+        for row in operation_rows:
+            if not isinstance(row, dict):
+                continue
+            status = row.get('status')
+            if isinstance(status, str) and status in forge_remote_run.ACTIVE:
+                active_remote_ops.append(row)
+            elif status in ('done', 'failed', 'stopped', 'timed_out', 'finished'):
+                continue  # older brokers can return terminal history
+            elif status == 'error' and row.get('id') and forge_remote_run.tree_settled(row, row['id']):
+                continue
+            else:
+                unresolved_host_ops = True
+                notes.append(frame_language.text('forge.finish.4', v1=f"{row.get('id')} ({status})",
+                                                 v3=frame_language.text('forge.finish.5')))
     elif task.get("scope") == "windows":
         beat(lease)
         with _remote_observations(task):
@@ -7333,7 +7358,7 @@ def _finish_survey(task_id: str, beat=None) -> dict:
     }
     if contract_evidence:
         survey["contract"] = contract_evidence
-    if unfinished or active_remote_ops or remote_ops_unknown:
+    if unfinished or active_remote_ops or remote_ops_unknown or unresolved_host_ops:
         survey["blocked"] = (
             frame_language.text('forge.finish.17', v1=active['agents'], v3=active['processes'] + len(active_remote_ops),
                                 v5=active['verifications'])

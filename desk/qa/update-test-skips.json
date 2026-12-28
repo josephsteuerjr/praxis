@@ -1,0 +1,509 @@
+{
+  "desk/tests/t_clean_handoff_371.py": {
+    "sha256": "d88d41d7d58c26321498dc16728782692a8a4db55b10aef6952ce0dc658a7d29",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "POSIX flock",
+        "cases": [
+          "Handoff.test_shared_lease_requires_actual_new_supervisor_and_same_descriptor"
+        ]
+      }
+    ]
+  },
+  "live/test_addressed_active_fifo.py": {
+    "sha256": "daf81a40f2121aaba63436ce157596b3817957186b86548c583ce1408efbdc66",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Server MTProto active inbox; desktop uses localharness.runner",
+        "cases": [
+          "ActiveAddressedFIFO.test_active_arrival_does_not_cancel_model_task",
+          "ActiveAddressedFIFO.test_arrival_after_last_model_boundary_stays_unread",
+          "ActiveAddressedFIFO.test_exact_read_ids_do_not_invent_older_messages",
+          "ActiveAddressedFIFO.test_fifo_exact_topic_only_addressed_and_deduplicated",
+          "ActiveAddressedFIFO.test_lower_arrival_after_provider_boundary_ignores_old_coverage",
+          "ActiveAddressedFIFO.test_model_calls_receive_one_each_and_not_system_authority",
+          "ActiveAddressedFIFO.test_pending_edits_and_deletions",
+          "ActiveAddressedFIFO.test_pending_lower_id_caps_coverage",
+          "ActiveAddressedFIFO.test_real_loop_drains_queue_even_after_terminal_model_response",
+          "ActiveAddressedFIFO.test_unrendered_late_media_blocks_coverage_of_later_ids"
+        ]
+      }
+    ]
+  },
+  "live/test_canary.py": {
+    "sha256": "23209d59a17f675165138f70b47afabe501c1e6bbac72d6fafeefdb68d37b13f",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Server MTProto active addressed inbox; desktop uses PendingInputs",
+        "cases": [
+          "TestTwoAddressesBeforeThePass.test_a_live_turn_takes_the_address_without_any_note"
+        ]
+      }
+    ]
+  },
+  "live/test_chat_availability.py": {
+    "sha256": "6d954900c6365d41974063662341fdc2c399600967b3500ca5771d2dea94c175",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Server MTProto on_new and hourly chat-health acknowledgement, not installed by desktop",
+        "cases": [
+          "RunnerHealthTests.test_failed_deferred_and_normal_window_completion_not_exposure",
+          "RunnerHealthTests.test_failing_health_still_calls_existing_notice",
+          "RunnerHealthTests.test_local_kind_distinguishes_owner_dm_and_broadcast"
+        ]
+      }
+    ]
+  },
+  "live/test_command_custody_server.py": {
+    "sha256": "18dcaa381bd9a3f5aaf6f8634af554c4400383892437bfcec94dcbf7cd471c84",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "Linux subreaper contract",
+        "cases": [
+          "DetachedCustody.test_deferred_command_cannot_execute_before_durable_admission",
+          "DetachedCustody.test_lost_helper_cannot_release_custody_as_terminal",
+          "DetachedCustody.test_setsid_descendant_holds_completion_and_stop_reaps_it"
+        ]
+      }
+    ]
+  },
+  "live/test_edit_accept_1011.py": {
+    "sha256": "4d6b74121f43c0ae3e01bcea26c7c56c2cb1c3ba8d9cdba4a1655d51246db481",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "Requires actual Linux command custody",
+        "cases": [
+          "AForgeCommandInAProjectWithCoreNames.test_a_foreground_script_edits_its_own_task"
+        ]
+      }
+    ]
+  },
+  "live/test_edition_360.py": {
+    "sha256": "1bd70f3e24a74dee4bb57236cacb89b3ded3c090489784cbef135f22fcbb516d",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "Windows Job custody",
+        "cases": [
+          "Edition.test_dead_pid_alone_cannot_attest_an_empty_job"
+        ]
+      }
+    ]
+  },
+  "live/test_edition_stop_1411.py": {
+    "sha256": "f2ded597f3d5b2cedbeb658e502db3cc58c93f3d0eb13efb6eca67a68591bf11",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "Windows Job accounting",
+        "cases": [
+          "EditionStop.test_job_remains_pending_after_parent_exits_with_a_live_descendant"
+        ]
+      }
+    ]
+  },
+  "live/test_epoch_pressure_1212.py": {
+    "sha256": "f09c12a9a516f0a2e5482d3602477c16eb935c6a5219391a26923babe275fcb8",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "MTProto two-slot replay worker; desktop PendingInputs is covered in t_group_recovery_wave4",
+        "cases": [
+          "Worker.test_no_second_worker_or_rebuild_for_armed_id",
+          "Worker.test_opposite_authorities_and_media_do_not_share_adoption"
+        ]
+      }
+    ]
+  },
+  "live/test_file_lock_release_0311.py": {
+    "sha256": "2acd5db806bb7da3d32395e9da0869ac3212df2dd0197915ffc95e23c0b82f33",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "native Windows FILE_SHARE_DELETE semantics",
+        "cases": [
+          "Release.test_real_windows_reader_can_close_after_the_first_delete_refusal"
+        ]
+      }
+    ]
+  },
+  "live/test_focus_yield_2311.py": {
+    "sha256": "c9aa3bae7bce81a3fdc1aee466b8ee86dad1f6462c0b0ee745cc699f4cca5096",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Server MTProto lock.yield_to and _FocusYield; desktop has no Telethon handover",
+        "cases": [
+          "ServerFocusHandover.test_bare_bell_waits_for_a_real_owner_question",
+          "ServerFocusHandover.test_deleted_bell_returns_without_any_chat_dispatch_or_release",
+          "ServerFocusHandover.test_handover_waits_for_native_source_and_the_normal_pass",
+          "ServerFocusHandover.test_normal_recipient_acquires_lock_while_group_waits_then_parent_recovers_it",
+          "ServerFocusHandover.test_superseded_recipient_returns_lock_and_replacement_can_take_it"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_critic_crash.py": {
+    "sha256": "f94758e6586f6763c28c68458b8bf2150814c76bf474803ad29ed3b9abbff72a",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "Linux process group exit proof required",
+        "cases": [
+          "CriticRecovery.test_correction",
+          "CriticRecovery.test_finalize",
+          "CriticRecovery.test_ledger",
+          "CriticRecovery.test_published",
+          "CriticRecovery.test_ready",
+          "CriticRecovery.test_received",
+          "CriticRecovery.test_result_event",
+          "CriticRecovery.test_torn_publication",
+          "CriticRecovery.test_unanswered"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_host_custody_server.py": {
+    "sha256": "ae78710aa1e37837fd2318b89aee82cebd743a541bc47aa77eb921866080b23d",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "isolated Linux process gate",
+        "cases": [
+          "HostCustody.test_actual_adoption_process_death_before_current_after_current_after_receipt",
+          "HostCustody.test_actual_host_backend_waits_escaped_descendant_then_proves_settlement",
+          "HostCustody.test_actual_host_timeout_and_lost_supervisor_stop_reconcile_from_custodian",
+          "HostCustody.test_actual_stop_settles_between_supervisor_poll_iterations",
+          "HostCustody.test_cross_process_same_host_alias_serializes_independent_roots_parallel",
+          "HostCustody.test_two_host_task_processes_cannot_reserve_same_physical_writer"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_integration_2612.py": {
+    "sha256": "4d21a0a2d3229e859b7a0634eeef282df77bd535a0134857c8cd9391ec7ae95a",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "POSIX descriptor custody",
+        "cases": [
+          "Integration.test_checkout_and_worktree_custody_is_passed_to_git"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_process_custody_0212.py": {
+    "sha256": "03a94ab54e6368ad6ee03bfbce08de9d78ffdfdb376a010d1835ba807bd3b2f6",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "Linux subreaper custody",
+        "cases": [
+          "ForgeProcessCustody.test_deadline_stops_survivor_without_publishing_green",
+          "ForgeProcessCustody.test_foreground_receipt_rename_error_does_not_abandon_descendants",
+          "ForgeProcessCustody.test_zero_exit_waits_until_detached_descendant_is_reaped"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_publication_sharing.py": {
+    "sha256": "c054483cb6e880192e25ac7375050d1515265d3e232d48348bfb4bec24d2faea",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "Windows sharing handles",
+        "cases": [
+          "PublicationSharing.test_real_deny_delete_reader_can_close_before_each_publication_finishes"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_recover_close_2111.py": {
+    "sha256": "21795417e658e62f2e0404abc28cca0ac1ae858bd7e637fddb772ac98265531e",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "Windows reboot witness",
+        "cases": [
+          "WindowsRecoveryClosesTask.test_group_stop_of_reversed_task_explains_the_next_stage",
+          "WindowsRecoveryClosesTask.test_reverse_case_recovered_active_task_closes_without_selection",
+          "WindowsRecoveryClosesTask.test_scoped_recover_names_the_remaining_unit_and_keeps_task_open",
+          "WindowsRecoveryClosesTask.test_whole_task_recover_closes_the_queue"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_team_consumer_2610.py": {
+    "sha256": "295d8d5fe92b9f32ec61667cdb94ef3d6280519b537c7157f4406583f20250af",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "isolated Linux process recovery",
+        "cases": [
+          "ColdWaitRecovery.test_post_spawn_log_close_failure_does_not_publish_terminal",
+          "ColdWaitRecovery.test_same_logical_worker_returns_after_parent_and_child_owner_exit",
+          "ColdWaitRecovery.test_three_generations_transfer_one_slot_without_admitting_another_branch",
+          "ColdWaitRecovery.test_unpublished_new_process_identity_cannot_execute_or_relaunch"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_verification_custody_server.py": {
+    "sha256": "528e53cb14c8309c37e8c25133a72fc7f6d9befeff63b001d17e41f13ed79fc6",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "isolated Linux host backend",
+        "cases": [
+          "VerificationCustody.test_actual_matrix_lost_start_reply_reads_back_one_op_and_waits_setsided_child",
+          "VerificationCustody.test_actual_remote_matrix_stop_after_supervisor_death_reconciles_exact_op"
+        ]
+      },
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "isolated Linux concurrent controllers",
+        "cases": [
+          "VerificationCustody.test_two_actual_stop_controllers_publish_one_immutable_matrix_result"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_wait_windows_2812.py": {
+    "sha256": "338a39f9dafc2ba0368798e16ace1496eca2d8d98060b8d87296ad0db148981a",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "native Windows Job ownership",
+        "cases": [
+          "WaitJobs.test_descendants_hold_then_replacement_consumes_the_same_event_after_crash",
+          "WaitJobs.test_job_stop_preserves_racing_worker_cancellation",
+          "WaitJobs.test_prebind_failure_does_not_publish_dead_pid",
+          "WaitJobs.test_stop_in_the_archive_gap_is_not_a_never_started_result"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_windows_custody_1511.py": {
+    "sha256": "fc0613a4462923799ea9a478602009da73be7589864c1f88946be8e66ca89cdd",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "native Windows Job ownership",
+        "cases": [
+          "WindowsCustody.test_absent_unique_job_after_close_proves_extinction",
+          "WindowsCustody.test_access_denial_is_unknown_even_with_terminal_result",
+          "WindowsCustody.test_binding_failure_never_resumes_executable",
+          "WindowsCustody.test_changed_progress_invalidates_receipt",
+          "WindowsCustody.test_collision_does_not_adopt_existing_job",
+          "WindowsCustody.test_coordinator_crash_closes_job_and_recovery_survives_restart",
+          "WindowsCustody.test_foreground_command_has_durable_binding_and_preserves_completion",
+          "WindowsCustody.test_foreign_host_rebound_request_and_pid_cannot_release",
+          "WindowsCustody.test_historical_failure_survives_recovery",
+          "WindowsCustody.test_legacy_missing_binding_is_not_recovered",
+          "WindowsCustody.test_missing_leader_still_holds_descendants_until_exact_job_stop",
+          "WindowsCustody.test_pid_reuse_at_signal_boundary_refuses_even_after_precheck",
+          "WindowsCustody.test_stop_answers_the_receipt_it_opened_inside_the_same_proof",
+          "WindowsCustody.test_stop_parent_rechecks_newly_recovered_command_and_check",
+          "WindowsCustody.test_wrong_generation_never_signals"
+        ]
+      },
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "Windows reboot witness",
+        "cases": [
+          "LegacyRecovery.test_actual_boot_source_is_stable_and_bound_to_this_host",
+          "LegacyRecovery.test_changed_history_invalidates_witness",
+          "LegacyRecovery.test_live_or_remote_work_cannot_prepare_local_witness",
+          "LegacyRecovery.test_missing_selected_participant_is_refused_without_a_boot_probe",
+          "LegacyRecovery.test_no_witness_no_confirmation_or_wrong_host_cannot_release",
+          "LegacyRecovery.test_recorded_identity_stands_in_for_a_missing_birth_mark",
+          "LegacyRecovery.test_repeated_stop_preserves_prepared_parent_and_command_witnesses",
+          "LegacyRecovery.test_two_phase_recovery_retains_all_history_and_unsafe_boundary"
+        ]
+      }
+    ]
+  },
+  "live/test_forge_worker_durability_2610.py": {
+    "sha256": "f3da9e52d831c12ac334a3f7df67f20f62d58c9b7cf3e16cf7fa3fbdaca99956",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "native Windows FILE_SHARE_DELETE semantics",
+        "cases": [
+          "WorkerDurability.test_real_reader_release_does_not_abort_worker_progress"
+        ]
+      }
+    ]
+  },
+  "live/test_hands.py": {
+    "sha256": "d2ab95f55a13e2dd4e53db60028a2978177e3d837c8a9601eb87cc6952826a9c",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Praxis server Dockerfile is not a desktop build input; native Python-only execution is tested above",
+        "cases": [
+          "TestNoSecondExecutor.test_image_builds_no_rust_floor"
+        ]
+      }
+    ]
+  },
+  "live/test_matrix_adapter.py": {
+    "sha256": "91f9b628f1a4b6c2239c54fac5520934b34acb877cbafcb97c1b8f447462a3d3",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Server MatrixService dispatch through mtproto_runner; the desktop pilot is independent",
+        "cases": [
+          "MatrixServiceTests.test_crash_before_run_replays_B_once_and_replies_to_A",
+          "MatrixServiceTests.test_failed_release_after_claim_preserves_hold_until_new_grant",
+          "MatrixServiceTests.test_invalid_ack_after_put_is_not_retried",
+          "MatrixServiceTests.test_legacy_paused_hold_requires_new_grant",
+          "MatrixServiceTests.test_missing_hold_cursor_requires_new_grant_after_restart",
+          "MatrixServiceTests.test_older_reply_accepted_then_ack_lost",
+          "MatrixServiceTests.test_older_reply_changed_session_after_lost_ack",
+          "MatrixServiceTests.test_older_reply_held_until_explicit_resume",
+          "MatrixServiceTests.test_older_room_reply_survives_restart",
+          "MatrixServiceTests.test_reply_then_silence_still_settles_accepted_matrix_reply",
+          "TelegramRoutingTests.test_matrix_reply_does_not_enter_telegram_route"
+        ]
+      },
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Server Matrix startup/resume/cleanup belongs to mtproto_runner, not the desktop pilot",
+        "cases": [
+          "MatrixServiceTests.test_matrix_stop_failure_still_stops_probe_and_stt",
+          "MatrixServiceTests.test_runner_cleans_up_on_matrix_bootstrap_failure",
+          "MatrixServiceTests.test_startup_scanner_leaves_matrix_resume_to_verified_ingress"
+        ]
+      }
+    ]
+  },
+  "live/test_moderation_edit_advisory.py": {
+    "sha256": "22e0eb3973341db0685d3975c9d8e0da829506a3f37e322f2e3919921a808ea8",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "Advisory publication uses fcntl.flock",
+        "cases": [
+          "AdvisoryShutdownTests.test_normal_exit_is_bounded_while_receipt_write_is_blocked",
+          "EditAdvisoryTests.test_atomic_publish_failure_leaves_no_final_or_stage_and_can_retry",
+          "EditAdvisoryTests.test_contended_store_drops_without_waiting_or_reserving_key",
+          "EditAdvisoryTests.test_oversized_receipt_does_not_consume_capacity",
+          "EditAdvisoryTests.test_preexisting_stage_names_are_not_removed",
+          "EditAdvisoryTests.test_receipt_store_dedupes_even_if_handed_the_same_revision_twice",
+          "EditAdvisoryTests.test_saturates_32_slots_drops_immediately_and_recovers",
+          "EditAdvisoryTests.test_startup_failure_never_enqueues_and_worker_recovers",
+          "EditAdvisoryTests.test_storage_limit_drops_new_without_eviction_or_touching_other_data"
+        ]
+      }
+    ]
+  },
+  "live/test_outbox_accept_grace_1309.py": {
+    "sha256": "af0ac7bd7e6908e2fe323a564f273eb4bf36ed0492a21c8781e74f29ef9ed5fc",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Server-only _RECEIPT_WAKE worker; desktop resumes via Continuity.resume_due",
+        "cases": [
+          "ClockOwnership.test_receipt_wake_is_single_flight_and_deduplicated"
+        ]
+      }
+    ]
+  },
+  "live/test_runner_schedule.py": {
+    "sha256": "f5668bc9ada4aa85186cdbf88a52a7d89ec8e11080a8cafecb45b0e97997eba1",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin", "win32"],
+        "reason": "Autonomous scheduled SMTP is a server-only transport; local alarms invoke a room turn",
+        "cases": [
+          "TestFireDueOrder.test_autonomous_email_is_not_marked_without_durable_terminal_outcome"
+        ]
+      }
+    ]
+  },
+  "live/test_skill_catalog.py": {
+    "sha256": "82fe401aabd7fd4f26821529268de735656c725d15b311221cf3513cc241787f",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "symlink fixture is POSIX",
+        "cases": [
+          "SkillCatalog.test_linked_skills_root_is_not_traversed",
+          "SkillCatalog.test_symlink_is_named_but_never_read"
+        ]
+      }
+    ]
+  },
+  "live/test_skill_index_language_1511.py": {
+    "sha256": "3c1d6830c81b87e20d1c8befff5a2511fa073b2f092cad1edec091d0c6d7ad6f",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "symlink fixture is POSIX",
+        "cases": [
+          "SkillIndexLanguage.test_writer_refuses_a_linked_skill_folder_or_file"
+        ]
+      }
+    ]
+  },
+  "live/test_skill_writer.py": {
+    "sha256": "a0fa067da86e96327baede53f2b2e43223929b335f14b66900aaf06390b48332",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "POSIX ACL unavailable",
+        "cases": [
+          "SkillWriterTests.test_existing_named_posix_permissions_survive_replacement"
+        ]
+      }
+    ]
+  },
+  "live/test_snapshot_and_imports.py": {
+    "sha256": "c9c8c73cbc2d7bd39f512b30f3a8824c5c0cdd6f3a0f9285fd8ee4ef966fd996",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "cold stat hint is POSIX only",
+        "cases": [
+          "ColdIndex.test_bad_index_checksum_is_not_imported",
+          "ColdIndex.test_flags_never_hide_a_modified_file",
+          "ColdIndex.test_plain_head_index_is_only_a_hint",
+          "ColdIndex.test_staged_changes_fall_back_even_when_file_is_ignored"
+        ]
+      },
+      {
+        "platforms": ["win32"],
+        "reason": "stat hint is POSIX only",
+        "cases": [
+          "Snapshots.test_rereads_same_size_replacement_and_rejects_bad_hint"
+        ]
+      },
+      {
+        "platforms": ["win32"],
+        "reason": "requires POSIX symlinks",
+        "cases": [
+          "Imports.test_outside_and_dangling_links"
+        ]
+      }
+    ]
+  },
+  "live/test_verified_days.py": {
+    "sha256": "4f26c6ed9b2ea87acc9c8aa4f38968d27af16724ebf27f201617b6cebfea8ace",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "Windows user-bound proof",
+        "cases": [
+          "WindowsDays.test_roundtrip_tamper_and_new_contents"
+        ]
+      }
+    ]
+  }
+}

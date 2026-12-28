@@ -131,8 +131,13 @@ def run(request_path: Path) -> int:
     log_path = directory / "command.log"
     started = time.monotonic()
     state: dict = {}
+    proc = None
+    stop = directory / 'stop-request.json'
+    settled = False
     try:
-        if (directory / 'stop-request.json').exists():
+        if stop.exists():
+            settled = True
+            _write(state_path, {'status': 'stopped', 'child_running': False, 'finished': _now()})
             _write(directory / 'stop.json', {'state':'settled', 'note':'stopped before command admission'})
             _write(result_path, {'status':'stopped', 'code':-1, 'finished':_now()})
             return 0
@@ -147,7 +152,9 @@ def run(request_path: Path) -> int:
                                            | getattr(subprocess, "CREATE_NO_WINDOW", 0))
             else:
                 kwargs["start_new_session"] = True
-            proc = CommandProcess(list(typed) if typed is not None else str(request["command"]), **kwargs)
+            timeout = int(request.get('timeout') or 0)
+            command = list(typed) if typed is not None else str(request['command'])
+            proc = CommandProcess(command, defer_start=True, **kwargs)
             # Preserve the birth mark captured while this child is still ours:
             # later a recycled PID is not a safe target for an external stop.
             state = {"status": "running", "child_pid": proc.pid,
@@ -156,29 +163,33 @@ def run(request_path: Path) -> int:
                      "supervisor_started_at": process_liveness.process_started_at(os.getpid()),
                      "started": _now()}
             _write(state_path, state)
-            timeout = int(request.get("timeout") or 0)
-            try:
-                while True:
-                    if (directory / 'stop-request.json').exists():
-                        stopped, note = _terminate_tree(proc)
-                        if not stopped:
-                            _unresolved(directory, state, note)
-                            return 2
-                        code, status = -1, 'stopped'
-                        break
-                    code = proc.poll()
-                    if code is not None:
-                        status = 'done' if code == 0 else 'failed'
-                        break
-                    if timeout and time.monotonic() - started >= timeout:
-                        raise subprocess.TimeoutExpired(request['command'], timeout)
+            # Stop and elapsed setup time count before release. Recheck both
+            # after polling: the tree can settle during that observation.
+            admitted = False
+            while True:
+                code = proc.poll() if admitted else None
+                if stop.exists():
+                    status = 'stopped'
+                elif timeout and time.monotonic() - started >= timeout:
+                    status = 'timed_out'
+                elif code is not None:
+                    status = 'done' if code == 0 else 'failed'
+                    break
+                elif not admitted:
+                    proc.admit()
+                    admitted = True
+                    continue
+                else:
                     time.sleep(.05)
-            except subprocess.TimeoutExpired:
-                stopped, note = _terminate_tree(proc)
-                if not stopped:
-                    _unresolved(directory, state, f"command timed out; {note}")
-                    return 2
-                code, status = -1, "timed_out"
+                    continue
+                if code is None:
+                    stopped, note = _terminate_tree(proc)
+                    if not stopped:
+                        _unresolved(directory, state, f'{status}; {note}')
+                        return 2
+                code = -1
+                break
+            settled = True
             # Keep the PID and mark as forensic evidence, but do not leave a
             # finished command looking live in state.json.
             _write(state_path, {**state, "status": status, "child_running": False,
@@ -190,7 +201,12 @@ def run(request_path: Path) -> int:
             _write(directory / 'stop.json', {'state':'settled', 'note':'private command group exited'})
         return 0 if status == "done" else 1
     except Exception as exc:
-        if state:
+        if settled:
+            # Publication failed, not execution. A missing result still cannot
+            # certify success, but do not erase a proven terminal state.
+            return 2
+        if proc is not None:
+            _terminate_tree(proc)
             _unresolved(directory, state, f"supervisor exception after spawn: {type(exc).__name__}: {exc}")
         else:
             _write(result_path, {"status": "error", "error": f"{type(exc).__name__}: {exc}",

@@ -1,4 +1,4 @@
-"""Timeout custody contracts; mocked process trees, no real native process or network.
+"""Timeout custody contracts; simulated trees plus isolated local POSIX commands.
 
 Run: python praxis_test.py test_forge_timeout_custody_1410 -v
 """
@@ -24,6 +24,12 @@ import forge
 
 class FakeCommand:
     pid = 43210
+
+    def custody_identity(self):
+        return {'pid': self.pid, 'kind': 'fixture'}
+
+    def admit(self):
+        self.admitted = True
 
     def poll(self):
         return None
@@ -70,8 +76,12 @@ class TimeoutCustody(unittest.TestCase):
 
     def edition_forge(self):
         # The actual candidate overlay, not a copy of its stop routine.
-        from test_source_root import source_root
-        path = source_root(__file__) / "helene" / "core" / "forge.py"
+        if os.getenv('HELENE_TEST_SOURCE_ROOT'):
+            from test_source_root import source_root
+            path = source_root(__file__) / 'helene/core/forge.py'
+        else:
+            # An installed self-test runs against its own composed edition.
+            path = Path(__file__).with_name('forge.py')
         spec = importlib.util.spec_from_file_location("helene_forge_custody_test", path)
         self.assertIsNotNone(spec)
         module = importlib.util.module_from_spec(spec)
@@ -258,7 +268,7 @@ class TimeoutCustody(unittest.TestCase):
             result = forge.run("task-fixture", "echo child", timeout=1)
         spawn.assert_called_once()
         self.addCleanup(forge._RUNNERS.pop, fake.pid, None)
-        self.assertIn("forge: unknown", result)
+        self.assertIn("[command: unknown;", result)
         self.assertIn("process_id=", result)
         rows = list(d.glob("*/stop.json"))
         self.assertEqual(len(rows), 1)
@@ -318,13 +328,15 @@ class TimeoutCustody(unittest.TestCase):
     def test_verify_timeout_launches_private_group_and_does_not_pass(self):
         directory = self.root / "matrix"
         with mock.patch.object(forge_verify, 'os', types.SimpleNamespace(name='posix', environ=os.environ)), \
-             mock.patch.object(forge_verify.subprocess, "Popen", return_value=FakeCommand()) as popen, \
+             mock.patch.object(forge_verify, "CommandProcess", return_value=FakeCommand()) as popen, \
              mock.patch.object(forge_verify, "_terminate_tree",
                                return_value=(False, "group still live")):
             row = forge_verify._run_one(0, {"id": "build", "command": "build"},
                                         self.root, directory, 1, {"checks": {}},
                                         __import__("threading").Lock())
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertTrue(popen.call_args.kwargs["defer_start"])
+        self.assertTrue(popen.return_value.admitted)
         self.assertEqual(row["status"], "unknown")
         self.assertIn("group still live", row["liveness"])
         self.assertNotEqual(row["status"], "timed_out")
@@ -343,7 +355,7 @@ class TimeoutCustody(unittest.TestCase):
     def test_verify_supervisor_error_after_spawn_cannot_terminalize_live_group(self):
         req = self.request(root=str(self.root), checks=[{"id": "test", "command": "test"}],
                            max_parallel=1)
-        with mock.patch.object(forge_verify.subprocess, "Popen", return_value=FakeCommand()), \
+        with mock.patch.object(forge_verify, "CommandProcess", return_value=FakeCommand()), \
              mock.patch.object(forge_verify, "_wait_local", side_effect=RuntimeError("read failure")), \
              mock.patch.object(forge_verify, "_terminate_tree", return_value=(False, "denied")):
             self.assertEqual(forge_verify.run(req), 2)
@@ -366,7 +378,7 @@ class TimeoutCustody(unittest.TestCase):
                     encoding="utf-8")
                 raise subprocess.TimeoutExpired("test", timeout)
 
-        with mock.patch.object(forge_verify.subprocess, "Popen", return_value=Delayed()), \
+        with mock.patch.object(forge_verify, "CommandProcess", return_value=Delayed()), \
              mock.patch.object(forge_verify, "_terminate_tree",
                                return_value=(True, "private group empty")):
             self.assertEqual(forge_verify.run(req), 1)
@@ -383,7 +395,7 @@ class TimeoutCustody(unittest.TestCase):
         marker = req.parent / "stop-request.json"
         marker.write_text(json.dumps({"reason": "verify.stop"}), encoding="utf-8")
         marker.write_text(json.dumps({"reason": "verify.stop"}), encoding="utf-8")
-        with mock.patch.object(forge_verify.subprocess, "Popen") as popen:
+        with mock.patch.object(forge_verify, "CommandProcess") as popen:
             self.assertEqual(forge_verify.run(req), 1)
         popen.assert_not_called()
         result = json.loads((req.parent / "result.json").read_text())
@@ -417,7 +429,7 @@ class TimeoutCustody(unittest.TestCase):
         with mock.patch.object(forge, "_event"), \
              mock.patch.object(forge, "_stop_foreground", side_effect=checked):
             result = forge.run("task-fixture", command, timeout=1)
-        self.assertIn("forge: timed_out", result)
+        self.assertIn("[command: timed_out;", result)
         self.assertEqual(len(seen), 1)
         self.assertFalse(forge._group_live_members(seen[0]))
 

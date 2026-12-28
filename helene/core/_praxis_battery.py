@@ -623,7 +623,10 @@ def _worker(channel):
     # Match praxis_test even when the pinned directory isn't the checkout.
     hands = root / 'pyhands'
     imports = [root] + ([hands] if hands.is_dir() else [])
-    if app := os.environ.get('HELENE_TEST_APP'):
+    app = os.environ.get('HELENE_TEST_APP')
+    if not app and (root.parent / 'app' / 'localharness').is_dir():
+        app = os.environ['HELENE_TEST_APP'] = str(root.parent / 'app')
+    if app:
         imports.extend([Path(app), Path(app) / 'localharness'])
     os.environ['PYTHONPATH'] = os.pathsep.join(map(str, imports))
     sys.path[:1] = list(map(str, imports))  # only the already-loaded six pins stay

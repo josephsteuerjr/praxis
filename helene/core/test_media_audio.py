@@ -83,7 +83,9 @@ class MediaAudioTests(unittest.TestCase):
         )
         self.assertTrue(config.stt_local_files_only)
         self.assertEqual(config.stt_beam_size, 5)
-        self.assertEqual(config.tts_backend, "xtts")
+        self.assertEqual(config.tts_backend, "disabled")
+        with self.assertRaises(media_audio.AudioConfigurationError):
+            media_audio.MediaAudio(config).synthesize("not enabled")
         self.assertEqual(config.edge_voice, "ru-RU-SvetlanaNeural")
         self.assertEqual(
             config.piper_model,

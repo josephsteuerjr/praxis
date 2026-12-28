@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import agent
 import forge
+import forge_worker
 import frame_language
 
 RAW='Alex Алекс 日本語 {literal} $&\nnext line'
@@ -64,12 +65,18 @@ class ExactArchivedReads(unittest.TestCase):
     def test_parent_scope_and_changed_record_cannot_return_payload(self):
         path=self.directory/'result.json';path.write_text(RAW,encoding='utf-8')
         digest=hashlib.sha256(path.read_bytes()).hexdigest()
-        with (
-            patch.object(forge,'_worker_parent',return_value=('agent-parent','request')),
-            patch.object(forge,'_in_subtree',return_value=False),
-        ):
-            refused=agent.tool_coding_agent(self.task,'payload',agent_id=self.unit,kind='result',payload_sha256=digest)
-        self.assertNotIn(RAW,refused);self.assertIn('соседней веткой',refused)
+        # The worker dispatcher, not the top-level coding_agent tool, binds a
+        # real request path. Exercise both retained and current worker contexts.
+        parent='agent-parent'
+        request_path=forge._unit_dir(self.task,'agents',parent)/'request.json'
+        request_path.parent.mkdir()
+        for context in ({}, {'worker_context': {'schema':1, 'delegate_pages':1}}):
+            request={'task_id':self.task,'id':parent,'role':'worker',**context}
+            forge._atomic_json(request_path,request)
+            with self.subTest(context=context), patch('forge_runtime.read_record',side_effect=AssertionError('out-of-scope read')):
+                refused=forge_worker._dispatch({**request,'_verified_request_path':str(request_path)},'delegate',
+                    {'action':'payload','agent_id':self.unit,'kind':'result','payload_sha256':digest})
+                self.assertEqual(refused,frame_language.text('forge.workers.87'))
         path.write_text(RAW+' changed',encoding='utf-8')
         value=json.loads(agent.tool_coding_agent(self.task,'payload',agent_id=self.unit,kind='result',payload_sha256=digest))
         self.assertFalse(value['ok']);self.assertNotIn('text',value)

@@ -93,6 +93,20 @@ class MailPilotTests(unittest.TestCase):
         self.smtp.assert_not_called()
         self.imap.assert_not_called()
 
+    def test_import_and_scheduled_delivery_have_separate_clocks(self):
+        self.install()
+        jobs = {name: (fn, interval) for name, fn, interval in
+                (call.args for call in self.start.call_args_list)}
+        self.assertEqual(set(jobs), {'mail-import', 'mail-send'})
+        self.assertEqual(jobs['mail-import'], (self.pilot.poll, 120))
+        send, interval = jobs['mail-send']
+        self.assertEqual(interval, 15)
+        with patch.object(self.ledger, 'tick') as tick:
+            send()
+            tick.assert_called_once_with(self.pilot.can_send)
+        self.imap.assert_not_called()
+        self.smtp.assert_not_called()
+
     def test_read_only_import_preview_and_mail_read_do_not_send(self):
         self.install()
         self.assertEqual(self.start.call_count,2)

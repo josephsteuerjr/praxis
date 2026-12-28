@@ -147,7 +147,11 @@ def _run_one(index: int, check: dict, root: Path, directory: Path, default_timeo
             remote = forge_verify_remote.run_check(index, check, root, directory, deadline_s,
                 {**(observation or {}), 'scope': scope}, stopped=lambda: _stop_requested(directory))
             code, status, custody = remote['exit'], remote['status'], remote['custody']
-            log_path.write_text(remote.get('body', ''), encoding='utf-8')
+            body = remote.get('body', '')
+            if not own_timeout:
+                import frame_language
+                body += '\n' + frame_language.text('forge.verify.borrowed', seconds=deadline_s)
+            log_path.write_text(body, encoding='utf-8')
             remote_log = remote.get('remote_log', '')
             if status == 'unknown':
                 unresolved_note = remote.get('note') or 'remote_tree_exit_unconfirmed'

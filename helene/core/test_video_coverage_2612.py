@@ -17,25 +17,26 @@ from pyhands import praxis_hands as h
 RAW = 'Exact {id} — 你好\nДокумент'
 
 
-def sample(path, audio):
+def sample(path, audio, *, seconds=2, rate=4):
     import av
+    samples = 16000 // rate
     with av.open(str(path), mode='w', format='matroska') as out:
-        video = out.add_stream('ffv1', rate=4)
+        video = out.add_stream('ffv1', rate=rate)
         video.width, video.height, video.pix_fmt = 80, 64, 'yuv420p'
         if audio:
             track = out.add_stream('pcm_s16le', rate=16000)
             track.layout = 'mono'
-        for n in range(8):
+        for n in range(seconds * rate):
             frame = av.VideoFrame(80, 64, 'yuv420p')
             frame.pts = n
-            frame.time_base = Fraction(1, 4)
+            frame.time_base = Fraction(1, rate)
             for plane in frame.planes:
-                plane.update(bytes([n * 20 + 16]) * plane.buffer_size)
+                plane.update(bytes([n % 11 * 20 + 16]) * plane.buffer_size)
             out.mux(video.encode(frame))
             if audio:
-                sound = av.AudioFrame(format='s16', layout='mono', samples=4000)
+                sound = av.AudioFrame(format='s16', layout='mono', samples=samples)
                 sound.sample_rate = 16000
-                sound.pts = n * 4000
+                sound.pts = n * samples
                 sound.time_base = Fraction(1, 16000)
                 sound.planes[0].update(bytes(sound.planes[0].buffer_size))
                 out.mux(track.encode(sound))

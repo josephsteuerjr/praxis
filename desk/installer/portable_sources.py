@@ -210,8 +210,16 @@ def compose_core(source):
     """One declared rule: current praxis followed by current helene/core overlay."""
     source = Path(source)
     selected, origins = {}, {}
+    # Keep upstream-only suites in the verification sources, not in the live
+    # edition. A new suite, a changed suite or an edition override runs by default.
+    scope = source / 'desk/qa/server-only-tests.json'
+    upstream = json.loads(scope.read_bytes()) if scope.is_file() else {}
     for tree in ('praxis', 'helene/core'):
         for name, entry in scan(source / tree).items():
+            if (tree == 'praxis' and name in upstream and name.startswith('test_')
+                    and name.endswith('.py') and upstream[name]['reason'].strip()
+                    and entry.identity()['sha256'] == upstream[name]['sha256']):
+                continue
             # Same allowed runtime inventory as source_merge. Lockfiles and
             # mirror-only infrastructure are carried in verification, not stock.
             if name.endswith('.lock') or name.startswith('relay/'):

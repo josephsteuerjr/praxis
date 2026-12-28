@@ -85,16 +85,69 @@ class ResidualContinuity(Base):
 
     def test_changed_provenance_is_not_covered_by_event_id(self):
         state = self.seed()
+        canonical = ml.hot_records(ROOM)
         changed = dict(state["hot"][0], actor="Another actor", source="local_import")
-        state["hot"].extend([changed, dict(changed)])
+        actor_only = dict(state["hot"][0], actor="Another actor")
+        source_only = dict(state["hot"][0], source="local_import")
+        chat_only = dict(state["hot"][0], chat="another-room")
+        legacy = {key: value for key, value in state["hot"][0].items()
+                  if key not in ("actor", "source", "chat")}
+        state["hot"].extend([changed, dict(changed), actor_only, source_only, chat_only, legacy])
         ml._save_state(state)
+        expected = [dict(item, unprovable=True, state_residual=True)
+                    for item in (changed, actor_only, source_only, chat_only)]
         for _ in range(3):
-            rows = [row for row in ml.rebuild_state(ROOM)["hot"]
-                    if row.get("state_residual")]
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["actor"], "Another actor")
-            self.assertEqual(rows[0]["source"], "local_import")
-            self.assertTrue(rows[0]["unprovable"])
+            rebuilt = ml.rebuild_state(ROOM)
+            self.assertEqual(ml.hot_records(ROOM), canonical)
+            self.assertEqual(ml.hot_records(ROOM, 1), canonical[-1:])
+            self.assertEqual(rebuilt["provenance_residuals"], expected)
+        selected = ml.prepare_authored_fold(ROOM, limit=1)
+        self.assertEqual(selected["sources"][0]["id"], canonical[0]["id"])
+        applied = ml.apply_authored_fold(ROOM, selected["selection"], "Canonical source only.")
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(applied["hot"], 2)
+        for _ in range(2):
+            self.assertEqual(ml.hot_records(ROOM), canonical[1:])
+            self.assertEqual(ml._load_state(ROOM)["provenance_residuals"], expected)
+            ml.rebuild_state(ROOM)
+
+    def test_quarantined_reply_cannot_mask_new_input_or_merge_identical_messages(self):
+        self._msg(1, "same")
+        ml.record_message(ROOM, "answer", direction="out", source_id="2", ts=2)
+        self._msg(3, "same")
+        state = ml._load_state(ROOM)
+        stale = dict(state["hot"][1], actor="Other")
+        state["hot"].append(stale)
+        ml._save_state(state)
+        for _ in range(2):
+            ml.rebuild_state(ROOM)
+            self.assertEqual([(r["source_id"], r["direction"]) for r in ml.hot_records(ROOM)],
+                             [("1", "in"), ("2", "out"), ("3", "in")])
+            self.assertEqual([r["source_id"] for r in ml.epoch_snapshot(ROOM)["hot"]],
+                             ["1", "2", "3"])
+        self._edit(2, "replacement")
+        self.assertNotIn("answer", [r["line"] for r in ml.hot_records(ROOM)])
+        self.assertEqual(ml._load_state(ROOM)["provenance_residuals"],
+                         [dict(stale, unprovable=True, state_residual=True)])
+
+    def test_clean_appends_do_not_rebuild_and_interrupted_save_recovers_once(self):
+        self.seed()
+        dirty = ml._state_path(ROOM).with_suffix(".dirty")
+        with mock.patch.object(ml, "_rebuild_state_locked", wraps=ml._rebuild_state_locked) as rebuild:
+            for i in range(4, 9):
+                self._msg(i, "normal")
+                self.assertFalse(dirty.exists())
+            rebuild.assert_not_called()
+            with mock.patch.object(ml, "_save_state", side_effect=OSError("power loss")):
+                with self.assertRaises(OSError):
+                    self._msg(9, "recover")
+            self.assertTrue(dirty.exists())
+            self._msg(10, "next")
+            self._msg(11, "normal")
+            rebuild.assert_called_once()
+            self.assertFalse(dirty.exists())
+            self.assertEqual([r["source_id"] for r in ml.hot_records(ROOM)],
+                             [str(i) for i in range(1, 12)])
 
 
 class ConversationContent(unittest.TestCase):

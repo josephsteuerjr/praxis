@@ -150,6 +150,8 @@ class EditionVisionAuxiliary(unittest.TestCase):
 
     def test_composed_candidate_selects_this_edition_not_praxis(self):
         """Exercise the real package selector with a small source-bound inventory."""
+        if os.getenv("HELENE_TEST_APP") and not os.getenv("HELENE_TEST_SOURCE_ROOT"):
+            self.skipTest("The installed application does not ship the source-only candidate composer")
         source = self.tmp / "package_source"
         edition = source / "helene/core"
         production = source / "praxis"

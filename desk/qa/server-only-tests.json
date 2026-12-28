@@ -1,0 +1,58 @@
+{
+  "test_addressed_outbox_bound.py": {
+    "reason": "Server topic delivery IDs; desktop tracks addressed replies in per-run receipts.",
+    "sha256": "b44360ec8b5e3cf77c64bf72fbe3aee1730a1a2459d356018f52707dca8064f2"
+  },
+  "test_addressed_replies_recovery.py": {
+    "reason": "Server per-topic JSONL recovery; desktop uses atomic per-run JSON.",
+    "sha256": "454b2be45a143cadfb68869f6211af3251d541d22669b5bb74d9d6aeadbaa242"
+  },
+  "test_admission_queue_1212.py": {
+    "reason": "Server _OneMind parked queue and moderation priority; desktop uses localharness.",
+    "sha256": "79bc63cccd8420ec0b01aa0861d0200d51715adb1b586170e8954f96cda0a5f3"
+  },
+  "test_background_telegram_authority.py": {
+    "reason": "Server unattended mail and MTProto replay; desktop uses the local channel runner.",
+    "sha256": "621cc15602ea82cc34c5bc1c9fd6039fe1a0c0c245b3be96c7e3424d7bf46db2"
+  },
+  "test_desk_cancel_convergence_1711.py": {
+    "reason": "Server MTProto interrupt; desktop uses control_watch and step_control (t_stop_convergence_1711).",
+    "sha256": "f448039cca0c530efe56a425e269e0579983d49dfc2e970c6bb852a3f0db9c8a"
+  },
+  "test_desk_interrupt.py": {
+    "reason": "Server interrupt poller; see t_interrupt_watch on desktop.",
+    "sha256": "a5fca9d306bf0e315c184e40257bc6927fdc412ed40a167b5a44743d7737494d"
+  },
+  "test_fast_rearm_1212.py": {
+    "reason": "Server MTProto waiting chats and group settling; desktop uses its own scheduler.",
+    "sha256": "c1304538415e7942b6871408451681491c323f152b56bef03e55bbf32190fa1f"
+  },
+  "test_fish_backend.py": {
+    "reason": "Server SpeechStore backend; local synthesis uses the desktop speech protocol.",
+    "sha256": "782614ab6e819920c98a836959bd17b21a9093c7719d454db15a4d40aadbf4a8"
+  },
+  "test_fish_voice_ui.py": {
+    "reason": "Server preview and voice registry; see t_local_fish_0511.",
+    "sha256": "7d026f018eee9e2251646ff1f5f8d829c98332288facd2837c711bd55aa11a93"
+  },
+  "test_group_wake_coalesce_3011.py": {
+    "reason": "Server MTProto coalescing queue; desktop uses localharness.runner and t_telegram_backlog_1310.",
+    "sha256": "3fa3fb7f584944993a4e5abf1d28e776af60c443c6b6dd13d26ef529700760fa"
+  },
+  "test_matrix_ack.py": {
+    "reason": "Server Matrix run recap; desktop uses matrix_pilot.Pilot (t_matrix_wave4).",
+    "sha256": "9097dc5d98ed3a8c16ae3352a33a51b55784d4a34c674aa4b5247bd441a69058"
+  },
+  "test_service_turns.py": {
+    "reason": "Server service handover and one-mind scheduling; see t_channel_turns_2612 and t_night_wave5.",
+    "sha256": "9cd44b22d5dced21477775c70a7127472c342859ac383335909f0e5881ef2132"
+  },
+  "test_xtts_ui.py": {
+    "reason": "Server XTTS RPC and UI; see t_xtts_consumer_2410 on desktop.",
+    "sha256": "c36d32b98ff60415802505569f0cbabd92f141df364741269fab2e32362ce585"
+  },
+  "test_xtts_voices.py": {
+    "reason": "Server XTTS profile registry; not the desktop speech engine.",
+    "sha256": "ddd4ea2beca441f584c2f5144acc2da19d5462fa769fcea9291381cf7c9fac18"
+  }
+}

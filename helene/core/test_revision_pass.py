@@ -59,10 +59,21 @@ class RevisionPass(Base):
             with self.assertRaises(OSError):
                 self.write(ticket)
         self.assertFalse(ticket)
+        dirty = life._state_path(ROOM).with_suffix('.dirty')
+        self.assertTrue(dirty.exists())
         self.write(ticket)
+        self.assertFalse(dirty.exists())
         self.assertFalse(ticket)
         self.project(ticket, hit=False)
         self.assertIn("new", life._load_state(ROOM)["hot"][-1]["line"])
+
+    def test_direct_append_recovered_before_legacy_import_saves_state(self):
+        row = life.append_event('conversation_message', chat_id=ROOM, text='direct', direction='in')
+        dirty = life._state_path(ROOM).with_suffix('.dirty')
+        self.assertTrue(dirty.exists())
+        life.bootstrap_legacy(ROOM, ['legacy: entry'])
+        self.assertFalse(dirty.exists())
+        self.assertIn(row['id'], [item['id'] for item in life._load_state(ROOM)['hot']])
 
     def test_intervening_compact(self):
         ticket = {}

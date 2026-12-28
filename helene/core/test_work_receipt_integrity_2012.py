@@ -55,7 +55,7 @@ def test_actual_projection_before_transport(pump, monkeypatch, damage):
     _publish(ROOT, 9020, awaited=True)
     long = damage.startswith("long-")
     if damage == "long-lost-body":
-        monkeypatch.setattr(agent, "_tool_inline_chars", lambda: 320)
+        monkeypatch.setattr(agent, "_tool_inline_chars", lambda name, text: 320)
 
     def opening(m):
         if damage == "long-sub-id":

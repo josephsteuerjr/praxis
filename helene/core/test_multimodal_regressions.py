@@ -406,6 +406,7 @@ class TestRunnerRetryRegressions(RegressionBase):
                 attempts.append(str(args[1]))
                 if len(attempts) == 1:
                     raise RuntimeError("temporary Telegram failure")
+                return types.SimpleNamespace(id=123)
 
         meta = {
             "777": {
@@ -424,19 +425,12 @@ class TestRunnerRetryRegressions(RegressionBase):
             self.assertFalse(first)
             self.assertEqual(self.spool.pending(), (item,))
             self.assertTrue(item.path.exists())
-            self.assertEqual(attempts, [], "staging must not attempt an early upload")
-            clock.return_value = 1029.999
+            self.assertEqual(attempts, [str(item.path)], "first upload is due at staging")
             await runner._media_cleanup_once()
-            self.assertEqual(attempts, [], "the entire 30 second pause is mandatory")
-            clock.return_value = 1030.0
-            await runner._media_cleanup_once()
-            self.assertEqual(len(attempts), 1)
-            self.assertEqual(self.spool.pending(), (item,))
-            self.assertTrue(item.path.exists(), "failed upload must remain retryable")
-            await runner._media_cleanup_once()
+            await runner._media_cleanup_once()  # a receipt prevents a third upload
 
         with (
-            patch.object(media.time, "time", return_value=1000.0) as clock,
+            patch.object(media.time, "time", return_value=1000.0),
             patch.object(runner, "client", FlakyClient()),
             patch.object(runner, "_meta", meta),
             patch.object(runner, "_MEDIA_SENDING", set()),
@@ -444,7 +438,9 @@ class TestRunnerRetryRegressions(RegressionBase):
         ):
             asyncio.run(exercise())
 
-        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts, [str(item.path)] * 2)
+        receipt, = self.spool.outbox_results("delivered")
+        self.assertEqual(receipt["result"]["message_id"], 123)
         self.assertEqual(self.spool.pending(), ())
         self.assertFalse(item.path.exists())
 
