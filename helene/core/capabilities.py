@@ -600,6 +600,9 @@ def state_snapshot():
 
 def snapshot() -> dict:
     """Полный снимок возможностей (owner-взгляд). Кэш по отпечатку; модель не зовётся."""
+    # Include the first policy write in the fingerprint, not just later edits.
+    if not selfdev.POLICY_FILE.exists():
+        selfdev.policy()
     fp = _fingerprint()
     if _CACHE["fp"] == fp and _CACHE["snap"] is not None:
         return _CACHE["snap"]

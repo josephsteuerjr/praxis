@@ -32,7 +32,7 @@ TOOL = {
             "work_id": _field("string", "Exact case ID, required except for accept."),
             "revision": _field("integer", "Current revision from show, required for revise, defer, cancel and finish."),
             "goal": _field("string", "What you commit to. Required for accept; editable with revise."),
-            "next_move": _field("string", "Concrete next step. Required for accept; editable with revise or defer."),
+            "next_move": _field("string", "Next step or a question to revisit. Required for accept; editable with revise or defer."),
             "wait_for": _field("string", "Return condition: ready by default on accept, manual to pause, time for a deadline, message or document for new input in this window. Required for defer and for revise during or after a return.",
                                enum=["ready", "time", "message", "document", "manual"]),
             "when": _field("string", "Absolute ISO 8601 date and time with time zone, for time or time_rule."),
@@ -216,6 +216,11 @@ def invoke(call_id: str, /, **kwargs) -> str:
         # Strict providers send null for every omitted option. False is an
         # explicit report decision, never the same thing as a missing choice.
         args = {key: value for key, value in kwargs.items() if value is not None}
+        import work_exit
+        if (work_exit.enabled() and ctx.work_id and args.get('work_id') == ctx.work_id
+                and action in ('finish', 'cancel', 'defer', 'revise')):
+            import agent
+            work_exit.before_seal(agent.BASE, ctx, agent._runs(), ctx.work_id)
         row = work_cases.execute(ctx, action, _call_id=call_id, **args)
     except (ValueError, work_store.WorkConflict) as exc:
         code = str(exc)
@@ -232,4 +237,7 @@ def invoke(call_id: str, /, **kwargs) -> str:
         return _json({"ok": False, "error": code, "hint": frame_language.text(key)})
     # The operation succeeded. A report in state ready is not a delivery receipt.
     tool_report.note(outcome="ok", target=row["id"])
-    return _json({**row, "ok": True})
+    result = {**row, "ok": True}
+    if work_exit.enabled() and (action in ('finish', 'cancel') or row['continuity']['wait_for'] == 'manual'):
+        result['return_warning'] = work_exit.warning()
+    return _json(result)

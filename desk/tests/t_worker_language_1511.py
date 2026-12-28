@@ -37,8 +37,8 @@ class WorkerLanguages(unittest.TestCase):
 
     def test_exact_worker_supplier_census_and_all_captions_follow16_independent_axes(self):
         original=suppliers();rules={row['variant']:row for rows in tool_language.worker_registry().values() for row in rows}
-        self.assertEqual(set(original),set(rules));self.assertEqual(len(rules),13)
-        self.assertEqual(sum(len(row['descriptions']) for row in rules.values()),122)
+        self.assertEqual(set(original),set(rules));self.assertEqual(len(rules),15)
+        self.assertEqual(sum(len(row['descriptions']) for row in rules.values()),155)
         for ui in frame_language.LANGUAGES:
             for language in frame_language.LANGUAGES:
                 with patch.object(frame_language,'settings',return_value={'lang':ui,'agent':{'frame_language':language}}):

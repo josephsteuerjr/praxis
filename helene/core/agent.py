@@ -117,6 +117,7 @@ import social_pulse
 import work_store
 import work_cases
 import work_desk
+import work_exit
 DESK_PROTOCOL = 1
 import work_hand
 LOCAL_CASE_PROTOCOL = work_cases.PROTOCOL
@@ -1422,7 +1423,7 @@ def _live_window_run_ids() -> list[str]:
     return out
 
 
-_ALARM_KINDS = ("window", "wake", "note", "message")   # то, что _fire_task поднимает ходом
+_ALARM_KINDS = ("window", "wake", "note", "message", "linked_window")
 
 
 def _pending_alarm_ids() -> list[str]:
@@ -3968,6 +3969,34 @@ def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
     цель, которой нужна была живая переписка, в нём не сбывалась по устройству. Отсюда петля
     26.07 — см. tasks.KINDS и test_window_loop."""
     import work_lifecycle
+    if kind == 'linked_window':
+        # A private alarm is neither a worker subscription nor a resume.
+        from core import events
+        try:
+            when_iso, recur = tasks.parse_when(when)
+            if (not work_exit.enabled() or not events.enabled() or not work_lifecycle.enabled()
+                    or not isinstance(goal, str) or not goal.strip() or not isinstance(when, str)
+                    or (not when_iso and when.strip().lower() not in ('now', 'сейчас')) or recur
+                    or not isinstance(target, str) or not work_lifecycle.ROOT.fullmatch(target)
+                    or any((work_id, after_run, after_forge_task, after_forge_agent))
+                    or focus_note_id is not None or after_forge_members is not None):
+                return _noted('refused', frame_language.text('exit.alarm_invalid'))
+            args = dict(kind=kind, goal=goal, when=when, target=target)
+            ctx = run_context.current_run()
+            origin = work_lifecycle._identity(current_tool_execution(), ctx, 'remind_self', args)
+            row = work_lifecycle.read(BASE, target)
+            if (not row or not work_lifecycle.admit(row, ctx) or row.get('reconciliation')
+                    or row['phase'] in work_lifecycle.STOPPED
+                    or not linked_report_available()):
+                return _noted('refused', frame_language.text('exit.alarm_closed'))
+            t = tasks.add(kind, f'linked-window:{target} {goal}', when, target,
+                          linked=dict(origin=origin, seal=row['start_seal']))
+        except (ValueError, OverflowError) as exc:
+            key = 'exit.alarm_pending' if str(exc) == 'linked_alarm_pending' else 'exit.alarm_invalid'
+            return _noted('refused', frame_language.text(key))
+        tool_report.note(outcome='ok', target=t['id'])
+        return frame_language.text('exit.alarm', alarm=t['id'], root=target, status=t['status'],
+                                   when=t['when'] or frame_language.text('lifecycle.result.asap'))
     if after_forge_members is not None:
         import work_bridge
         try:
@@ -4134,7 +4163,9 @@ def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
                   after_run=after_run or None,
                   swapped_from="window" if swapped else None,
                   **({"work_id": work_id} if work_id else {}),
-                  **({"after_forge": after_forge} if after_forge else {}))
+                  **({"after_forge": after_forge} if after_forge else {}),
+                  **({'creator_run': current_run_id} if work_exit.enabled() and current_run_id
+                     and not work_desk.private(run_now) else {}))
     if work_id:
         conditions = {k: t[k] for k in ('when', 'after_run', 'after_forge') if t.get(k)}
         return frame_language.text('native.alarms.focus', id=t['id'], kind=t['kind'], work=work_id,
@@ -4169,6 +4200,8 @@ def tool_remind_self(kind: str, goal: str, when: str = "", target: str = "",
             note += (frame_language.text('lifecycle.result.message_reassess'))
     if nothing_to_wait_for:
         note += frame_language.text('lifecycle.result.nothing_wait', reason=nothing_to_wait_for)
+    if t.get('creator_run'):
+        note += ' ' + frame_language.text('exit.ordinary')
     if crowded:
         note += f" {crowded}"
     return frame_language.text('lifecycle.result.scheduled', id=t['id'], kind=t['kind'], goal=t['goal'], when=w, note=note)
@@ -4236,6 +4269,8 @@ def tool_my_agenda(view=None, *, root=None, cursor=None, limit=None, group=None,
         import work_overview
         linked = work_overview.private_overview(BASE, run_context.current_run())
     items = tasks.list_open()
+    if os.getenv('PRAXIS_LINKED_WORK') != 'pilot-v2':
+        items = [t for t in items if t.get('kind') != 'linked_window']
     if not items:
         return frame_language.text('lifecycle.result.agenda_empty') + linked
     def _who(t):
@@ -4620,6 +4655,8 @@ def tool_end_turn(outcome: str = "", note: str = "") -> str:
         tool_report.note(outcome="refused")
         return (frame_language.text('lifecycle.result.end_blocked'))
     current = run_context.current_run()
+    if work_exit.enabled() and (refusal := work_exit.refused(BASE, current, _runs())):
+        return _noted('refused', refusal)
     if _linked_window(current):
         import work_closing
         import work_return
@@ -5114,18 +5151,23 @@ def tool_coding_session(action: str, task_id: str = "", goal: str = "",
             return "[work] " + str(exc)
     if action == "start":
         origin = str(_active_chat() or "")  # тред-заказчик — для наррации/forge_event
+        ctx = run_context.current_run()
+        binding = {}
+        # Only a verified owner ingress can open an ordinary desktop case.
+        if work_exit.enabled() and getattr(ctx, 'kind', '') == 'chat_turn' and work_cases.available(ctx):
+            binding['_on_start'] = lambda tid: work_exit.bind(_runs(), ctx, 'start', tid, kind='event')
         # Напоминалку про narrate здесь СНЯЛИ (решение владельца 22.07): однотипные
         # хинты копятся в её истории и подталкивают. Тул в её руках, рамки
         # окна/события приглашают — а делает пусть так, как хочет.
         if str(scope or "").strip().lower() == "host":
             out = forge.start_host(goal, target, priority=priority, origin_chat=origin,
-                                   max_active_workers=max_active_workers)
+                                   max_active_workers=max_active_workers, **binding)
             if getattr(out, "task_id", "").startswith("hcode-"):
                 tool_journal(frame_language.text('forge.start.host', goal=goal[:180]), salience=2)
             return out
         if str(scope or "").strip().lower() == "windows":
             out = forge.start_windows(goal, target, priority=priority, origin_chat=origin,
-                                      max_active_workers=max_active_workers)
+                                      max_active_workers=max_active_workers, **binding)
             if getattr(out, "task_id", "").startswith("wcode-"):
                 tool_journal(frame_language.text('forge.start.windows', goal=goal[:180]), salience=2)
                 # The legacy warning is display text; task admission comes from the producer ID.
@@ -5134,7 +5176,7 @@ def tool_coding_session(action: str, task_id: str = "", goal: str = "",
         out = forge.start(goal, target=target, isolation=isolation, priority=priority,
                           origin_chat=origin,
                           success_criteria=success_criteria, verify_commands=verify_commands,
-                          max_active_workers=max_active_workers)
+                          max_active_workers=max_active_workers, **binding)
         if getattr(out, "task_id", "").startswith("code-"):
             tool_journal(frame_language.text('forge.start.local', goal=goal[:180]), salience=2)
         return out
@@ -5978,23 +6020,38 @@ def tool_coding_process(task_id: str, action: str, process_id: str = "",
                          cwd=cwd, name=name, timeout=timeout, tail=tail, argv=argv)
 
 
+@frame_language.pinned
 def tool_coding_agent(task_id: str, action: str, agent_id: str = "", brief: str = "",
                       role: str = "worker", max_iters: int = 0, tail: int = 10000,
                       model: str = "", result_sha256: str = "", disposition: str = "",
                       phase: str = "",success_criteria: list[str] | None = None,
                       payload_sha256: str = '',kind: str = 'payload',offset: int = 0,
-                      limit: int = 8000,after_seq: int = 0,sources: list[dict] | None = None) -> str:
+                      limit: int = 8000,after_seq: int = 0,sources: list[dict] | None = None,
+                      list_sha256: str = '') -> str:
     import work_lifecycle
     def render():
         return forge.agent(task_id, action=action, agent_id=agent_id, brief=brief, role=role,
                            model=model, max_iters=max_iters, tail=tail,result_sha256=result_sha256,
                            disposition=disposition,phase=phase,success_criteria=success_criteria,
                            payload_sha256=payload_sha256,kind=kind,offset=offset,limit=limit,after_seq=after_seq,
+                           **({'list_sha256': list_sha256} if list_sha256 else {}),
                            **({'sources': sources} if sources is not None else {}))
+    if (work_lifecycle.enabled() and work_exit.enabled() and _TOOL_EXECUTION.get()
+            and (str(action).strip().lower() == 'poll' or
+                 (str(action).strip().lower() == 'payload' and kind == 'result'))):
+        import work_bridge
+        if not work_bridge.canonical_read(task_id, action):
+            return _noted('refused', work_bridge.selector_error())
+        if redirect := work_bridge.review_route(BASE, task_id):
+            return redirect
     if action == "poll" and work_lifecycle.enabled():
         import work_bridge
         return work_bridge.poll(BASE, _TOOL_EXECUTION.get(), run_context.current_run(),
                                task_id, agent_id, render)
+    if action == 'payload' and kind == 'result' and work_lifecycle.enabled() and work_exit.enabled():
+        import work_bridge
+        return work_bridge.result_page(BASE, _TOOL_EXECUTION.get(), run_context.current_run(),
+                                       task_id, agent_id, render())
     return render()
 
 
@@ -6002,6 +6059,7 @@ def tool_coding_checkpoint(task_id: str, message: str = "forge checkpoint") -> s
     return forge.checkpoint(task_id, message=message)
 
 
+@frame_language.pinned
 def tool_coding_verify(task_id: str, action: str = "plan", verification_id: str = "",
                        commands: str = "", full: bool = False, max_parallel: int = 4,
                        timeout: int = 900, tail: int = 12000) -> str:
@@ -6010,6 +6068,10 @@ def tool_coding_verify(task_id: str, action: str = "plan", verification_id: str 
         return forge.verify(task_id, action=action, verification_id=verification_id,
                            commands=commands, full=full, max_parallel=max_parallel,
                            timeout=timeout, tail=tail)
+    if str(action).strip().lower() == 'poll' and work_lifecycle.enabled() and work_exit.enabled():
+        import work_bridge
+        if not work_bridge.canonical_read(task_id, action):
+            return _noted('refused', work_bridge.selector_error())
     if action == "poll" and work_lifecycle.enabled():
         import work_bridge
         return work_bridge.poll(BASE, _TOOL_EXECUTION.get(), run_context.current_run(),
@@ -6154,21 +6216,24 @@ def tool_host_ctl(verb: str, action: str = "", unit: str = "", name: str = "",
 
 @frame_language.pinned
 def tool_start_proposal(reason: str = "") -> str:
-    """Открыть предложение к своему коду: ветка + рабочая копия. Живой код не трогается."""
-    r = selfdev.begin(reason)
-    if not r.get("ok"):
-        return frame_language.text('control.result.proposal_error', detail=r.get('msg'))
-    return (frame_language.text('control.result.proposal_open', id=r['id'], path=r['path']))
+    """One proposal, with the Forge coordinator needed to review this very copy."""
+    # This is the proposal's review coordinator, not a second owner assignment.
+    goal = reason.strip() or frame_language.text('exit.proposal_goal')
+    out = forge.start(goal, target='self', isolation='auto', origin_chat=str(_active_chat() or ''))
+    if getattr(out, 'task_id', '').startswith('code-'):
+        tool_journal(frame_language.text('forge.start.local', goal=goal[:180]), salience=2)
+    return out
 
 
 def tool_submit_proposal(id: str, title: str, why: str = "", review: str = "",
                          checked: str = "", override_reason: str = "",
-                         reviewer: str = "", review_task_id: str = "", review_id: str = "") -> str:
+                         reviewer: str = "", review_task_id: str = "", review_id: str = "",
+                         skip_tests: bool = False) -> str:
     """Проверить и применить собственное решение с provenance и возможным явным override."""
     out = selfdev.submit(
         str(id).strip(), title, why, review=review, checked=checked,
         override_reason=override_reason, reviewer=reviewer,
-        review_task_id=review_task_id, review_id=review_id,
+        review_task_id=review_task_id, review_id=review_id, skip_tests=skip_tests,
         _execution=current_tool_execution(),
     )
     _note_forge_outcome(out)
@@ -7350,12 +7415,21 @@ def tool_coding_control(task_id: str,action: str,agent_id: str = '',expected_gen
                                    host_binding=host_binding,reason=reason),ensure_ascii=False)
 
 
+@frame_language.pinned
 def tool_coding_review(task_id: str,action: str = 'status',**kwargs) -> str:
     import work_lifecycle
     import forge_review
     def render():
         return forge_review.command(task_id,action,_execution=current_tool_execution(),**kwargs)
-    if action == "status" and work_lifecycle.enabled():
+    if action in ('', 'status', 'start') and work_lifecycle.enabled() and work_exit.enabled():
+        import work_bridge
+        if not work_bridge.canonical_read(task_id, action):
+            return _noted('refused', work_bridge.selector_error())
+        if action == 'start' and _TOOL_EXECUTION.get() and work_bridge.review_route(BASE, task_id, launching=True):
+            view = json.loads(render())
+            return work_bridge.review_pointer(task_id, view['id'], **{
+                k: view[k] for k in ('review_task_id', 'subject_sha256', 'units')})
+    if action in ('', 'status') and work_lifecycle.enabled():
         import work_bridge
         return work_bridge.poll(BASE, _TOOL_EXECUTION.get(), run_context.current_run(),
                                task_id, kwargs.get("review_id"), render, tool="coding_review")
@@ -9469,6 +9543,11 @@ def tool_task_control(action: str, summary: str = "", evidence: str = "",
     """
     name = str(action or "").strip().lower()
     current = run_context.current_run()
+    if work_exit.enabled() and (refusal := work_exit.refused(BASE, current, _runs(), deciding=True)):
+        return _noted('refused', refusal)
+    if work_exit.legacy(current) and not str({'done': evidence, 'wait': wake_on,
+                                             'blocked': blocker}.get(name) or '').strip():
+        return _noted('refused', frame_language.text('exit.legacy', wid=current.work_id) + ' ' + work_exit.warning())
     run_id = str(getattr(current, "run_id", "") or "")
     row = None
     try:
@@ -9553,6 +9632,7 @@ def _work_card_after_word(record: dict, current, row: dict | None) -> str:
             reason=frame_language.text('run.result.card_reason', action=name),
             evidence=str(record.get("evidence") or ""),
             blocker=str(record.get("blocker") or ""), wake=wake,
+            **(dict(expected_revision=row['revision'], decision_run=run_id) if work_exit.legacy(current) else {}),
         )
         if record.get("summary"):
             work_store.note(row["id"], str(record["summary"]))
@@ -13870,6 +13950,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
     # presentation joins THIS call once, as a new line after the untouched prefix.
     # The card records it before anything below saves or sends this input.
     supplement = _linked_supplement(current, call_id, messages)
+    if work_exit.enabled() and (tail := work_exit.footer(BASE, current, _runs(), tools)):
+        _append_captured_messages(messages, [{'role': 'user', 'content': [{'type': 'text', 'text': tail}]}])
     prior_secrets = _critical_secret_values_from_messages(messages)
     # След кадра считается СНАРУЖИ того try, что уходит в `_stop_for_durability`: любая
     # ошибка прибора обязана стоить пустых метаданных, а не молчания Praxis в этом ходе.
@@ -14610,6 +14692,15 @@ def _finish_durable_run(run_id: str, status: str, *, final_text: str = "",
                     + ", ".join(sorted(outstanding))
                 )
         context = manifest.get("context") or {}
+        if (work_exit.enabled() and before == 'running' and status == 'done'
+                and work_exit.pending(BASE, _runs().context(run_id), _runs())):
+            if (manifest.get('control') or {}).get('action'):
+                return False
+            _finish_durable_run(run_id, 'failed', reason='work decision missing at landing',
+                                strict=True, respect_controls=True)
+            if strict:
+                raise DurableExecutionError('work decision missing at landing')
+            return False
         hourly_self = bool(context.get("hourly_pulse_id") and run_resume.is_hourly_self_run(
             run_context.RunContext.from_dict(context)))
         if (status == "done" and before == "running" and hourly_self
@@ -16981,6 +17072,8 @@ class _AgentResumeRuntime:
         return {"chosen": "1", "why": why[:SILENCE_REASON_MAX], "restored": "wal"}
 
     def _prepare_authored_delivery(self, draft: str, *, offered: list | None = None) -> dict:
+        if work_exit.enabled() and work_exit.pending(BASE, getattr(self.plan, 'context', None), self.manager):
+            raise work_exit.MissingDecision('unresolved decision before recovered delivery')
         # ⚑ ВОЗОБНОВЛЁННЫЙ ЧАТ-ХОД НЕ ДОСТАВЛЯЕТ СВОЙ ПОСЛЕДНИЙ ТЕКСТ.
         #
         # Планировщик уже умеет не поднимать заметку как готовый ответ, но дефект от этого
@@ -18197,6 +18290,9 @@ def _land_addressee_free_run(manager, run_id: str, outcome) -> dict:
         if her_status != "done" and _finish_durable_run(
                 run_id, her_status, reason=why, details=details):
             return {"run_status": her_status}
+    if work_exit.enabled() and work_exit.pending(BASE, manager.context(run_id), manager):
+        _finish_durable_run(run_id, 'failed', reason='missing decision on recovery', respect_controls=True)
+        return {'run_status': manager.manifest(run_id)['status']}
     if _finish_durable_run(run_id, "done",
                            final_text=_recovered_authored_text(run_id)[0],
                            reason=why, details=details):
@@ -18290,6 +18386,11 @@ def resume_durable_run(run_id: str) -> dict:
             # Keep the individual executor result and report the actual run state.
             report["run_status"] = status
         if outcome.status == "failed" and status == "running":
+            if outcome.error_type == work_exit.MissingDecision.__name__:
+                _finish_durable_run(run_id, 'failed', reason='decision missing on resume',
+                                    details={'decision_exhausted': True}, respect_controls=True)
+                report['run_status'] = manager.manifest(run_id)['status']
+                return report
             terminal = outcome.error_type == UndeliverableAuthoredOutput.__name__
             # ⚠ Здесь у неё отбирали КАЖДОЕ возобновлённое окно. `task_window` рождается
             # с `ChannelContext(chat_id=None)`, значит `_route_and_reply` обязан бросить
@@ -18343,7 +18444,7 @@ def latest_continuable_failed_run(*, chat_id=None) -> str:
         try:
             manifest = manager.manifest(candidate)
             context = manifest.get("context") or {}
-            if (work_cases.private_return(context.get('work_id'))
+            if (work_cases.private_return(context.get('work_id')) or context.get('work_alarm_id')
                     or (context.get('hourly_pulse_id') and _desk_history(candidate))):
                 continue  # These can only resume under their original reservation.
             delivery = context.get("delivery_chat_id")
@@ -18354,6 +18455,8 @@ def latest_continuable_failed_run(*, chat_id=None) -> str:
                              and event.get("to_status") == "failed"), None)
             details = (terminal or {}).get("details") or {}
             if details.get("failure_kind") in {"road_wait_exhausted", "max_tokens_exhausted"}:
+                if any(e.get('kind') == 'work_exit_subject' for e in manager.iter_events(candidate, strict=True)):
+                    continue
                 return candidate
         except Exception:
             continue
@@ -18388,7 +18491,8 @@ def continue_failed_run(run_id: str, *, actor: str) -> dict:
         raise ValueError("exact continuation is unavailable after signed-thinking redaction")
 
     old = manager.context(old_id)
-    if work_cases.private_return(old.work_id) or (old.hourly_pulse_id and _desk_history(old_id)):
+    if (work_cases.private_return(old.work_id) or (old.hourly_pulse_id and _desk_history(old_id))
+            or any(e.get('kind') == 'work_exit_subject' for e in events)):
         raise ValueError('case_requires_original_run')
     if old.work_alarm_id and hasattr(manager, 'focus_presented'):
         # /continue creates a clone, unlike a resume of the exact run. The
@@ -19328,6 +19432,9 @@ def _tool_request_projection(block: dict, tools: list, name: str, call_input: di
     else:
         original = copy.deepcopy(block.get('input') or {})
     value = {'model_request': {'tool': raw_name, 'args': original}}
+    if work_exit.enabled() and raw_name in ('coding_agent', 'coding_verify', 'coding_review'):
+        # A future wake may have a different profile. This request is frozen.
+        value['_decision_tools'] = linked_tools_available(tools)
     definition = next((row for row in tools if row.get('name') == raw_name), None)
     if definition is not None:
         value['definition'] = copy.deepcopy(definition)
@@ -19879,7 +19986,7 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     # Рука конца хода предлагается ровно там, где ход стал работой: в её собственных
     # окнах и при поднятом рычаге. В чате её нет — там «сделано» это отправленное
     # сообщение, и оно уже закрывает ход прежним путём.
-    if work_loop.active_for(_current_run_kind()):
+    if work_loop.active_for(_current_run_kind()) or work_exit.legacy(run_context.current_run()):
         tools = tools + [TASK_CONTROL_TOOL]
     if include_profile is None:
         include_profile = tool_profiles.load(BASE).active
@@ -19936,20 +20043,34 @@ def _profile_authorized(ctx: "ChannelContext") -> bool:
 
 
 def _tool_offering_plan(ctx: "ChannelContext", *, ledger: tool_profiles.Ledger | None = None,
-                        catalog: list | None = None) -> tool_offerings.OfferingPlan | None:
+                        catalog: list | None = None, for_forge: bool = False) -> tool_offerings.OfferingPlan | None:
     if not _profile_authorized(ctx):
         return None
     ledger = tool_profiles.load(BASE) if ledger is None else ledger
     if not ledger.active:
         return None
     current = run_context.current_run()
-    forge_run = current is not None and (current.kind == "task_window" or bool(current.forge_task_id))
+    forge_run = for_forge or (current is not None and (current.kind == "task_window" or bool(current.forge_task_id)))
     return tool_offerings.OfferingPlan.build(
         catalog_tools_for(ctx, include_profile=True) if catalog is None else catalog,
         selection=ledger.select(_tool_profile_room(ctx), forge_run=forge_run),
         pinned=owner_telegram_tools.NAMES | _GROUP_COMPACT_NAMES,
         render_pointer=hands_pointer_text,
     )
+
+
+def linked_tools_available(tools, *, reporting_only=False):
+    """A wrapper cannot choose work or arm a linked return."""
+    names = tool_offerings.local_function_names(tools)
+    return 'coding_session' in names and (reporting_only or not work_exit.enabled() or 'remind_self' in names)
+
+
+def linked_report_available(*, reporting_only=False):
+    """Check the next private turn's profile, without promoting any tools."""
+    ctx = ChannelContext(chat_id=None, principal_id=PRAXIS_SELF_PRINCIPAL, is_dm=True,
+                         owner=False, known=True, _scope_override='owner')
+    offered = offered_tools_for(ctx, _tool_offering_plan(ctx, for_forge=True))
+    return linked_tools_available(offered, reporting_only=reporting_only)
 
 
 def offered_tools_for(ctx: "ChannelContext", plan: tool_offerings.OfferingPlan | None = None) -> list:
@@ -20200,6 +20321,23 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             continue
         next_max_tokens = None
         checkpoint_state["max_tokens"] = None
+        current = run_context.current_run()
+        if work_exit.enabled() and current is not None and max_iters is None:
+            _run_status_gate(phase='before decision correction')
+            feedback = work_exit.feedback(BASE, current, _runs(), resp, pointers='call' in offered_names)
+            if feedback:
+                blocks = (copy.deepcopy(resp.blocks) if resp.stop_reason == 'tool_use' else
+                          [b for b in resp.blocks if b['type'] == 'text'] or [dict(type='text', text=resp.text or '')])
+                _append_captured_messages(messages, [llm.assistant_message(resp, blocks),
+                                                     {'role': 'user', 'content': feedback}])
+                if resp.stop_reason != 'tool_use':
+                    work_loop.spend()
+                # Save the refused pair before the next addressed input. It was
+                # never a dispatch or a new message from the owner.
+                ref = _persist_tool_loop_checkpoint(current=current, iteration=iteration,
+                                                     system=system, messages=messages, tools=tools)
+                checkpoint_state.update(mark=(iteration, len(messages), None), ref=ref, max_tokens=None)
+                continue
         if resp.stop_reason != "tool_use":
             if _drain_owner_input(
                 system, messages, tools, iteration,
@@ -20233,6 +20371,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             # Поэтому помним последнее НЕПУСТОЕ и отдаём его, если конец пришёл на пустоте.
             if reply.strip():
                 spoken = reply
+            if work_exit.enabled() and _linked_window(current) and not work_loop.reply_hand_enabled():
+                return reply if reply.strip() else spoken
             if not _work_loop_continue(reply, resp, messages, tool_trace, hands=hands,
                                        iteration=iteration, system=system, tools=tools):
                 return reply if reply.strip() else spoken
@@ -20512,7 +20652,10 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
         # Её слово о конце хода не ждёт следующей реплики: сказала `task_control` — цикл
         # выходит здесь же, а не тратит ещё один вызов модели на «ну всё, готово».
         control = work_loop.taken()
-        if control and work_loop.active_for(_current_run_kind()):
+        if (work_exit.enabled() and (control or work_loop.finished())
+                and work_exit.pending(BASE, run_context.current_run(), _runs())):
+            raise DurableExecutionError('decision changed in closing batch')
+        if control and (work_loop.active_for(_current_run_kind()) or work_exit.legacy(run_context.current_run())):
             if tool_trace is not None:
                 tool_trace.append("work_loop:закрыт словом «%s»" % control["action"])
             return str(control.get("summary") or reply or spoken or "")
@@ -20687,7 +20830,10 @@ def _voice_impl(
     # объявляется прибору, иначе он назовёт утечкой собственную разметку кадра.
     if max_iters is None and not no_tools and tools_override is None and work_cases.enabled():
         import work_frame
-        agenda = work_frame.render(BASE, run_context.current_run(), ctx)
+        current = run_context.current_run()
+        if current is not None and not (current.kind == 'task_window' and _is_rest_goal(current.goal)):
+            extra_system = (extra_system or '') + work_exit.guide(current)
+        agenda = work_frame.render(BASE, current, ctx)
         if agenda:
             extra_evidence = '\n\n'.join(filter(None, (extra_evidence, agenda)))
     runtime_head = "# Runtime continuity for this run\n"
@@ -22194,9 +22340,6 @@ _HEARTBEAT_FRAME = (
     "writing to the owner or another person, tidy your memory, finish a skill, or continue something planned in "
     "your own code (you have hands: `shell`, `write_skill`; edits are safe — auto-commit and "
     "rollback; `restart_self` if you applied something), or simply note a thought in the journal. "
-    "For a SERIOUS code change (multi-file, architecture, risky core) prefer the proposal loop: "
-    "proposal(action=start) → edit its copy → proposal(action=diff) → proposal(action=submit) with "
-    "review= (your verdict); checks and rollback strengthen your decision, they do not transfer it. "
     "Any plain text you author is eligible to be passed to the owner. An empty result is also valid. "
     "The choice to act, write, report status, explore, or do nothing is yours; this frame does not rank "
     "one outcome above another."
@@ -22219,7 +22362,7 @@ def heartbeat_turn(context: str = "") -> str:
     )
     try:
         out = _voice(wake, [], speaker=None, chat_id=None, is_owner=False, known=True,
-                      extra_system=_HEARTBEAT_FRAME + _mailbox_frame_block(),
+                      extra_system=_HEARTBEAT_FRAME + '\n' + frame_language.text('exit.proposal') + _mailbox_frame_block(),
                       extra_evidence=_mailbox_evidence(),
                       ctx=ctx, tool_trace=trace).strip()
     except Exception:
@@ -22244,10 +22387,7 @@ _CODING_WINDOW_FRAME = (
     "for precise changes; fs_read before any edit. Dependencies — project(action=pip) (project venv, "
     "respect the disk quota).\n"
     "3. Iterate edit → python/shell(cwd=project) → project(action=test) until green. Test before you deliver.\n"
-    "4. Deliver: send_file the result to the owner with a one-line caption. If the work touches YOUR "
-    "core code — go through a proposal instead (proposal(action=start) → edits in its worktree via "
-    "edit with proposal_id → proposal(action=test) → proposal(action=diff) → proposal(action=submit) "
-    "with review=, your own verdict on the diff).\n"
+    "4. Deliver: send_file the result to the owner with a one-line caption.\n"
     "5. Journal the honest outcome: what shipped, what didn't work, roughly how many iterations.\n"
     "Unsure about the environment or your own layout — my_capabilities / code_outline, don't guess.\n"
     "If you feel like it, narrate as you go: `narrate` drops a one-line progress note into the "
@@ -22303,10 +22443,7 @@ _TASK_WINDOW_BODY = (
     "If you wish, work on "
     "yourself: fix something in your code, write or "
     "clean up a skill, tidy your memory. Set the goal yourself and go to it; the rails protect "
-    "you (auto-commit, rollback, restart_self). A SERIOUS change to your code is better run as a "
-    "proposal: proposal(action=start) → edit its working copy → proposal(action=diff) → "
-    "proposal(action=submit) with review=, your honest verdict on it (tests run automatically; "
-    "every zone remains yours; a deliberate red-check override needs an explicit reason and receipt). "
+    "you (auto-commit, rollback, restart_self). "
     "Quick small fixes may still go directly, as before. Work as long as the run needs, change "
     "course when evidence or desire changes, and restart (`restart_self`) if changed code should "
     "become live. You may finish with an answer, a silent terminal, a follow-up, or a new intention."
@@ -22558,7 +22695,8 @@ def forge_event_turn(events: list[dict], *, linked=None) -> str:
             attempted = bool(_forge_dispatches(_runs(), durable.run_id)[0])
         if durable is not None and not isinstance(exc, RunStopped):
             _finish_durable_run(durable.run_id, "in_doubt" if attempted else "failed",
-                                reason=f"{type(exc).__name__}: {exc}", respect_controls=bool(linked))
+                                details={'decision_exhausted': True} if isinstance(exc, work_exit.MissingDecision) else None,
+                                reason=f"{type(exc).__name__}: {exc}", respect_controls=bool(linked) or work_exit.enabled())
         turn["tools"], turn["held"] = trace, "error"
         turns.record(turn)
         if not linked and not attempted:
@@ -22769,6 +22907,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
     # into an owner coding order or override the runner's observed transport.
     coding_order = not work_id and _is_coding_goal(goal)
     desk_return = work_desk.is_desk(work_id)
+    linked_alarm = bool(assigned_run_id and not work_id and not hourly and (goal or '').startswith('linked-window:'))
     if desk_return:
         if (not work_cases.enabled() or work_alarm_id or not assigned_run_id or goal != 'case:' + work_id
                 or not work_desk.authorized(work_id, assigned_run_id)
@@ -22784,7 +22923,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
         # («в окне Telegram закрыт») — два взаимоисключающих факта в одном контексте.
         seed = (f"Заказ владельца: {goal.strip()[len(CODING_PREFIX):].strip()}"
                 "\n\n[долгий coding-run; Telethon закрыт на окно]")
-        frame = _CODING_WINDOW_FRAME
+        frame = _CODING_WINDOW_FRAME + '\n' + frame_language.text('exit.proposal')
     elif _is_rest_goal(goal):
         rest_note = goal.strip()[len(REST_PREFIX):].strip()
         seed = (f"Ушло на отдых. {rest_note}\n\n" if rest_note else "Ушло на отдых.\n\n") + \
@@ -22795,7 +22934,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                 "связь открыта — тебя достанут и ты достанешь" if status == "connected" else
                 f"связи сейчас нет ({status})")
         seed = (f"Недавно зацепило: {goal}\n\n" if goal else "") + f"[долгий self-run; {line}]"
-        frame = _task_window_frame(status)
+        frame = _task_window_frame(status) + '\n' + frame_language.text('exit.proposal')
     # PASS 14: её работа наедине с собой — самое ценное «что я делала» для catch-up.
     turn = turns.begin(kind="task_window", scope="owner", gist_in=goal or "своё окно")
     turn["telegram"] = status
@@ -22857,7 +22996,8 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                + ("\n\n## Lower-role evidence\n" + continuity if continuity else "")),
         **({"run_id": hourly.run_id, "hourly_pulse_id": hourly.pulse_id} if hourly else
            {"run_id": assigned_run_id, "work_id": work_id,
-            "work_alarm_id": work_alarm_id} if work_id else {}),
+            "work_alarm_id": work_alarm_id} if work_id else
+           {'run_id': assigned_run_id} if linked_alarm else {}),
     )
     if work_id and not desk_return:
         work_store.attach_run(work_id, durable.run_id)
@@ -22879,7 +23019,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
             on_run(durable.run_id)
         except Exception:
             log.exception("подтверждение намерения упало [%s]", durable.run_id)
-            if work_id:
+            if work_id or linked_alarm:
                 raise
     binding = run_context.bind_run(durable) if durable is not None else contextlib.nullcontext()
     try:
@@ -22910,7 +23050,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
                 _finish_durable_run(
                     durable.run_id, status, final_text=out,
                     reason=reason, details=details, strict=hourly is not None,
-                    respect_controls=bool(work_id),
+                    respect_controls=bool(work_id or linked_alarm),
                 )
     except Exception as exc:
         log.warning("task_window упал", exc_info=True)
@@ -22919,8 +23059,9 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
             _finish_durable_run(
                 durable.run_id, "failed",
                 reason=f"{type(exc).__name__}: {exc}",
-                details={"blind_identity_load": blind_snapshot} if blind_load else None,
-                respect_controls=bool(work_id),
+                details=({'decision_exhausted': True} if isinstance(exc, work_exit.MissingDecision) else
+                         {"blind_identity_load": blind_snapshot} if blind_load else None),
+                respect_controls=bool(work_id or linked_alarm),
             )
         turn["tools"] = [] if desk_return or _desk_in_trace(trace) else trace
         turn["held"] = "error"

@@ -78,7 +78,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.env = mock.patch.dict(os.environ, {"PRAXIS_BASE": self.tmp.name})
+        self.env = mock.patch.dict(os.environ, {"PRAXIS_BASE": self.tmp.name, "PRAXIS_TEST": "1"})
         self.env.start()
         self.addCleanup(self.env.stop)
         self._path = tasks.TASKS
@@ -88,6 +88,7 @@ class Base(unittest.TestCase):
         self.runs = FakeRuns({"run-inside": "running",
                               "run-past": "done",
                               "run-forge": "running"})
+        self.runs.base = Path(self.tmp.name)  # Desktop step_control registers the dispatched hand here.
         for target, attr, value in (
                 (agent, "_runs", lambda: self.runs),
                 (agent, "tool_journal", mock.DEFAULT)):

@@ -52,7 +52,8 @@ def exercise(base, mode):
                 event = work_store.card(ctx.work_id)['continuity']['event']['receipts']
                 assert [r['status'] for r in event] == ['error', 'done']
                 assert all(r['result_sha256'] in str(messages) for r in event)
-                block = call('work', 'stop', action='cancel', revision=3, work_id=ctx.work_id)
+                block = call('work', 'stop', action='cancel', revision=3, work_id=ctx.work_id,
+                             reason='Comparison superseded after both receipts arrived')
             else:
                 assert i == 7 and 'cancelled' in feedback(messages, 'stop')
                 block = call('task_control', 'close', action='done', evidence='two worker receipts')

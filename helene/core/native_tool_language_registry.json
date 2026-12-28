@@ -407,7 +407,7 @@
   ],
   "work": [
     {
-      "sha256": "d1b4ec6cbd77a064b284fcec6393ddd742879d8a87b3d9b120a40fd006b8807c",
+      "sha256": "c47f583c93b288b5a09b93aca63230a1a8b5ee12553ba3f750aee4996216b16f",
       "descriptions": [
         {
           "path": [
@@ -469,7 +469,7 @@
             "description"
           ],
           "key": "native.schema.local_work.next_move",
-          "source": "Concrete next step. Required for accept; editable with revise or defer.",
+          "source": "Next step or a question to revisit. Required for accept; editable with revise or defer.",
           "present": true
         },
         {

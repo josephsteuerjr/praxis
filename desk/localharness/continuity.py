@@ -272,6 +272,11 @@ class Continuity:
                     desk_dispatch.verify_resume(self, context)
                 elif getattr(context, 'work_alarm_id', ''):
                     self.alarm_clock.prepare_focus_resume(context)
+                elif context.kind == 'task_window' and (context.goal or '').startswith('linked-window:'):
+                    try:
+                        self.alarm_clock.verify_linked_resume(context)
+                    except (KeyError, OSError, ValueError) as exc:
+                        raise agent.DurableExecutionError('linked_return_unavailable') from exc
                 elif is_case_id(agent, getattr(context, 'work_id', '')):
                     if not boot.local_case_protocol(agent) or not agent.work_cases.enabled():
                         raise agent.DurableExecutionError('case_return_unavailable')

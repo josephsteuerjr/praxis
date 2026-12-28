@@ -235,9 +235,15 @@ def forge_receipt(row) -> dict | None:
 
 
 def _arm(row, args):
+    import work_exit
     c = row['continuity']
     mode = args.get('wait_for', 'ready')
     _check(mode in _MODES, 'wait_for')
+    if work_exit.enabled():
+        if mode == 'manual':
+            _check(c['reason'].strip(), 'pause_reason')
+        if mode == 'ready' and c.get('claim'):
+            _check(args.get('next_move'), 'ready_step')
     c.pop('time_rule', None)
     c.pop('timed_return', None)
     for key in (*_WORKERS, 'lost_worker', 'forge_conflict'):
@@ -329,6 +335,14 @@ def _decide(ctx, row, action, args):
         _check(ingress > max(c['cursor'], previous['ingress_id']) or
                (ingress == previous['ingress_id'] and ctx.run_id == previous['run_id']), 'stale')
         c['last_instruction'] = dict(ingress_id=ingress, run_id=ctx.run_id)
+    import work_exit
+    if work_exit.enabled() and action == 'cancel':
+        _check(args.get('reason', '').strip(), 'cancel_reason')
+        _check(withdrawing or not c['report_required'], 'report_owed')
+        if withdrawing and 'notice_revision' in c['report']:
+            from work_delivery import withdraw_notice
+            withdraw_notice(row, ctx.run_id, args['reason'])
+            return
     prior = c['claim'].get('run_id')
     c['reason'] = args.get('reason', '')
     if action in ('revise', 'defer'):
@@ -482,5 +496,5 @@ def execute(ctx, action, *, _call_id='', **kwargs) -> dict:
             _decide(ctx, row, action, args)
         row['continuity']['decisions'][key] = request
         return _save(row, body, before, action, run_id=ctx.run_id, call_id=_call_id,
-                     reason=row['continuity']['reason'], request_sha256=request,
+                     reason=args.get('reason', ''), request_sha256=request,
                      goal=row['goal'], next_move=row['continuity']['next_move'])

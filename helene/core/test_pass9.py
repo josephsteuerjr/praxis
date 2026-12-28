@@ -548,6 +548,7 @@ class TestImmuneAutoZone(ImmuneBase):
         r = selfdev.begin("хочу лучше")
         self.assertTrue(r["ok"], r)
         (Path(r["path"]) / rel).write_text(content, encoding="utf-8")
+        selfdev.run_tests(r['id'], background=False)
         return r["id"], title
 
     def test_red_is_recorded_advice_but_does_not_take_her_decision(self):

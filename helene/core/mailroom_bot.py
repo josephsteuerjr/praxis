@@ -1654,7 +1654,8 @@ def _proposal_card(t: dict) -> str:
     zone = {"protected": "⚠️ защищённая зона (рельсы/секреты)", "review": "обычная",
             "auto": "авто"}.get(t.get("zone"), t.get("zone") or "—")
     status = selfdev.test_status(tests)
-    test_icon = {"passed": "✅", "timed_out": "⏭", "not_run": "➖"}.get(status, "❌")
+    test_icon = {"passed": "✅", "skipped": "⏭", "timed_out": "⏱", "not_run": "➖",
+                 "running": "⏳", "failed": "❌"}.get(status, "❔")
     im = t.get("immune") or {}
     im_line = ""
     if im.get("verdict"):
@@ -1704,11 +1705,10 @@ async def _watch_proposals(bot: Bot) -> None:
                         state = selfdev.test_status(tests)
                         test_note = {
                             "passed": "Тесты зелёные.",
-                            "timed_out": (f"Тесты пропущены по таймауту: "
-                                          f"{(tests.get('summary') or 'без сводки').splitlines()[0]}."),
+                            "timed_out": "⏱ timed_out",
+                            "skipped": "⏭ skipped",
                             "not_run": "Тесты не запускались.",
-                        }.get(state, f"Тесты красные: "
-                                     f"{(tests.get('summary') or 'без сводки').splitlines()[0]}.")
+                        }.get(state, f"{state}: {(tests.get('summary') or '—').splitlines()[0]}.")
                         override = str(t.get("override_reason") or "").strip()
                         override_note = f"\nОсознанный override: {override[:500]}" if override else ""
                         await bot.send_message(

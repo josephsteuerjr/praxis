@@ -13,6 +13,8 @@ never change, and each result keeps the proof of its own presentation.
 """
 from __future__ import annotations
 
+import frame_language
+
 import hashlib
 import json
 import logging
@@ -423,7 +425,7 @@ def _input_exact(path, claim, calls, call_id, captured=None):
     payload = _artifact(path, request)
     messages = payload["messages"]
     if captured is not None:
-        captured.update(messages=messages, seq=request["seq"], tools=payload.get("tools"))
+        captured.update(messages=messages, seq=request["seq"], tools=payload.get("tools"), request=request)
     if not _exact_bundle(messages, claim) or json.loads(claim["bundle"]).get("keys") != claim["keys"]:
         return False
     due = _due(claim, calls, call_id)
@@ -619,7 +621,7 @@ def _finish_claim(row, claim, proof, *, manager, path):
                 before=request["seq"], covered=work.claim_keys(claim)):
             fact = row["results"][key]["fact"]
             if inline.get("preview_only"):
-                if _answered_preview(manager, inline, fact, calls, request):
+                if _answered_projection(manager, inline, fact, calls, request):
                     continue
             elif _poll_proof(manager, inline, fact=fact, calls=calls, before=request["seq"]):
                 continue
@@ -750,6 +752,9 @@ def _reconcile(base, row, manager, selected):
             work._check(not claim.get("proof") or proof == claim["proof"], "input changed")
             if manifest["status"] in ("paused", "running", "blocked", "pending"):
                 # The existing manager alone may resume a nonterminal run.
+                work._check(not (manifest['status'] == 'paused' and claim.get('run_unverified') and any(
+                    e['kind'] == 'tool_reconciled' for e in _journal(manager, claim['run_id']))),
+                    frame_language.text('work.linked.close_run'))
                 work._check(not problem.get("attempt") and not selected, "run still active")
                 claim["created"] = True
             elif manifest["status"] in work.run_manager.TERMINAL_STATUSES and proof:
@@ -988,15 +993,24 @@ def _bundle(row, root, run_id, keys, version):
 
 
 def reserve(base, root, manager, wake_key):
+    import work_exit
     with work.work_store._Lock(work._location(base, root)):
         row = work.read(base, root)
         if row["phase"] in work.STOPPED or not _allow(base, row, manager):
             return None
-        if row.get("claim"):
-            return row["claim"]
-        eligible = barrier.page(row, [k for k, i in row["results"].items() if work.eligible(i)])
-        if not eligible:
-            return None
+        claim = row.get("claim")
+        if not claim:
+            eligible = barrier.page(row, [k for k, i in row["results"].items() if work.eligible(i)])
+            if not eligible:
+                return None
+        if work_exit.enabled():
+            import agent
+            if not agent.linked_report_available():
+                # A reservation can survive a profile change before run creation.
+                # Keep it (or the unclaimed event) intact until explicit restoration.
+                return None
+        if claim:
+            return claim
         # The general pump uses a page of 50. Leave overflow pending for the next run.
         keys = barrier.page(row, [k for k in eligible if not _record_poll(base, row, k, manager)])
         if not keys or row["phase"] in work.STOPPED or not _current(base, row, keys):
@@ -1029,7 +1043,6 @@ def created(base, root, manager, run_id):
 def _supplement_text(supplement):
     """One supplement message: the same machine receipts as the first bundle."""
     payloads = [e.get("payload") or {} for e in supplement["events"]]
-    import frame_language
     note = "\n" + frame_language.text("work.extra") + " " + frame_language.text("work.return") + "\n"
     return (note + "[receipts Forge events: schema in each record]\n"
             + json.dumps(payloads, ensure_ascii=False, separators=(",", ":"))
@@ -1168,8 +1181,8 @@ def _exact_projection(saved, inline, fact, messages, before):
             and _tool_blocks(messages, call) == [saved.rendered])
 
 
-def _answered_preview(manager, inline, fact, calls, request):
-    """Was this very preview already in an answered input of this run?
+def _answered_projection(manager, inline, fact, calls, request):
+    """Was this exact rendering already in an answered input of this run?
 
     Only uncertainty about a repeated block is resolved here. A preview can
     never prove presentation of the worker's reply or settle a supplement.
@@ -1220,12 +1233,13 @@ def _inline_keys(row, messages, manager, run_id, **options):
     return {key for key, _ in _inline_results(row, messages, manager, run_id, **options)}
 
 
-def _allow_inline(row, item):
+def _allow_inline(row, item, *, closing_repeat=False):
     # Opting into a wake is optional for an explicit read. A real withdrawal
     # or stop must still veto the request, even if no wake was ever requested.
     if item.get("quiet") or item.get("paused") or item.get("superseded"):
         return False
-    return not item["muted"] or (item.get("expected") is False and row["author_phase"] == "active")
+    return not item["muted"] or (item.get("expected") is False and (
+        row["author_phase"] == "active" or closing_repeat))
 
 
 def _join(base, row, ctx, manager, call_id, root, wake_key, messages=None):
@@ -1473,7 +1487,7 @@ def _poll_sources(base, manager, run_id):
             name, args = event.get("tool"), event.get("args") or {}
             if name in ("coding_agent", "coding_verify", "coding_review") and isinstance(args, dict):
                 action = "status" if name == "coding_review" else "poll"
-                if args.get("action", "status") == action:
+                if (args.get("action") or "status") == action:
                     starts[event["call_id"]] = args.get("task_id")
         if event["kind"] != "tool_result":
             continue
@@ -1481,7 +1495,7 @@ def _poll_sources(base, manager, run_id):
         if binding is not None:
             root, key = binding["root"], binding["key"]
             work._check(work.ROOT.fullmatch(root) and isinstance(key, str), "invalid linked poll binding")
-            sources.setdefault(root, []).append((event["call_id"], key, event["seq"]))
+            sources.setdefault(root, []).append((event["call_id"], key, event["seq"], binding.get('reread')))
             starts.pop(event["call_id"], None)
     # Old journals had only the target of the start. A missing index on a
     # newer read must not make its card invisible to the final gate either.
@@ -1496,24 +1510,90 @@ def _poll_sources(base, manager, run_id):
     return sources, last_output
 
 
-def _check_poll_sources(base, ctx, manager, row, captured, covered, sources, last_output):
+@_cached_evidence
+def manual_repeat(base, row, manager, fact, raw):
+    """A manual wait is not a withdrawal. Only repeat an answered full read."""
+    import work_closing
+    import work_exit
+    last = work.last_decision(row) or {}
+    item = row['results'].get(fact['key'])
+    if (not work_exit.enabled() or last.get('condition') != 'manual' or row.get('claim')
+            or row['author_phase'] != 'deferred' or not item or not item.get('settled')
+            or item['fact']['key'] != fact['key'] or not work_receipts.matches_target(item['fact'], fact)
+            or item.get('decision') or not _allow_inline(row, item, closing_repeat=True)
+            or not _unchanged(base, row, [fact['key']]) or not presentation_valid(manager, row, fact['key'])):
+        return False
+    entry = row['history'][last['revision'] - 1]
+    rid = entry['origin']['run_id']
+    manifest = manager.manifest(rid)
+    if manifest['status'] != 'done' or (manifest.get('control') or {}).get('action'):
+        return False
+    journal = _terminal_evidence(manager, {'run_id': rid}, manifest)
+    answer, _ = work_closing._decision_result(manager, row, entry, journal)
+    # Order different runs by release on this card, never by journal seq.
+    released = {e['claim']['run_id'] for e in row['history'][:last['revision'] - 1]
+                if e['action'] == 'run_done' and e['status'] == 'done'}
+    # An addressed alarm has no Forge claim to release. Its acknowledged
+    # continue on this same card orders a preceding read before the pause.
+    choices = {e['origin']['run_id']: e for e in row['history'][:last['revision'] - 1]
+               if e['action'] == 'continue' and work._authored(row, e, 'coding_session')}
+    for previous in item['polls']:
+        reader = previous['origin']['run_id']
+        if previous.get('preview_only') or (reader != rid and reader not in released and reader not in choices):
+            continue
+        from work_bridge import poll_response
+        before = answer['seq'] + 1 if reader == rid else None
+        if reader != rid:
+            prior = manager.manifest(reader)
+            if prior['status'] != 'done' or (prior.get('control') or {}).get('action'):
+                continue
+            evidence = _terminal_evidence(manager, {'run_id': reader}, prior)
+            if reader not in released:
+                decision, _ = work_closing._decision_result(manager, row, choices[reader], evidence)
+                before = decision['seq'] + 1
+        if (work.digest(poll_response(previous['origin'], fact, raw)[1]) == previous['response_sha256']
+                and _poll_proof(manager, previous, fact=fact, calls=_calls(manager, reader),
+                                before=before)):
+            return _allow(base, row, manager)
+    return False
+
+
+def _check_poll_sources(base, ctx, manager, row, captured, covered, sources, last_output, *, closing_entry=None):
     """Validate the reads against the locked cards. No cross-task supplements."""
     root = row["root_id"]
     for target in {root, *sources}:
         source = row if target == root else work.read(base, target)
         work._check(source, "missing poll source")
-        for call, key, seq in sources.get(target, ()):
+        for call, key, seq, repeat in sources.get(target, ()):
             if not _tool_blocks(captured["messages"], call):
                 work._check(seq < last_output, "missing linked poll block")
+                continue
+            if repeat is not None:
+                fact = source['results'][key]['fact']
+                origin = repeat['origin']
+                work._check(target != root and work.admit(source, ctx) and repeat.get('return_root') == root
+                            and origin['run_id'] == ctx.run_id and origin['call_id'] == call
+                            and _contains_tool(captured['messages'], call, repeat, fact=fact,
+                                               manager=manager, before=captured['seq']), frame_language.text('work.linked.read_changed'))
+                raw = _poll_artifact(manager, origin).body.rpartition('\n' + repeat['marker'] + '\n')[0]
+                work._check(manual_repeat(base, source, manager, fact, raw), frame_language.text('work.linked.read_changed'))
                 continue
             matches = [p for p in source["results"][key]["polls"]
                        if p.get("return_root") == root and p["origin"]["run_id"] == ctx.run_id
                        and p["origin"]["call_id"] == call]
             work._check(len(matches) == 1, "linked poll source changed")
-        keys = _inline_keys(source, captured["messages"], manager, ctx.run_id,
-                            before=captured["seq"], covered=covered if target == root else ())
-        work._check(all(_allow_inline(source, source["results"][k]) for k in keys),
-                    "linked return paused")
+        keys = set()
+        for key, inline in _inline_results(source, captured['messages'], manager, ctx.run_id,
+                                           before=captured['seq'], covered=covered if target == root else ()):
+            item = source['results'][key]
+            # After our own sealed choice, the closing input can still contain
+            # a previously answered direct read without a wake subscription.
+            # Never admit a new read, another root or a withdrawn result here.
+            if not _allow_inline(source, item):
+                work._check(target == root and closing_entry and _allow_inline(source, item, closing_repeat=True)
+                            and _answered_projection(manager, inline, item['fact'], _calls(manager, ctx.run_id),
+                                                     captured['request']), 'linked return paused')
+            keys.add(key)
         if target == root:
             covered.extend(k for k in keys if k not in covered)
         elif keys:
@@ -1609,7 +1689,12 @@ def _admit_run(base, ctx, manager, *, preparing=None, checkpoint=None, tool=Fals
         # exactly like the first bundle: their source may not change either.
         keys.extend(key for key in _issued(manager, claim) if key not in keys)
         if preparing:
-            _check_poll_sources(base, ctx, manager, row, captured, keys, sources, last_output)
+            import work_exit
+            if not closed and work_exit.enabled():
+                import agent
+                work._check(agent.linked_tools_available(captured["tools"]),
+                            frame_language.text('work.linked.need_tools'))
+            _check_poll_sources(base, ctx, manager, row, captured, keys, sources, last_output, closing_entry=entry)
         work._check(proof and _current(base, row, keys), "linked input or source changed")
         import work_loop
         expected_control = (work_loop.taken(ctx.run_id) if landing else
@@ -1706,7 +1791,7 @@ def _foreign_pending(manager, row, key):
         for cid, (_, request, output) in calls.items():
             if output is None and cid in started and _tool_blocks(
                     _artifact(path, request)["messages"], origin["call_id"]):
-                if inline.get("preview_only") and _answered_preview(manager, inline, item["fact"], calls, request):
+                if inline.get("preview_only") and _answered_projection(manager, inline, item["fact"], calls, request):
                     continue
                 # A concurrent pump must wait for the result. Do not leave
                 # a permanent problem on a healthy, still active request.
@@ -2112,10 +2197,12 @@ def _poll_artifact(manager, origin):
     work._check(ref.get("call_id", call) == call and ref.get("encoding") == "utf-8", "different poll")
     # Validates id, run, path, actual bytes, sha256, size, lines and both inline slices.
     body = run_resume.read_full_result_bytes(manager, run_id, ref).decode("utf-8")
-    import frame_language
     with frame_language.use(meta.get("poll_language") or frame_language.language()):
         rendered = work.run_manager.result_for_model(ref)
-    result = _PollArtifact(event["seq"], ref, body, rendered, meta.get("linked_poll"))
+    binding = meta.get('linked_poll')
+    if binding and 'reread' in binding:
+        binding = {k: v for k, v in binding.items() if k != 'reread'}
+    result = _PollArtifact(event["seq"], ref, body, rendered, binding)
     if cache is not None:
         cache[key] = result
     return result
@@ -2168,6 +2255,95 @@ def _contains_tool(messages, call, inline, *, fact=None, manager=None, before=No
     from work_bridge import poll_response
     raw, separator, _ = body.rpartition("\n" + marker + "\n")
     return bool(separator and poll_response(origin, fact, raw) == (marker, body))
+
+
+@_cached_evidence
+def needs_decision(manager, item, origin, row, page=None, *, preview=False):
+    """Only new content of this version invalidates an authored continue.
+
+    A shown bundle or a preview can be only a summary. Keep all poll receipts
+    for admission; deduplicate only the obligation to reconsider a continue.
+    """
+    import work_closing
+    # Never reopen a sealed decision for a historical read. A manual pause
+    # has its own stricter admission check before the projection is returned.
+    if row['author_phase'] in work.CLOSED or row['phase'] == 'reporting':
+        return False
+    last = work.last_decision(row) or {}
+    if not last or last.get('unverified'):
+        return True
+    fact = item['fact']
+    spans = []
+    checked = set()
+    for entry in reversed(row['history'][:last['revision']]):
+        if entry['action'] not in ('continue', 'defer', 'block') or not work._authored(row, entry, 'coding_session'):
+            continue
+        rid = entry['origin']['run_id']
+        if rid in checked:
+            continue
+        checked.add(rid)
+        # Compare positions only inside the run that made the choice. A
+        # completed bundle, consumed key or exhausted turn isn't a full read.
+        try:
+            manifest = manager.manifest(rid)
+            if rid != origin['run_id']:
+                if manifest['status'] != 'done' or (manifest.get('control') or {}).get('action'):
+                    continue
+                journal = _terminal_evidence(manager, {'run_id': rid}, manifest)
+            else:
+                journal = _complete_journal(manager, rid, manifest)
+            output, _ = work_closing._decision_result(manager, row, entry, journal)
+            before = output['seq'] + 1
+            calls = _calls(manager, rid)
+            if any(_poll_proof(manager, p, fact=fact, calls=calls, before=before)
+                   for p in item.get('polls', ()) if p['origin']['run_id'] == rid and p['origin'] != origin):
+                return False
+            for span in _read_spans(manager, rid, calls, row, fact, before, preview=preview):
+                if span is None:  # Same short answer, without a claim about page coverage.
+                    return False
+                spans.append(span)
+        except (work.Conflict, work.run_manager.RunError, OSError, ValueError, KeyError):
+            return True  # Missing prior evidence cannot excuse a fresh choice.
+    cursor = page['offset'] if page else 0
+    for start, end, total in sorted(spans):
+        if start > cursor:
+            break
+        cursor = max(cursor, end)
+        if cursor >= (page['offset'] + len(page['text']) if page else total):
+            return False
+    return True
+
+
+def _read_spans(manager, rid, calls, row, fact, before, *, preview=False):
+    """Different partitions of the same version may cover the same text."""
+    for e in _journal(manager, rid):
+        answer = preview and e['kind'] == 'work_exit_answer'
+        if ((not answer and e['kind'] != 'work_exit_page') or e['seq'] >= before or e['result_key'] != fact['key']
+                or e['subject'] != row['root_id'] or e['origin']['run_id'] != rid):
+            continue
+        saved = _poll_artifact(manager, e['origin'])
+        if not saved:
+            continue
+        inline = saved.ref['inline']
+        # A complete answer before the divider survives clipping of the log.
+        # A clipped page, on the other hand, never proves its range.
+        if inline['truncated'] and not (answer and '\n--- worker log ---\n' in inline['head']):
+            continue
+        value = json.loads(saved.body.partition('\n--- worker log ---\n')[0] if answer else saved.body)
+        if value['result_sha256' if answer else 'sha256'] != fact['result_sha']:
+            continue
+        path = _dir_state(manager, rid)
+        for _, request, output in calls.values():
+            if output and saved.seq < request['seq'] < output['seq'] < before and _tool_blocks(
+                    _artifact(path, request)['messages'], e['origin']['call_id']) == [saved.rendered]:
+                _receipt(path, rid, request, output)
+                if answer:
+                    # Only compared for a repeated short answer, never a full poll or payload page.
+                    if 'result' in value:
+                        yield None
+                else:
+                    yield value['offset'], value['offset'] + len(value['text']), value['total_chars']
+                break
 
 
 def _shown_poll(manager, key, item, shown):

@@ -1437,6 +1437,7 @@ def proposals_list() -> dict:
             "status": t.get("status"), "zone": t.get("zone"),
             "files": t.get("files") or [], "diffstat": t.get("diffstat") or "",
             "tests_ok": tests_status == "passed", "tests_status": tests_status,
+            "tests_basis": t.get("tests_basis"),
             "tests": (tests.get("summary") or "").splitlines()[:1],
             "created": t.get("created"), "decided_by": t.get("decided_by") or "",
             "reason": t.get("reason") or "",
@@ -1451,7 +1452,7 @@ def proposal_view(pid: str) -> dict | None:
     t = selfdev.get(str(pid))
     if not t:
         return None
-    out = dict(t)
+    out = selfdev.current_item(t)
     out["diff"] = selfdev.diff_text(str(pid))
     return out
 

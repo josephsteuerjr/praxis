@@ -21,7 +21,8 @@ LEGACY = "forge-review-windows-v1"
 PROTOCOL = "forge-review-windows-v2"
 PACKED_V3 = "forge-review-windows-v3"
 PACKED = "forge-review-windows-v4"
-PACKED_PROTOCOLS = (PACKED_V3, PACKED)
+CURRENT = "forge-review-windows-v5"
+PACKED_PROTOCOLS = (PACKED_V3, PACKED, CURRENT)
 INDEX = "snapshot_index"
 MAX_PAGE = 8000
 # Keep 3.3M characters (over 410 pages) within the default 32 calls when
@@ -110,8 +111,19 @@ _NAV_TOOLS[0]["description"] += (
 )
 
 
+_CURRENT_TOOLS = deepcopy(_NAV_TOOLS)
+_CURRENT_TOOLS[0]["input_schema"]["properties"]["side"]["enum"].extend(["diff", "base"])
+# The raw schema is language-independent; offered() renders its model view.
+_CURRENT_TOOLS[0]["description"] = "forge.review.v5.source"
+_CURRENT_TOOLS[1]["description"] = "forge.review.v5.note"
+_CURRENT_TOOLS[1]["input_schema"]["properties"]["answers"]["items"]["properties"][
+    "citations"]["items"]["properties"]["offset"] = {"type": "integer"}
+
+
 def tools_for(protocol):
     require(protocol in (LEGACY, PROTOCOL, *PACKED_PROTOCOLS), "unknown review protocol")
+    if protocol == CURRENT:
+        return _CURRENT_TOOLS
     if protocol == PACKED:
         return _NAV_TOOLS
     return _V1_TOOLS if protocol == LEGACY else TOOLS
@@ -123,7 +135,8 @@ def system(request, subject, protocol=PROTOCOL):
                   "verification": (subject.get("verification") or {}).get("state", "not_run"),
                   "assignment": request.get("brief", ""), "previous_review": subject.get("previous_review")})
     if protocol in PACKED_PROTOCOLS:
-        key = "forge.review.v4.system" if protocol == PACKED else "forge.review.v3.system"
+        key = {CURRENT: "forge.review.v5.system", PACKED: "forge.review.v4.system",
+               PACKED_V3: "forge.review.v3.system"}[protocol]
         prompt = frame_language.text(key, subject=request['self_review']['subject_sha256'])
         return f"audience_key=forge_reviewer\ncache_scope={scope}\n{prompt}\n{facts}"
     # V1 and V2 are replayed against their original English prompts.
@@ -177,7 +190,10 @@ def entries(subject):
 
 
 def _first_gap(book, subject):
+    mandatory = book.get("mandatory")
     for side, path, item in entries(subject):
+        if mandatory is not None and side + "/" + path not in mandatory:
+            continue
         if not item["exists"]:
             continue
         key = side + "/" + path
@@ -196,7 +212,13 @@ def _first_gap(book, subject):
 def offered(messages):
     """After a complete, sealed batch only the independent verdict remains."""
     book = critic_object(messages[0]["content"])
-    return [] if book.get("verdict_due") is True else tools_for(book["protocol"])
+    if book.get("verdict_due") is True:
+        return []
+    tools = tools_for(book["protocol"])
+    if book["protocol"] == CURRENT:
+        with frame_language.use(book["frame_language"]):
+            return [dict(tool, description=frame_language.text(tool["description"])) for tool in tools]
+    return tools
 
 
 def _user(book):
@@ -205,8 +227,10 @@ def _user(book):
 
 def _progress(book):
     """Counts of assessed files, not a substitute for the replayed ranges."""
-    assessed = sum(row["complete"] for row in book["reads"].values())
-    opaque = len(book.get("opaque", {}))
+    mandatory = book.get("mandatory")
+    assessed = sum(row["complete"] for path, row in book["reads"].items()
+                   if mandatory is None or path in mandatory)
+    opaque = sum(1 for path in book.get("opaque", {}) if mandatory is None or path in mandatory)
     book["progress"] = dict(assessed=assessed, remaining=book["present"] - assessed - opaque, opaque=opaque)
 
 
@@ -218,6 +242,12 @@ def initial(request, subject, policy, protocol=PROTOCOL, *, language=None):
                 absent=[s + "/" + n for s, n, r in manifest if not r["exists"]],
                 reads={}, memo="", findings=[], questions=[], answers=[], index_ranges=[],
                 awaiting_note=False, no_progress=0)
+    if subject.get("scope") == "proposal diff":
+        require(protocol == CURRENT, "proposal diff requires current review protocol")
+        from forge_review import required_files
+        book["mandatory"] = sorted(required_files(subject))
+        require("diff/changes.patch" in book["mandatory"], "missing mandatory diff")
+        book["present"] = len(book["mandatory"])
     book["first_gap"] = _first_gap(book, subject)
     if protocol in PACKED_PROTOCOLS:
         book["frame_language"] = frame_language.language() if language is None else language
@@ -228,8 +258,20 @@ def initial(request, subject, policy, protocol=PROTOCOL, *, language=None):
                 review_steps=[], review_book=book, messages=[_user(book)])
 
 
+def interrupted(state):
+    # Even a final model answer may have been interrupted before publication.
+    # Keep only notes, never that answer, read credit or a chain certificate.
+    book = state.get("review_book") or {}
+    if not isinstance(book, dict) or book.get("protocol") != CURRENT:
+        return {}
+    return {"partial_review": {k: book[k] for k in (
+        "subject_sha256", "memo", "findings", "questions", "answers", "first_gap",
+        "awaiting_note", "protocol_error", "retry_findings") if k in book}}
+
+
 def stamp(state):
-    return {"review_chain_sha256": sha(dump({
+    partial = {} if state.get("stopped_himself") else interrupted(state)
+    return {**partial, "review_chain_sha256": sha(dump({
         "protocol": state["review_book"]["protocol"], "request": state["request_sha256"],
         "route": state["route_identity"], "policy": state["review_policy"],
         "binding": state.get("provider_binding"), "generation": state["generation"],
@@ -253,7 +295,7 @@ class Source:
     def page(self, args, cap, *, protocol=PROTOCOL):
         self.control()
         fields = {"action", "side", "path", "offset", "limit"}
-        if protocol == PACKED:
+        if protocol in (PACKED, CURRENT):
             fields.add("find")
         _expect(type(args) is dict and not set(args) - fields,
                 "unsupported review source arguments")
@@ -291,6 +333,8 @@ class Source:
                     "review path escaped snapshot")
             data = self.raw(file)
             require(sha(data) == row["sha256"], "frozen source changed")
+            if side + "/" + path in self.subject.get("proposal", {}).get("opaque", []):
+                return dict(row, side=side, path=path, opaque=True, complete_read=False)
             try:
                 text = data.decode("utf-8")
             except UnicodeDecodeError:
@@ -362,6 +406,9 @@ def _mandatory_pages(book, subject, source, requested, cap):
     all slots. Replay uses that same cap, not today's provider configuration.
     """
     cursor = {"reads": dict(book["reads"]), "opaque": dict(book.get("opaque", {}))}
+
+    if "mandatory" in book:
+        cursor["mandatory"] = book["mandatory"]
 
     def advance(page):
         if "text" in page:
@@ -459,7 +506,37 @@ def _source_evidence(paths, citations, pages):
     return evidence
 
 
-def _answer(book, answer, pages, inventory):
+def _cited_evidence(book, paths, citations, pages, source):
+    # Reopen only an exact range previously delivered and assessed on this chain.
+    # The memo, index and text from rejected batches are never proof.
+    evidence = []
+    with frame_language.use(book.get("frame_language", "en")):
+        error = frame_language.text("forge.review.v5.citation")
+    _expect(type(citations) is list, error)
+    for item in citations:
+        _expect(type(item) is dict and item.get("path") in paths, error)
+        if item.get("offset") is None:
+            local = {k: v for k, v in item.items() if k != "offset"}
+            try:
+                evidence.extend(_source_evidence([item["path"]], [local], pages))
+            except _Correction as exc:
+                raise _Correction(error) from exc
+            continue
+        path, offset, quote = item.get("path"), item["offset"], item.get("quote")
+        _expect(set(item) == {"path", "offset", "quote"} and path in paths and type(offset) is int
+                and _nonempty(quote) and len(quote) <= MAX_PAGE, error)
+        end = offset + len(quote)
+        row = book["reads"].get(path, {})
+        _expect(any(lo <= offset and end <= hi for lo, hi in row.get("ranges", [])), error)
+        side, name = path.split("/", 1)
+        page = source.page(dict(action="read", side=side, path=name, offset=offset, limit=len(quote)), MAX_PAGE)
+        _expect(page.get("text") == quote, error)
+        evidence.append(dict(path=path, sha256=page["sha256"], start=offset, end=end))
+    _expect(set(paths) == {e["path"] for e in evidence}, error)
+    return evidence
+
+
+def _answer(book, answer, pages, inventory, source=None):
     _expect(type(answer) is dict and _nonempty(answer.get("question")),
             "answer needs the exact prior open question")
     name = answer["question"]
@@ -481,7 +558,11 @@ def _answer(book, answer, pages, inventory):
         record = dict(question=INDEX, evidence_kind=INDEX, evidence=inventory)
     else:
         _expect(_nonempty(answer["reason"]), "explain the cited source evidence")
-        refs = _source_evidence(question["paths"], answer["citations"], pages)
+        citations = answer["citations"]
+        if book["protocol"] == CURRENT:
+            refs = _cited_evidence(book, question["paths"], citations, pages, source)
+        else:
+            refs = _source_evidence(question["paths"], citations, pages)
         record = dict(question=name, reason=answer["reason"], evidence_kind="source", evidence=refs)
     book["questions"].remove(question)
     book["answers"].append(record)
@@ -528,7 +609,8 @@ def _recheck(book, questions, pages):
     return advanced
 
 
-def _assess(book, note, window, subject):
+def _assess(book, note, window, subject, source=None):
+    previous_findings = len(book["findings"])
     old = dump([book["reads"], book["index_ranges"], book.get("opaque")])
     pages, inventory = _credit(book, window, subject)
     _expect(type(note.get("findings")) is list, "supply a findings array")
@@ -554,7 +636,7 @@ def _assess(book, note, window, subject):
             "resubmit the grounded findings from the rejected note")
     unresolved = list(book["questions"])
     for answer in note["answers"]:
-        _answer(book, answer, pages, inventory)
+        _answer(book, answer, pages, inventory, source)
     for question in note["questions"]:
         _question(book, question, subject)
     book["memo"] = note["memo"]
@@ -562,6 +644,17 @@ def _assess(book, note, window, subject):
                 or any(q not in book["questions"] for q in unresolved))
     if book["protocol"] == PACKED and book["first_gap"] is None and unresolved:
         advanced |= _recheck(book, unresolved, pages)
+    if book["protocol"] == CURRENT:
+        # Distinct excerpts inside an already-covered interval are not a loop.
+        # Bound by the review's own iteration budget. A rolling history
+        # credits a cycle of NO_PROGRESS+1 identical batches indefinitely.
+        recent = book.setdefault("recent_batches", [])
+        if pages:
+            key = sha(dump(sorted({(r["path"], r["start"], r["end"]) for r, _ in pages})).encode())
+            if key not in recent:
+                recent.append(key)
+                advanced = True
+        advanced |= previous_findings < len(book["findings"])
     book["no_progress"] = 0 if advanced else book["no_progress"] + 1
 
 
@@ -667,7 +760,9 @@ def _packed_receipt(book, subject, source, pages, cap):
         if "missing_for_first_question" in book:
             key = "missing" if book["missing_for_first_question"] else "answer"
             receipt["next"] = frame_language.text("forge.review.v4." + key)
-        if book.get("opaque"):
+        if book["protocol"] == CURRENT and book["questions"] and not book["first_gap"]:
+            receipt["next"] = frame_language.text("forge.review.v5.recheck")
+        if book.get("opaque") and ("mandatory" not in book or set(book["opaque"]).intersection(book["mandatory"])):
             receipt["coverage_gap"] = frame_language.text("forge.review.v3.opaque")
     return receipt
 
@@ -678,7 +773,7 @@ def _apply(subject, updated, window, answer, source, calls, fit, chosen):
             and all(c["name"] == "review_source" for c in calls[int(first):]),
             "assess the preceding batch exactly once, before any more reads")
     if first:
-        _assess(updated, calls[0]["input"], window, subject)
+        _assess(updated, calls[0]["input"], window, subject, source)
         if updated["protocol"] in PACKED_PROTOCOLS:
             _progress(updated)
     updated["first_gap"] = _first_gap(updated, subject)
@@ -686,7 +781,7 @@ def _apply(subject, updated, window, answer, source, calls, fit, chosen):
     if (first and len(calls) == 1 and updated["first_gap"] is None
             and not updated["questions"]):
         updated["verdict_due"] = True
-        if updated["protocol"] == PACKED:
+        if updated["protocol"] in (PACKED, CURRENT):
             # Sealing is irreversible. Don't lose the only verdict turn when
             # the last note itself assessed a repeated range at the boundary.
             updated["no_progress"] = 0

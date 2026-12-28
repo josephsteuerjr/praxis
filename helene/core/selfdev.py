@@ -1,14 +1,15 @@
 """Proposal checks and exact application for a Git-managed Hélène core.
 
 Owner data, the imported code tree and source updates are separate. The model
-submits, polls by proposal id and submits again to apply. Existing blocking
-Python callers use the same receipts. A critic is optional; no prose certifies
+explicitly tests an integrated draft, then submits to apply. Only a tree
+never checked may be explicitly skipped. A critic is optional; no prose certifies
 an independent review. A timed-out or incomplete run cannot be overridden.
 """
 
 from __future__ import annotations
 
 import datetime as _dt
+from contextlib import contextmanager
 import frame_language
 import praxis_time
 import fnmatch
@@ -287,7 +288,7 @@ def begin(reason: str = "") -> dict:
     items = _load()
     items.append({"id": pid, "title": "", "why": (reason or "").strip(),
                   "branch": f"proposal/{pid}", "status": "building",
-                  "zone": None, "files": [], "diffstat": "", "tests": None,
+                  "zone": None, "files": [], "diffstat": "", "tests": None, "test_attempts": {},
                   "created": _now(), "updated": _now(), "notified": False,
                   "decided_by": "", "reason": ""})
     _save(items)
@@ -314,7 +315,7 @@ def tests_block_merge(tests: dict | None) -> bool:
     A wall-clock timeout is not "skipped": a diff that makes a test hang produces exactly
     this verdict, so merging on it would let the worst regressions through unverified.
     """
-    return test_status(tests) not in {"passed", "not_run"}
+    return test_status(tests) != 'passed'
 
 
 def _store():
@@ -331,29 +332,96 @@ def _test_view(pid, tests):
     elif status in ('passed', 'failed'):
         text = T('selfdev.tests.summary_ok' if status == 'passed' else 'selfdev.tests.summary_failed',
                  ran=str(tests['counts']['ran']))
+    elif status == 'skipped':
+        text = T('selfdev.tests.skipped')
+    elif status == 'not_run':
+        text = T('selfdev.tests.not_run', pid=pid)
+    elif tests.get('detail') == 'previous_attempt':
+        text = T('selfdev.tests.previous_attempt', pid=pid)
     else:
         text = T('selfdev.gate.held', pid=pid, state=status, detail=tests.get('detail', ''))
     return {**tests, 'summary': text}
 
 
+def _attempt_history(row):
+    """Index all attempted trees before either observation can be replaced."""
+    history = {tree: set(keys) for tree, keys in row.get('test_attempts', {}).items()}
+    for saved in (row.get('tests'), row.get('test_observation')):
+        if (saved and saved.get('tree_sha') and saved.get('verification_id')
+                and test_status(saved) not in ('not_run', 'skipped') and saved.get('detail') != 'previous_attempt'):
+            history.setdefault(saved['tree_sha'], set()).add(saved['verification_id'])
+    if 'test_attempts' not in row and row.get('id'):
+        # 3.7.2 submitted and launched together. Earlier trees may survive
+        # only in sealed receipts; standalone checks wrote only request.json.
+        for op_id, receipt in row.get('submit_operations', {}).items():
+            operation = dict(operation_id=op_id, source_call_sha256=receipt.get('source_call_sha256'))
+            if not forge_finish.check(receipt, operation) or receipt.get('proposal_id') != row['id']:
+                raise ValueError('verification_receipt_changed')
+            if (receipt.get('tree_sha') and receipt.get('verification_id')
+                    and receipt.get('test_status') not in ('not_run', 'skipped')):
+                history.setdefault(receipt['tree_sha'], set()).add(receipt['verification_id'])
+        for request in _store().glob('*/request.json'):
+            key = request.parent.name
+            claim = forge_runtime._read(request, {})
+            subject = claim.get('subject') if isinstance(claim, dict) else None
+            if isinstance(subject, dict) and subject.get('proposal_id') == row['id']:
+                if forge_finish.digest(subject) != key or not subject.get('tree_sha'):
+                    raise ValueError('verification_identity')
+                history.setdefault(subject['tree_sha'], set()).add(key)
+        # An interrupted legacy submit bound the ID before launching. If
+        # neither request nor result survives, require a check, never a skip.
+        key = row.get('verification_id')
+        if key and not any(key in keys for keys in history.values()):
+            history.setdefault('*', set()).add(key)
+    return {tree: sorted(keys) for tree, keys in history.items()}
+
+
+def _submitted_tests(row, candidate, skip):
+    """Read only. Missing evidence of a prior attempt is not permission to skip."""
+    tests = gate.verify(_store(), candidate)
+    if tests['status'] == 'not_run':
+        history = _attempt_history(row)
+        keys = history.get(candidate['tree_sha'], [])
+        if tests['verification_id'] in keys or (skip and (keys or history.get('*'))):
+            tests.update(status='unknown', detail='previous_attempt')
+        elif skip:
+            tests.update(status='skipped', blocking=False)
+    return tests
+
+
 @frame_language.pinned
 @_serialized
-def run_tests(pid: str) -> dict:
-    """Standalone legacy test or the already composed subject of a submission."""
+def run_tests(pid: str, *, background=True) -> dict:
+    """Explicit start or observation of this exact draft, never an application."""
+    row = get(pid)
+    if not row or row['status'] not in ('building', 'proposed') or row.get('merge_intent'):
+        return _test_view(pid, dict(status='error', ok=False, blocking=True, detail='proposal_not_open'))
     try:
-        candidate = getattr(_local, 'candidate', None)
-        if candidate is None:
-            row = get(pid)
-            if not row or row['status'] not in ('building', 'proposed'):
-                raise ValueError('proposal_not_open')
-            candidate = gate.subject(REPO, worktree_path(pid), pid, TEST_TIMEOUT,
-                                     checkpoint='proposal ' + pid + ': test')
-        tests = gate.verify(_store(), candidate, start=True, background=getattr(_local, 'background', False))
+        with _coordinator_guard(pid, None) as blocker:
+            if blocker:
+                return _test_view(pid, dict(status='error', ok=False, blocking=True, detail=blocker))
+            candidate = gate.subject(REPO, worktree_path(pid), pid, TEST_TIMEOUT, draft=True)
+            tree, key = candidate['tree_sha'], forge_finish.digest(candidate)
+            history = _attempt_history(row)
+            keys = history.setdefault(tree, [])
+            if key in keys:
+                tests = _submitted_tests(row, candidate, False)
+            else:
+                # One durable admission per identity. An interrupted launch is not
+                # permission for a retry, even after reverting an intervening edit.
+                history[tree] = sorted([*keys, key])
+                _update(pid, test_attempts=history)
+                tests = gate.verify(_store(), candidate, start=True, background=background)
     except subprocess.TimeoutExpired:
-        tests = dict(ok=False, status='timed_out', blocking=True)
+        return _test_view(pid, dict(ok=False, status='timed_out', blocking=True))
     except gate._FAILURES as exc:
-        tests = dict(ok=False, status='error', blocking=True, detail=str(exc)[:500])
-    return _test_view(pid, tests)
+        return _test_view(pid, dict(ok=False, status='error', blocking=True, detail=str(exc)[:500]))
+    tests = _test_view(pid, tests)
+    if row['status'] == 'building':
+        _update(pid, tests=tests, verification_id=tests.get('verification_id'), test_observation=None)
+    else:
+        _update(pid, test_observation=tests)
+    return tests
 
 
 @frame_language.pinned
@@ -363,22 +431,22 @@ def poll_tests(pid: str) -> str:
     row = get(pid)
     if not row:
         return T('selfdev.submit.unknown', pid=pid)
-    tests = row.get('tests') or {}
+    tests = row.get('test_observation') or row.get('tests') or {}
     if not tests.get('subject'):
         return json.dumps({'proposal_id': pid, 'status': 'not_run'})
     candidate = tests['subject']
     try:
-        if candidate['proposal_id'] != pid or forge_finish.digest(candidate) != row.get('verification_id'):
+        if candidate['proposal_id'] != pid or forge_finish.digest(candidate) != tests.get('verification_id'):
             raise ValueError('verification_subject_changed')
-        tests = _test_view(pid, gate.verify(_store(), candidate))
-        if row['status'] == 'proposed' and tests != row['tests']:
-            _update(pid, tests=tests)
-        current = (row['status'] == 'proposed' and
-                   gate.subject(REPO, worktree_path(pid), pid, TEST_TIMEOUT) == candidate)
+        tests = _test_view(pid, _submitted_tests(row, candidate, test_status(tests) == 'skipped'))
+        if not row.get('merge_intent') and row['status'] in ('building', 'proposed'):
+            _update(pid, test_observation=tests)
+        current = (row['status'] in ('building', 'proposed') and
+                   gate.subject(REPO, worktree_path(pid), pid, TEST_TIMEOUT, draft=True) == candidate)
         return json.dumps({'proposal_id': pid, 'current': current, **tests}, ensure_ascii=False)
     except gate._FAILURES as exc:
         return json.dumps({'proposal_id': pid, 'current': False, 'status': 'unknown',
-                           'verification_id': row.get('verification_id'), 'detail': str(exc)[:500]}, ensure_ascii=False)
+                           'verification_id': tests.get('verification_id'), 'detail': str(exc)[:500]}, ensure_ascii=False)
 
 
 # PASS 16.4: «код она ревьюит сама» — submit требует ЕЁ вердикт по диффу.
@@ -451,6 +519,7 @@ def _submit_record(proposal, operation, state, message):
                      target_ref=proposal.get("target_ref"), target_old=proposal.get("target_old"),
                      tree_sha=tests.get("tree_sha"), review_id=proposal.get("review_id"),
                      review_task_id=proposal.get("review_task_id"), test_status=test_status(tests),
+                     skip_tests=proposal.get('skip_tests') is True,
                      verification_id=proposal.get("verification_id"))
     if state in {"merged", "already_merged"}:
         facts["merge_sha"] = proposal.get("merge_commit")
@@ -469,8 +538,23 @@ def submission_receipt(pid, operation):
 
 @frame_language.pinned
 @_serialized
-def recover_submission(pid, operation):
+def recover_submission(pid, operation, *, finish_branch=None):
     row = submission_receipt(pid, operation)
+    # A locked Forge finish may have lost the submit ACK before there was
+    # even a ledger binding. No target write can precede a durable intent.
+    if finish_branch and (not row or row['state'] == 'pending'):
+        current = get(pid) or {}
+        bound = current.get('submit_operation')
+        if (finish_branch == current.get('branch') == 'proposal/' + pid
+                and current.get('status') in ('building', 'proposed')
+                and current.get('merge_intent') is None and not current.get('merge_commit')
+                and (bound is None or (isinstance(bound, dict) and bound.get('operation_id')
+                     and (bound['operation_id'] != operation['operation_id'] or (bound == operation and row))))):
+            blocked = forge_finish.seal(operation, 'blocked', proposal_id=pid, proposal_status=current['status'],
+                                        target_publication_started=False, draft_outcome='unknown',
+                                        message=T('selfdev.gate.interrupted'))
+            _update(pid, submit_operations={**current.get('submit_operations', {}), operation['operation_id']: blocked})
+            return blocked
     if row and row['state'] in {'pending', 'unknown'}:
         current = get(pid)
         if (current.get('merge_intent') or {}).get('submit_operation') == operation:
@@ -528,11 +612,12 @@ def _record(t, operation, state, message, **fields):
     return _reply(row)
 
 
-def _running(t, operation, tests, candidate):
+def _running(t, operation, tests, candidate, **fields):
     message = json.dumps(dict(proposal_id=t['id'], proposal_status='proposed', running=True,
         status='running', verification_id=tests['verification_id'], tree_sha=candidate['tree_sha'],
-        commit=candidate['commit'], message=tests['summary'], critic=t.get('critic', {})), ensure_ascii=False)
-    return _record(t, operation, 'running', message, tests=tests, status='proposed', notified=False, reason='')
+        commit=candidate['commit'], message=tests['summary'], critic=fields.get('critic', t.get('critic', {}))),
+        ensure_ascii=False)
+    return _record(t, operation, 'running', message, **fields, tests=tests, status='proposed', notified=False, reason='')
 
 
 def _critic(task_id, review_id, candidate, files):
@@ -552,20 +637,28 @@ def _critic(task_id, review_id, candidate, files):
                     for c in state['critics'])):
             return info
         frozen = forge_review.validate_snapshot(directory, record['subject_sha256'])
-        rows = frozen['manifests']['candidate']
-        selected = record.get('selected_paths')
-        with gate.snapshot(REPO, candidate['tree_sha'], candidate['target_old']) as (root, names, _):
-            if selected is None:
-                # A whole snapshot can prove a deletion via absence, but must
-                # not omit a private changed file and call the result complete.
-                if not set(files).intersection(names) <= rows.keys():
+        if frozen.get('scope') == 'proposal diff':
+            import forge_review_diff
+            forge_review_diff.assert_matches(candidate, frozen, record)
+        else:
+            rows = frozen['manifests']['candidate']
+            selected = record.get('selected_paths')
+            with gate.snapshot(REPO, candidate['tree_sha'], candidate['target_old']) as (root, names, _):
+                if selected is None:
+                    # A whole snapshot can prove a deletion via absence, but must
+                    # not omit a private changed file and call the result complete.
+                    if not set(files).intersection(names) <= rows.keys():
+                        return info
+                    if any(set(Path(path).parts) & forge_review.EXCLUDED for path in files):
+                        return info
+                elif not set(files) <= set(selected):
                     return info
-                if any(set(Path(path).parts) & forge_review.EXCLUDED for path in files):
+                if rows != forge_review.inventory(root, selected):
                     return info
-            elif not set(files) <= set(selected):
-                return info
-            if rows != forge_review.inventory(root, selected):
-                return info
+            # Legacy evidence can identify the selected files, not their base
+            # or integration. Keep the verdict without claiming approval.
+            return {**info, 'state': 'files_only', 'observed_verdict': state['verdict'],
+                    'results': [c['result_sha256'] for c in state['critics']]}
         return {**info, 'state': 'current', 'verdict': state['verdict'],
                 'results': [c['result_sha256'] for c in state['critics']]}
     except gate._FAILURES as exc:
@@ -575,14 +668,58 @@ def _critic(task_id, review_id, candidate, files):
 _BLOCKING = object()
 
 
+@contextmanager
+def _coordinator_guard(pid, outer_operation, *, cleanup=False):
+    """Direct decisions respect Forge writers and Stop even with no critic.
+
+    Finish already owns the transaction. Never wait for its mutation lock
+    while holding the proposal ledger: it takes these locks in reverse order.
+    """
+    if outer_operation is not None:
+        yield ''
+        return
+    import forge
+    owners = []
+    for path in forge.TASKS_DIR.glob('*/task.json'):
+        task = forge_runtime._read(path, {})
+        if task.get('proposal_id') == pid:
+            owners.append(path.parent.name)
+    if not owners:
+        yield ''
+        return
+    task_id = owners[0]
+    with forge._mutation_lock(task_id, timeout=.1, create_task_dir=False) as beat:
+        task = forge.get(task_id) or {}
+        if (len(owners) != 1 or task.get('id') != task_id or task.get('proposal_id') != pid
+                or not forge._owns_proposal(task, live_only=False)):
+            yield 'proposal_owner_unconfirmed'
+            return
+        beat(forge._submit_lease())
+        status = task.get('status')
+        if status in forge.LIVE_TASK_STATUSES:
+            reason = forge._finish_blocker(task_id)
+        else:
+            # A stopped queue is not proof of process exit. Conversely a
+            # done task (finish without submit) may leave a proposal for a
+            # separate decision. Stop still wins over that decision.
+            action = forge_runtime._read(forge._task_dir(task_id)/'control.json', {}).get('action')
+            if (task.get('finish_pending') or status not in ('done', 'abandoned', 'stopped')
+                    or action == 'pause' or (not cleanup and (status == 'stopped' or action == 'stop'))):
+                yield 'proposal_owner_unconfirmed'
+                return
+            reason = forge._shared_writer_reason(task_id, '')
+        if not reason and (unfinished := forge._recovery_outstanding(task_id)):
+            reason = ', '.join(unfinished)
+        yield reason
+
+
 @frame_language.pinned
 @_serialized
 def submit(pid: str, title: str, why: str = '', review: str = '', checked: str = '',
            override_reason: str = '', reviewer: str = '', review_task_id: str = '',
            review_id: str = '', skip_tests: bool = False, *, _execution=_BLOCKING, _operation=None) -> str:
-    """Tool calls return running. A new submit applies; a replay observes only."""
-    background = _execution is not _BLOCKING or _operation is not None
-    operation = _operation or forge_finish.identity('proposal', _execution if background else None)
+    """Check an existing receipt or explicit skip. A replay observes only."""
+    operation = _operation or forge_finish.identity('proposal', None if _execution is _BLOCKING else _execution)
     t = get(pid)
     if not t:
         return _reply(forge_finish.seal(operation, 'blocked', proposal_id=pid,
@@ -599,19 +736,22 @@ def submit(pid: str, title: str, why: str = '', review: str = '', checked: str =
         state = 'already_merged' if t['status'] == 'merged' else 'rejected'
         return _record(t, operation, state, T('selfdev.submit.closed', pid=pid, status=t['status']))
     problem = _review_problem(review, title, why)
-    if problem or skip_tests is not False:
+    if problem or type(skip_tests) is not bool:
         if problem:
             _deny('proposal_review', 'submit', f'{pid}: {problem}')
             reason = T('selfdev.submit.review_refused', problem=problem, pid=pid)
         else:
-            reason = T('selfdev.gate.held', pid=pid, state='not_run', detail='skip_tests')
+            reason = T('selfdev.tests.bad_skip')
         if _operation or _execution is not _BLOCKING:
             return _record(t, operation, 'blocked', reason)
         return _reply(_submit_record(t, operation, 'blocked', reason))
     _record(t, operation, 'pending', T('selfdev.gate.unconfirmed', pid=pid, detail=operation['operation_id']))
     try:
-        reply = _submit_once(t, title, why, review, checked, override_reason, reviewer,
-                             review_task_id, review_id, operation, background)
+        with _coordinator_guard(pid, _operation) as blocker:
+            if blocker:
+                return _record(get(pid), operation, 'blocked', T('selfdev.gate.busy', pid=pid, detail=blocker))
+            reply = _submit_once(t, title, why, review, checked, override_reason, reviewer,
+                                 review_task_id, review_id, operation, skip_tests)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         committed = submission_receipt(pid, operation)
         if committed and forge_finish.proof(committed):
@@ -629,13 +769,13 @@ def submit(pid: str, title: str, why: str = '', review: str = '', checked: str =
 
 
 def _submit_once(t, title, why, review, checked, override_reason, reviewer,
-                 review_task_id, review_id, operation, background):
+                 review_task_id, review_id, operation, skip_tests):
     pid = t['id']
     wt = worktree_path(pid)
     if not wt.exists():
         return SubmitReply(T('selfdev.submit.no_worktree', pid=pid), status='refused')
     candidate = gate.subject(REPO, wt, pid, TEST_TIMEOUT, checkpoint=f'proposal {pid}: {title.strip() or pid}')
-    diff = ('diff', '--no-renames', '--no-ext-diff', candidate['target_old'], candidate['tree_sha'])
+    diff = ('diff', '--no-renames', '--no-ext-diff', '--no-textconv', candidate['target_old'], candidate['tree_sha'])
     files = [p for p in gate.git(REPO, *diff, '--name-only', '-z').split('\0') if p]
     if not files:
         return SubmitReply(T('selfdev.submit.no_changes'), status='refused')
@@ -664,30 +804,34 @@ def _submit_once(t, title, why, review, checked, override_reason, reviewer,
                            status='refused')
     stat = gate.git(REPO, *diff, '--stat').strip().splitlines()
     diffstat = stat[-1].strip() if stat else ""
-    # Crash-safe: гейт ниже — минуты, а рестарты штатны (каждый мёрж сам просит рестарт).
-    # Титул/ревью фиксируются в леджере ДО гейта: упавший на гейте submit больше не
-    # оставляет безымянную building-оболочку при титулованном коммите в ветке.
+    # Preserve the title across a crash, but never pair it with the preceding
+    # build's test verdict or retarget that decision's application evidence.
     zone = zone_for(files)
-    t = _update(pid, title=title.strip(), why=(why or t.get("why") or "").strip(),
+    t = _update(pid, title=title.strip(), why=(why or t.get('why') or '').strip(),
+                files=files, diffstat=diffstat, reason='',
+                test_attempts=_attempt_history(t),
+                test_observation={'status': 'unknown', 'tree_sha': candidate['tree_sha']})
+    tests = _test_view(pid, _submitted_tests(t, candidate, skip_tests))
+    fields = dict(
             review=review.strip(), checked=(checked or "").strip(), fingerprint=fp,
-            files=files, diffstat=diffstat, reviewed_commit=candidate['commit'],
+            reviewed_commit=candidate['commit'],
             zone=zone, override_reason=override_reason,
             reviewer=str(reviewer or t.get("reviewer") or ""), reviewer_evidence=evidence,
             review_task_id=critic.get('review_task_id', ''), review_id=critic.get('review_id', ''),
             target_ref=candidate['target_ref'], target_old=candidate['target_old'],
             submit_operation=operation, critic=critic, critic_history=history,
-            verification_id=forge_finish.digest(candidate), tests=None)
-    _local.candidate, _local.background = candidate, background
-    try:
-        tests = run_tests(pid)
-    finally:
-        del _local.candidate, _local.background
+            verification_id=forge_finish.digest(candidate), skip_tests=skip_tests, test_observation=None)
+    if test_status(tests) == 'not_run' or tests.get('detail') == 'previous_attempt':
+        row = _submit_record({**t, **fields, 'tests': tests}, operation, 'blocked', tests['summary'])
+        _update(pid, test_observation=tests,
+                submit_operations={**t['submit_operations'], operation['operation_id']: row})
+        return _reply(row)
     # Test observation and its running receipt have a single commit point.
     running = None
     if test_status(tests) == 'running':
-        running = _running(t, operation, tests, candidate)
+        running = _running(t, operation, tests, candidate, **fields)
     else:
-        _update(pid, tests=tests, status='proposed', notified=False, reason='')
+        _update(pid, **fields, tests=tests, status='proposed', notified=False, reason='')
     _journal(T('selfdev.journal.review', title=title.strip() or pid, pid=pid,
                review=review.strip()[:300])
              + (" | " + T('selfdev.journal.checked', checked=checked.strip()[:120])
@@ -698,13 +842,7 @@ def _submit_once(t, title, why, review, checked, override_reason, reviewer,
     if running is not None:
         return running
     if test_status(tests) == "timed_out":
-        if tests.get('verification_id'):
-            return SubmitReply(T('selfdev.gate.timeout', pid=pid, verification=tests['verification_id']), status='refused')
-        # No request was recorded (e.g. preparing the checkout timed out).
-        _journal(T('selfdev.journal.gate_timeout', title=title.strip() or pid, pid=pid,
-                   seconds=f"{TEST_TIMEOUT}"))
-        return SubmitReply(T('selfdev.submit.gate_timeout', pid=pid, title=title.strip(),
-                             seconds=f"{TEST_TIMEOUT}"), status='refused')
+        return SubmitReply(T('selfdev.gate.timeout', pid=pid, verification=tests['verification_id']), status='refused')
 
     if should_automerge(zone):
         # 26.09 immunity contract (по слову владельца): красные тесты — блок, не предупреждение.
@@ -719,15 +857,15 @@ def _submit_once(t, title, why, review, checked, override_reason, reviewer,
                                         title=title.strip() or pid, pid=pid))
             return SubmitReply(T('selfdev.submit.immunity_block', pid=pid, title=title.strip(),
                                  zone=f"{zone}", state=f"{state0}"), status='refused')
-        if state0 not in ('passed', 'failed'):
+        if state0 not in ('passed', 'failed', 'skipped'):
             return SubmitReply(T('selfdev.gate.held', pid=pid, state=state0,
                                  detail=tests.get('detail', '')), status='refused')
         res = apply(pid, by="auto", override_reason=override_reason, _operation=operation)
         how = T('selfdev.submit.how', zone=f"{zone}")
         if res["ok"]:
-            state = test_status(tests)
-            if state == "passed":
-                proof = T('selfdev.proof.green')
+            state = submission_receipt(pid, operation)['test_status']
+            if state in ('passed', 'skipped'):
+                proof = T('selfdev.proof.green' if state == 'passed' else 'selfdev.tests.skipped')
                 if res.get('critic', {}).get('verdict') == 'clear':
                     proof += ", " + T('selfdev.proof.reviewer_approved')
                 elif rg["status"] == "skip":
@@ -736,7 +874,7 @@ def _submit_once(t, title, why, review, checked, override_reason, reviewer,
                     proof += ", " + (T('selfdev.proof.critic_blocked')
                                      if rg.get("verdict") == "blocked"
                                      else T('selfdev.proof.critic_evidence'))
-                else:
+                elif not critic:
                     proof += ", " + T('selfdev.proof.no_reviewer')
             elif override_reason:
                 proof = T('selfdev.proof.red_override', reason=override_reason)
@@ -756,29 +894,28 @@ def _submit_once(t, title, why, review, checked, override_reason, reviewer,
                          zone=f"{zone!r}"), status='refused')
 
 
+@frame_language.pinned
 @_serialized
 def diff_text(pid: str, cap: int | None = 12000) -> str:
-    """Полный дифф предложения против основной ветки (для карточки/плитки/её глаз).
-
-    PASS 16.4: пока worktree жив, видны и ещё НЕ закоммиченные правки (add -A + дифф
-    от merge-base к рабочему дереву) — она читает дифф ДО submit, ревью пишется по нему."""
+    """Review the actual proposed integration, including unstaged edits, without staging them."""
     t = get(pid)
     if not t:
         return ""
-    main = _main_branch()
     wt = worktree_path(pid)
     if wt.exists():
-        added = _git("add", "-A", cwd=wt)  # новые файлы тоже видны
-        base = _git("merge-base", main, "HEAD", cwd=wt)
-        if cap is None and (added.returncode != 0 or base.returncode != 0):
-            raise RuntimeError(T('selfdev.diff.subject_failed'))
-        mb = base.stdout.strip()
-        result = _git("diff", mb or main, cwd=wt)
+        try:
+            draft = gate.preview(REPO, wt, pid)
+            out = gate.git(REPO, 'diff', '--no-renames', '--no-ext-diff', '--no-textconv',
+                           draft['target_old'], draft['tree_sha'])
+        except gate._FAILURES as exc:
+            if cap is None:
+                raise RuntimeError(T('selfdev.diff.subject_failed')) from exc
+            return T('selfdev.diff.subject_failed') + ': ' + str(exc)[:400]
     else:
-        result = _git("diff", f"{main}...{t['branch']}")
-    if cap is None and result.returncode != 0:
-        raise RuntimeError(T('selfdev.diff.read_failed'))
-    out = result.stdout
+        result = _git('diff', '--no-ext-diff', '--no-textconv', f"{_main_branch()}...{t['branch']}")
+        if cap is None and result.returncode != 0:
+            raise RuntimeError(T('selfdev.diff.read_failed'))
+        out = result.stdout
     # Карточка ограничена; внутренний рецензент получает весь предмет (cap=None).
     return out if cap is None else out[:cap] + (
         "\n" + T('selfdev.diff.cut') if len(out) > cap else "")
@@ -838,11 +975,12 @@ def worktree_has_work(pid: str) -> bool:
     except OSError:
         return True
     try:
-        probe = _git("-C", str(wt), "status", "--porcelain", "--untracked-files=all")
+        probe = _git('-C', str(wt), 'status', '--porcelain', '-z', '--ignored', '--untracked-files=all')
     except (OSError, subprocess.TimeoutExpired):
         return True
     # An unreadable directory may produce a warning with a zero exit status.
-    return bool(probe.returncode or probe.stderr or probe.stdout)
+    # Ignore only our own marker. _cleanup verifies its exact bytes again.
+    return bool(probe.returncode or probe.stderr or probe.stdout not in ('', '!! .env\0'))
 
 
 def _env_disposable(wt: Path) -> bool:
@@ -867,16 +1005,26 @@ def _cleanup(pid: str, drop_branch: bool, *, spare_live_work: bool = False) -> b
     уборка санкционирована, и подменять её догадкой о содержимом дерева нельзя.
     Разница ровно в том, кто распорядился: человек или расписание.
     """
-    if spare_live_work and worktree_has_work(pid):
-        log.warning("selfdev: не подтверждена чистота worktree %s", pid)
+    if not spare_live_work:  # explicit reject already holds the coordinator lock
+        return _remove_worktree(pid, drop_branch, force=True)
+    try:
+        with _coordinator_guard(pid, None, cleanup=True) as blocker:
+            if blocker or worktree_has_work(pid):
+                return False
+            return _remove_worktree(pid, drop_branch, force=False)
+    except (OSError, ValueError):
+        log.warning('proposal %s cleanup deferred', pid, exc_info=True)
         return False
+
+
+def _remove_worktree(pid, drop_branch, *, force):
     wt = worktree_path(pid)
     if wt.exists():
         if not _env_disposable(wt):
             log.warning('proposal %s cleanup deferred: .env', pid)
             return False
         # Recheck at removal: a writer may have arrived since status.
-        flags = () if spare_live_work else ("--force",)
+        flags = ("--force",) if force else ()
         if _git("worktree", "remove", *flags, str(wt)).returncode:
             return False
     if _git("worktree", "prune").returncode:
@@ -1014,6 +1162,7 @@ def _recover_merge(t):
         fields['submit_operations'] = {**t['submit_operations'], operation['operation_id']: receipt}
     _update(pid, **fields)
     try:
+        gate.proposal(REPO, worktree_path(pid), pid)
         if gate.git(worktree_path(pid), 'rev-parse', 'HEAD').strip() == source:
             gate.clean(worktree_path(pid))
             # Never force-remove edits. Leave unknown ignored material intact.
@@ -1041,10 +1190,14 @@ def _checked(t, override_reason):
     if (candidate != saved.get('subject') or candidate['commit'] != t.get('reviewed_commit')
             or forge_finish.digest(candidate) != t.get('verification_id') or not t.get('review')):
         raise ValueError('verification_subject_changed')
-    tests = gate.verify(_store(), candidate)
-    if tests['status'] != 'passed' and not (tests['status'] == 'failed' and override_reason):
+    skipped = saved.get('status') == 'skipped' and t.get('skip_tests') is True
+    tests = _submitted_tests(t, candidate, skipped)
+    if not (tests['status'] == 'passed' or (skipped and tests['status'] == 'skipped')
+            or (tests['status'] == 'failed' and override_reason)):
+        _update(pid, test_observation=_test_view(pid, tests))
         raise ValueError('verification_' + tests['status'])
-    if saved.get('status') != 'running' and saved != {**tests, 'summary': saved.get('summary')}:
+    if (saved.get('status') != 'running' and not (skipped and tests['status'] in ('passed', 'failed'))
+            and saved != {**tests, 'summary': saved.get('summary')}):
         raise ValueError('verification_receipt_changed')
     return candidate, tests
 
@@ -1052,7 +1205,7 @@ def _checked(t, override_reason):
 @frame_language.pinned
 @_serialized
 def apply(pid: str, by: str = 'owner', override_reason: str = '', *, _operation=None) -> dict:
-    """Both owner and auto apply require the same complete execution evidence."""
+    """Owner and auto apply recheck the same evidence, including explicit skips."""
     t = get(pid)
     if not t:
         return {'ok': False, 'msg': T('selfdev.apply.unknown', pid=pid)}
@@ -1060,6 +1213,16 @@ def apply(pid: str, by: str = 'owner', override_reason: str = '', *, _operation=
         return _recover_merge(t)
     if t['status'] != 'proposed':
         return {'ok': False, 'msg': T('selfdev.apply.closed', status=t['status'])}
+    try:
+        with _coordinator_guard(pid, _operation) as blocker:
+            if blocker:
+                return {'ok': False, 'msg': T('selfdev.gate.busy', pid=pid, detail=blocker)}
+            return _apply_current(pid, t, by, override_reason, _operation)
+    except (OSError, ValueError) as exc:
+        return {'ok': False, 'msg': T('selfdev.gate.held', pid=pid, state='blocked', detail=str(exc))}
+
+
+def _apply_current(pid, t, by, override_reason, _operation):
     override_reason = str(override_reason or '').strip()
     try:
         candidate, tests = _checked(t, override_reason)
@@ -1102,7 +1265,7 @@ def apply(pid: str, by: str = 'owner', override_reason: str = '', *, _operation=
     except gate._FAILURES as exc:
         return {'ok': False, 'msg': T('selfdev.gate.held', pid=pid, state='blocked', detail=str(exc))}
     try:
-        t = _update(pid, merge_intent=intent, critic=critic, critic_history=history,
+        t = _update(pid, merge_intent=intent, critic=critic, critic_history=history, test_observation=None,
                     tests=_test_view(pid, tests))
         if gate.target(REPO) != (candidate['target_ref'], old):
             raise ValueError('target_moved_before_application')
@@ -1138,8 +1301,14 @@ def reject(pid: str, reason: str = "", by: str = "owner") -> dict:
         return {'ok': False, 'msg': T('selfdev.gate.unconfirmed', pid=pid, detail='merge_intent')}
     if t["status"] in ("merged", "rejected"):
         return {"ok": False, "msg": T('selfdev.apply.closed', status=f"{t['status']}")}
-    _cleanup(pid, drop_branch=True)
-    _update(pid, status="rejected", decided_by=by, reason=(reason or "").strip())
+    try:
+        with _coordinator_guard(pid, None, cleanup=True) as blocker:
+            if blocker:
+                return {'ok': False, 'msg': T('selfdev.gate.busy', pid=pid, detail=blocker)}
+            _cleanup(pid, drop_branch=True)
+            _update(pid, status="rejected", decided_by=by, reason=(reason or "").strip())
+    except (OSError, ValueError) as exc:
+        return {'ok': False, 'msg': T('selfdev.gate.busy', pid=pid, detail=str(exc))}
     title = t.get("title") or t.get("why") or pid
     _journal(T('selfdev.journal.rejected', title=f"{title}", pid=pid,
                reason=(f": {reason.strip()}" if reason.strip()
@@ -1152,16 +1321,33 @@ def reject(pid: str, reason: str = "", by: str = "owner") -> dict:
 #  Списки / уведомления / перезапуск
 # --------------------------------------------------------------------------- #
 
+@frame_language.pinned
+def current_item(item: dict) -> dict:
+    """Display observations only; never change the submitted decision or inspect Git here."""
+    if item.get('status') == 'merged':
+        return {**item, 'tests_basis': 'decision'}
+    tests = item.get('test_observation') or item.get('tests') or {}
+    if not tests:
+        return {**item, 'tests_basis': 'last_observation'}
+    label = T('selfdev.list.observation', tree=(tests.get('tree_sha') or '')[:12] or '—')
+    return {**item, 'tests_basis': 'last_observation', 'tests_label': label,
+            'verification_id': tests.get('verification_id'),
+            'tests': {**tests, 'summary': label + ': ' + (tests.get('summary') or test_status(tests))}}
+
+
+@frame_language.pinned
 def all_items(limit: int = 30) -> list[dict]:
-    return _load()[-limit:]
+    return [current_item(t) for t in _load()[-limit:]]
 
 
+@frame_language.pinned
 def pending_review() -> list[dict]:
-    return [t for t in _load() if t.get("status") == "proposed"]
+    return [current_item(t) for t in _load() if t.get("status") == "proposed"]
 
 
+@frame_language.pinned
 def unnotified() -> list[dict]:
-    return [t for t in _load() if t.get("status") in ("proposed", "merged") and not t.get("notified")]
+    return [current_item(t) for t in _load() if t.get("status") in ("proposed", "merged") and not t.get("notified")]
 
 
 def mark_notified(pid: str) -> None:
@@ -1171,19 +1357,21 @@ def mark_notified(pid: str) -> None:
 @frame_language.pinned
 def list_text() -> str:
     """Краткий список для её тула."""
-    items = _load()
+    items = all_items(10)
     if not items:
         return T('selfdev.list.empty')
     out = []
-    for t in items[-10:]:
+    for t in items:
         tests = t.get("tests") or {}
         status = t.get("status")
         mark = (T(f"selfdev.list.status.{status}")
                 if status in ("proposed", "merged", "rejected", "building") else status)
         state = test_status(tests)
         test_mark = (T(f"selfdev.list.tests.{state}")
-                     if state in ("passed", "failed", "error", "timed_out")
-                     else ("—" if state == "not_run" else state))
+                     if state in ('passed', 'failed', 'error', 'timed_out', 'not_run', 'skipped',
+                                  'running', 'unknown', 'incomplete') else state)
+        if t.get('tests_label'):
+            test_mark = t['tests_label'] + ': ' + test_mark
         # Stored reasons are recorded prose and are shown exactly as written.
         out.append(T('selfdev.list.row', id=f"{t['id']}", status=f"{mark}",
                      title=f"{t.get('title') or t.get('why') or '—'}",

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import importlib.metadata
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -23,38 +25,29 @@ import forge_finish as finish
 import forge_runtime as runtime
 from command_process import CommandProcess
 
-# Run the checkout's ordinary hermetic door, then count the discovered cases
-# before the runner consumes them. Neither stdout nor an exit code is a report.
-_DRIVER = '''
-import json, os, sys, unittest
-report = sys.argv[1]
-sys.path.insert(0, os.getcwd())
-import praxis_test
-loader = unittest.TestLoader()
-suite = loader.discover('.')
-expected = suite.countTestCases()
-result = unittest.TextTestRunner(verbosity=0).run(suite)
-with open(report, 'x', encoding='utf-8') as output:
-    json.dump(dict(expected=expected, ran=result.testsRun, skipped=len(result.skipped),
-                   failures=len(result.failures), errors=len(result.errors),
-                   unexpected_successes=len(result.unexpectedSuccesses),
-                   discovery_errors=len(loader.errors), stopped=result.shouldStop), output)
-sys.exit(0 if result.wasSuccessful() else 1)
-'''
+_HARNESS = ('praxis_test_parallel.py', '_praxis_battery.py', 'praxis_test.py',
+            '_sandbox.py', '_standenv.py', '_netwatch.py')
 _FAILURES = (OSError, ValueError, KeyError, RuntimeError, TypeError, subprocess.SubprocessError)
 
 
-def git(repo, *args, index=None):
+def git_bytes(repo, *args, index=None, date=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
+    if date is not None:
+        env['GIT_AUTHOR_DATE'] = env['GIT_COMMITTER_DATE'] = date
     result = subprocess.run(['git', '--no-replace-objects', '--no-optional-locks', '-C', str(repo),
                              '-c', 'core.quotePath=false', '-c', 'core.hooksPath=' + os.devnull,
+                             '-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false',
                              '-c', 'user.name=Praxis', '-c', 'user.email=praxis@local', *args],
-                            capture_output=True, encoding='utf-8', errors='strict', timeout=60, env=env)
+                            capture_output=True, timeout=60, env=env)
     if result.returncode:
-        raise ValueError(f'git {args[0]}: ' + (result.stderr or result.stdout)[:400])
+        raise ValueError(f'git {args[0]}: ' + (result.stderr or result.stdout)[:400].decode('utf-8', 'replace'))
     return result.stdout
+
+
+def git(repo, *args, **options):
+    return git_bytes(repo, *args, **options).decode('utf-8')
 
 
 def clean(repo, *, live=False):
@@ -89,26 +82,97 @@ def proposal(repo, wt, pid):
         raise ValueError('proposal_binding')
 
 
-def subject(repo, wt, pid, timeout, *, checkpoint=None):
-    proposal(repo, wt, pid)
-    ref, old = target(repo)
-    if checkpoint is not None:
-        git(wt, 'add', '-A')
-        if git(wt, 'diff', '--cached', '--name-only', '-z'):
-            git(wt, 'commit', '-q', '-m', checkpoint)
-    clean(wt)
-    commit = git(wt, 'rev-parse', '--verify', 'HEAD').strip()
-    if git(repo, 'rev-parse', '--verify', 'refs/heads/proposal/' + pid).strip() != commit:
-        raise ValueError('proposal_tip')
+def _integrated(repo, old, commit, draft):
     # Fast path works even on older Git. A divergent history needs merge-tree.
     mb = git(repo, 'merge-base', old, commit).strip()
-    tree = (git(repo, 'rev-parse', commit + '^{tree}') if mb == old else
-            git(repo, 'merge-tree', '--write-tree', old, commit)).strip()
+    tree = draft if mb == old else git(repo, 'merge-tree', '--write-tree', old, commit).strip()
     if not re.fullmatch(r'[a-f0-9]{40}(?:[a-f0-9]{24})?', tree):
         raise ValueError('ambiguous_tree')
-    return dict(schema=1, proposal_id=pid, repository=str(repo.resolve()), target_ref=ref, target_old=old,
-                commit=commit, tree_sha=tree, timeout=timeout, python=sys.executable, platform=sys.platform,
-                version=sys.version, driver=hashlib.sha256(_DRIVER.encode()).hexdigest())
+    return tree
+
+
+def preview(repo, wt, pid):
+    """Compose a reproducible draft without moving the branch or staging its edits.
+
+    An edited draft's synthetic commit inherits the parent timestamp; its
+    identity survives polling, a restart and an intervening different edit.
+    Submit alone may install this exact commit on the proposal branch.
+    """
+    proposal(repo, wt, pid)
+    ref, old = target(repo)
+    parent = git(wt, 'rev-parse', '--verify', 'HEAD').strip()
+    admin = Path(git(wt, 'rev-parse', '--absolute-git-dir').strip())
+    if any((admin / name).exists() for name in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
+                                                'rebase-apply', 'rebase-merge', 'sequencer', 'index.lock')):
+        raise ValueError('proposal_operation_in_progress')
+    with tempfile.TemporaryDirectory(prefix='helene-preview-') as raw:
+        index = Path(raw).resolve() / 'index'
+        shutil.copyfile(admin / 'index', index)
+        if any(not row.startswith('H ') for row in git(wt, 'ls-files', '-v', '-z', index=index).split('\0') if row):
+            raise ValueError('unverified_index_flags')
+        # A copied index has a fresh timestamp. Its stat cache can incorrectly
+        # hide a same-size edit made in the checkout's first clock tick.
+        # Retain staged/ignored paths but discard every cached file stat.
+        staged = git(wt, 'write-tree', index=index).strip()
+        index.unlink()
+        git(wt, 'read-tree', staged, index=index)
+        git(wt, 'add', '-A', index=index)
+        draft = git(wt, 'write-tree', index=index).strip()
+    commit = parent
+    if draft != git(repo, 'rev-parse', parent + '^{tree}').strip():
+        stamp = git(repo, 'show', '-s', '--format=%ct', parent).strip()
+        commit = git(repo, 'commit-tree', draft, '-p', parent, '-m', f'proposal {pid}: verification snapshot',
+                     date=f'@{stamp} +0000').strip()
+    tree = _integrated(repo, old, commit, draft)
+    if (git(repo, 'rev-parse', '--verify', 'refs/heads/proposal/' + pid).strip() != parent
+            or target(repo) != (ref, old)):
+        raise ValueError('proposal_or_target_moved')
+    return dict(proposal_id=pid, repository=str(repo.resolve()), target_ref=ref, target_old=old,
+                parent=parent, commit=commit, proposal_tree_sha=draft, tree_sha=tree)
+
+
+def _harness(destination=None):
+    # Pin the installed test door, not a harness supplied by the draft.
+    hashes = {}
+    for name in _HARNESS:
+        data = Path(__file__).with_name(name).read_bytes()
+        hashes[name] = hashlib.sha256(data).hexdigest()
+        if destination is not None:
+            (destination / name).write_bytes(data)
+    return finish.digest(hashes)
+
+
+def subject(repo, wt, pid, timeout, *, checkpoint=None, draft=False):
+    if draft or checkpoint is not None:
+        candidate = preview(repo, wt, pid)
+        parent = candidate.pop('parent')
+    else:
+        # Application only ever consumes a clean, published proposal tip.
+        # No index re-staging or synthetic commits after submission.
+        proposal(repo, wt, pid)
+        ref, old = target(repo)
+        commit = git(wt, 'rev-parse', '--verify', 'HEAD').strip()
+        tree = git(repo, 'rev-parse', commit + '^{tree}').strip()
+        candidate = dict(proposal_id=pid, repository=str(repo.resolve()), target_ref=ref, target_old=old,
+                         commit=commit, proposal_tree_sha=tree, tree_sha=_integrated(repo, old, commit, tree))
+    if checkpoint is not None and candidate['commit'] != parent:
+        proposal(repo, wt, pid)
+        git(wt, 'add', '-A')
+        if git(wt, 'write-tree').strip() != candidate['proposal_tree_sha']:
+            raise ValueError('draft_changed')
+        git(repo, 'update-ref', '-m', checkpoint, 'refs/heads/proposal/' + pid, candidate['commit'], parent)
+    if not draft:
+        clean(wt)
+        if git(wt, 'rev-parse', '--verify', 'HEAD').strip() != candidate['commit']:
+            raise ValueError('proposal_tip')
+    with snapshot(repo, candidate['tree_sha'], candidate['target_old']) as (_, _, digest):
+        candidate['inputs_sha256'] = digest
+    try:
+        pytest = importlib.metadata.version('pytest')
+    except importlib.metadata.PackageNotFoundError:
+        pytest = None
+    return dict(candidate, schema=2, timeout=timeout, python=sys.executable, platform=sys.platform,
+                version=sys.version, pytest=pytest, driver=_harness())
 
 
 def _names(repo, tree):
@@ -186,6 +250,9 @@ def _environment(home):
         'PATH', 'SYSTEMROOT', 'WINDIR', 'LANG', 'LC_ALL', 'COMSPEC', 'PATHEXT', 'SYSTEMDRIVE'}}
     env.update({key: str(home) for key in ('HOME', 'TMPDIR', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA')})
     env.update(PRAXIS_TEST='1', PYTHONUTF8='1', PYTHON_DOTENV_DISABLED='1', GIT_CEILING_DIRECTORIES=str(home.parent))
+    app = Path(__file__).resolve().parent.parent / 'app'
+    if (app / 'localharness').is_dir():
+        env['HELENE_TEST_APP'] = str(app)
     return env
 
 
@@ -206,6 +273,15 @@ def _log_sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def _battery(report, code):
+    import _praxis_battery
+    status = _praxis_battery.verdict(report, code)
+    if status not in ('passed', 'failed'):
+        return 'incomplete', {}
+    data = report['summary']
+    return status, dict(data, ran=data['count'], skipped=data['skips'])
+
+
 def _execute(folder, candidate, owner):
     log = folder / 'tests.log'
     result = {'status': 'error', 'subject': candidate, 'owner': owner, 'exit': None}
@@ -213,11 +289,16 @@ def _execute(folder, candidate, owner):
     try:
         with snapshot(Path(candidate['repository']), candidate['tree_sha'], candidate['target_old']) as (root, names, digest):
             result['inputs_sha256'] = digest
+            harness = root.parent / 'runner'
+            harness.mkdir()
+            if digest != candidate['inputs_sha256'] or _harness(harness) != candidate['driver']:
+                raise ValueError('verification_inputs_changed')
             home = root.parent / 'home'
             home.mkdir()
             report = root.parent / 'report.json'
             with log.open('xb') as output:
-                proc = CommandProcess([sys.executable, '-I', '-B', '-X', 'utf8', '-c', _DRIVER, str(report)],
+                proc = CommandProcess([sys.executable, '-I', '-B', '-X', 'utf8',
+                                       str(harness / 'praxis_test_parallel.py'), '--battery', '--result-json', str(report)],
                                       env=_environment(home), cwd=root, stdin=subprocess.DEVNULL,
                                       stdout=output, stderr=subprocess.STDOUT, defer_start=True,
                                       parent_lifeline=True, custody_directory=folder/'custody')
@@ -232,8 +313,10 @@ def _execute(folder, candidate, owner):
                     proc.stop_tree()
                     raise
                 else:
-                    counts = runtime._read(report, {})
-                    result.update(exit=code, counts=counts, status=verdict(counts, code))
+                    battery = runtime._read(report, {})
+                    status, counts = _battery(battery, code)
+                    runtime.atomic_json(folder / 'battery.json', battery)
+                    result.update(exit=code, counts=counts, status=status, battery_sha256=finish.digest(battery))
                 output.flush()
                 os.fsync(output.fileno())
             result['log_sha256'] = _log_sha(log)
@@ -271,9 +354,19 @@ def _read(folder, candidate):
     if (not isinstance(result, dict) or result.get('subject') != candidate or result.get('owner') != claim['owner']
             or result.pop('sha256', '') != finish.digest(result)):
         raise ValueError('verification_damaged')
+    # A worker cannot grant a skip or claim that a recorded launch never happened.
+    if result.get('status') not in ('passed', 'failed', 'error', 'unknown', 'incomplete', 'timed_out'):
+        raise ValueError('verification_status')
     if result['status'] in ('passed', 'failed'):
-        if (verdict(result['counts'], result['exit']) != result['status']
-                or result['log_sha256'] != _log_sha(folder/'tests.log') or not result.get('inputs_sha256')):
+        if candidate['schema'] == 2:
+            battery = runtime._read(folder / 'battery.json')
+            if (result.get('battery_sha256') != finish.digest(battery)
+                    or result.get('inputs_sha256') != candidate['inputs_sha256']
+                    or _battery(battery, result['exit']) != (result['status'], result['counts'])):
+                raise ValueError('verification_battery_changed')
+        elif candidate['schema'] != 1 or verdict(result['counts'], result['exit']) != result['status']:
+            raise ValueError('verification_incomplete')
+        if (result['log_sha256'] != _log_sha(folder/'tests.log') or not result.get('inputs_sha256')):
             raise ValueError('verification_incomplete')
     return result
 
@@ -282,6 +375,12 @@ def verify(store, candidate, *, start=False, background=True):
     import psutil
     key = finish.digest(candidate)
     folder = store / key
+    if not start:
+        try:
+            folder.lstat()
+        except FileNotFoundError:
+            return dict(status='not_run', verification_id=key, subject=candidate, tree_sha=candidate['tree_sha'],
+                        commit=candidate['commit'], inputs_sha256=candidate['inputs_sha256'], ok=False, blocking=True)
     if start:
         try:
             folder.mkdir(parents=True, mode=0o700)

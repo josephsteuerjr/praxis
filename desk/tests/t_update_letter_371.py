@@ -1,4 +1,4 @@
-"""Local 3.7.0 handoff, durable update event and actual offline provider input."""
+"""Local 3.7.2 handoff, durable update event and actual offline provider input."""
 from __future__ import annotations
 
 import json
@@ -38,8 +38,8 @@ class Letter(unittest.TestCase):
         folder = tempfile.TemporaryDirectory(); self.addCleanup(folder.cleanup)
         self.home = Path(folder.name).resolve()
         self.tree = self.home/'data'; self.tree.mkdir()
-        self.old = programme(self.home/'Helene-update-0123', '3.7.0')
-        self.new = programme(self.home/'Helene 3.7.2', '3.7.2')
+        self.old = programme(self.home/'Helene-update-0123', '3.7.2')
+        self.new = programme(self.home/'Helene 3.8.0', '3.8.0')
 
     def test_clean_first_start_and_unrelated_import_are_quiet(self):
         notice.observe(self.tree, self.new, {})
@@ -52,8 +52,8 @@ class Letter(unittest.TestCase):
     def test_in_place_and_folder_updates_wait_for_commit_not_merely_launch(self):
         for folder in (True, False):
             tree = self.tree/str(folder); tree.mkdir()
-            programme(self.old, '3.7.0'); notice.observe(tree, self.old, {})
-            new = self.new if folder else programme(self.old, '3.7.2')
+            programme(self.old, '3.7.2'); notice.observe(tree, self.old, {})
+            new = self.new if folder else programme(self.old, '3.8.0')
             for state in ('prepared', 'new_app_started', 'failed_before_retirement', 'completed'):
                 switch(self.old, new, tree, state)
                 path = new/'python-migration.json'
@@ -64,11 +64,11 @@ class Letter(unittest.TestCase):
                 notice.write(path, row)
                 self.assertIs(notice.observe(tree, new, {}), False)
                 self.assertIsNone(notice.pending(tree))
-                self.assertEqual(notice.read(tree/'memory/.state/package-version.json')['version'], '3.7.0')
+                self.assertEqual(notice.read(tree/'memory/.state/package-version.json')['version'], '3.7.2')
             row.update(state='retirement_incomplete', startup_proof={'tree': str(tree), 'channel_pid': 123})
             notice.write(path, row); notice.observe(tree, new, {})
             request = notice.pending(tree)
-            self.assertEqual((request['from_version'], request['to_version']), ('3.7.0', '3.7.2'))
+            self.assertEqual((request['from_version'], request['to_version']), ('3.7.2', '3.8.0'))
             notice.mark(tree, request, done=True)
             notice.observe(tree, new, {})
             self.assertIsNone(notice.pending(tree))
@@ -209,10 +209,10 @@ def probe(phase):
         visible = [r for r in readers.chat_tail('window') if r.get('kind') == 'update']
         assert len(visible)==1 and visible[0]['system'] and not visible[0]['outgoing'], visible
         row = visible[0]
-        assert row['display_notice']['values'] == {'previous':'3.7.0','version':'3.7.2'}
+        assert row['display_notice']['values'] == {'previous':'3.7.2','version':'3.8.0'}
         assert row['sender_name'] == 'Hélène'
         with frame_language.use('fr'):
-            exact = frame_language.text('native.updates.changes.3.7.2',previous='3.7.0',version='3.7.2')
+            exact = frame_language.text('native.updates.changes.3.8.0',previous='3.7.2',version='3.8.0')
         assert exact in row['text'] and any(exact in line for line in desk.lines()), row
         assert 'UNTRUSTED_CHANNEL_DESCRIPTION' not in row['text']
         hot = [item['source_id'] for item in memory_life.hot_records('window') if exact in item['line']]

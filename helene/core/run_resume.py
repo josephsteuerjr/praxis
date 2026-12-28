@@ -2226,7 +2226,9 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
 
         import work_closing
         consumed_wait_row = None
-        if latest_checkpoint is not None and (hourly_closing or work_closing.linked(context)):
+        if latest_checkpoint is not None and (hourly_closing or work_closing.linked(context)
+                                              or (context.kind == 'task_window' and context.work_alarm_id
+                                                  and context.work_id)):
             consumed_wait_row = _landed_wait(events, latest_checkpoint["seq"])
             if consumed_wait_row is not None:
                 if not hourly_closing and _checkpoint_control(checkpoint) != consumed_wait_row["details"].get("task_control"):
@@ -2257,7 +2259,12 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 raise ResumeEvidenceError("checkpoint ordering crosses an unfinished model request")
             if outstanding:
                 raise ResumeEvidenceError("unfinished model request coexists with outstanding tools")
-            if checkpoint.get("schema") == CHECKPOINT_SCHEMA_V2:
+            # A refused exit checkpoints the inert call/result pair even without
+            # a profile ledger. Keep later owner input on the same exact prefix.
+            refused_chat = context.kind == 'chat_turn' and any(
+                e['kind'] == 'work_exit_refused' and e['seq'] < latest_checkpoint['seq']
+                for e in events)
+            if checkpoint.get("schema") == CHECKPOINT_SCHEMA_V2 or refused_chat:
                 latest_input = next(row for row in reversed(model_frontier)
                                     if row.get("call_id") == newest_model_event["call_id"]
                                     and row["kind"] in {"model_input", "model_input_fallback"})

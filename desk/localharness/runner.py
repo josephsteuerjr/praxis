@@ -641,7 +641,9 @@ def _cases_enabled():
 def _drain_owner_inputs(current, messages):
     """Room inputs plus the owner's direct window/DM inputs enter at a safe boundary."""
     work_id = getattr(current, 'work_id', '')
-    if work_id and (continuity.is_case_id(_agent, work_id) or continuity.is_desk_id(work_id)):
+    if ((work_id and (continuity.is_case_id(_agent, work_id) or continuity.is_desk_id(work_id)))
+            or (getattr(current, 'kind', '') == 'task_window'
+                and (getattr(current, 'goal', '') or '').startswith('linked-window:'))):
         # The private return has no reply route. Leave the owner's note in
         # its own room; it also defers delivery until that ingress is handled.
         return [], lambda: None
@@ -3044,10 +3046,11 @@ def _fire_due_tasks() -> None:
         if len(_ALARM_FIRED) >= _ALARM_HOUR_CAP:
             log.warning("будильники: достигнут прежний часовой предел; намерения ждут")
             return
-        if task.get('work_id'):
+        if task.get('work_id') or task.get('kind') == 'linked_window':
             try:
                 status = 'connected' if _bot is not None and _bot.connected() else 'disconnected'
-                if _alarms.fire_focus(task, transport_status=status):
+                fire = _alarms.fire_linked if task.get('kind') == 'linked_window' else _alarms.fire_focus
+                if fire(task, transport_status=status):
                     _ALARM_FIRED.append(now_ts)
                     fired += 1
             except Exception:

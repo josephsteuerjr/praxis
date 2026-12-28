@@ -1,6 +1,8 @@
 """Explicit action families; no aliases for retired model-facing tool names."""
 from __future__ import annotations
 
+import json
+
 
 class PreflightRefusal(ValueError):
     """Arguments refused before invoking any backend effect, never an uncertain failure."""
@@ -16,7 +18,7 @@ def proposal(action: str, id: str = "", reason: str = "", title: str = "",
              why: str = "", review: str = "", checked: str = "",
              override_reason: str = "", reviewer: str = "",
              risk_action: str = "list", pattern: str = "", review_task_id: str = "",
-             review_id: str = "") -> str:
+             review_id: str = "", skip_tests: bool = False) -> str:
     import agent as a
     if action == "start":
         return a.tool_start_proposal(reason)
@@ -28,11 +30,14 @@ def proposal(action: str, id: str = "", reason: str = "", title: str = "",
     if action == "submit":
         _required(id=id, title=title)
         evidence = {"review_task_id": review_task_id, "review_id": review_id} if review_task_id or review_id else {}
+        if type(skip_tests) is not bool:
+            raise PreflightRefusal("skip_tests: true | false")
+        if skip_tests:
+            evidence["skip_tests"] = True
         return a.tool_submit_proposal(id, title, why, review, checked, override_reason, reviewer, **evidence)
     if action == "test":
-        if id:
-            return a.selfdev.poll_tests(id.strip())
-        return a.workshop.run_tests("self")
+        _required(id=id)
+        return json.dumps(a.selfdev.run_tests(id.strip()), ensure_ascii=False)
     if action == "risk":
         if risk_action not in {"list", "add", "remove"}:
             raise PreflightRefusal("risk_action: list | add | remove")
@@ -54,8 +59,8 @@ def project(action: str, name: str = "", brief: str = "", packages: str = "") ->
     if action == "status":
         return w.project_status(name)
     if action == "test":
-        if name == "self":
-            raise PreflightRefusal("Core proposal tests: proposal(action='test')")
+        if name.strip().lower() == "self":
+            raise PreflightRefusal("proposal(action='test', id=...)")
         return w.run_tests(name)
     _required(packages=packages)
     return w.pip_install(name, packages)
@@ -93,11 +98,12 @@ def schema(name, description, properties, required=()):
 
 
 PROPOSAL_TOOL = schema("proposal",
-    "Work on your own core through a separate proposal worktree: start, inspect diff, "
-    "test polls checks by id. submit starts checks; submit again to apply the tested revision. list shows proposals. "
-    "risk manages advisory low-risk patterns; it does not grant authority or replace review.", {
+    "start opens a core proposal worktree and its Forge coordinator. Edit that copy and inspect diff. "
+    "test starts or polls checks for that id without merging. submit checks the existing result and can apply "
+    "the reviewed revision immediately; it never starts tests. Your own review is required; independent "
+    "criticism is optional. list shows proposals. risk manages advisory patterns only.", {
         "action": field("Operation", enum=["start", "diff", "test", "submit", "list", "risk"]),
-        "id": field("Proposal id for diff, submit or test; without id, test uses the current open proposal"),
+        "id": field("Proposal ID required for diff, test and submit."),
         "reason": field("Why to open a new proposal"),
         "title": field("Submit: concise change title"),
         "why": field("Submit: purpose and expected behavior"),
@@ -105,15 +111,16 @@ PROPOSAL_TOOL = schema("proposal",
         "checked": field("Submit: actual verification evidence"),
         "override_reason": field("Submit: explicit reason to override an advisory result"),
         "reviewer": field("Submit: informal reviewer note; not a verified verdict."),
-        "review_task_id": field("Submit: optional Forge task containing the review."),
+        "review_task_id": field("Submit: optional original Forge task_id used for coding_review prepare, not the critic's child task."),
         "review_id": field("Submit: optional exact review ID from that task."),
+        "skip_tests": field("Submit: explicitly omit an unattempted test run only. Does not bypass failures, unknown results or review.", type="boolean"),
         "risk_action": field("risk: list (default), add or remove a pattern", enum=["list", "add", "remove"]),
         "pattern": field("risk add/remove: exact path pattern"),
     }, ["action"])
 
 PROJECT_TOOL = schema("project",
     "Create/list/inspect workshop projects; run their tests or install pip dependencies into "
-    "their venv. Use python or shell with cwd for execution; proposal(action='test') tests core.", {
+    "their venv. Use python or shell with cwd for execution; proposal(action='test', id=...) tests core without merging.", {
         "action": field("Operation", enum=["create", "list", "status", "test", "pip"]),
         "name": field("Project name, required except for list"),
         "brief": field("create: project purpose"),

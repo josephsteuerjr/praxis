@@ -68,11 +68,21 @@ class ControlResults(unittest.TestCase):
                 self.assertEqual(agent._clip_host_text(value,limit=300),lang.text('control.result.host_clipped',head=value[:200],tail=value[-100:],omitted=len(value)-300,total=len(value),cap=300))
     def test_proposal_result_does_not_claim_tests_passed_or_live_apply_and_diff_is_literal(self):
         for language in lang.LANGUAGES:
-            with lang.use(language),patch.object(agent.selfdev,'begin',return_value={'ok':True,'id':'p1','path':RAW}) as begin,patch.object(agent.selfdev,'diff_text',return_value=RAW):
-                value=agent.tool_start_proposal(RAW);self.assertIn(RAW,value);self.own(value,language)
-                begin.assert_called_once_with(RAW);self.assertEqual(agent.tool_proposal_diff('p1'),RAW)
-            with lang.use(language),patch.object(agent.selfdev,'begin',return_value={'ok':False,'msg':RAW}),patch.object(agent.selfdev,'diff_text',return_value=''):
-                self.assertEqual(agent.tool_start_proposal(),lang.text('control.result.proposal_error',detail=RAW))
+            with lang.use(language), patch.object(agent, '_active_chat', return_value='window'), \
+                    patch.object(agent.forge, 'start') as start, patch.object(agent, 'tool_journal') as journal, \
+                    patch.object(agent.selfdev, 'diff_text', return_value=RAW):
+                result = agent.forge.TaskStartReply(RAW, 'code-12345678')
+                start.return_value = result
+                self.assertIs(agent.tool_start_proposal(RAW), result)
+                start.assert_called_once_with(RAW, target='self', isolation='auto', origin_chat='window')
+                journal.assert_called_once_with(lang.text('forge.start.local', goal=RAW), salience=2)
+                self.own(journal.call_args.args[0], language)
+                self.assertEqual(agent.tool_proposal_diff('p1'),RAW)
+            with lang.use(language), patch.object(agent.forge, 'start', return_value=RAW) as start, \
+                    patch.object(agent, 'tool_journal') as journal, patch.object(agent.selfdev,'diff_text',return_value=''):
+                self.assertEqual(agent.tool_start_proposal(), RAW)
+                self.assertEqual(start.call_args.args[0], lang.text('exit.proposal_goal'))
+                journal.assert_not_called()
                 self.assertEqual(agent.tool_proposal_diff('p1'),lang.text('control.result.proposal_empty'))
     def test_recent_place_audience_refusal_no_read_then_literal_note_and_turns(self):
         for language in lang.LANGUAGES:

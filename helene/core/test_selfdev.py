@@ -7,7 +7,9 @@ import shutil
 import _standenv
 import subprocess
 import tempfile
+import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +17,24 @@ import selfdev
 
 # Живое ревью для тестов (длиннее REVIEW_MIN_CHARS — иначе честный отказ «отписка»).
 RV = "прочитала дифф: меняется ровно заявленное, откатов не трогаю, тесты изменение держат"
+
+
+@contextmanager
+def running_check(pid):
+    """Start a real battery, delaying its execution until the running ACK is stored."""
+    release = threading.Event()
+    execute = selfdev.gate._execute
+    def held(*args):
+        release.wait(90)
+        execute(*args)
+    with mock.patch.object(selfdev.gate, '_execute', held):
+        try:
+            result = selfdev.run_tests(pid)
+            if result['status'] != 'running':
+                raise AssertionError(result)
+            yield result
+        finally:
+            release.set()
 
 
 def _sh(cwd, *args):
@@ -80,6 +100,7 @@ class SelfdevFlow(unittest.TestCase):
 
     def test_submit_review_zone_merges_her_reviewed_decision(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "поднять VALUE", "для дела", review=RV, reviewer=GN)
         self.assertIn("смёржено самостоятельно", msg)
         t = selfdev.get(pid)
@@ -92,6 +113,7 @@ class SelfdevFlow(unittest.TestCase):
     def test_submit_merges_and_requests_restart(self):
         # 26.09: VALUE=99 роняет smoke-гейт — иммунитет блокирует автомёрж.
         pid = self._begin_and_edit("core.py", "VALUE = 99\n")
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         self.assertIn("НЕ смёржено", msg)
         self.assertEqual(selfdev.get(pid)["status"], "proposed")
@@ -106,6 +128,7 @@ class SelfdevFlow(unittest.TestCase):
 
     def test_auto_zone_merges_itself(self):
         pid = self._begin_and_edit("soul/note.md", "# n\nновая строка\n")
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "дописать заметку", review=RV, reviewer=GN)
         self.assertIn("смёржено самостоятельно", msg)
         self.assertEqual(selfdev.get(pid)["status"], "merged")
@@ -115,6 +138,7 @@ class SelfdevFlow(unittest.TestCase):
         # 26.09: красный гейт блокирует автомёрж (слово владельца). Без override_reason
         # предложение остаётся proposed, красные тесты видны, master не тронут.
         pid = self._begin_and_edit("core.py", "VALUE = 99\n")  # smoke-тест упадёт
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "сломать всё", review=RV, reviewer=GN)
         t = selfdev.get(pid)
         self.assertEqual(t["status"], "proposed")
@@ -128,6 +152,7 @@ class SelfdevFlow(unittest.TestCase):
     def test_red_tests_merge_with_conscious_override(self):
         # override_reason — осознанный обход: мёрж проходит, красное остаётся provenance.
         pid = self._begin_and_edit("core.py", "VALUE = 99\n")
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "сломать всё", review=RV, reviewer=GN,
                              override_reason="красный smoke не относится к диффу: старый known-fail")
         t = selfdev.get(pid)
@@ -137,6 +162,7 @@ class SelfdevFlow(unittest.TestCase):
 
     def test_protected_zone_is_risk_evidence_not_a_veto(self):
         pid = self._begin_and_edit("bootguard.py", "x = 1\n")
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "трогаю рельсы", review=RV, reviewer=GN)
         t = selfdev.get(pid)
         self.assertEqual(t["zone"], "protected")
@@ -149,28 +175,30 @@ class SelfdevFlow(unittest.TestCase):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         timeout_result = {
             "ok": False,
+            "verification_id": "a" * 64,
             "status": "timed_out",
             "blocking": True,
             "summary": "тесты не уложились в 1200s — проверки нет",
         }
-        with mock.patch.object(selfdev, "run_tests", return_value=timeout_result):
+        with mock.patch.object(selfdev, "_submitted_tests", return_value=timeout_result):
             msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         item = selfdev.get(pid)
         self.assertEqual(item["status"], "proposed")
         self.assertEqual(item["tests"]["status"], "timed_out")
-        self.assertIn("НЕ смёржено", msg)
-        self.assertIn(f'proposal(action="submit", id="{pid}"', msg)
+        self.assertIn('a' * 64, msg)
+        self.assertEqual(msg.submission_status, 'refused')
         self.assertNotIn("VALUE = 2", (self.repo / "core.py").read_text(encoding="utf-8"))
 
         # A second caller's green summary is not an execution receipt.
-        with mock.patch.object(selfdev, "run_tests",
+        with mock.patch.object(selfdev, "_submitted_tests",
                                return_value={"ok": True, "status": "passed", "blocking": False,
-                                             "summary": "1 тестов, зелёные"}):
+                                             "counts": {"ran": 1}, "summary": "1 тестов, зелёные"}):
             msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         self.assertEqual(msg.submission_status, 'refused')
         self.assertEqual(selfdev.get(pid)['status'], 'proposed')
         self.assertNotIn('VALUE = 2', (self.repo / 'core.py').read_text(encoding='utf-8'))
         # Neither mock above started a gate. The first real one can now run.
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         item = selfdev.get(pid)
         self.assertEqual(item["status"], "merged")
@@ -197,6 +225,7 @@ class SelfdevFlow(unittest.TestCase):
 
     def test_red_checks_can_be_explicitly_overridden_with_provenance(self):
         pid = self._begin_and_edit("core.py", "VALUE = 99\n")
+        selfdev.run_tests(pid, background=False)
         reason = "smoke фиксирует старый диапазон; новая семантика намеренно расширяет его"
         msg = selfdev.submit(pid, "осознанно расширить VALUE", review=RV, reviewer=GN,
                              override_reason=reason)
@@ -230,6 +259,7 @@ class SelfdevFlow(unittest.TestCase):
 
     def test_notifications_flow(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        selfdev.run_tests(pid, background=False)
         selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         ids = [t["id"] for t in selfdev.unnotified()]
         self.assertIn(pid, ids)
@@ -279,6 +309,7 @@ class ReviewIsHers(unittest.TestCase):
 
     def test_review_and_checked_reach_ledger_and_journal(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        selfdev.run_tests(pid, background=False)
         selfdev.submit(pid, "поднять VALUE", review=RV, checked="тесты + прогнала smoke руками",
                        reviewer=GN)
         t = selfdev.get(pid)
@@ -317,6 +348,7 @@ class ReviewIsHers(unittest.TestCase):
         self.assertEqual(selfdev.get(pid4)["status"], "building")
         # изменившийся дифф обнуляет счёт — мёржится как новое собственное решение
         pid5 = self._begin_and_edit("core.py", "VALUE = 2  # другой путь\n")
+        selfdev.run_tests(pid5, background=False)
         msg5 = selfdev.submit(pid5, "поднять VALUE иначе", review=RV, reviewer=GN)
         self.assertEqual(selfdev.get(pid5)["status"], "merged", msg5)
 
@@ -326,6 +358,7 @@ class VoluntaryCritic(SelfdevFlow):
 
     def test_no_reviewer_merges_without_skip(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "поднять VALUE", review=RV)
         self.assertEqual(selfdev.get(pid)["status"], "merged", msg)
         self.assertIn("VALUE = 2", (self.repo / "core.py").read_text(encoding="utf-8"))
@@ -333,12 +366,14 @@ class VoluntaryCritic(SelfdevFlow):
 
     def test_legacy_skip_is_optional_evidence_not_required_reason(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer="skip:")
         self.assertEqual(selfdev.get(pid)["status"], "merged", msg)
         self.assertEqual(selfdev.get(pid)["reviewer"], "skip:")
 
     def test_blocked_verdict_merges_without_override_and_keeps_exact_evidence(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        selfdev.run_tests(pid, background=False)
         text = "VERDICT: BLOCKED — " + "конкретная находка; " * 400
         msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=text)
         row = selfdev.get(pid)
@@ -352,9 +387,10 @@ class VoluntaryCritic(SelfdevFlow):
     def test_prior_blocked_critic_survives_omitted_resubmission(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         text = "VERDICT: BLOCKED — keep this disagreement"
-        with mock.patch.object(selfdev, "run_tests", return_value={"status": "timed_out"}):
+        with mock.patch.object(selfdev, "_submitted_tests", return_value={"status": "timed_out", "verification_id": "b"*64}):
             selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=text)
         self.assertEqual(selfdev.get(pid)["status"], "proposed")
+        selfdev.run_tests(pid, background=False)
         msg = selfdev.submit(pid, "поднять VALUE", review=RV)
         row = selfdev.get(pid)
         self.assertEqual(row["status"], "merged", msg)
@@ -375,17 +411,9 @@ class ReconcileShells(SelfdevFlow):
 
     def test_submit_persists_title_before_the_gate(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
-        orig = selfdev.run_tests
-
-        def gate_crash(_pid):
-            raise RuntimeError("рестарт посреди гейта")
-
-        selfdev.run_tests = gate_crash
-        try:
+        with mock.patch.object(selfdev, '_submitted_tests', side_effect=RuntimeError('power loss')):
             with self.assertRaises(RuntimeError):
                 selfdev.submit(pid, "поднять VALUE", "для дела", review=RV, reviewer=GN)
-        finally:
-            selfdev.run_tests = orig
         row = selfdev.get(pid)
         self.assertEqual(row["status"], "building")
         self.assertEqual(row["title"], "поднять VALUE", "титул фиксируется ДО гейта")
