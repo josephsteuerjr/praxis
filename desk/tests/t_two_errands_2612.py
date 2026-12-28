@@ -157,7 +157,8 @@ def exercise(base, phase):
 
     def accept(prefix):
         return [call('work', prefix + slot, action='accept', slot=slot, goal=goal,
-                     next_move=step, wait_for=wait, report_required=True)
+                     next_move=step, wait_for=wait, report_required=True,
+                     **({'reason': 'Only on explicit request'} if wait == 'manual' else {}))
                 for slot, goal, step, wait in [('cost', 'Сверить смету', 'Сложить суммы', 'document'),
                                                 ('dates', 'Сверить календарь', 'Найти накладки', 'manual')]]
 

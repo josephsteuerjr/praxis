@@ -27,7 +27,7 @@ import run_context
 import forge_runtime
 import frame_language
 import tool_language
-from forge_tools import source_selection_schema
+from forge_tools import agent_paging_schema, delegate_pages_enabled, source_selection_schema
 
 
 def _now() -> str:
@@ -462,6 +462,29 @@ CONTEXT_DELEGATE_TOOL = {
     }, ["action"]),
 }
 
+# The admitted context pins this variant. Existing checkpoints (including
+# those with sources but no delegate_pages) retain the exact older schema.
+_DELEGATE_FIELDS = CONTEXT_DELEGATE_TOOL["input_schema"]["properties"]
+PAGED_DELEGATE_TOOL = {
+    "name": "delegate",
+    "description": (
+        "Spawn a fresh-context child. Parent identity is runtime-owned. List physical descendants "
+        "nonterminal first: continue with list_sha256 and offset=next_offset. Stop includes jobs of "
+        "the selected subtree only. Wait yields your slot to an immediate child and blocks your work; "
+        "settle detached jobs first. Poll and wait may return a preview with the exact answer if it fits. "
+        "Use agent_id and result_sha256 from either for disposition or action=payload, kind=result "
+        "to read full result.json; follow offset=next_offset until null. A changed hash refuses the page."
+    ),
+    "input_schema": _obj({**_DELEGATE_FIELDS,
+        "action": {"type": "string", "enum": [*_DELEGATE_FIELDS["action"]["enum"], "payload"],
+                   "description": "Spawn, list, poll, page the exact result (payload), stop, disposition or wait."},
+        "result_sha256": {"type": "string", "description": "Full hash from poll or wait; required for payload and disposition."},
+        "kind": {"type": "string", "enum": ["result"], "description": "Only result records are available here."},
+        **agent_paging_schema(),
+    }, ["action"]),
+}
+
+
 MESH_TOOL = {
     "name": "mesh",
     "description": (
@@ -612,7 +635,9 @@ def _system(request: dict) -> str:
     system = frame_language.text('worker.system',role=role,
         cache_scope=unit_cache_scope(request),
         stance=frame_language.text('worker.stance.'+role),
-        context=_context_frame(request))
+        context=_context_frame(request),
+        wait_result=frame_language.text('worker.delegate.preview' if delegate_pages_enabled(request)
+                                        else 'worker.delegate.full'))
     if _mesh_enabled(request):
         system += "\n" + frame_language.text('mesh.system', node=request['node_id'])
     return system
@@ -673,13 +698,17 @@ def _dispatch(request: dict, name: str, args: dict, *, durable_wait: bool = Fals
             raise TypeError("mesh command did not return a result string")
         return output
     if name == "delegate":
-        action = str(clean.pop("action", "spawn"))
+        address = request.get("_verified_request_path")
+        if not address:
+            return frame_language.text('worker.delegate.identity')
+        action = str(clean.pop("action", "spawn")).strip().lower()
+        if action == "payload":
+            clean.setdefault("kind", "result")
         if action == "spawn":
             clean.pop("agent_id", None)  # only Forge mints a child identity
         if durable_wait:
             clean["_durable_wait"] = True
-        return forge.agent(task_id, action, _parent_request_path=request.get("_verified_request_path", ""),
-                           **clean)
+        return forge.agent(task_id, action, _parent_request_path=address, **clean)
     if name == "checkpoint":
         return forge.checkpoint(task_id, _parent_request_path=request.get("_verified_request_path", ""), **clean)
     return f"Unknown tool {name}"
@@ -761,6 +790,67 @@ def _validate_tool_batch(calls: list, tools: list) -> None:
         ids.add(call_id)
 
 
+def _summary_answers(request, state, pending):
+    """The summary has no page tool. Keep the receipt and supplement only omitted answers."""
+    header = frame_language.text('worker.delegate.summary') + '\n'
+    remaining = 32_000 - len(header) - 64  # reserve the explicit omission count
+    delivered, unread, seen = [], [], set()
+    for call, item in zip(pending['calls'], pending['results']):
+        if call['name'] != 'delegate':
+            continue
+        args = forge_runtime.tool_input(call)
+        action = str(args.get('action', '')).strip().lower()
+        if action not in {'wait', 'poll', 'payload'}:
+            continue
+        try:
+            view, _ = json.JSONDecoder().raw_decode(item['content'])  # poll appends a log
+        except ValueError:
+            continue  # plain-text refusal
+        if not isinstance(view, dict):
+            continue
+        child = args.get('agent_id')
+        if action == 'payload':
+            if not view.get('sha256') or (view.get('next_offset') is None and not view.get('offset')):
+                continue
+            digest = view['sha256']
+            # A page may be the only operation on a huge record. Don't
+            # materialize an arbitrarily large nested trace just to parse it.
+            oversized = view['size_bytes'] > 1024 * 1024
+        else:
+            preview = view.get('result') if action == 'wait' else view
+            if (not view.get('view_truncated') or view.get('agent_id') != child
+                    or not isinstance(preview, dict) or 'result_chars' not in preview or 'result' in preview):
+                continue
+            digest = view['result_sha256']
+            oversized = preview['result_chars'] > remaining
+        if (child, digest) in seen:
+            continue
+        seen.add((child, digest))
+        address = dict(task_id=request['task_id'], agent_id=child, result_sha256=digest,
+                       action='payload', kind='result', offset=0)
+        if oversized:
+            unread.append(dict(reason=frame_language.text('worker.delegate.large'), arguments=address))
+            continue
+        try:
+            answer = forge.delegate_answer(request['task_id'], request['_verified_request_path'], child, digest)
+        except (ValueError, OSError):
+            reason = frame_language.text('worker.delegate.changed')
+        else:
+            if len(answer) <= remaining:
+                line = json.dumps(dict(agent_id=child, result_sha256=digest, result=answer), ensure_ascii=False) + '\n'
+                if len(line) <= remaining:
+                    delivered.append(line)
+                    remaining -= len(line)
+                    continue
+            reason = frame_language.text('worker.delegate.excess')
+        unread.append(dict(reason=reason, arguments=address))
+    if unread:
+        state['unread_child_answers'] = {'read_with': frame_language.text('worker.delegate.unread'), 'records': unread}
+    if delivered or unread:
+        count = frame_language.text('worker.delegate.count', count=len(unread)) + '\n'
+        state['messages'].append({'role': 'user', 'content': header + count + ''.join(delivered)})
+
+
 def _loop(journal, request_path, request, adapter):
     """Persist each intent before effects; move the cursor only after durable result."""
     staged = getattr(adapter, "run_windows", None)
@@ -777,12 +867,15 @@ def _loop(journal, request_path, request, adapter):
             if pending["next_call"] == len(pending["calls"]):
                 state["messages"].append(pending["assistant"])
                 state["messages"].append({"role": "user", "content": pending["results"]})
+                if (adapter is None and 0 < state['max_iters'] <= state['iteration']
+                        and delegate_pages_enabled(request)):
+                    _summary_answers(request, state, pending)
                 journal.save("model_ready", "ready", pending={})
                 continue
             call = pending["calls"][pending["next_call"]]
             if state.get("route_identity") != _route_identity(request):
                 raise WorkerRouteChanged("provider route changed before tool dispatch")
-            args = {k: v for k, v in (call.get("input") or {}).items() if v is not None}
+            args = forge_runtime.tool_input(call)
             input_ref = journal.payload(json.dumps(args, ensure_ascii=False, sort_keys=True))
             # Checkpoint in-flight FIRST. A crash before the event or after the
             # external effect both leave an unknown, never a duplicate dispatch.
@@ -810,12 +903,17 @@ def _loop(journal, request_path, request, adapter):
                     output = adapter.dispatch(request, call["name"], args)
                 elif call["name"] == "mesh":
                     output = _dispatch(request, call["name"], args, mesh_call=(state["iteration"], call["id"]))
-                elif (request.get("role") == "worker" and call["name"] == "delegate"
-                      and args.get("action") == "wait" and set(args) == {"action", "agent_id"}):
+                elif forge_runtime.is_delegate_wait(call):
                     output = _dispatch(request, call["name"], args, durable_wait=True)
                 else:
                     output = dispatch(request, call["name"], args)
             except Exception as exc:
+                if (adapter is None and forge_runtime.is_delegate_wait(call)
+                        and forge._bound_child_wait(journal.directory, request)):
+                    # The slot transfer, not the subsequent task event, commits
+                    # this wait. Only the coordinator may reconstruct its answer.
+                    raise forge_runtime.ContinuationRefused(
+                        f"durable child wait retained: {type(exc).__name__}: {exc}") from exc
                 if adapter is None and call["name"] == "mesh":
                     # The action may have taken effect (including a capacity
                     # handoff). Keep the unknown intent; do not reenter the model.
@@ -967,7 +1065,10 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
         if adapter is not None:
             tools = list(adapter.tools)
         else:
-            tools = [INSPECT_TOOL, SIGNAL_TOOL, CONTEXT_DELEGATE_TOOL if packet is not None else DELEGATE_TOOL]
+            delegate = CONTEXT_DELEGATE_TOOL if packet is not None else DELEGATE_TOOL
+            if delegate_pages_enabled(request):
+                delegate = PAGED_DELEGATE_TOOL
+            tools = [INSPECT_TOOL, SIGNAL_TOOL, delegate]
             if role == "worker":
                 tools += [EDIT_TOOL, RUN_TOOL, RUN_COMMAND_TOOL, PROCESS_TOOL, VERIFY_TOOL, CHECKPOINT_TOOL]
             if mesh:
@@ -1013,6 +1114,8 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
             "trace": trace, "diff_tail": diff[-8000:], "diff_ref": diff_ref,
             "generation": state["generation"], "events_ref": {"file": "events.jsonl", "last_seq": journal.seq},
         }
+        if state.get('unread_child_answers'):
+            data['unread_child_answers'] = state['unread_child_answers']
         if adapter is not None:
             data.update(adapter.result_stamp())
             if request.get("self_review"):
@@ -1042,6 +1145,12 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
         return 2
     except Exception as exc:
         controlled = isinstance(exc, WorkerControlStopped)
+        if (not controlled and adapter is None and journal is not None and journal.state
+                and forge._bound_child_wait(journal.directory, request)):
+            # Failure storing a returned answer (payload, event, checkpoint)
+            # also leaves the in-flight wait recoverable. Don't seal the unit.
+            print(f"Durable child wait retained: {type(exc).__name__}: {exc}", flush=True)
+            return 2
         paused_model = isinstance(exc, ModelRecoveryPaused)
         recovery = journal.state["model_recovery"] if paused_model else {}
         data = {"status": "stopped" if controlled else "error", "finished": _now(),
@@ -1049,6 +1158,13 @@ def _run_request(request_path: Path, request: dict, *, reviewer=None, adapter=No
                 "model": (journal.state.get("model", "") if journal else ""),
                 "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc(),
                 "trace": journal.trace() if journal and journal.state else []}
+        if journal and journal.state.get('unread_child_answers'):
+            data['unread_child_answers'] = journal.state['unread_child_answers']
+        if request.get("self_review"):
+            from forge_review_windows import interrupted
+            data.update(complete=False, stop_reason="control_stopped" if controlled else "worker_error")
+            if journal and journal.state:
+                data.update(interrupted(journal.state))
         if paused_model:
             data.update(status="stalled" if recovery["reason"] == "max_tokens" else "error",
                         error=recovery["error"], stop_reason=recovery["reason"], complete=False,

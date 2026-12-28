@@ -62,6 +62,7 @@ PORT_DEFAULTS: dict[str, str] = {
     # a new Forge task. Ordinary starts and next-hour selections stay ordinary.
     "PRAXIS_LINKED_WORK": "pilot-v2",
     "PRAXIS_CONTINUITY": "1",  # ordinary commitments in the owner's local rooms
+    "PRAXIS_WORK_EXIT": "decision-v1",  # explicit decision before a work turn can land
     "PRAXIS_WORK_CONTINUATIONS": "8",
     "PRAXIS_CHAT_REPLY_HAND": "on",
     # ⚠ 17.09, ПО ЗАМЕРУ. Её прошлые реплики в ленте кадра лежали обычной прозой — это

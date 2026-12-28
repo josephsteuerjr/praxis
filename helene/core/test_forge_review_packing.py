@@ -98,7 +98,7 @@ class Packing(unittest.TestCase):
         self.start()
         self.assertEqual(rt._read(self.request)['max_iters'], 32)
         state = self.run_critic()
-        self.assertEqual(state['review_book']['protocol'], w.PACKED)
+        self.assertEqual(state['review_book']['protocol'], w.CURRENT)
         self.assertEqual(state['max_iters'], 32)
         self.assertLessEqual(state['iteration'], state['max_iters'])
         self.assertEqual(state['iteration'], len(self.sdk.requests))
@@ -201,6 +201,8 @@ class Packing(unittest.TestCase):
             self.assertEqual(state['review_policy']['method'], forge_wire.EDITION_METHOD)
             self.assertEqual(state['review_book']['frame_language'], 'fr')
             self.assertIn('Examine indépendamment', self.sdk.requests[0]['messages'][0]['content'])
+            actual = [t['function']['description'] for t in self.sdk.requests[0]['tools']]
+            self.assertEqual(actual, [frame_language.text('forge.review.v5.' + key) for key in ('source', 'note')])
             self.assertTrue(any(w.MAX_PAGE <= s['cap'] < w.MAX_BATCH for s in state['review_steps'][1:-2]))
             receipt = json.loads(self.sdk.requests[2]['messages'][-1]['content'])
             self.assertEqual(receipt['next'], frame_language.text('forge.review.v3.assess'))
@@ -243,6 +245,10 @@ class Packing(unittest.TestCase):
         self.assertEqual(book['progress'], dict(assessed=0, remaining=1, opaque=0))
         self.assertEqual(book['reads']['candidate/code.py']['ranges'], [[0, 8000]])
         self.assertEqual(state['model_stop_reason'], 'review_iteration_limit')
+        interrupted = review.status(self.tid, self.rid)['critics'][0]
+        self.assertEqual(interrupted['stop_reason'], 'review_iteration_limit')
+        self.assertEqual(interrupted['unverified_notes']['memo'], book['memo'])
+        self.assertNotIn('report', interrupted)
         self.assertEqual(review.status(self.tid, self.rid)['verdict'], 'insufficient')
 
     def test_holes_and_correction_preserve_unassessed_pack(self):

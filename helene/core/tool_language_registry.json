@@ -2515,7 +2515,7 @@
     "purpose": "schema.tool.purpose.code_query"
   },
   "proposal": {
-    "sha256": "1cac56f41ec1033e353d25b11e608d643d7d4ee84cffd0377120ef748629abe5",
+    "sha256": "29f8eb3503eab4bb787f85866f78e5b1464edfe7a9f4bd1b377991b750c27ba9",
     "descriptions": [
       {
         "path": [
@@ -2523,7 +2523,7 @@
         ],
         "key": "mesh.schema.proposal.tool",
         "present": true,
-        "source": "Work on your own core through a separate proposal worktree: start, inspect diff, test polls checks by id. submit starts checks; submit again to apply the tested revision. list shows proposals. risk manages advisory low-risk patterns; it does not grant authority or replace review."
+        "source": "start opens a core proposal worktree and its Forge coordinator. Edit that copy and inspect diff. test starts or polls checks for that id without merging. submit checks the existing result and can apply the reviewed revision immediately; it never starts tests. Your own review is required; independent criticism is optional. list shows proposals. risk manages advisory patterns only."
       },
       {
         "path": [
@@ -2545,7 +2545,7 @@
         ],
         "key": "mesh.schema.proposal.id",
         "present": true,
-        "source": "Proposal id for diff, submit or test; without id, test uses the current open proposal"
+        "source": "Proposal ID required for diff, test and submit."
       },
       {
         "path": [
@@ -2654,7 +2654,7 @@
           "description"
         ],
         "present": true,
-        "source": "Submit: optional Forge task containing the review.",
+        "source": "Submit: optional original Forge task_id used for coding_review prepare, not the critic's child task.",
         "key": "mesh.schema.proposal.review_task_id"
       },
       {
@@ -2667,12 +2667,23 @@
         "present": true,
         "source": "Submit: optional exact review ID from that task.",
         "key": "mesh.schema.proposal.review_id"
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "skip_tests",
+          "description"
+        ],
+        "key": "mesh.schema.proposal.skip_tests",
+        "present": true,
+        "source": "Submit: explicitly omit an unattempted test run only. Does not bypass failures, unknown results or review."
       }
     ],
     "purpose": "schema.tool.purpose.proposal"
   },
   "project": {
-    "sha256": "2f47941b814df151a810b55725c0c6ab2caf3ff6fdfb5b36ba57f51a25dd64d4",
+    "sha256": "1693f50a8579794ebf14fddb5c14e9720d3c364f01b7e7c717068b6d35bb0b67",
     "descriptions": [
       {
         "path": [
@@ -2680,7 +2691,7 @@
         ],
         "key": "schema.tool.353c1db41da7175e",
         "present": true,
-        "source": "Create/list/inspect workshop projects; run their tests or install pip dependencies into their venv. Use python or shell with cwd for execution; proposal(action='test') tests core."
+        "source": "Create/list/inspect workshop projects; run their tests or install pip dependencies into their venv. Use python or shell with cwd for execution; proposal(action='test', id=...) tests core without merging."
       },
       {
         "path": [
@@ -6343,7 +6354,7 @@
     "purpose": "schema.tool.purpose.coding_control"
   },
   "coding_agent": {
-    "sha256": "b9c83cd87522ce88325d42c51b5bed924ab24828c384d480b40b4942704a9f05",
+    "sha256": "7354622e1c048d61380099558166d6d2bea2fb3596c811581d9e8556aac3a4a0",
     "descriptions": [
       {
         "path": [
@@ -6351,7 +6362,7 @@
         ],
         "key": "schema.tool.9c7cf31a5faaedde",
         "present": true,
-        "source": "Spawn/poll/stop/list a real fresh-context team member, record exact-result disposition, or drain the durable queue. payload reads an exact result/request/payload page: pass payload_sha256 (result_sha256 is also accepted for kind=result); follow next_offset until complete. events reads ordered durable events. Parent identity is runtime-owned; queued editing workers share one root. Read-only critics advise; acceptance never relabels their findings."
+        "source": "Spawn/poll/stop/list fresh-context team members, record exact-result disposition or drain the queue. list shows unfinished agents first; continue with list_sha256 and offset=next_offset. payload pages the exact result/request/payload: pass payload_sha256 (or result_sha256 for kind=result); follow next_offset until null. events reads ordered durable events. The runtime sets the parent. Editing workers share one root. Critics advise; acceptance never changes their findings."
       },
       {
         "path": [
@@ -6516,7 +6527,7 @@
         ],
         "key": "schema.tool.2cd346d672be4422",
         "present": true,
-        "source": "Unicode character offset returned by the previous content page."
+        "source": "Zero-based list row or payload Unicode character; continue with next_offset until null."
       },
       {
         "path": [
@@ -6527,7 +6538,7 @@
         ],
         "key": "schema.tool.ceb4f153b9432477",
         "present": true,
-        "source": "Maximum page length; outputs expose the next offset explicitly."
+        "source": "Maximum rows (list: up to 30) or characters (payload: up to 8000). Pages may be shorter to fit."
       },
       {
         "path": [
@@ -6550,12 +6561,23 @@
         "key": "schema.tool.73410b7d45337b08",
         "present": true,
         "source": "Grant exact non-private UTF-8 task workspace files; obtain the full hash with coding_inspect(action=source_revision,path=...). Never attach secrets or private records."
+      },
+      {
+        "path": [
+          "input_schema",
+          "properties",
+          "list_sha256",
+          "description"
+        ],
+        "key": "forge.schema.list_sha256",
+        "present": true,
+        "source": "Pass the list page hash on continuation to refuse changed membership/order. Status is live."
       }
     ],
     "purpose": "schema.tool.purpose.coding_agent"
   },
   "coding_review": {
-    "sha256": "00c1efa9014b4342919814e187ad51fa1af6308c9f45de1ac9f6dc0a7c053c1e",
+    "sha256": "2f697127afad3e29d9605194f0b24f9674e6016cbffbb9ba470254f66c75a2ee",
     "descriptions": [
       {
         "path": [
@@ -6563,7 +6585,7 @@
         ],
         "key": "schema.tool.8d6289ed73ee512c",
         "present": true,
-        "source": "Use list for unchecked review and merge IDs. Use status with review_id for a verified verdict. Prepare/start/inspect independent frozen source review or a separate isolated A/L/B/M merger, retain findings, request review of fixes and record an explicit author decision. A=base,L=authored local,B=incoming,M=candidate. This never applies live code; critics remain advisory."
+        "source": "list returns unchecked review and merge IDs. Use status with review_id to verify a verdict. Prepare, start or inspect a frozen review or isolated A/L/B/M merge (A=base, L=local, B=incoming, M=candidate). For core proposals prepare reviews the exact diff by default. Keep findings, request a review of fixes and record the author decision separately. This tool never applies code. Critics advise; the required source_update panel is a separate process."
       },
       {
         "path": [
@@ -6640,7 +6662,7 @@
         ],
         "key": "schema.tool.fce33e1517aa0a08",
         "present": true,
-        "source": "Optional exact relative source paths; the recorded scope says when review is partial."
+        "source": "For a core proposal, omit to review the exact diff from target_old to the integrated tree, including deletions and file modes. Frozen originals and the candidate are available for context. If supplied, list all and only changed paths. Other snapshots: optional exact relative paths."
       },
       {
         "path": [

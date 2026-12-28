@@ -16,6 +16,12 @@ In a private self turn, use `remind_self(kind=wake, goal=…, after_forge_member
 
 If a report is owed, include exact `report_text` (up to 3,800 UTF-16 code units) on `finish`, `drop`, or `block`. For `block` name the dependency in `blocked_by`; the notice does not discharge the final promise. A decision is not an archive receipt. Close the linked turn with a separate native `end_turn`. The desk checks the original window binding, the exact decision and durable result, run status, controls, and existing archive before writing. An unknown attempt is reconciled by key, destination and exact content. A missing or changed archive is not proof of non-delivery. Do not send a duplicate by hand. A confirmed window entry does not prove that a person read it.
 
+## Decisions at the end of a turn (3.8)
+
+The built-in core enables decision checks at startup. A focused return should record what happens next before closing. A reasoned manual pause is a decision, not a timer. An ordinary case with a report due cannot be silently cancelled. Withdrawing an unsent intermediate notice preserves the final promise. A private desk interest or unrelated chat does not acquire a duty from the text of a conversation.
+
+After reading a new direct result, decide in a subsequent model response. An identical reread is not a new result. Polling a nested worker for diagnostics does not substitute for reading the direct worker. If a run was interrupted, first inspect the journal and reconcile the uncertain attempt and case. A one-shot `remind_self(kind=linked_window, target=…, when=…, goal=…)` returns privately to the original linked task. It does not create another owner message. A retained result can be used without waiting for another worker. A worker stopped after a conditional pause may not wake the agent: inspect paused cases and resume explicitly if appropriate. Do not retry an uncertain delivery.
+
 ## Read-only views
 
 In the work list, use the archive check for an uncertain local reply or Forge report. The button does not send, cancel or settle anything. A single matching archive entry shows the original time; no match does not establish non-delivery. Conflicts and unreadable archives stay unresolved. The UI reads archives up to 32 MiB. The runner can reconcile an exact receipt on its next tick. A notice still leaves a final reply due. After moving a profile, use the recovery guidance in the list. Do not run two copies of the same profile or transfer authority by copying a task card.

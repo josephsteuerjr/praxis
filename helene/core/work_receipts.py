@@ -51,14 +51,13 @@ def _canonical(value):
 
 
 def _assignment(request):
-    # forge_runtime.request_identity. The launch code also clears queued_reason
-    # before the worker first reads the request and records its assignment.
-    value = {k: v for k, v in request.items() if k not in {
-        "supervisor_pid", "supervisor_started_at", "process_identity", "status",
-        "_verified_request_path", "wait_launch_id", "supervisor_publication_required"}}
+    # Project the launcher's exact normalization before computing the same
+    # identity as the worker. The desktop queue's memory hint is transient.
+    from forge_runtime import request_identity
     if request.get("status") == "queued":
-        value["queued_reason"] = ""
-    return _sha(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode())
+        request = dict(request, queued_reason="")
+        request.pop("queued_for_memory", None)
+    return request_identity(request)
 
 
 def _unique(pairs):
@@ -288,6 +287,23 @@ def _result_stop(reader, where, sha):
     return stop
 
 
+def _unpublished_wait_stop(reader, where, request, stop, target):
+    """The old worker ran; the reserved replacement never obtained a PID."""
+    handoff, digest = reader.read(where / 'handoff.json')
+    checkpoint, sha = reader.read(where / 'checkpoint.json')
+    wait = handoff.get('wait') or {}
+    launch = request.get('wait_launch_id')
+    _check(stop.get('unpublished_wait_sha256') == digest and stop.get('request_sha256')
+           and _valid(launch, r'[0-9a-f]{32}') and handoff.get('wait_launch_id') == launch
+           and handoff.get('state') == 'returned' and handoff.get('restart_requested') is True
+           and request.get('status') == 'starting' and request.get('supervisor_publication_required') is True
+           and not any(request.get(k) for k in ('supervisor_pid', 'supervisor_started_at', 'process_identity'))
+           and wait.get('checkpoint_sha256') == sha and wait.get('generation') == checkpoint.get('generation')
+           and checkpoint.get('task_id') == target['task_id'] and checkpoint.get('unit_id') == where.name
+           and checkpoint.get('request_sha256') == target['revision']
+           and reader.raw(where / 'windows-job.json', optional=True) is None, 'worker_stop_mismatch')
+
+
 def _worker(reader, tid, uid, payload=None):
     where, request, target = _direct(reader, reader.task(tid, root=True), uid)
     result, sha = reader.read(where / "result.json")
@@ -308,16 +324,17 @@ def _worker(reader, tid, uid, payload=None):
     if queued or result.get("never_started") or (raw_status == "stopped" and stop):
         _check(raw_status == "stopped" and stop.get("state") == "settled"
                and stop.get("result_sha256") == sha, "stop_unconfirmed")
+        _, request_sha = reader.read(where / "request.json")
+        _check(stop.get('request_sha256', request_sha) == request_sha, 'worker_stop_mismatch')
         if queued or result.get("never_started"):
-            _, request_sha = reader.read(where / "request.json")
             _check(queued and result.get("never_started") is True and not generation
                    and not request.get("supervisor_pid")
-                   and stop.get("request_sha256", request_sha) == request_sha
                    and reader.raw(where / "checkpoint.json", optional=True) is None,
                    "queued_identity_mismatch")
         else:
-            _check(stop.get("process_identity") == request.get("process_identity")
-                   and request.get("supervisor_pid"), "worker_stop_mismatch")
+            _check(stop.get("process_identity") == request.get("process_identity"), "worker_stop_mismatch")
+            if not request.get('supervisor_pid') or 'unpublished_wait_sha256' in stop:
+                _unpublished_wait_stop(reader, where, request, stop, target)
             if generation:
                 checkpoint, _ = reader.read(where / "checkpoint.json")
                 _check(_valid(generation, r"[a-f0-9]{32}") and checkpoint.get("generation") == generation
@@ -325,6 +342,19 @@ def _worker(reader, tid, uid, payload=None):
                        and checkpoint.get("request_sha256") == target["revision"], "wrong_generation")
         return dict(target, source_key=f"forge:{tid}:{uid}", generation=generation or "", result_sha=sha,
                     quiet=True, status="cancelled", forge_status="stopped")
+    if raw_status == "error" and generation is None:
+        # No worker was born to write a checkpoint. A replacement launch can
+        # even leave an older checkpoint behind. Pin the launcher's receipt to
+        # both files, not just the stable assignment or the absence of a PID.
+        _, request_sha = reader.read(where / "request.json")
+        release, _ = reader.read(where / "root-released.json")
+        _check(request.get("status") == "starting" and request.get("supervisor_publication_required") is True
+               and not any(request.get(k) for k in ("supervisor_pid", "supervisor_started_at", "process_identity"))
+               and release.get("unit_id") == uid and release.get("failed_start_for") == request_sha
+               and release.get("result_sha256") == sha, "unconfirmed_launch_failure")
+        return dict(target, source_key=f"forge:{tid}:{uid}", generation="", result_sha=sha,
+                    reply_complete=False, quiet=result.get("reported_inline") is True,
+                    status=_STATUS[raw_status], forge_status=raw_status)
     checkpoint, _ = reader.read(where / "checkpoint.json")
     _check(_valid(generation, r"[a-f0-9]{32}") and generation == checkpoint.get("generation")
            and checkpoint.get("unit_id") == uid and checkpoint.get("task_id") == tid
@@ -431,8 +461,7 @@ CRITIC_STATE_FILES = ("stop.json", "stop-request.json", "state.json", "custody-r
 def _outcome(reader, child, directory, record):
     import forge_review
     subject = forge_review.validate_snapshot(directory, record["subject_sha256"], reader=reader)
-    expected = {f"{side}/{name}" for side, rows in subject["manifests"].items()
-                for name, entry in rows.items() if entry["exists"]}
+    expected = forge_review.required_files(subject)
     critics, versions = [], []
     for unit in record["units"]:
         uid = unit["id"]
@@ -791,6 +820,78 @@ def resolve(base: Path, event: dict) -> dict:
     return _inspect(base, _resolve, event)
 
 
+def _wait_chain_open(reader, where, tid):
+    """Follow only the selected branch. A refused restart leaves its parent parked."""
+    seen = set()
+    while where.name not in seen:
+        seen.add(where.name)
+        handoff, _ = reader.read(where / 'handoff.json', optional=True)
+        if handoff.get('restart_requested') and handoff.get('state') in ('waiting', 'returned'):
+            launch = handoff.get('wait_launch_id')
+            refused, _ = reader.read(where / 'wait-restart-refused.json', optional=True)
+            if not launch or refused.get('wait_launch_id') == launch:
+                # A nested child may have subsequently been explicitly stopped.
+                # A real result supersedes the earlier refusal for its parent.
+                result, digest = reader.read(where / 'result.json', optional=True)
+                if not digest or result.get('status') not in _STATUS:
+                    return False
+                _result_stop(reader, where, digest)
+                return True
+        if handoff.get('state') != 'waiting' or 'child_unit_id' not in handoff:
+            return True
+        child = handoff['child_unit_id']
+        _check(_valid(child, _UNIT), 'invalid_unit_id')
+        selected = where.parent / child
+        request, _ = reader.read(selected / 'request.json')
+        _check(request.get('id') == child and request.get('task_id') == tid
+               and request.get('parent_unit_id') == where.name, 'wrong_wait_child')
+        where = selected
+    return False  # cyclic transfer cannot wake its root
+
+
+def pending_can_wake(base, target, *, pause=True):
+    """No result file does not imply a running assignment after a Stop.
+
+    This read can only deny a proposed route. It is not a result receipt.
+    Check every assigned member, even those after an unfinished one.
+    """
+    from forge_outcome import Execution, execution
+    try:
+        reader = _Reader(base)
+        tid = target['task_id']
+        current = _lookup(reader, tid, target['agent_id'])
+        if not matches_target(target, current):
+            return False
+        review = current['kind'] == 'review'
+        family = 'verifications' if current['kind'] == 'verify' else 'agents'
+        units = (zip(current['members'], current['assignments'], strict=True) if review
+                 else [(current['agent_id'], current['revision'])])
+        for uid, version in units:
+            if version is None:
+                # The subscription can precede admission. Publication cannot:
+                # a reservation or refused spawn may never acquire a request.
+                return False
+            where = reader.tasks / tid / family / uid
+            raw = reader.raw(where / 'result.json', optional=True)
+            _result_stop(reader, where, _sha(raw) if raw is not None else '')
+            if raw is None:
+                info, _ = reader.read(where / 'state.json', optional=True)
+                if info.get('status') in ('unknown', 'lost', 'stopped', 'cancelled'):
+                    return False
+                if family == 'agents' and not _wait_chain_open(reader, where, tid):
+                    return False
+            elif not review:
+                return False  # Result appeared during the check. Re-read it normally.
+            else:
+                state = execution(critic_object(raw).get('status'))
+                if state == Execution.UNKNOWN or (pause and state == Execution.CANCELLED):
+                    return False
+        reader.finish()
+        return True
+    except (_Unresolved, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
 def recover(base: Path, task_id: str, agent_id: str, *, read_limit=None) -> dict:
     """Inspect a missing wake by exact saved wait coordinates. No delivery implied."""
     return _inspect(base, _recover, task_id, agent_id, read_limit=read_limit)
@@ -879,10 +980,13 @@ def _poll_snapshot(base, tid, uid, tool, reader):
                          and view["result_sha256"] == sha == fact["result_sha"]
                          and view["request_sha256"] == request_sha)
                 if preview:
-                    # Forge's abbreviated status is still a read of this version.
-                    # It does not contain the worker's reply.
+                    # The exact reply can fit even when the trace cannot. Bind
+                    # any displayed result fields, but never certify a preview
+                    # as presentation of the entire worker record.
                     valid = (valid and view.get("view_truncated") is True
-                             and view["status"] == result["status"] and "result" not in view)
+                             and view["status"] == result["status"]
+                             and ("result" not in view or "result" in result)
+                             and all(_canonical(view[k]) == _canonical(result[k]) for k in fields & view.keys()))
                 else:
                     valid = (valid and not view.get("view_truncated")
                              and ("result" in view) == ("result" in result)

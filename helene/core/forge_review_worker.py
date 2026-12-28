@@ -17,7 +17,7 @@ import frame_language
 
 
 class ReviewAdapter:
-    tools = windows.tools_for(windows.PACKED)
+    tools = windows.tools_for(windows.CURRENT)
 
     def prepare(self, llm, request):
         self.root = Path(request['root']).resolve()
@@ -27,7 +27,7 @@ class ReviewAdapter:
         self.policy = forge_wire.policy(llm, request)
         # Journal.start verifies the exact checkpoint, assignment and replay before resuming.
         checkpoint = self.unit / 'checkpoint.json'
-        self.protocol = windows.PACKED
+        self.protocol = windows.CURRENT
         self.language = frame_language.language()
         if checkpoint.exists():
             saved = windows.critic_object(checkpoint.read_bytes())

@@ -647,7 +647,7 @@ BASE_SHA: dict[str, str] = {
     "browser": 'f5a73781',
     "fs_ls": '9a9bb3e5',
 
-    "end_turn": "8fb868c8",
+    "end_turn": "4930be44",
     "focus": "f066613b",
 
 
@@ -660,7 +660,7 @@ BASE_SHA: dict[str, str] = {
     "journal": "a08afab7",
     "list_active_runs": "cfa9d0b6",
     "mail_read": "bac05427",
-    "manage_appetite": "4a190143",
+    "manage_appetite": "b2e96ee3",
 
 
     "manage_loop": "fec3c953",
@@ -669,16 +669,16 @@ BASE_SHA: dict[str, str] = {
     "manage_perception": "50b390c8",
     "manage_room": "0c663583",
     "my_agenda": "7219f5cf",
-    "narrate": "7df0d364",
-    "panic": "ff73cac2",
+    "narrate": "3004ec0d",
+    "panic": "b9830f32",
     "react": "00bacea6",
     "read_other_chat": "0e14893c",
     "reread_this_chat": "3ebb0cb7",
 
-    "recent_turns": "463adfbb",
+    "recent_turns": "56d15f23",
     "reconcile_run": "2a6cd73b",
     "remember": "bfb9cc24",
-    "remind_self": "3a84f1ad",
+    "remind_self": "01c41153",
     "reply": "02b838af",
     "rest": "2b172bf9",
 

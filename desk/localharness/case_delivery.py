@@ -11,42 +11,16 @@ import logging
 import sqlite3
 
 from deskd import freeze, rooms
-from localharness.case_dispatch import decision_done
+from localharness.case_dispatch import decision_done, _issuers
 import owner_stop
 import run_manager
 import transport
 import work_cases as cases
 import work_origin
 import work_store as store
-from work_delivery import validate_text
+from work_delivery import admit_author, case_key as _key, check_resets, file_notice as _file_notice
 
 log = logging.getLogger('helene.case_delivery')
-
-
-def _key(row):
-    c = row['continuity']
-    report = c['report']
-    if (row['kind'] != 'continuity' or row['status'] != 'verifying' or row['phase'] != 'deliver'
-            or c['report_required'] is not True or c['claim'] or 'receipt' in report
-            or report['state'] not in ('ready', 'unknown')):
-        raise ValueError('invalid_report')
-    validate_text(report['text'])
-    key = 'continuity-report:' + row['id']
-    if 'notice_revision' in report:
-        revision = report['notice_revision']
-        if type(revision) is not int or not 0 < revision <= row['revision']:
-            raise ValueError('invalid_notice_revision')
-        key += f':notice:{revision}'
-        if key in c.get('notices', {}):
-            raise ValueError('notice_already_settled')
-    return key
-
-
-def _file_notice(row, key):
-    c = row['continuity']
-    c.setdefault('notices', {})[key] = c['report']
-    c['report'] = {}
-    row.update(status='ready' if c['wait_for'] == 'ready' else 'waiting', phase='execute')
 
 
 def _suppress(snapshot, key):
@@ -59,18 +33,23 @@ def _suppress(snapshot, key):
     cases.update(snapshot['id'], suppress)
 
 
-def _admit(adapter, row, *, settle=False):
+def _admit(adapter, row, *, settle=False, final=False):
     c = row['continuity']
     source = c['source']
     room = source['chat_id']
     if not work_origin.verify(source) or row.get('frozen_by_her'):
         raise ValueError('case_authority')
-    if not c.get('decided_by') or not decision_done(adapter.agent._runs(), row, settle=settle):
+    manager = adapter.agent._runs()
+    if not c.get('decided_by') or not decision_done(manager, row, settle=settle):
         raise ValueError('case_run_held')
     if (not cases.enabled() or freeze.blocked(adapter.desks.tree, room)
             or (room != rooms.ROOM_DEFAULT and room not in rooms.load(adapter.desks.tree))
             or adapter.pending_input(room) or owner_stop.paused()):
         raise ValueError('case_delivery_held')
+    if final:
+        admit_author(manager, c['decided_by'], ('done', 'failed'), related=_issuers(c))
+    else:
+        check_resets(manager, _issuers(c))
 
 
 def _reset(snapshot):
@@ -137,7 +116,7 @@ def _one(adapter, row):
         try:
             if store.card(row['id'], include_body=False) != attempt:
                 raise ValueError('report_changed')
-            _admit(adapter, attempt)
+            _admit(adapter, attempt, final=True)
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             _reset(attempt)
             raise

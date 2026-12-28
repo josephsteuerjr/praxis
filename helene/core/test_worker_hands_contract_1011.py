@@ -13,6 +13,7 @@ import workshop
 class WorkerHandsContract(unittest.TestCase):
     def tools(self):
         return [worker.INSPECT_TOOL, worker.SIGNAL_TOOL, worker.DELEGATE_TOOL,
+                worker.CONTEXT_DELEGATE_TOOL, worker.PAGED_DELEGATE_TOOL,
                 worker.TRANSCRIPT_TOOL, worker.EDIT_TOOL, worker.RUN_TOOL,
                 worker.PROCESS_TOOL, worker.VERIFY_TOOL, worker.CHECKPOINT_TOOL]
 
@@ -41,7 +42,7 @@ class WorkerHandsContract(unittest.TestCase):
     def test_replies_name_existing_project_hands(self):
         self.assertIn('shell/python', workshop.run('true', 'missing-project-for-contract'))
         with patch.object(workshop.selfdev, 'all_items', return_value=[]):
-            self.assertIn('proposal(action=test)', workshop.run_tests('self'))
+            self.assertIn('proposal(action=test, id=...)', workshop.run_tests('self'))
 
     def test_empty_batch_has_no_phantom_file_receipt(self):
         result={'status':'refused','message':'no files','files':[]}

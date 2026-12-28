@@ -28,7 +28,8 @@ class SubmitOutcome(unittest.TestCase):
 
     def task(self, pid, index=0):
         row = {'id':'code-'+f'{index+300:08x}', 'goal':RAW, 'status':'active',
-               'root':str(selfdev.worktree_path(pid)), 'proposal_id':pid, 'cleanup':'selfdev'}
+               'root':str(selfdev.worktree_path(pid).resolve()), 'proposal_id':pid, 'cleanup':'selfdev',
+               'worktree_root':str(selfdev.worktree_path(pid).resolve()), 'branch':'proposal/'+pid}
         forge._save_task(row)
         return row['id']
 
@@ -56,7 +57,8 @@ class SubmitOutcome(unittest.TestCase):
             outcomes.append(result.submission_status)
             return selfdev.SubmitReply(RAW, status=result.submission_status, receipt=result.receipt)
         with fl.use('zh'), patch.object(selfdev, 'submit', side_effect=display_only):
-            self.finish(tid)
+            with fixtures.running_check(pid):
+                self.finish(tid)
             self.wait_for_tests(tid, pid, 'failed')
             self.finish(tid)
             self.assertEqual(forge.get(tid)['status'], 'active')
@@ -65,7 +67,8 @@ class SubmitOutcome(unittest.TestCase):
             self.assertEqual((self.repo/'core.py').read_text(), 'VALUE = 1\n')
             self.assertFalse(selfdev.restart_requested())
             (selfdev.worktree_path(pid)/'core.py').write_text('VALUE = 2\n', encoding='utf8')
-            self.finish(tid)
+            with fixtures.running_check(pid):
+                self.finish(tid)
             self.wait_for_tests(tid, pid, 'passed')
             self.finish(tid)
         self.assertEqual(outcomes, ['running', 'refused', 'running', 'merged'])
@@ -93,7 +96,7 @@ class SubmitOutcome(unittest.TestCase):
             if (fields.get('tests') or {}).get('status') == 'running':
                 raise PowerLoss()
             return result
-        with patch.object(selfdev, '_update', side_effect=lost_ack), self.assertRaises(PowerLoss):
+        with fixtures.running_check(pid), patch.object(selfdev, '_update', side_effect=lost_ack), self.assertRaises(PowerLoss):
             forge._finish_unlocked(tid, title=args['title'], review=fixtures.RV, checked=RAW, survey={}, _operation=op)
         self.assertEqual(forge.get(tid)['finish_pending'], op)
         self.assertEqual(selfdev.submission_receipt(pid, op)['state'], 'running')

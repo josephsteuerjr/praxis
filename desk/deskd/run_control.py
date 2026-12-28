@@ -1,6 +1,7 @@
 """Exact-run reset: durable request, bounded wait for actual resource-owner proof."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -19,6 +20,10 @@ class RunControlRefusal(ValueError):
         self.display_note=_display_note(kind)
 
 
+class ResetPublished(OSError):
+    """The request is already visible. A sync failure cannot undo it."""
+
+
 def read(path):
     try:
         value=json.loads(Path(path).read_text(encoding='utf-8'))
@@ -34,11 +39,24 @@ def request(tree, run_id, reason='immediate owner reset', *, known=False, source
         if len(manifests)!=1 or manifests[0].is_symlink() or not read(manifests[0]):
             raise RunControlRefusal('ambiguous_id','Ход не найден однозначно.')
     path=tree/'memory/.control/run-cancel'/(run_id+'.json')
-    from localharness.phone_tunnel.platform_support import acquire_file_lock, release_file_lock
+    from localharness.phone_tunnel.platform_support import acquire_file_lock, release_file_lock, fsync_directory
     path.parent.mkdir(parents=True,exist_ok=True)
     lock=acquire_file_lock(path.with_suffix('.lock'),timeout_sec=2)
-    try:return _publish(path,run_id,reason,source=source)
-    finally:release_file_lock(lock)
+    try:
+        published = _publish(path,run_id,reason,source=source)
+    finally:
+        release_file_lock(lock)
+    # Never delay the local resource owner's cancellation path behind fsync.
+    # A direct desk request, including a retry of the same visible marker,
+    # confirms durability before reporting success. Windows _commit needs write access.
+    if not known:
+        try:
+            with path.open('r+b') as stream:
+                os.fsync(stream.fileno())
+            fsync_directory(path.parent)
+        except OSError as exc:
+            raise ResetPublished(str(exc)) from exc
+    return published
 
 
 def _publish(path, run_id, reason, *, source=None):
@@ -64,6 +82,8 @@ def known_run(tree, run_id, reason, *, source=None):
 
 async def cancel(tree,run_id):
     try:path,asked=await asyncio.to_thread(request,tree,run_id)
+    except ResetPublished as exc:
+        return dict(ok=False,accepted=True,confirmed=False,note=str(exc))
     except RunControlRefusal as exc:
         return dict(ok=False,accepted=False,confirmed=False,note=str(exc),display_note=dict(exc.display_note))
     except (ValueError,OSError) as exc:return dict(ok=False,accepted=False,confirmed=False,note=str(exc))

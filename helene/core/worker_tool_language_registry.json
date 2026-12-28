@@ -1231,6 +1231,185 @@
           "key": "worker.schema.delegate_tool.input_schema.properties.sources"
         }
       ]
+    },
+    {
+      "sha256": "d59cf772d5c40fbe900a8aa933f8096b36308407bb3af4f4fb143d165b095a63",
+      "variant": "PAGED_DELEGATE_TOOL",
+      "descriptions": [
+        {
+          "path": [
+            "description"
+          ],
+          "present": true,
+          "source": "Spawn a fresh-context child. Parent identity is runtime-owned. List physical descendants nonterminal first: continue with list_sha256 and offset=next_offset. Stop includes jobs of the selected subtree only. Wait yields your slot to an immediate child and blocks your work; settle detached jobs first. Poll and wait may return a preview with the exact answer if it fits. Use agent_id and result_sha256 from either for disposition or action=payload, kind=result to read full result.json; follow offset=next_offset until null. A changed hash refuses the page.",
+          "key": "worker.schema.paged.tool"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "action",
+            "description"
+          ],
+          "present": true,
+          "source": "Spawn, list, poll, page the exact result (payload), stop, disposition or wait.",
+          "key": "worker.schema.paged.action"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "agent_id",
+            "description"
+          ],
+          "present": true,
+          "source": "Child or descendant agent selected for this action.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.agent_id"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "result_sha256",
+            "description"
+          ],
+          "present": true,
+          "source": "Full hash from poll or wait; required for payload and disposition.",
+          "key": "worker.schema.paged.result_sha256"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "disposition",
+            "description"
+          ],
+          "present": true,
+          "source": "integrated, irrelevant or deferred: how the exact child result was handled.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.disposition"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "brief",
+            "description"
+          ],
+          "present": true,
+          "source": "Concrete assignment for the child.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.brief"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "role",
+            "description"
+          ],
+          "present": true,
+          "source": "scout and reviewer inspect; worker may edit and execute.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.role"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "model",
+            "description"
+          ],
+          "present": true,
+          "source": "Optional per-agent model; omitted keeps the voice-role default.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.model"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "max_iters",
+            "description"
+          ],
+          "present": true,
+          "source": "Model-turn ceiling for the child; omitted uses the runtime default.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.max_iters"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "phase",
+            "description"
+          ],
+          "present": true,
+          "source": "Child's stage in this work.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.phase"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "success_criteria",
+            "description"
+          ],
+          "present": true,
+          "source": "Observable child-assignment criteria.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.success_criteria"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "sources",
+            "description"
+          ],
+          "present": true,
+          "source": "Select only a subset of the exact source revisions already granted to you; omitted carries no source bytes.",
+          "key": "worker.schema.delegate_tool.input_schema.properties.sources"
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "kind",
+            "description"
+          ],
+          "key": "worker.schema.paged.kind",
+          "present": true,
+          "source": "Only result records are available here."
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "offset",
+            "description"
+          ],
+          "key": "schema.tool.2cd346d672be4422",
+          "present": true,
+          "source": "Zero-based list row or payload Unicode character; continue with next_offset until null."
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "limit",
+            "description"
+          ],
+          "key": "schema.tool.ceb4f153b9432477",
+          "present": true,
+          "source": "Maximum rows (list: up to 30) or characters (payload: up to 8000). Pages may be shorter to fit."
+        },
+        {
+          "path": [
+            "input_schema",
+            "properties",
+            "list_sha256",
+            "description"
+          ],
+          "key": "forge.schema.list_sha256",
+          "present": true,
+          "source": "Pass the list page hash on continuation to refuse changed membership/order. Status is live."
+        }
+      ]
     }
   ],
   "checkpoint": [

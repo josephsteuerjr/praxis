@@ -188,6 +188,17 @@ def request_identity(request: dict) -> str:
     return hashlib.sha256(_json_bytes(stable)).hexdigest()
 
 
+def tool_input(call: dict) -> dict:
+    # Nullable fields of the shared schema are absent at dispatch. Preserve
+    # every other field in the journal, including irrelevant paging defaults.
+    return {k: v for k, v in (call.get('input') or {}).items() if v is not None}
+
+
+def is_delegate_wait(call: dict) -> bool:
+    return (call.get('name') == 'delegate'
+            and str(tool_input(call).get('action', '')).strip().lower() == 'wait')
+
+
 def _recover_result(directory: Path, checkpoint: dict, *, allow_torn_tail: bool = False) -> dict:
     """Close only the result->checkpoint crash window, NEVER repeat a call."""
     if checkpoint.get("next_boundary") in {"model_in_flight", "summary_in_flight"}:
@@ -200,7 +211,7 @@ def _recover_result(directory: Path, checkpoint: dict, *, allow_torn_tail: bool 
     if index >= len(calls):
         raise ValueError("invalid checkpoint tool cursor")
     call = calls[index]
-    args = {k: v for k, v in (call.get("input") or {}).items() if v is not None}
+    args = tool_input(call)
     raw = json.dumps(args, ensure_ascii=False, sort_keys=True).encode("utf-8")
     expected_input = {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw), "encoding": "utf-8"}
     call_events = []
@@ -524,13 +535,12 @@ def wait_checkpoint(directory: Path, request: dict, child: str) -> tuple[dict, d
             raw, state = source, json.loads(source)
         pending = state["pending"]
         call = pending["calls"][pending["next_call"]]
-        args = {key: value for key, value in call["input"].items() if value is not None}
         if (state.get("next_boundary") == "tool_in_flight"
                 and state.get("request_sha256") == request_identity(request)
                 and state.get("task_id") == request["task_id"]
                 and state.get("unit_id") == request["id"] == directory.name
                 and state.get("generation") and call.get("id")
-                and call["name"] == "delegate" and args == {"action": "wait", "agent_id": child}):
+                and is_delegate_wait(call) and tool_input(call).get('agent_id') == child):
             return state, {"schema": 1, "checkpoint_sha256": hashlib.sha256(raw).hexdigest(),
                            "generation": state["generation"], "call_id": call["id"]}
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
@@ -544,14 +554,18 @@ def _wait_events(directory, state: dict, binding: dict) -> tuple[dict, ...]:
                  and row.get("iteration") == state["iteration"] and row.get("call_id") == binding["call_id"])
 
 
-def settle_wait(journal, state: dict, binding: dict, output: str, child: str) -> str:
+def settle_wait(journal, state: dict, binding: dict, output: str, child: str, *, child_lost=False, withdrawn=False) -> str:
     """Use the ordinary result->checkpoint recovery lane without dispatching a tool."""
+    pending = state['pending']
+    call = pending['calls'][pending['next_call']]
+    args = tool_input(call)
     events = _wait_events(journal.directory, state, binding)
     kinds = tuple(row.get("kind") for row in events)
     if (kinds not in {("tool_start", "tool_dispatch"), ("tool_start", "tool_dispatch", "tool_result")}
             or any(row.get("tool", "delegate") != "delegate" for row in events)
-            or json.loads(read_payload_full(journal.directory, events[0]["input_ref"]))
-                != {"action": "wait", "agent_id": child}):
+            or not is_delegate_wait(call) or args.get('agent_id') != child
+            or read_payload_full(journal.directory, events[0]["input_ref"])
+                != json.dumps(args, ensure_ascii=False, sort_keys=True)):
         return ""
     if kinds[-1] == "tool_result":
         event = events[-1]
@@ -563,7 +577,8 @@ def settle_wait(journal, state: dict, binding: dict, output: str, child: str) ->
         journal.state = state
         event = journal.event("tool_result", call_id=binding["call_id"], tool="delegate",
                               input_ref=events[0]["input_ref"], output_ref=journal.payload(output),
-                              executions=[], recovered_from="forge_child_result")
+                              executions=[], recovered_from=('forge_queue_observation' if withdrawn else
+                                  'forge_child_exit' if child_lost else 'forge_child_result'))
     return hashlib.sha256(_json_bytes(event)).hexdigest()
 
 
@@ -589,15 +604,39 @@ def _verify_wait_resume(directory, state: dict, receipt: dict) -> None:
     handoff = _read(directory / "handoff.json", {})
     events = _wait_events(directory, state, receipt)
     child = receipt["child_unit_id"]
-    digest = receipt["child_result_sha256"]
     if (not owns_wait_launch(directory, receipt) or not re.fullmatch(r"agent-[A-Za-z0-9_.-]+", child)
-            or handoff.get("child_unit_id") != child or handoff.get("result_sha256") != digest
+            or handoff.get("child_unit_id") != child
             or handoff.get("state") != "returned" or handoff.get("restart_requested") is not True
             or tuple(row.get("kind") for row in events) != ("tool_start", "tool_dispatch", "tool_result")
-            or hashlib.sha256(_json_bytes(events[-1])).hexdigest() != receipt["wait_event_sha256"]
-            or hashlib.sha256((directory.parent / child / "result.json").read_bytes()).hexdigest() != digest):
+            or hashlib.sha256(_json_bytes(events[-1])).hexdigest() != receipt["wait_event_sha256"]):
         raise ContinuationRefused("child wait launch or selected result no longer matches its receipt")
-    read_payload_full(directory, events[-1]["output_ref"])
+    output = read_payload_full(directory, events[-1]["output_ref"])
+    target = directory.parent / child
+    if 'withdrawn_reason' in receipt or 'withdrawn_reason' in handoff:
+        import forge_capacity
+        reason = receipt.get('withdrawn_reason')
+        if (not isinstance(reason, str) or not reason.startswith(forge_capacity.PRESSURE)
+                or reason != handoff.get('withdrawn_reason')
+                or any(k in r for r in (receipt, handoff) for k in
+                       ('result_sha256', 'child_result_sha256', 'lost_child_request_sha256'))
+                or json.loads(output) != dict(status='queued', reason=reason, agent_id=child,
+                                              observation='nonterminal')):
+            raise ContinuationRefused('child queue observation changed')
+    elif 'lost_child_request_sha256' in receipt:
+        # This is an observation at handoff, not a result read. A later Stop
+        # can publish a result but cannot change the exited assignment.
+        answer = json.loads(output)
+        revision = receipt['lost_child_request_sha256']
+        if ('child_result_sha256' in receipt or 'result_sha256' in handoff
+                or handoff.get('lost_child_request_sha256') != revision
+                or hashlib.sha256((target / 'request.json').read_bytes()).hexdigest() != revision
+                or answer.get('agent_id') != child or answer.get('status') != 'blocked'
+                or answer.get('observation') != 'missing_result' or 'result' in answer or 'result_sha256' in answer
+                or answer['blocked_descendant'] != handoff['blocked_descendant']):
+            raise ContinuationRefused('child wait loss observation changed')
+    elif ('lost_child_request_sha256' in handoff or handoff.get('result_sha256') != receipt['child_result_sha256']
+          or hashlib.sha256((target / 'result.json').read_bytes()).hexdigest() != receipt['child_result_sha256']):
+        raise ContinuationRefused('selected child result changed')
 
 
 class Journal:

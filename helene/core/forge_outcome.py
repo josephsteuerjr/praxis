@@ -143,6 +143,7 @@ def critic_version(request, unit, checkpoint=None):
     from forge_runtime import request_identity
     if request.get("status") == "queued":
         request = dict(request, queued_reason="")
+        request.pop('queued_for_memory', None)  # Cleared before launch, not an assignment field.
     version = request_identity(request)
     if unit.get("assignment_sha256", version) != version:
         raise ValueError("critic assignment changed since admission")
@@ -199,6 +200,10 @@ def critic_report(uid, execution, sha, result, subject_sha, expected, read_evide
     """Shared projection after the caller's own identity and custody checks."""
     row = dict(unit_id=uid, execution=execution, result_sha256=sha, verdict="insufficient")
     if execution != "done":
+        partial = result.get("partial_review")
+        if isinstance(partial, dict) and partial.get("subject_sha256") == subject_sha:
+            # Diagnostic only. Neither a final report nor proof of coverage.
+            row.update(unverified_notes=partial, stop_reason=result.get("stop_reason"))
         return row
     try:
         report = critic_object(result.get("result", ""))
@@ -227,7 +232,8 @@ def critic_report(uid, execution, sha, result, subject_sha, expected, read_evide
                 raise ValueError("clear requires an exact complete staged review report")
             book = read_evidence()
             if book.get("protocol") not in ("forge-review-windows-v1", "forge-review-windows-v2",
-                                            "forge-review-windows-v3", "forge-review-windows-v4"):
+                                            "forge-review-windows-v3", "forge-review-windows-v4",
+                                            "forge-review-windows-v5"):
                 raise ValueError("legacy dispatch receipts do not prove review")
             if book["findings"]:
                 row.update(report=report, verdict="findings", retained_findings=book["findings"],
@@ -237,6 +243,10 @@ def critic_report(uid, execution, sha, result, subject_sha, expected, read_evide
                     or book["protocol"] != "forge-review-windows-v1" and book.get("verdict_due") is not True):
                 raise ValueError("clear has unanswered questions or an unassessed window")
             reads = book["reads"]
+            if "mandatory" in book and book["protocol"] == "forge-review-windows-v5":
+                if set(book["mandatory"]) != expected:
+                    raise ValueError("mandatory review set changed")
+                reads = {name: row for name, row in reads.items() if name in expected}
             if (set(reads) != expected or any(
                     reads[name]["ranges"] != [[0, reads[name]["length_chars"]]]
                     or reads[name].get("complete") is not True for name in expected)):

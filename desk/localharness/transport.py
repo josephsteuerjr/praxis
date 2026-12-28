@@ -490,13 +490,20 @@ class Desk:
         with _path_lock(archive):
             existing = None
             if report:
+                from core.file_state import sync_directory
                 before = _report_generation(archive)
-                with archive.open('rb') as source:
+                # A complete line can be visible even when the previous fsync
+                # failed. Windows requires a writable handle for _commit; r+b
+                # never creates, truncates or appends during reconciliation.
+                with archive.open('r+b' if reconcile_only else 'rb') as source:
                     if _report_generation(archive, source) != before:
                         raise ValueError('Changed report archive')
                     state, existing = rooms.inspect_report(source, self.stream, key, body)
                     if state == 'conflict' or (new_only and existing is not None):
                         raise ValueError('Conflicting archive receipt')
+                    if existing is not None:
+                        os.fsync(source.fileno())
+                        sync_directory(archive.parent)
                     if _report_generation(archive, source) != before:
                         raise ValueError('Changed report archive')
             elif strict_archive:
@@ -560,8 +567,12 @@ class Desk:
                     sink.write(data)
                     sink.flush()
                     os.fsync(sink.fileno())
-                    if report and _report_generation(archive, sink)[2] != before[2] + len(data):
-                        raise ValueError('Unexpected report archive size')
+                    if report:
+                        sync_directory(archive.parent)
+                        sink.seek(before[2])
+                        if (_report_generation(archive, sink)[2] != before[2] + len(data)
+                                or sink.read(len(data)) != data):
+                            raise ValueError('Unexpected report archive append')
             if report and on_report_generation is not None:
                 # Windows can publish the final write timestamp on close. Bind
                 # the generation here, before registry/life updates release us.

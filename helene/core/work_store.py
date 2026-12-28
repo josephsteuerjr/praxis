@@ -437,7 +437,7 @@ def note(task_id: str, text: str, *, author: str = "praxis") -> None:
 
 def transition(task_id: str, status: str, *, phase: str = "", reason: str = "",
                evidence: str = "", blocker: str = "", wake: dict | None = None,
-               expected_revision: int | None = None) -> dict:
+               expected_revision: int | None = None, decision_run: str = "") -> dict:
     _ordinary(task_id)
     if status not in STATUSES:
         raise ValueError("unknown work status %r" % status)
@@ -455,6 +455,10 @@ def transition(task_id: str, status: str, *, phase: str = "", reason: str = "",
                 "карточка ушла вперёд: ожидалась ревизия %s, на диске %s"
                 % (expected_revision, current))
         before = str(row.get("status") or "")
+        if decision_run:
+            if not is_open_card(row, task_id) or row.get("run_ids", [])[-1:] != [decision_run]:
+                raise WorkConflict("work_turn_changed")
+            row["decision_run"] = decision_run
         row["status"] = status
         if phase:
             row["phase"] = phase

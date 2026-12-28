@@ -121,8 +121,8 @@ def bind(forge, directory: Path, process) -> dict:
     return value
 
 
-def _binding(directory: Path) -> dict:
-    value = _json(directory/BINDING)
+def _binding(directory: Path, *, binding_file=BINDING) -> dict:
+    value = _json(directory/binding_file)
     if value.get('schema') != LAUNCH_SCHEMA or any(value.get(k) != v for k, v in _identity(directory).items()):
         raise ValueError('Windows launch binding changed or belongs to another host')
     if not re.fullmatch(r'Global\\Helene\.Forge\.[0-9a-f]{32}', str(value.get('job_name') or '')):
@@ -134,6 +134,60 @@ def _binding(directory: Path) -> dict:
             or request.get('supervisor_started_at') not in (None, '', value['started_at'])):
         raise ValueError('supervisor identity changed after launch')
     return value
+
+
+def wait_exit(directory: Path) -> dict | None:
+    """Observe, never stop, a local agent Job. No PID-only or elapsed-time proof.
+
+    In the crash gap between retiring a waiter's binding and replacing its
+    request, only the archive pinned by this exact request and handoff counts.
+    """
+    from command_process import WindowsJob
+    try:
+        if directory.parent.name != 'agents' or any((directory/name).exists() for name in (FILE, WITNESS)):
+            return None
+        name = BINDING
+        request_sha = _sha(_bytes(directory/'request.json'))
+        if not (directory/name).exists():
+            handoff = _json(directory/'handoff.json')
+            retired = handoff.get('retired_job') or {}
+            digest = retired.get('binding_sha256')
+            if (handoff.get('restart_requested') is not True or handoff.get('state') != 'returned'
+                    or retired.get('request_sha256') != request_sha or not re.fullmatch('[0-9a-f]{64}', digest)):
+                return None
+            name = f'windows-job-{digest}.json'
+            if _sha(_bytes(directory/name)) != digest:
+                return None
+        binding = _binding(directory, binding_file=name)
+        try:
+            job = WindowsJob(binding['job_name'], open_existing=True)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 2:
+                return None
+            evidence = 'job_absent'
+        else:
+            try:
+                if job.live() is not False:
+                    return None
+                evidence = 'job_empty'
+            finally:
+                job.close()
+        raw = _bytes(directory/name)
+        if json.loads(raw) != binding or _sha(_bytes(directory/'request.json')) != request_sha:
+            return None
+        return dict(binding_sha256=_sha(raw), request_sha256=request_sha, evidence=evidence)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def retire_wait_job(directory: Path, proof: dict) -> None:
+    """Under the task mutex, after durable handoff and resume, before new request."""
+    if not proof or wait_exit(directory) != proof:
+        raise ValueError('Windows wait Job exit no longer confirmed')
+    current = directory/BINDING
+    if current.exists():
+        # Windows rename refuses an existing destination, preserving history.
+        current.rename(directory / ('windows-job-' + proof['binding_sha256'] + '.json'))
 
 
 def _subjects(directory: Path) -> dict:
@@ -404,6 +458,16 @@ def reconcile(forge, directory: Path, *, actor: str = 'coding_control.stop',
             stop = _stop_receipt(directory)
             if stop and stop.get('state') in {'pending', 'unresolved'}:
                 result = directory/'result.json'
+                if directory.parent.name == 'agents':
+                    request = _json(directory/'request.json')
+                    stop['request_sha256'] = _sha(_bytes(directory/'request.json'))
+                    if request.get('process_identity') is not None:
+                        stop['process_identity'] = request['process_identity']
+                    if (not result.exists() and request.get('self_review')
+                            and hasattr(forge, '_stopped_agent_result')):
+                        # A frozen critic may leave unverified notes. Record
+                        # these only after Job extinction and before hashing.
+                        forge._atomic_json(result, forge._stopped_agent_result(directory, request, {}, outcome))
                 stop.update({'observed_at': observed, 'state': 'settled', 'note': outcome,
                              'result_sha256': _sha(_bytes(result)) if result.exists() else ''})
                 forge._atomic_json(directory/'stop.json', stop)

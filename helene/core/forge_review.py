@@ -4,7 +4,7 @@ Review evidence and author disposition are independent records. A critic's
 findings never become a hidden permission gate for ordinary Praxis work.
 """
 from __future__ import annotations
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import hashlib
 import inspect
@@ -21,12 +21,13 @@ import threading
 from catalog_families import PreflightRefusal
 import forge
 import forge_runtime as runtime
+import frame_language
 from forge_outcome import (critic_assignment, critic_identity, critic_object,
                            critic_report, critic_version, result_stop_issue, review_result)
 
 EXCLUDED={'.git','memory','soul','workspace','secrets','.secrets','credentials','sessions','logs',
           'backups','node_modules','target','__pycache__','.venv','venv','.state','.pytest_cache','.mypy_cache','.ruff_cache'}
-SIDES={'A','L','B','M','candidate','evidence'}
+SIDES={'A','L','B','M','candidate','evidence','base','diff'}
 # A private-key header counts only with key material after it (64 base64 characters,
 # wrapped lines and escaped newlines allowed). Credential-floor tests carry the bare
 # header as a fixture; matching it refused every complete-source review (20.11).
@@ -276,16 +277,34 @@ def _review_manifests(roots,paths=None):
     return {side:inventory(root,None if side=='evidence' else paths) for side,root in roots.items()}
 
 
-def _freeze(directory,roots,manifests):
+def required_files(subject):
+    """One coverage contract for the critic, replay and both receipt readers."""
+    manifests = subject['manifests']
+    if subject.get('scope') == 'proposal diff':
+        import forge_review_diff
+        if (not {'base', 'candidate', 'diff'} <= manifests.keys() <= {'base', 'candidate', 'diff', 'evidence'}
+                or set(manifests['diff']) != {forge_review_diff.PATCH}
+                or manifests['diff'][forge_review_diff.PATCH]['exists'] is not True):
+            raise _InvalidReviewInput('incomplete proposal review subject')
+        opaque = set(subject['proposal']['opaque'])
+        return opaque | {f'{side}/{name}' for side in ('diff', 'evidence')
+                         for name, row in manifests.get(side, {}).items() if row['exists']}
+    return {f'{side}/{name}' for side, rows in manifests.items()
+            for name, row in rows.items() if row['exists']}
+
+
+def _freeze(directory,roots,manifests,*,generated=None):
     # After mkdir even an explicit validation failure can leave partial bytes.
     directory.mkdir(parents=True)
     for side,rows in manifests.items():
         if side not in SIDES:raise ValueError('unsupported review side')
         (directory/side).mkdir(parents=True,exist_ok=True)
-        with _snapshot_root(roots[side]) as src, _snapshot_root(directory/side) as dst:
+        files = generated.get(side) if generated is not None else None
+        source = nullcontext() if files is not None else _snapshot_root(roots[side])
+        with source as src, _snapshot_root(directory/side) as dst:
             for name,row in rows.items():
                 if not row['exists']:continue
-                data,mode=_read_member(roots[side],src,name)
+                data,mode=files[name] if files is not None else _read_member(roots[side],src,name)
                 if digest(data)!=row['sha256'] or mode!=row['mode']:
                     raise ValueError('review input changed during freeze')
                 _write_member(directory/side,dst,name,data,mode)
@@ -348,7 +367,7 @@ def validate_snapshot(directory, expected, *, reader=None):
     return subject
 
 
-def _prepare_inputs(task_id,root,previous_review_id,merge_id,review_id):
+def _prepare_inputs(task_id,root,previous_review_id,merge_id,review_id,*,candidate_manifest=None):
     directory=_directory(task_id,review_id)
     roots={'candidate':_input_root(task_id,root)}
     prior=None
@@ -368,7 +387,8 @@ def _prepare_inputs(task_id,root,previous_review_id,merge_id,review_id):
         import forge_battery
         tested=forge_battery.status(task_id,verification_source)
         current=roots.get('M',roots.get('candidate'))
-        if tested['qualified'] and tested['candidate_sha256']==digest(encoded(inventory(current))):
+        if tested['qualified'] and tested['candidate_sha256']==digest(encoded(
+                inventory(current) if candidate_manifest is None else candidate_manifest)):
             proof,_=_record(task_id,verification_source)
             roots['evidence']=proof/'verification/evidence'
             verification={k:tested.get(k) for k in ('state','qualified','candidate_sha256','report')}
@@ -403,6 +423,7 @@ def _same_verification(task_id, verification, roots, manifests, paths):
                     for log in report['logs']))
 
 
+@frame_language.pinned
 def prepare(task_id,*,criteria='',previous_review_id='',paths=None,merge_id=''):
     task,root,error=forge._task_root(task_id)
     if error:raise PreflightRefusal(error)
@@ -411,16 +432,25 @@ def prepare(task_id,*,criteria='',previous_review_id='',paths=None,merge_id=''):
         with _preflight():
             for identifier,kind in ((previous_review_id,'review'),(merge_id,'merge')):
                 if identifier:_require_kind(_record(task_id,identifier)[1],kind)
+        proposal, manifests, generated = None, {}, None
         with _admission_preflight(task_id):
-            directory,roots,prior,verification=_prepare_inputs(task_id,root,previous_review_id,merge_id,review_id)
-            manifests=_review_manifests(roots,paths)
+            if not merge_id and (task.get('proposal_id') or task.get('isolation') == 'proposal-worktree'):
+                import forge_review_diff
+                proposal, manifests, generated = forge_review_diff.prepare(task, _input_root(task_id, root), paths)
+                # The path assertion above is not a slice of the frozen candidate.
+                paths = None
+            directory,roots,prior,verification=_prepare_inputs(task_id,root,previous_review_id,merge_id,review_id,
+                                                               candidate_manifest=manifests.get('candidate'))
+            manifests.update(_review_manifests({s:p for s,p in roots.items() if s not in manifests},paths))
             if verification['qualified'] and not _same_verification(task_id,verification,roots,manifests,paths):
                 raise _InvalidReviewInput('tested composition changed before review freeze')
-        _freeze(directory,roots,manifests)
+        _freeze(directory,roots,manifests,generated=generated)
         subject={'schema':1,'task_id':task_id,'id':review_id,'criteria':criteria,
                  'scope':'selected paths' if paths is not None else 'complete nonprivate source roots',
                  'manifests':manifests,'previous_review':prior,'merge_id':merge_id,
                  'verification':verification}
+        if proposal is not None:
+            subject.update(scope=forge_review_diff.SCOPE, proposal=proposal)
         raw=encoded(subject)
         (directory/'subject.json').write_bytes(raw)
         record={'schema':1,'id':review_id,'task_id':task_id,'subject_sha256':digest(raw),
@@ -432,6 +462,7 @@ def prepare(task_id,*,criteria='',previous_review_id='',paths=None,merge_id=''):
     return status(task_id,review_id)
 
 
+@frame_language.pinned
 def start(task_id,review_id,*,critics=1,max_iters=0,model=''):
     if type(critics) is not int or not 1<=critics<=8:raise PreflightRefusal('explicit critic count must be 1..8')
     if type(max_iters) is not int or max_iters < 0:
@@ -459,9 +490,10 @@ def start(task_id,review_id,*,critics=1,max_iters=0,model=''):
         record['units']=[{'id':'agent-'+uuid.uuid4().hex[:8],'status':'reserved'} for _ in range(critics)]
         runtime.atomic_json(directory/'record.json',record)
     for index,unit in enumerate(record['units']):
+        brief = frame_language.text('forge.review.v5.integration' if index == 0 else 'forge.review.v5.critic',
+                                    subject=record['subject_sha256'])
         result=forge.agent(tid,'spawn',agent_id=unit['id'],role='reviewer',max_iters=max_iters,
-                           model=model,brief=('Integration review. ' if index==0 else 'Adversarial independent review. ')
-                           +'Review frozen subject '+record['subject_sha256'])
+                           model=model,brief=brief)
         # After reservation, do not translate even validation exceptions.
         with forge._mutation_lock(task_id,create_task_dir=False):
             _,current=_record(task_id,review_id)
@@ -495,11 +527,10 @@ def _critic_path(record, uid):
     return forge._unit_dir(tid, "agents", uid)
 
 
-def _critic_outcome(record, subject):
+def _critic_outcome(record, subject, *, lost_notes=None):
     """Project each critic with the same Stop evidence as the linked reader."""
     critics, guards = [], []
-    expected = {f"{side}/{name}" for side, rows in subject["manifests"].items()
-                for name, entry in rows.items() if entry["exists"]}
+    expected = required_files(subject)
     for unit in record["units"]:
         uid = unit["id"]
         sha = ""
@@ -517,7 +548,8 @@ def _critic_outcome(record, subject):
                     or sum(u["id"] == uid for u in record["units"]) != 1):
                 raise _InvalidReviewInput("wrong_critic")
             checkpoint = inputs["checkpoint.json"]
-            critic_version(request, unit, critic_object(checkpoint[0].read_bytes()) if checkpoint[1] is not None else None)
+            saved = critic_object(checkpoint[0].read_bytes()) if checkpoint[1] is not None else None
+            critic_version(request, unit, saved)
             try:
                 raw = (where / "result.json").read_bytes()
             except FileNotFoundError:
@@ -555,6 +587,15 @@ def _critic_outcome(record, subject):
                     raise ValueError("review proof unavailable: " + str(exc)) from exc
 
             value = critic_report(uid, execution, sha, result, record["subject_sha256"], expected, reads)
+            # Keep diagnostics outside the published, content-addressed outcome.
+            if (lost_notes is not None and saved and execution in {'lost', 'stopped', 'error'}
+                    and not result.get('partial_review')):
+                from forge_review_windows import interrupted
+                book = saved.get("review_book")
+                if isinstance(book, dict) and book.get("subject_sha256") == record["subject_sha256"]:
+                    note = interrupted(saved).get("partial_review")
+                    if note:
+                        lost_notes[uid] = note
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
             # An unreadable envelope proves neither terminality nor success.
             # Keep sibling reports visible and let a repaired file be re-read.
@@ -568,6 +609,8 @@ def _critic_outcome(record, subject):
                 continue
         except (OSError, ValueError):
             pass
+        if lost_notes is not None:
+            lost_notes.pop(critics[index]["unit_id"], None)
         critics[index] = dict(unit_id=critics[index]["unit_id"], execution="unknown",
                               result_sha256="", verdict="insufficient", error="critic changed during review")
     return review_result(record, critics), len(expected)
@@ -585,8 +628,11 @@ def status(task_id,review_id):
         try:
             if _root_identity(source)!=record.get('source_identities',{}).get(side):
                 stale.append(side);continue
-            if inventory(source,None if side=='evidence' else record.get('selected_paths'))!=subject['manifests'][side]:stale.append(side)
-        except (OSError,ValueError):stale.append(side)
+            if side == 'candidate' and subject['scope'] == 'proposal diff':
+                import forge_review_diff
+                if not forge_review_diff.current(subject['proposal'], source):stale.append(side)
+            elif inventory(source,None if side=='evidence' else record.get('selected_paths'))!=subject['manifests'][side]:stale.append(side)
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):stale.append(side)
     if record.get('merge_id'):
         _,merge_record=_record(task_id,record['merge_id'])
         stale.extend('merge/'+s for s in stale_merge_inputs(merge_record))
@@ -601,9 +647,12 @@ def status(task_id,review_id):
             stale.append('verification')
             verification=dict(verification, qualified=False, state='stale')
     disposition = runtime._read(directory/'author-disposition.json',None)
-    report, expected_files = _critic_outcome(record, subject)
+    lost_notes = {}
+    report, expected_files = _critic_outcome(record, subject, lost_notes=lost_notes)
     verdicts, outcome = report['critics'], report['verdict']
     return {**record,'verdict':outcome,'critics':verdicts,'scope':subject['scope'],
+            **({'unverified_checkpoint_notes':lost_notes} if lost_notes else {}),
+            **({'proposal':subject['proposal']} if subject['scope']=='proposal diff' else {}),
             'expected_files':expected_files,'stale_sources':stale,'current_eligibility':'stale' if stale else 'current',
             'verification':verification,
             'tested_and_reviewed':bool(verification.get('qualified') and outcome=='clear' and not stale),

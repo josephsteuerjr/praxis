@@ -33,6 +33,8 @@ class AlarmClock:
                 binding = self.continuity.telegram_binding(room, getattr(channel, 'principal_id', ''))
                 origin = {'room':room, 'transport':'telegram', 'binding':binding,
                           'owner_stamp':self.continuity.owner_stamp()}
+            if (args[0] if args else kwargs.get('kind')) == 'linked_window' and not origin:
+                raise ValueError('linked_alarm_origin_unavailable')
             token = self._adding.set((origin, {t.get("id") for t in self.tasks._load()}))
             try:
                 return original_add(*args, **kwargs)
@@ -92,6 +94,16 @@ class AlarmClock:
         manager = self.continuity.agent._runs()
         for task in self.tasks.open_claims():
             claim = task.get("claim") or {}
+            if task.get('kind') == 'linked_window':
+                try:
+                    rid = claim['run_id']
+                    if manager.creation_absent(rid):
+                        self.tasks.release_work_claim(task)
+                    else:
+                        self._confirm_linked(task, manager.context(rid))
+                except Exception:
+                    log.exception('Linked alarm #%s retained for inspection', task.get('id'))
+                continue
             if task.get('work_id'):
                 try:
                     self._recover_focus(task, manager)
@@ -290,8 +302,100 @@ class AlarmClock:
         finally:
             self.reconcile_claims()
 
+    def _confirm_linked(self, task, context):
+        from core import notices
+        import work_exit
+        rid = context.run_id
+        self.room(task)
+        if (context.kind != 'task_window' or context.principal_id != 'praxis:self'
+                or context.scope != 'owner' or context.delivery_chat_id is not None
+                or context.origin_chat_id is not None or context.goal != task['goal']
+                or context.work_id or context.work_alarm_id):
+            raise ValueError('Linked window authority changed')
+        manager = self.continuity.agent._runs()
+        if manager.manifest(rid)['status'] in ('pending', 'running'):
+            work_exit.bind(manager, context, task['id'], task['target'], kind='alarm')
+        if not self.tasks.confirm_work_run(task['id'], None, rid,
+                handoff=lambda: notices.bind_alarm_run(task['id'], rid)):
+            raise ValueError('Linked alarm claim changed')
+
+    def verify_linked_resume(self, context):
+        """The alarm handoff and original owner must still describe this exact run."""
+        import work_lifecycle as work
+        import work_return
+        import work_exit
+        agent = self.continuity.agent
+        rid = context.run_id
+        manager = agent._runs()
+        events = [e for e in manager.iter_events(rid, strict=True)
+                  if e.get('kind') == 'work_exit_subject' and e.get('source') == 'alarm']
+        alarms = [t for t in self.tasks._load(strict=True) if t.get('kind') == 'linked_window'
+                  and t.get('status') == 'done' and t.get('opened_run_id') == rid]
+        if len(alarms) != 1 or len(events) != 1 or not work_exit.enabled():
+            raise ValueError('Linked alarm handoff not confirmed')
+        task, event = alarms[0], events[0]
+        root = task['target']
+        self.room(task)
+        row = work.read(agent.BASE, root)
+        if (not task.get('helene_origin') or not row or task['goal'] != context.goal
+                or context.scope != 'owner' or context.delivery_chat_id is not None
+                or context.origin_chat_id is not None or task['linked']['seal'] != row['start_seal']
+                or event['subject'] != root or event['receipt_key'] != 'exit:' + work.digest(['alarm', task['id'], root])
+                or not work_return._allow(agent.BASE, row, manager)):
+            raise ValueError('Linked alarm no longer has the original source')
+        if row['phase'] in work.STOPPED:
+            last = work.last_decision(row) or {}
+            if (not last or last.get('unverified')
+                    or row['history'][last['revision'] - 1]['origin']['run_id'] != rid):
+                raise ValueError('Linked work stopped outside this run')
+
+    def fire_linked(self, task, *, transport_status):
+        """An alarm hands off to one private run, never to the chat inbox."""
+        import run_context
+        import work_lifecycle as work
+        import work_return
+        agent = self.continuity.agent
+        root = task.get('target')
+        if (not work.enabled() or task.get('kind') != 'linked_window' or task.get('recur')
+                or task.get('author') != 'praxis' or task.get('work_id') or not task.get('helene_origin')
+                or not isinstance(root, str) or not work.ROOT.fullmatch(root)
+                or not task['goal'].startswith(f'linked-window:{root} ')):
+            return False
+        self.room(task)
+        row = work.read(agent.BASE, root)
+        if not row or row['start_seal'] != task['linked']['seal']:
+            return False
+        if row['phase'] in work.CLOSED:
+            self.tasks.cancel(task['id'])
+            return False
+        if (row['phase'] in work.STOPPED or row['claim']
+                or not agent.run_is_terminal(task['linked']['origin']['run_id'])
+                or not work_return._allow(agent.BASE, row, agent._runs())
+                or not agent.linked_report_available()):
+            return False
+        rid = run_context.new_run_id()
+        if not self.tasks.claim_open(task['id'], 'linked_window', run_id=rid, linked_alarm=task):
+            return False
+
+        def before(context):
+            if context.run_id != rid or context.goal != task['goal']:
+                raise ValueError('Unexpected linked window')
+
+        def opened(actual):
+            if actual != rid or work.read(agent.BASE, root) != row or not work_return._allow(agent.BASE, row, agent._runs()):
+                raise ValueError('Linked window changed before handoff')
+            self._confirm_linked(task, agent._runs().context(actual))
+
+        try:
+            with self.continuity.activation(before) as activation:
+                agent.task_window(task['goal'], assigned_run_id=rid, on_run=opened,
+                                  mailbox_index='', transport=transport_status)
+                return activation['run_id'] == rid
+        finally:
+            self.reconcile_claims()
+
     def fire(self, task, invoke):
-        if task.get('work_id'):
+        if task.get('work_id') or task.get('kind') == 'linked_window':
             raise ValueError('Focused alarm cannot open a chat turn')
         room = self.room(task)
         if not self.tasks.claim_open(task["id"], kind=task.get("kind") or ""):

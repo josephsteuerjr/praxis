@@ -112,7 +112,7 @@ import vnext_dist  # noqa: E402 — exact source join for the separate vNext rou
 # Dependencies of the agent tree; desktop SSH transfer is declared by deskpkg.
 TREE_DEPS = [
     "anthropic", "openai", "httpx>=0.27,<1", "python-dotenv", "pillow",
-    "pypdf", "trafilatura", "charset-normalizer",
+    "pypdf", "trafilatura", "charset-normalizer", "pytest==8.4.2",
 ]
 
 # ГОЛОС. `faster-whisper` тянет за собой ctranslate2, onnxruntime, av и numpy —

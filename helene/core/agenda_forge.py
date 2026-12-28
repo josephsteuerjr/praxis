@@ -57,7 +57,7 @@ def _linked(fs, tid):
                 or ('reporting_choice' in row and row['reporting_choice'] is not reporting)):
             raise ValueError('changed reporting choice')
         work['reporting_choice'] = reporting
-        if author == 'blocked':
+        if author == 'blocked' or view.get('automatic_return') is False:
             work['automatic_return'] = False
         if view.get('report_kind') == 'blocker' and view.get('final_report_due') is True:
             work.update(report_kind='blocker', final_report_due=True)

@@ -51,7 +51,8 @@ class ProposalReceipt(unittest.TestCase):
         (self.wt/'test_smoke.py').write_text('import unittest, needed, core\nclass Test(unittest.TestCase):\n'
             '    def test_value(self): self.assertEqual(needed.VALUE+core.VALUE, 9)\n', encoding='utf8')
         title = 'VERDICT: CLEAR'
-        start = self.call(reviewer=title)
+        with fixtures.running_check(self.pid):
+            start = self.call(reviewer=title)
         self.assertEqual(start.submission_status, 'running', start)
         self.assertIn('Verification ', start)
         self.assertEqual(self.call(reviewer=title).receipt, start.receipt)
@@ -101,7 +102,8 @@ class ProposalReceipt(unittest.TestCase):
         self.assertEqual(marker.read_bytes(), b'offline fixture')
 
     def test_target_dirty_after_intent_is_a_retryable_refusal(self):
-        self.assertEqual(self.call().submission_status, 'running')
+        with fixtures.running_check(self.pid):
+            self.assertEqual(self.call().submission_status, 'running')
         passed = self.settled()
         self.assertEqual(passed['status'], 'passed')
         obstacle = self.repo/'unrelated.txt'
@@ -129,7 +131,7 @@ class ProposalReceipt(unittest.TestCase):
         self.assertFalse(self.wt.exists())
 
     def test_uncertain_git_dispatch_remains_fenced(self):
-        self.call()
+        sd.run_tests(self.pid)
         self.assertEqual(self.settled()['status'], 'passed')
         real = gate.git
         attempts = []
@@ -147,8 +149,9 @@ class ProposalReceipt(unittest.TestCase):
             self.assertEqual(len(attempts), 1)
 
     def test_legacy_pending_only_recovers_matching_verified_request(self):
-        start = self.call()
-        current = sd.get(self.pid)
+        with fixtures.running_check(self.pid):
+            start = self.call()
+            current = sd.get(self.pid)
         op = current['submit_operation']
         self.assertEqual(self.settled()['status'], 'passed')
         pending = forge_finish.seal(op, 'pending', proposal_id=self.pid, message='pending')
@@ -168,7 +171,8 @@ class ProposalReceipt(unittest.TestCase):
 
     def test_red_and_replaced_dirty_or_damaged_are_not_success(self):
         (self.wt/'core.py').write_text('VALUE = 99\n', encoding='utf8')
-        started = self.call()
+        with fixtures.running_check(self.pid):
+            started = self.call()
         self.assertEqual(started.submission_status, 'running', started)
         red = self.settled()
         self.assertEqual(red['status'], 'failed', red)
@@ -192,7 +196,7 @@ class ProposalReceipt(unittest.TestCase):
                     {**good, 'stopped': True}, {**good, 'discovery_errors': 1}):
             self.assertEqual(gate.verdict(bad, 0), 'incomplete')
         with mock.patch.object(sd, 'TEST_TIMEOUT', 0):
-            self.call()
+            sd.run_tests(self.pid)
             result = self.settled()
             self.assertEqual(result['status'], 'timed_out', result)
             with mock.patch.object(gate, '_execute', side_effect=AssertionError):
@@ -211,7 +215,10 @@ class ProposalReceipt(unittest.TestCase):
         with mock.patch.object(forge_review, 'status', return_value=report), \
              mock.patch.object(forge_review, '_record', return_value=(self.wt, record)), \
              mock.patch.object(forge_review, 'validate_snapshot', return_value={'manifests': {'candidate': rows}}):
-            self.assertEqual(sd._critic('t', 'r', candidate, ['core.py'])['verdict'], 'clear')
+            observed = sd._critic('t', 'r', candidate, ['core.py'])
+            self.assertEqual(observed['state'], 'files_only')
+            self.assertEqual(observed['observed_verdict'], 'clear')
+            self.assertNotIn('verdict', observed)
             self.assertEqual(sd._critic('t', 'r', candidate, ['core.py','other'])['state'], 'stale')
             rows['core.py']['sha256'] = '0'*64
             self.assertEqual(sd._critic('t', 'r', candidate, ['core.py'])['state'], 'stale')

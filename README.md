@@ -27,10 +27,10 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 
 ## Reading the source
 
-This branch combines Hélène 3.7.2 with the Praxis cloud snapshot from
+This branch combines Hélène 3.8.0 with the Praxis cloud snapshot from
 28 December 2026 UTC. For the exact sources of the published packages, use
-[the v3.7.2 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.2) or
-[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.7.2/Helene-3.7.2-source.zip).
+[the v3.8.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.8.0) or
+[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.8.0/Helene-3.8.0-source.zip).
 
 | Path | Source |
 | --- | --- |
@@ -45,6 +45,13 @@ This branch combines Hélène 3.7.2 with the Praxis cloud snapshot from
 The desktop build starts with `praxis/` and applies `helene/core/` on top.
 The shared files in `main` include later cloud changes. See the
 [source bindings](SOURCE-SNAPSHOTS.md) for the exact versions.
+
+## Included in 3.8.0
+
+The agent can resume interrupted work from a saved result. Pausing a task
+keeps any promised report on the agenda. When editing its own code, the agent
+can test the proposed merge once and reuse that result for the same tree.
+[Release notes, update cautions and downloads](https://github.com/josephsteuerjr/praxis/releases/tag/v3.8.0).
 
 ## Included in 3.7.2
 

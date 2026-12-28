@@ -26,6 +26,10 @@
     python praxis_test_parallel.py --jobs 4
     python praxis_test_parallel.py --verify        # + контрольный последовательный прогон
     python praxis_test_parallel.py test_turns test_rails_truth
+    python -I -B praxis_test_parallel.py --battery --result-json ../battery.json
+
+`--battery` is the proposal entrypoint: the mixed unittest + pytest suite in
+cwd, without the legacy runner's timing cache or a second serial pass.
 """
 from __future__ import annotations
 
@@ -236,6 +240,15 @@ def _save_durations(results: list[dict]) -> None:
 
 
 def main() -> int:
+    if '--battery' in sys.argv or '--battery-worker' in sys.argv:
+        # Windows embedded Python's ._pth adds the deployed tree even under
+        # -I. A deleted proposal module must not fall through to its live copy.
+        live = Path(sys.executable).resolve().parent.parent / 'tree'
+        sys.path[:] = [str(REPO)] + [p for p in sys.path if Path(p).resolve() not in
+                                     {live, live / 'pyhands', REPO, Path.cwd()}]
+        sys.modules['praxis_test_parallel'] = sys.modules[__name__]
+        import _praxis_battery
+        return _praxis_battery.main(Path(__file__).resolve())
     if "--run-shard" in sys.argv:
         return run_shard_here(sys.argv[sys.argv.index("--run-shard") + 1].split(","))
 

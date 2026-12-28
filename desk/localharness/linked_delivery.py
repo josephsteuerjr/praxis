@@ -14,6 +14,7 @@ import owner_stop
 import run_manager
 import transport
 import work_closing
+from work_delivery import admit_author, check_resets
 import work_lifecycle as work
 import work_origin
 import work_reporting as report
@@ -24,7 +25,7 @@ _HELD = (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError,
          StopIteration, RuntimeError, run_manager.RunError, sqlite3.Error)
 
 
-def _admit(adapter, row):
+def _admit(adapter, row, *, final=False):
     base = adapter.desks.tree
     manager = adapter.agent._runs()
     draft = row['report']
@@ -48,6 +49,9 @@ def _admit(adapter, row):
         raise ValueError('linked_text_changed')
     if not report.current_decision(row, entry):
         raise ValueError('linked_decision_changed')
+    authors = report.prior_authors(base, row, manager, revision - 1, entry['results'],
+        independent=rid != row['source_run'] and not work_closing.linked(manager.context(rid)))
+    authors.add(row['source_run'])
     for key in entry['results']:
         if (not work_return.presentation_valid(manager, row, key)
                 or work_return._source_state(base, row, key) is not True):
@@ -61,6 +65,10 @@ def _admit(adapter, row):
             or freeze.blocked(base, room) or (room != rooms.ROOM_DEFAULT and room not in rooms.load(base))
             or owner_stop.paused() or owner_stop.stopped() or adapter.pending_input(room)):
         raise ValueError('linked_report_held')
+    if final:
+        admit_author(manager, rid, ('done',), related=authors)
+    else:
+        check_resets(manager, authors | {rid})
 
 
 def _one(adapter, root, snapshot):
@@ -98,7 +106,7 @@ def _one(adapter, root, snapshot):
             state.update(state='unknown', archive_before=list(transport._report_generation(archive)))
             work._save(base, row, 'report')
             try:
-                _admit(adapter, row)
+                _admit(adapter, row, final=True)
             except _HELD:
                 # Still under both locks, before the archive writer has received
                 # permission to append. A subsequent incoming note may change

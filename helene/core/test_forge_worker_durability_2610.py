@@ -66,12 +66,14 @@ class WorkerDurability(unittest.TestCase):
         fake_forge = types.ModuleType("forge")
         fake_forge._LIVE_UNIT_STATES = {"starting", "running", "finishing"}
         fake_forge._mutation_lock = lambda task: contextlib.nullcontext()
-        fake_forge._read_json = lambda p: json.loads(Path(p).read_text("utf-8")) if Path(p).exists() else None
+        fake_forge._read_json = lambda p, default=None: json.loads(Path(p).read_text("utf-8")) if Path(p).exists() else default
+        fake_forge._bound_child_wait = lambda directory, request: None  # no child handoff in this fixture
         fake_forge.worker_control = lambda path: {"allowed": self.allowed, "reason": "owner Pause"}
         fake_forge._admission_reason = lambda *args: "owner Pause" if not self.allowed else ""
         fake_forge._event = lambda *args, **kw: None
         fake_forge.emit_unit_event = lambda *args, **kw: None
         fake_forge.inspect = lambda *args, **kw: "real diff"
+        fake_forge.noted = lambda out, default='': out  # observer records metadata, never rewrites output
         fake_llm = types.ModuleType("llm")
         fake_llm.BrokenChannelError = type("BrokenChannelError", (Exception,), {})
         fake_llm.EmptyResponseError = type("EmptyResponseError", (fake_llm.BrokenChannelError,), {})

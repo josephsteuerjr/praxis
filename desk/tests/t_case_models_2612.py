@@ -62,7 +62,8 @@ class ScriptedSDK:
         self.chat = Record(completions=self)
         self.responses = self.messages = self
         self.todo = ([('describe', dict(name='work,my_agenda'))] if mode == 'deferred' else []) + [
-            ('work', dict(action='accept', goal=GOAL, next_move='Évaluer', wait_for='manual', report_required=False)),
+            ('work', dict(action='accept', goal=GOAL, next_move='Évaluer', wait_for='manual',
+                          reason='Await an explicit decision', report_required=False)),
             ('my_agenda', dict(view='unified', group='paused', limit=1)),
             ('end_turn', dict(outcome='done'))]
 

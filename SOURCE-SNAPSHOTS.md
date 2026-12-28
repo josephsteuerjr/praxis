@@ -1,5 +1,25 @@
 # Source and package bindings
 
+## Hélène 3.8.0
+
+The [v3.8.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.8.0)
+points to `5f73f3e099512234b9a7c5fb86f41fab3e1847ce`. Its
+[source archive](https://github.com/josephsteuerjr/praxis/releases/download/v3.8.0/Helene-3.8.0-source.zip)
+has SHA-256 `c899fb9689bb20ec27ee982d55d3ade0730d6dd5221e0cdbbe6047f532749bbe`.
+The [release](https://github.com/josephsteuerjr/praxis/releases/tag/v3.8.0)
+provides the platform packages and checksums.
+
+At this sync, the 3107 files in `helene/`, `release/`, `.github/` and
+`desk/` outside `desk/praxis-window/` match the tag in content and Git mode.
+The embedded Relay sources and build configuration are under
+[`release/embedded-relay/`](release/embedded-relay/).
+The standalone cloud snapshot has its own [record](RELAY-SOURCE.json).
+
+Use the tag to reproduce a package. The build takes its shared base from
+`praxis/` before applying `helene/core/`. On `main`, this base follows the
+[cloud mirror](CORE-SOURCE.json) described below. The cloud snapshot,
+the Praxis window and the server application retain their separate histories.
+
 ## Hélène 3.7.2
 
 The [v3.7.2 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.2)
@@ -134,7 +154,7 @@ beyond that frozen desktop code.
 modes, line endings, anonymized comments and retained desktop additions.
 The snapshot excludes private state, runtime gitlinks, unpublished proposals
 and the server's Git history. The frame counter now distinguishes the hot Life selection from grouped history blocks.
-Use `v3.7.2` to reproduce the corresponding desktop packages, not `main`.
+Use `v3.8.0` to reproduce the corresponding desktop packages, not `main`.
 
 ## Historical desk and desktop bindings from 30 November 2026
 

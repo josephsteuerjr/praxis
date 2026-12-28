@@ -96,8 +96,10 @@ class CatalogFamilies(unittest.TestCase):
         with patch.object(agent.selfdev,'autonomy_change',return_value='risk') as fn:
             self.assertEqual(self.call('proposal',action='risk',risk_action='add',pattern='x/*'),'risk')
             fn.assert_called_once_with('add','x/*')
-        with patch.object(workshop,'run_tests',return_value='tests') as fn:
-            self.assertEqual(self.call('proposal',action='test'),'tests');fn.assert_called_once_with('self')
+        with patch.object(workshop,'run_tests') as current, patch.object(agent.selfdev,'run_tests',return_value={'status':'running'}) as run:
+            with self.assertRaises(agent.catalog_families.PreflightRefusal):self.call('proposal',action='test')
+            self.assertEqual(json.loads(self.call('proposal',action='test',id='chosen')),{'status':'running'})
+            current.assert_not_called();run.assert_called_once_with('chosen')
 
     def test_family_effect_classification_does_not_replay_mutations_as_reads(self):
         for name,read,write in [('proposal',{'action':'diff'},{'action':'submit'}),
