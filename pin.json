@@ -1,0 +1,112 @@
+{
+  "assets": {
+    "Helene-3.8.1-source.zip": {
+      "size": 78011929,
+      "sha256": "fd9e5c8ae8b195ce4988aee90254c1d5f5500f8a070fb091d2272d53336a38a7"
+    },
+    "Helene-3.8.1.zip": {
+      "size": 610094034,
+      "sha256": "df7e0c9c1bea0c699d0c6d6159a1c2bb0c10c355b707cb0759e0ea3848a188c8"
+    },
+    "Helene-3.8.1-linux-x86_64.zip": {
+      "size": 956512454,
+      "sha256": "554e85ff5048dc9343c835a551099dec493c867832ad1d546beb44130143366d"
+    },
+    "Helene-3.8.1-fedora-x86_64.zip": {
+      "size": 959540345,
+      "sha256": "c411504087c61edb0337a01b1cad7ee44ea0f1528c968332bb49ddd5569851eb"
+    },
+    "Helene-3.8.1-server-linux-arm64.zip": {
+      "size": 21202817,
+      "sha256": "ac1d7627564ddb0600d88b9c95e7e34e52863ad4ab3f3ab061d951a1c16ed0b0"
+    },
+    "Helene-3.8.1-macos-arm64.zip": {
+      "size": 352713480,
+      "sha256": "a399ec2a26d7ea697d721ae20bb1599832a2ab5cefd4e20038a6997619b9ef5f"
+    },
+    "Helene-3.8.1-macos-x86_64.zip": {
+      "size": 353904390,
+      "sha256": "d0796ab407cfc40d62d16beeaa70a30ef471a94f394ade22e85c643e4d682695"
+    },
+    "Helene-3.8.1-fedora-x86_64.zip.sha256": {
+      "size": 97,
+      "sha256": "a097c09d39a92391265441b3e714f15f562a99cf1a49cdb98a58caaa5ba61533"
+    },
+    "Helene-3.8.1-linux-x86_64.zip.sha256": {
+      "size": 96,
+      "sha256": "797931fa4b199f7333ec0bb287ba123d79050c0790eab9653ccdcb06bb6a1501"
+    },
+    "Helene-3.8.1-macos-arm64.zip.sha256": {
+      "size": 95,
+      "sha256": "81b4ed46c70124718263351021cd19feaa9686b5d2e28753e105ef49060686e8"
+    },
+    "Helene-3.8.1-macos-x86_64.zip.sha256": {
+      "size": 96,
+      "sha256": "94b0edb02f38c542912a443b9e5a98cca06d3a07b90e96866ceba494912858d2"
+    },
+    "Helene-3.8.1-server-linux-arm64.zip.sha256": {
+      "size": 102,
+      "sha256": "d1a2f93a6f04f14edd275d4ef782a71b675882134644eeb9862e9e9a6f7c0bf8"
+    },
+    "Helene-3.8.1-source.zip.sha256": {
+      "size": 90,
+      "sha256": "87113cc2065190b8a7fc102effc325310a96187d1e3cf023715e3bff3561f5aa"
+    },
+    "Helene-3.8.1.zip.sha256": {
+      "size": 83,
+      "sha256": "760d3e4958d1f1bd114d094d4d670a7bd80479ca506e55c5f42b1fe7d02bb762"
+    },
+    "SHA256SUMS": {
+      "size": 659,
+      "sha256": "e5ece32f4de3ac526055c030ad20208739754c4f4dffab2b0373ae81dceb4e18"
+    }
+  },
+  "inputs": {
+    "windows-x86_64": {
+      "id": 18055561462,
+      "sha256": "64be5e26d62b6056481ebbe0c194258484bf35c2592839006b463506be1a652e",
+      "bytes": 688123108,
+      "run": 52306997341,
+      "asset": "Helene-3.8.1.zip"
+    },
+    "debian-x86_64": {
+      "id": 18055940735,
+      "sha256": "f9eef2a6a0b842528b008d79635454aa4f8dbd06a7b94575755f305863513ab9",
+      "bytes": 1034541428,
+      "run": 52306997341,
+      "asset": "Helene-3.8.1-linux-x86_64.zip"
+    },
+    "fedora-x86_64": {
+      "id": 18054882399,
+      "sha256": "b8c47dcbbae2eee3a6192dedeb06a8f6cc289cbcd5b0ec6ae7c343eedee2cdb5",
+      "bytes": 1037569322,
+      "run": 52306997341,
+      "asset": "Helene-3.8.1-fedora-x86_64.zip"
+    },
+    "server-linux-arm64": {
+      "id": 18055027829,
+      "sha256": "a9e4d860fc870db7c428da370d4b7b6c15e9dff1164625008c2933015b24703a",
+      "bytes": 99231837,
+      "run": 52306997341,
+      "asset": "Helene-3.8.1-server-linux-arm64.zip"
+    },
+    "macos-arm64": {
+      "id": 18057343060,
+      "sha256": "b59b526e07acd0372df2705249dc76ab5c3e130a28a159e27219063375df41f6",
+      "bytes": 430742422,
+      "run": 52313099315,
+      "asset": "Helene-3.8.1-macos-arm64.zip"
+    },
+    "macos-x86_64": {
+      "id": 18055209268,
+      "sha256": "ffcdf72c97c384812e466964c74807ac06c7dae8befcdc3ac05820f15a7ff73f",
+      "bytes": 431933344,
+      "run": 52306997341,
+      "asset": "Helene-3.8.1-macos-x86_64.zip"
+    }
+  },
+  "id": 500995346,
+  "name": "H\u00e9l\u00e8ne 3.8.1",
+  "body": "716e350e85ec329b3339b5b5397829529673c419c55ce57721b7379d439bc0b8",
+  "commit": "4bfc79e43e8b143f12226e7ec7c4fd035d29eaad"
+}
