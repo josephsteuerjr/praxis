@@ -1142,6 +1142,15 @@ def _with_interrupted_inbox(checkpoint: dict, model_input: dict) -> dict:
     tape = model_input.get("keat_economy_legacy_messages", model_input["messages"])
     if not isinstance(tape, list):
         raise ResumeEvidenceError("interrupted canonical messages are malformed")
+    if 'forks_members' in model_input:
+        # The offered suffix can contain a FIFO address absent from the old
+        # checkpoint, even when a new prefix requires re-selection on entry.
+        checkpoint = dict(checkpoint, forks_members=model_input['forks_members'])
+    if model_input.get('forks_frame') != checkpoint.get('forks_frame'):
+        # A refreshed group request deliberately has a new prefix. The old
+        # exact checkpoint still owns effects and the saved offering. Re-select
+        # the current room again on entry; never splice a stale FIFO suffix.
+        return checkpoint
     original = checkpoint["messages"]
     extra = tape[len(original):]
     if not any(isinstance(row, dict) and row.get("role") == "user"
@@ -2132,7 +2141,9 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
 
         import work_closing
         consumed_wait_row = None
-        if latest_checkpoint is not None and (hourly_closing or work_closing.linked(context)):
+        if latest_checkpoint is not None and (hourly_closing or work_closing.linked(context)
+                                              or (context.kind == 'task_window' and context.work_alarm_id
+                                                  and context.work_id)):
             consumed_wait_row = _landed_wait(events, latest_checkpoint["seq"])
             if consumed_wait_row is not None:
                 if not hourly_closing and _checkpoint_control(checkpoint) != consumed_wait_row["details"].get("task_control"):
@@ -2163,7 +2174,27 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 raise ResumeEvidenceError("checkpoint ordering crosses an unfinished model request")
             if outstanding:
                 raise ResumeEvidenceError("unfinished model request coexists with outstanding tools")
-            if checkpoint.get("schema") == CHECKPOINT_SCHEMA_V2:
+            # An ordinary work window can lose its first answer after a wait,
+            # too. Re-create the wake (including pending owner notices) only
+            # for the same, demonstrably consumed closing word. An interrupted
+            # tool or a control pause must not be turned into a wake.
+            if consumed_wait_row is None and context.kind in work_loop.WORK_KINDS:
+                control = _checkpoint_control(checkpoint)
+                if control and control['action'] == 'wait':
+                    landed = _landed_wait(events, latest_checkpoint['seq'])
+                    if (landed and landed['seq'] < newest_model_event['seq']
+                            and landed.get('from_status') == 'running'
+                            and landed['details'].get('task_control') == control):
+                        checkpoint = _checkpoint_after_her_word(
+                            checkpoint, _her_word_wait(landed), landed['at'])
+            # An exit refusal checkpoints the inert call/result pair even
+            # without a tool-profile ledger. The next request can already
+            # contain a new addressed message. Use the same exact-prefix
+            # recovery as v2; never splice unverified tool blocks.
+            refused_chat = context.kind == 'chat_turn' and any(
+                e['kind'] == 'work_exit_refused' and e['seq'] < latest_checkpoint['seq']
+                for e in events)
+            if checkpoint.get("schema") == CHECKPOINT_SCHEMA_V2 or refused_chat:
                 latest_input = next(row for row in reversed(model_frontier)
                                     if row.get("call_id") == newest_model_event["call_id"]
                                     and row["kind"] in {"model_input", "model_input_fallback"})
@@ -2175,7 +2206,11 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 if (latest_input["kind"] == "model_input_fallback"
                         and interrupted_input.get("reason") != "keat_final_revocation"):
                     raise ResumeEvidenceError("interrupted model input fallback has an invalid reason")
-                if context.kind == "chat_turn":
+                # An explicitly withheld FIFO item still belongs to the runner's
+                # successor, not to the interrupted checkpoint or its wake keys.
+                if context.kind == "chat_turn" and not any(
+                        row['kind'] == 'model_failed' and row.get('group_not_dispatched')
+                        and row.get('call_id') == latest_input['call_id'] for row in events):
                     checkpoint = _with_interrupted_inbox(checkpoint, interrupted_input)
             outbound = restore_outbound_descriptors(
                 checkpoint, run_id=run_id, allowed_roots=outbound_roots,

@@ -193,7 +193,18 @@ class EpochSummaryPolicy(Base):
         self.assertIn('General root', text)
         self.assertIn('General artifact', text)
         self.assertNotIn('separate real topic', text)
-        self.assertTrue(turns)
+        # Only archive evidence so far. Neither residue is live speech.
+        self.assertEqual(turns, ())
+        self.assertEqual([o['row']['message_id'] for o in selected['residuals']], [100, 102])
+        for mid, body in ((100, 'General root'), (102, 'General artifact'), (6, 'separate real topic')):
+            ml.record_message(FORUM if mid != 6 else f'{FORUM}__topic__5', 'Alice: '+body,
+                              actor='Alice', direction='in', source_id=str(mid), ts=float(mid), is_dm=False)
+        with mock.patch.object(runner, '_route_from_state', return_value=route):
+            confirmed = {}
+            text, turns = runner._group_context_frozen(FORUM, {'context_hot': 1}, epoch_sink=confirmed)
+        self.assertEqual([t[1] for t in turns], ['Alice: General root', 'Alice: General artifact'])
+        self.assertNotIn('separate real topic', text)
+        self.assertEqual(confirmed['hot_scope']['shown_rows'], 2, confirmed['hot_scope'])
 
     def test_effective_cap_respects_room_policy_and_optional_dossier_ceiling(self):
         self.assertEqual(agent._summary_context_budget(ROOM), 2200)

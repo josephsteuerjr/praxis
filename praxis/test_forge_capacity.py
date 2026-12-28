@@ -182,6 +182,90 @@ class Admission(unittest.TestCase):
         self.assertEqual(self.spawn.call_count, 0)
         self.assertFalse((child/'result.json').exists())
 
+    def test_wait_lends_only_selected_scout_the_slot_not_the_writer_lease(self):
+        forge._save_task(dict(self.task, max_active_workers=1))
+        parent = self.unit()
+        pp = str(parent / 'request.json')
+        first, selected, last = ['agent-' + char * 8 for char in 'bcd']
+        for aid in (first, selected, last):
+            queued = forge.agent(self.tid, 'spawn', agent_id=aid, role='scout', brief='read',
+                                 _parent_request_path=pp)
+            self.assertIn('Queued ' + aid, queued)
+            self.assertIn('action="wait"', queued)
+        self.assertFalse(forge.tick_queued(self.tid))
+
+        def finish(script, path, log):
+            self.assertEqual(path.parent.name, selected)
+            self.assertIn('yielded', forge._admission_reason(self.tid, pp))
+            self.assertIn('read-oriented', forge._admission_reason(self.tid, str(path), general=True))
+            self.assertIn('exhausted', forge._agent_capacity(self.tid, dict(id=first, role='scout')))
+            result = path.parent / 'result.json'
+            forge._atomic_json(result, dict(status='done', result='evidence'))
+            forge._atomic_json(path.parent / 'root-released.json', dict(
+                unit_id=selected, result_sha256=forge._result_identity(result)))
+            return 782
+
+        self.spawn.side_effect = finish
+        receipt = json.loads(forge.agent(self.tid, 'wait', agent_id=selected, _parent_request_path=pp))
+        self.assertEqual(receipt['status'], 'settled')
+        self.assertEqual(receipt['result']['result'], 'evidence')
+        self.assertFalse(forge._admission_reason(self.tid, pp, general=True))
+        self.assertFalse(forge.tick_queued(self.tid))
+        forge._atomic_json(parent / 'result.json', dict(status='done'))
+        forge.release_worker_root(pp)
+        self.assertFalse(forge.tick_queued(self.tid))
+        self.spawn.assert_called_once()
+        for aid in (first, last):
+            child = parent.parent / aid
+            self.assertIn('terminal', forge._read_json(child / 'request.json')['queued_reason'])
+            self.assertEqual(forge.control(self.tid, 'stop', aid)['status'], 'settled')
+            self.assertTrue(forge._read_json(child / 'result.json')['never_started'])
+
+    def test_read_only_wait_never_lends_a_writer_and_ignores_unrelated_jobs(self):
+        self.patch('tick_queued', mock.Mock(side_effect=AssertionError('no launch expected')))
+        parent = self.unit(role='reviewer')
+        pp = str(parent / 'request.json')
+        child = self.unit('agent-bbbbbbbb', role='scout', parent=parent.name, result=dict(status='done'))
+        forge.release_worker_root(child/'request.json')
+        editor = self.unit('agent-cccccccc', parent=parent.name, status='queued')
+        grandchild = self.unit('agent-dddddddd', parent=child.name, role='reviewer', result=dict(status='done'))
+        forge.release_worker_root(grandchild/'request.json')
+        for forbidden in (editor, grandchild):
+            receipt = json.loads(forge.agent(self.tid, 'wait', agent_id=forbidden.name, _parent_request_path=pp))
+            self.assertEqual(receipt['status'], 'refused')
+        self.assertFalse((parent/'handoff.json').exists())
+        writer = self.unit('agent-eeeeeeee')
+        forge._atomic_json(self.directory/'processes/proc-aaaaaaaa/request.json', dict(
+            id='proc-aaaaaaaa', task_id=self.tid, parent_unit_id=writer.name, status='running'))
+        self.assertTrue(forge._detached_writer_reason(self.tid))
+        receipt = json.loads(forge.agent(self.tid, 'wait', agent_id=child.name, _parent_request_path=pp))
+        self.assertEqual(receipt['status'], 'settled')
+        self.assertTrue(forge._detached_writer_reason(self.tid))
+
+    def test_dead_reader_without_bound_checkpoint_cannot_lend_its_slot(self):
+        parent = self.unit(role='reviewer')
+        child = self.unit('agent-bbbbbbbb', role='scout', parent=parent.name, status='queued')
+        forge._atomic_json(parent/'handoff.json', dict(state='waiting', child_unit_id=child.name))
+        with mock.patch.object(forge, '_writer_ended', side_effect=lambda path: path == parent):
+            self.assertFalse(forge.tick_queued(self.tid))
+        self.assertIn('exited before handing off', forge._read_json(child/'request.json')['queued_reason'])
+        self.spawn.assert_not_called()
+
+    def test_read_wait_pause_fence_keeps_queued_child_unlaunched(self):
+        forge._save_task(dict(self.task, max_active_workers=1))
+        parent = self.unit(role='scout')
+        child = self.unit('agent-bbbbbbbb', role='reviewer', parent=parent.name, status='queued')
+        real_tick = forge.tick_queued
+        def pause(tid):
+            forge._atomic_json(self.directory / 'control.json', {'action': 'pause'})
+            return real_tick(tid)
+        with mock.patch.object(forge, 'tick_queued', side_effect=pause):
+            receipt = json.loads(forge.agent(self.tid, 'wait', agent_id=child.name,
+                                             _parent_request_path=str(parent/'request.json')))
+        self.assertIn('pause-fenced', receipt['reason'])
+        self.assertEqual(forge._read_json(parent/'handoff.json')['state'], 'waiting')
+        self.spawn.assert_not_called()
+
     def test_finish_cannot_lose_unpublished_reservation_and_cancel_can_close_it(self):
         self.plan(1)
         with mock.patch.object(forge, 'agent', side_effect=InterruptedError):

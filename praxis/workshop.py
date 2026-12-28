@@ -142,7 +142,7 @@ def _resolve_write(path: str, proposal_id: str = "") -> tuple[Path | None, str]:
     first = rel.parts[0] if rel.parts else ""
     if first not in WRITE_ZONES and rel.parts != ("CODEMAP.md",):
         return None, ("ядро — через предложение: proposal(action=start) → правки в его worktree "
-                      "(передай proposal_id) → proposal(action=submit). Без него пишу только в "
+                      "(передай proposal_id) → proposal(action=test) и coding_review → proposal(action=submit). Без него пишу только в "
                       "workspace/, soul/, memory/ и CODEMAP.md.")
     return cand, ""
 

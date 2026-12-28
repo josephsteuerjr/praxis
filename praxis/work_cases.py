@@ -148,6 +148,11 @@ def forge_receipt(row) -> dict | None:
 def _arm(row, args):
     c = row['continuity']
     mode = args.get('wait_for', 'ready')
+    import work_exit
+    if mode == 'manual' and work_exit.enabled():
+        _check(c['reason'].strip(), 'manual needs reason. ' + work_exit.WARNING)
+    if mode == 'ready' and work_exit.enabled() and c.get('claim'):
+        _check(args.get('next_move'), 'ready needs an explicit next_move on return')
     _check(mode in ('ready', 'manual', 'time', 'message', 'document', 'forge', 'all'), 'invalid wait_for')
     c.pop('workers', None)
     c.pop('time_rule', None)
@@ -260,7 +265,12 @@ def _admit(ctx, row, wid):
 
 def _decide(ctx, row, action, args):
     c = row['continuity']
+    import work_exit
     withdrawing = action == 'cancel' and c['report'].get('state') in ('ready', 'queued')
+    if work_exit.enabled() and action == 'cancel':
+        _check(args.get('reason', '').strip(), 'cancel needs reason. ' + work_exit.WARNING)
+        _check(withdrawing or not c['report_required'],
+               'report still owed; use finish with evidence and report_text or defer')
     _check(row['status'] not in store.TERMINAL and (withdrawing or (not c['report'] and row['status'] != 'verifying')),
            'case closed or handed to delivery')
     _check(type(args.get('revision')) is int and args['revision'] == row['revision'],
@@ -268,6 +278,12 @@ def _decide(ctx, row, action, args):
     if ctx.work_id:
         _check(ctx.work_id == row['id'] and c['claim'].get('run_id') == ctx.run_id,
                'return no longer owns this case')
+    if withdrawing and 'notice_revision' in c['report'] and work_exit.enabled():
+        # Withdraw just this transmission. The author, reason and trigger of
+        # the defer (including an input that already arrived) are still live.
+        from work_delivery import withdraw_notice
+        withdraw_notice(row, ctx.run_id, args['reason'])
+        return
     c['reason'] = args.get('reason', '')
     if action in ('revise', 'defer'):
         _check('wait_for' in args or (action == 'revise' and ('next_move' in args or 'goal' in args)),
@@ -396,5 +412,5 @@ def execute(ctx, action, *, _call_id='', **kwargs) -> dict:
             _decide(ctx, row, action, args)
         row['continuity']['decisions'][key] = request
         return _save(row, body, before, action, run_id=ctx.run_id, call_id=_call_id,
-                     reason=row['continuity']['reason'], request_sha256=request,
+                     reason=args.get('reason', ''), request_sha256=request,
                      goal=row['goal'], next_move=row['continuity']['next_move'])

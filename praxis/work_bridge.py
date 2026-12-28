@@ -64,6 +64,10 @@ def start(base, execution, ctx, channel, choice, goal, options):
                 if not root:
                     run_manager._atomic_json(refusal, {"response": result})
                     return result
+        import work_exit
+        if work_exit.enabled():
+            import agent
+            work_exit.bind(agent._runs(), ctx, origin['call_key'], root, kind='accept')
         try:
             row = work.materialize(base, root)
             # The start receipt is immutable. Never echo a later private decision on group retry.
@@ -204,10 +208,40 @@ def decide(base, root, execution, ctx, choice, manager):
         except (OSError, ValueError, KeyError, TypeError, run_manager.RunError):
             return False
 
-    return _json(work.decide(base, root, execution, ctx, choice,
-                             resolve_result=lambda fact: verify(base, fact),
-                             verify_shown=verify_shown, manager=manager,
-                             reconcile=lambda row, keys: work_return.reconcile(base, row, manager, keys)))
+    import work_exit
+    if work_exit.enabled() and isinstance(choice, dict) and isinstance(choice.get('action'), str) and choice['action'] in work.CHOICES:
+        # A previous sibling can expose a new result without changing TASK.md
+        # (payload pages). Its text has not yet reached the deciding model.
+        for event in manager.iter_events(ctx.run_id, strict=True, reverse=True):
+            if event['kind'] == 'model_output':
+                break
+            if (event['kind'] == 'work_exit_subject' and event['source'] == 'poll'
+                    and event['subject'] == root):
+                raise work.Conflict('Сначала прочти новый результат. Решение вызови отдельно после чтения.')
+        linked = work_return._LINKED_GOAL.fullmatch(ctx.goal or '')
+        if linked and linked[1] != root and (work.last_decision(row) or {}).get('condition') == 'manual':
+            raise work.Conflict('Ручная пауза другого дела: resume explicitly — явно возобнови его в отдельном личном окне.')
+    if work_exit.enabled() and isinstance(choice, dict) and choice.get('action') in ('defer', 'drop', 'block', 'finish'):
+        linked = work_return._LINKED_GOAL.fullmatch(ctx.goal or '')
+        if linked and linked[1] != root and any(p.get('return_root') == linked[1]
+                and p['origin']['run_id'] == ctx.run_id for item in row['results'].values()
+                for p in item.get('polls', ())):
+            raise work.Conflict('Здесь открыт результат другого дела. Его остановка прервёт текущий ход. '
+                                'Выбери для него continue и linked_window, реши в отдельном окне.')
+    if work_exit.enabled() and isinstance(choice, dict) and (
+            (claim.get('run_id') == ctx.run_id and choice.get('action') in ('block', 'defer', 'finish', 'drop'))
+            or (row.get('report') and choice.get('action') in ('block', 'finish', 'drop'))):
+        work_exit.before_seal(base, ctx, manager, root)
+    decision = work.decide(base, root, execution, ctx, choice,
+                           resolve_result=lambda fact: verify(base, fact),
+                           verify_shown=verify_shown, manager=manager,
+                           reconcile=lambda row, keys: work_return.reconcile(base, row, manager, keys))
+    repaired = (decision.get('problem') or {}).get('reconciled_run') or {}
+    if (decision['action'] in ('continue', 'resume') or
+            (decision['action'] == 'reconcile' and decision['phase'] in ('ready', 'active', 'waiting')
+             and repaired.get('proof') and repaired.get('run_unverified'))):
+        work_exit.bind(manager, ctx, execution['call_id'], root)
+    return _json(decision)
 
 
 
@@ -238,6 +272,74 @@ def poll_response(origin, fact, out):
     return marker, out + "\n" + marker + "\n" + _json(summary)
 
 
+def _read_hold(execution, linked, row, fact, origin, *, page=None, preview=False):
+    """Refuse locally before a new read can strand this or another window."""
+    import agent
+    import work_return
+    foreign = linked and linked[1] != fact['root']
+    if foreign and (row['phase'] in work.STOPPED or row.get('claim')):
+        return '[work] Другое дело остановлено или занято. Проверь status отдельно.'
+    if row['author_phase'] in work.PAUSED:
+        return '[work] Дело на паузе. Сначала явно возобнови его (resume) или дождись условия.'
+    if (foreign and row.get('report')) or execution.get('_decision_tools') is False:
+        item = row['results'].get(fact['key'], dict(fact=fact))
+        if preview or work_return.needs_decision(agent._runs(), item, origin, row, page):
+            return ('[work] Первое чтение для обещанного отчёта открой в личном окне этого дела.'
+                    if foreign and row.get('report') else
+                    '[work] Для нового чтения нужны прямые coding_session и remind_self. Сверь профиль следующего окна.')
+    return ''
+
+
+SELECTOR_ERROR = '[work] Use the exact task_id and lowercase action without padding.'
+
+
+def canonical_read(tid, action):
+    # Forge strips and lowercases selectors; the evidence journal must instead
+    # match the exact arguments the model saw. Never render under two identities.
+    return (isinstance(tid, str) and tid == tid.strip() and tid not in ('', '.', '..')
+            and '/' not in tid and '\\' not in tid and ':' not in tid
+            and isinstance(action, str) and action == action.strip().lower())
+
+
+def review_route(base, tid, *, launching=False):
+    """Only aggregate status can present a linked review, not a launch or a child."""
+    if not isinstance(tid, str) or not work.ROOT.fullmatch(tid):
+        return None
+    try:
+        task = work.task(base, tid)
+    except FileNotFoundError:
+        return None  # Keep the original Forge diagnostic for a missing task.
+    if launching:
+        return tid if task.get('linked_work') else None
+    if not task.get('self_review') or not task.get('coordinator_task_id'):
+        return None
+    root = task['coordinator_task_id']
+    if work.ROOT.fullmatch(root) and work.task(base, root).get('linked_work'):
+        return review_pointer(root, task['coordinator_review_id'])
+
+
+def review_pointer(root, rid, **detail):
+    return _json(dict(**detail, read_via=dict(tool='coding_review', action='status',
+                                              task_id=root, review_id=rid),
+                      hint='Открой общий итог напрямую. Отдельный критик не заменяет ревью.'))
+
+
+def nested_hold(base, ctx, tid):
+    """Diagnostics have no direct proof, so cannot prove a cross-case reread."""
+    import work_exit
+    import work_return
+    if not work_exit.enabled() or not isinstance(tid, str) or not work.ROOT.fullmatch(tid):
+        return ''
+    linked = work_return._LINKED_GOAL.fullmatch(getattr(ctx, 'goal', '') or '')
+    if linked and linked[1] != tid:
+        try:
+            if work.task(base, tid).get('linked_work'):
+                return '[work] Диагностику другого дела открой в его окне.'
+        except (OSError, ValueError, work.Conflict):
+            return '[work] Не удалось сверить другое дело. Проверь status отдельно.'
+    return ''
+
+
 def poll(base, execution, ctx, tid, uid, render, *, tool="coding_agent"):
     """Render once, within a verified version. Never certify a pre-rendered string."""
     if not callable(render):
@@ -249,12 +351,18 @@ def poll(base, execution, ctx, tid, uid, render, *, tool="coding_agent"):
                      "coding_review": ("status", "review_id"),
                      "coding_verify": ("poll", "verification_id")}[tool]
     default = "status" if tool == "coding_review" else ""
-    if not uid or (args.get("action", default), args.get("task_id"), args.get(field)) != (
+    if not uid or (args.get("action") or default, args.get("task_id"), args.get(field)) != (
             action, tid, uid):
         return render()
     try:
         origin = work._identity(execution, ctx, tool, args)
     except work.Conflict:
+        if tool == 'coding_agent' and (hold := nested_hold(base, ctx, tid)):
+            return hold
+        import work_exit
+        if (tool == 'coding_review' and work_exit.enabled() and isinstance(uid, str)
+                and uid.startswith('review-') and review_route(base, tid, launching=True)):
+            return review_pointer(tid, uid)
         return render()
     fact, matches = receipts.prepare_poll(base, tid, uid, tool)
     out = render()
@@ -262,30 +370,80 @@ def poll(base, execution, ctx, tid, uid, render, *, tool="coding_agent"):
         return out
     import work_return
     linked = work_return._LINKED_GOAL.fullmatch(getattr(ctx, "goal", "") or "")
+    import work_exit
+    guarded = bool(linked or work_exit.enabled())
     if not receipts.Outcome.read(fact).can_finish_wait:
-        if not (linked and tool == "coding_agent" and receipts.worker_result_rendered(out)
-                and work.task(base, tid).get("linked_work")):
+        # A nested worker reports to its immediate parent. Its diagnostic
+        # poll, even in a return, isn't evidence for the coordinator.
+        if tool == 'coding_agent' and fact.get('reason') == 'nested_unit':
+            if linked and receipts.lookup(base, tid, uid).get('reason') != 'nested_unit':
+                return '[work] При чтении изменилась связь исполнителя. Сверь status.'
+            return nested_hold(base, ctx, tid) or out
+        # A critic can finish before Forge publishes the common result. Keep
+        # progress visible, but do not expose an unbound full report as a read.
+        if (work_exit.enabled() and tool == 'coding_review' and work.ROOT.fullmatch(tid)
+                and isinstance(uid, str) and uid.startswith('review-')):
+            view = json.loads(out)
+            critics = view.get('critics') or []
+            if (any('report' in part or 'unverified_notes' in part for part in critics)
+                    or view.get('unverified_checkpoint_notes')) and work.task(base, tid).get('linked_work'):
+                return _json(dict(task_id=tid, id=uid, result_pending=True,
+                                  executions=[part.get('execution') for part in critics],
+                                  reason=fact.get('reason'),
+                                  hint='Общая квитанция не подтверждена. Сверь status после публикации результата.'))
+        # Host/Windows Forge tasks can be polled but cannot own a linked card.
+        if not (guarded and tool == "coding_agent" and receipts.worker_result_rendered(out)
+                and work.ROOT.fullmatch(tid) and work.task(base, tid).get("linked_work")):
             return out
         # The worker may have finished inside render(). Bind these exact bytes
         # or refuse them locally. Never render a second time or rebind a prior result.
         completed = receipts.completed_worker_poll(base, tid, uid, fact)
+        if not completed and work_exit.enabled():
+            return '[work] Нет подтверждённого результата исполнителя. Сверь status и состояние остановки.'
         work._check(completed, "unconfirmed worker result during linked poll")
         fact, matches = completed
     preview = not matches(out)
-    if preview and not (linked and matches(out, preview=True)):
-        if linked and work.task(base, fact["root"]).get("linked_work") and (
+    if preview and not (guarded and matches(out, preview=True)):
+        if guarded and work.ROOT.fullmatch(fact["root"]) and work.task(base, fact["root"]).get("linked_work") and (
                 tool != "coding_agent" or fact["kind"] == "worker"):
+            if work_exit.enabled():
+                return '[work] Редакция изменилась во время чтения. Сверь status.'
             raise work.Conflict("linked poll changed during rendering")
         return out
     try:
-        if not _row(base, fact["root"], ctx):
+        row = _row(base, fact["root"], ctx)
+        if not row:
             return out
         marker, text = ("", out) if preview else poll_response(origin, fact, out)
+        # A short answer can fit in a preview that omits its trace. It changes
+        # the reader's decision, never the evidence used to certify completion.
+        answer = preview and work_exit.enabled() and 'result' in json.loads(out.partition('\n--- worker log ---\n')[0])
         inline = dict(origin=origin, marker=marker, response_sha256=work.digest(text))
         if linked:
             inline["return_root"] = linked[1]
             if preview:
                 inline["preview_only"] = True
+        if work_exit.enabled() and (not linked or linked[1] != fact['root']):
+            import agent
+            if (work.last_decision(row) or {}).get('condition') == 'manual':
+                # A read of an already presented version belongs to the reader's
+                # journal. It must not revise the paused task, even for a poll.
+                try:
+                    repeat = not preview and work_return.manual_repeat(base, row, agent._runs(), fact, out)
+                except (work.Conflict, run_manager.RunError, OSError):
+                    return '[work] Не удалось сверить прежнее чтение. Пауза сохранена.'
+                if not repeat:
+                    return '[work] Ручная пауза. Новое чтение требует явного resume в личном окне.'
+                execution['_linked_poll'] = dict(root=fact['root'], key=fact['key'], reread=inline)
+                return text
+            if hold := _read_hold(execution, linked, row, fact, origin, preview=preview):
+                return hold
+            if preview and not linked:
+                if answer:
+                    if work.barrier.withhold_poll(row, fact, inline):
+                        return '[work] Первый показ сохранён за комплектом.'
+                    _bind_read(base, ctx, origin, fact, row['results'].get(fact['key'], dict(fact=fact)), preview=True)
+                return out
         item = work.observe(base, fact, inline=inline)
         if item is None:
             return "[work] Предыдущий возврат ещё закрывается. Дождись его завершения и проверь результат снова."
@@ -295,11 +453,74 @@ def poll(base, execution, ctx, tid, uid, render, *, tool="coding_agent"):
         if linked:
             work._check(inline in item["polls"], "linked poll not recorded")
             execution["_linked_poll"] = dict(root=fact["root"], key=fact["key"])
+        if not preview or answer:
+            _bind_read(base, ctx, origin, fact, item, preview=preview)
         return text
     except work.Conflict:
-        if linked:
+        if guarded:
             raise
         return out
+
+
+def _bind_read(base, ctx, origin, fact, item, page=None, *, preview=False):
+    import work_exit
+    if not work_exit.enabled():
+        return
+    import agent
+    import work_return
+    row = work.read(base, fact['root'])
+    manager = agent._runs()
+    if page is not None:
+        manager.append_event_once(ctx.run_id, 'work_exit_page', 'page:' + origin['call_key'],
+                                  origin=origin, result_key=fact['key'], subject=fact['root'])
+    if preview:
+        manager.append_event_once(ctx.run_id, 'work_exit_answer', 'answer:' + origin['call_key'],
+                                  origin=origin, result_key=fact['key'], subject=fact['root'])
+    if work_return.needs_decision(manager, item, origin, row, page, preview=preview):
+        work_exit.bind(manager, ctx, origin['call_key'], fact['root'], kind='poll', revision=row['revision'])
+
+
+def result_page(base, execution, ctx, tid, uid, text):
+    """Direct, pinned result pages affect exit only, never evidence for finish."""
+    if not execution or not isinstance(text, str):
+        return text
+    args = execution.get('args') or {}
+    try:
+        origin = work._identity(execution, ctx, 'coding_agent', args)
+        page = json.loads(text)
+    except (work.Conflict, json.JSONDecodeError):
+        return nested_hold(base, ctx, tid) or text
+    if (not isinstance(page, dict) or not page.get('text') or args.get('kind') != 'result'
+            or args.get('action') != 'payload' or args.get('task_id') != tid or args.get('agent_id') != uid):
+        return text
+    fact = receipts.recover(base, tid, uid)
+    if not fact.get('verified'):
+        if (fact.get('reason') != 'nested_unit' and work.ROOT.fullmatch(tid)
+                and work.task(base, tid).get('linked_work')):
+            return '[work] Нет подтверждённого результата. Сверь status.'
+        return nested_hold(base, ctx, tid) or text
+    if fact.get('kind') != 'worker' or not _row(base, fact['root'], ctx):
+        return text
+    if page.get('sha256') != fact['result_sha']:
+        return '[work] Редакция изменилась. Сверь poll и открой страницу заново.'
+    # A Forge page can exceed the host's inline budget. Return a real cursor
+    # instead of letting ResultRef silently remove the middle of the page.
+    import context_policy
+    budget = context_policy.inline_chars()
+    while len(text) > budget and len(page['text']) > 1:
+        page['text'] = page['text'][:len(page['text']) // 2]
+        page['next_offset'] = page['offset'] + len(page['text'])
+        text = json.dumps(page, ensure_ascii=False)
+    row = work.read(base, fact['root'])
+    if (work.last_decision(row) or {}).get('condition') == 'manual':
+        return '[work] Ручная пауза. Для постраничного чтения сначала явно возобнови дело (resume).'
+    item = row['results'].get(fact['key'], dict(fact=fact, polls=[]))
+    import work_return
+    linked = work_return._LINKED_GOAL.fullmatch(ctx.goal or '')
+    if hold := _read_hold(execution, linked, row, fact, origin, page=page):
+        return hold
+    _bind_read(base, ctx, origin, fact, item, page)
+    return text
 
 
 PILOT_GUIDE = (
@@ -347,6 +568,8 @@ def strict_work_variants(schema):
     extra = ("report_required", "report_text", "cancel_reason", "resume_barrier")
     if "blocked_by" in fields:
         extra += ("blocked_by",)
+    if 'automatic_return' in fields:
+        extra += ('automatic_return',)
     legacy = {k: v for k, v in fields.items() if k not in extra}
     if "blocked_by" in fields:
         legacy['action'] = dict(fields['action'], enum=[a for a in fields['action']['enum']
@@ -372,7 +595,11 @@ def describe_pilot(tools, reminder, agenda_tool):
                         "текущую revision, причину и следующий шаг. Пауза без условия бессрочна. "
                         "После retryable выбери continue для новой попытки. При needs_reconciliation "
                         "сначала проверь источник и ход. reconcile с revision и reason повторно сверит "
-                        "их без смены решения. При конфликте укажи в results действующий ключ каждого "
+                        "их без смены решения. Вложенный poll — диагностика, не ключ для finish. Если прежний "
+                        "возврат прервался на таком poll, сначала проверь журнал. Только при доказанном отказе "
+                        "сверь сам вызов через reconcile_run, отдельно закрой прерванный ход, затем work.reconcile "
+                        "в личном окне. Через linked_window прочти сохранённый результат прямого исполнителя; "
+                        "не повторяй спорную операцию. При конфликте укажи в results действующий ключ каждого "
                         "спорного исхода. Снять паузу можно только через resume или её условие."),
         "properties": {
             "action": {"type": "string", "enum": ["accept", "continue", "defer", "block",
@@ -442,6 +669,14 @@ def describe_pilot(tools, reminder, agenda_tool):
                                       "success_criteria. Один полный результат Forge применим к нескольким "
                                       "критериям. Личные наблюдения привязаны к одному критерию."},
         }}
+    import work_exit
+    if work_exit.enabled():
+        fields = props['work']['properties']
+        fields['automatic_return'] = dict(type='boolean', description=(
+            'Только defer: false для явной ручной паузы, без resume_on/resume_barrier, results=[]. '
+            'Обещанный отчёт остаётся. Иначе оставь null.'))
+        fields['next_move']['description'] = 'Следующий шаг или вопрос, к которому хочешь вернуться.'
+        fields['resume_on']['description'] = 'Только defer до события: точный target открытого ожидания.'
     previous = reminder["input_schema"]["properties"]
     kinds = previous["kind"]
     reminder["input_schema"] = dict(reminder["input_schema"], properties={

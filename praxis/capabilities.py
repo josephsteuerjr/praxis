@@ -519,6 +519,10 @@ def state_snapshot():
 def snapshot(*, domain: str | None = None) -> dict:
     """Полный снимок возможностей (owner-взгляд). Кэш по отпечатку; модель не зовётся."""
     domain = domain or resident_skills.situation()
+    # policy() creates the defaults on first use. Include that first write
+    # in the cache key, just like the web-search config in _fingerprint.
+    if not selfdev.POLICY_FILE.exists():
+        selfdev.policy()
     fp = (_fingerprint(), domain)
     if _CACHE["fp"] == fp and _CACHE["snap"] is not None:
         return _CACHE["snap"]
@@ -666,14 +670,8 @@ def describe(scope: str = "owner", *, offered: list[str] | None = None,
             f"- мозг: {brain}; основной tool-loop без скрытого потолка; "
             f"вспомогательный read-only бюджет {lim['max_tool_iters']} итераций задаётся только "
             "на отдельные bounded-контуры; "
-            # ⚠ 27.07: «non-owner outbound проверяет только полномочие раскрыть данные»
-            # читалось как «весь мой исходящий проверяется — узко, но проверяется». Это
-            # неправда: проверяется ГОЛОС, а send_message/narrate/send_file идут мимо.
-            # Строка про судью тут первая, её читают вместо подробной ниже — значит именно
-            # она обязана нести оговорку, а не отсылать за ней вглубь.
-            "оценщика речи нет; на ГОЛОСЕ к non-owner проверяется только полномочие раскрыть "
-            "данные, а прямые тулы отправки идут мимо этой проверки (подробно — строка "
-            "outbound ниже)\n"
+            "что раскрыть аудитории, решаю я; вне лички владельца на ответе только кред-пол "
+            "(подробно — строка outbound ниже)\n"
             + (f"- расход сегодня: {spent}\n" if spent else "") +
             f"- тулы всегда: {', '.join(s['tools']['base'])}\n"
             # ⚠ Здесь стояло «owner-тулы (в личке с Егором)» — с 26.07 это неправда и

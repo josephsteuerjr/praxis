@@ -95,7 +95,7 @@ class ReviewIntegrity(unittest.TestCase):
     def _apply_full_diff(self):
         text = "x" * 13000 + "TAIL"
         destination = ("refs/heads/main", "main-sha")
-        proposal = {"status": "proposed", "branch": "proposal", "title": "проверка",
+        proposal = {"id": "p", "status": "proposed", "branch": "proposal", "title": "проверка",
                     "target_ref": destination[0], "target_old": destination[1],
                     "review": "Полное собственное ревью проверенного изменения, включая его конец.",
                     "reviewer_raw": "VERDICT: APPROVED", "fingerprint": selfdev._fingerprint(text),
@@ -130,7 +130,7 @@ class ReviewIntegrity(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("не удалось подготовить точный merge commit", result["msg"])
         stage.merge_tree.assert_called_once_with("main-sha", "proposal-sha")
-        stage.diff.assert_called_once_with("--binary", "main-sha...proposal-sha")
+        stage.diff.assert_called_once_with("--binary", "main-sha..tree-sha")
         review.assert_called_once()
         self.assertEqual(review.call_args.args[0], text)
 

@@ -69,7 +69,7 @@ def message_reassessment_prompt(task: dict) -> str:
     target = str(task.get("target") or task.get("target_id") or "")
     body = str(task.get("goal") or "")
     created = str(task.get("created") or "unknown")
-    author = str(task.get("author") or "praxis")
+    author = str(task.get("author") or "unknown")
     return (
         "A scheduled person-addressed intention is due for fresh reassessment.\n"
         f"Original target: {target}\n"
@@ -82,6 +82,24 @@ def message_reassessment_prompt(task: dict) -> str:
         "send (using an ordinary send tool), revise, defer, or let it go. Nothing is sent "
         "merely because the old due time arrived."
     )
+
+
+def wake_seed(goal: str, source, *, live: str = "") -> str:
+    """One rendering for creation receipts and live fallback. A wake is not
+    necessarily self-scheduled (owner/app tasks and direct event wakes)."""
+    task = source if type(source) is dict else {}
+    kind, author = task.get("kind"), task.get("author")
+    if kind == "message":
+        # Already a complete reassessment frame with its own provenance.
+        seed, label = goal, "переоценка по расписанию"
+    elif kind in ("wake", "note") and goal == str(task.get("goal") or "").strip():
+        # Forge and the promise observer also write author=praxis. The
+        # schedule alone does not establish a deliberate remind_self call.
+        author = author if author in ("owner", "app", "praxis") else "unknown"
+        seed, label = goal, f"расписание: {kind}, author={author}"
+    else:
+        seed, label = goal, "пробуждение без привязки к задаче расписания"
+    return seed + "\n\n[" + label + (f"; {live}" if live else "") + "]"
 
 
 def _now() -> _dt.datetime:
@@ -238,7 +256,7 @@ def add(kind: str, goal: str, when: str | None = None, target: str | None = None
         target_id=None, risky: bool = False, author: str = "praxis",
         after_run: str | None = None, swapped_from: str | None = None,
         work_id: str = "", after_forge: tuple[str, str] | None = None,
-        linked: dict | None = None) -> dict:
+        linked: dict | None = None, creator_run: str = "") -> dict:
     """PASS 9.4: target_id — id, отрезолвленный при постановке (планировщик шлёт по нему,
     без повторного поиска); risky — адресат незнаком (нет в known_ids/people).
     PASS 26: author — кто наметил намерение (praxis|owner|app), провенанс с рождения.
@@ -256,6 +274,8 @@ def add(kind: str, goal: str, when: str | None = None, target: str | None = None
         "created": _now().isoformat(timespec="minutes"),
         "author": author if author in AUTHORS else "praxis",
     }
+    if creator_run and task['kind'] in ('wake', 'window') and not work_id and not after_forge:
+        task['creator_run'] = creator_run
     if kind == "linked_window":
         if not linked or author != "praxis" or recur or work_id or after_run or after_forge:
             raise ValueError("expected one private linked window")

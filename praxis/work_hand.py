@@ -29,7 +29,7 @@ TOOL = {
             "work_id": _field("string", "Exact case ID, required except for accept."),
             "revision": _field("integer", "Observed revision, required for revise/defer/cancel/finish."),
             "goal": _field("string", "What I am taking responsibility for; accept or revise."),
-            "next_move": _field("string", "Concrete next action; required on accept."),
+            "next_move": _field("string", "Next action or a question to revisit; required on accept."),
             "wait_for": _field("string", "When to return. Manual does not wake. Required on defer; accept defaults to ready. Use forge for one direct worker or all for a single return when every selected worker ends, even on failure.",
                                enum=["ready", "time", "message", "document", "manual", "forge", "all"]),
             "when": _field("string", "Absolute ISO-8601 time with timezone, for wait_for=time or a DM time_rule."),
@@ -81,10 +81,18 @@ def invoke(call_id: str, /, **kwargs) -> str:
         args = {key: value for key, value in kwargs.items() if value is not None}
         if call_id:
             args["_call_id"] = call_id
+        import work_exit
+        if (work_exit.enabled() and ctx.work_id and ctx.work_id == args.get('work_id')
+                and action in ('finish', 'cancel', 'defer', 'revise')):
+            import agent
+            work_exit.before_seal(agent.BASE, ctx, agent._runs(), ctx.work_id)
         row = work_cases.execute(ctx, action, **args)
     except (ValueError, work_store.WorkConflict) as exc:
         return _json({"ok": False, "error": str(exc)})
-    return _json({**row, "ok": True})
+    notice = {}
+    if work_exit.enabled() and (action in ('finish', 'cancel') or row['continuity']['wait_for'] == 'manual'):
+        notice['return_warning'] = work_exit.WARNING
+    return _json({**row, "ok": True, **notice})
 
 
 def _brief(value: str, limit: int = 240) -> str:

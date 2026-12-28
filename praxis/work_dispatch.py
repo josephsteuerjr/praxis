@@ -174,7 +174,8 @@ def _clean_failure(manager, rid, manifest):
     for e in manager.iter_events(rid, strict=True):
         seq += 1
         if (e['seq'] != seq or e['run_id'] != rid or (seq == 1 and e['kind'] != 'run_created')
-                or e['kind'] in ('hand_requested', 'tool_side_effect_pending', 'tool_uncertain_error')
+                or e['kind'] in ('hand_requested', 'tool_side_effect_pending', 'tool_uncertain_error',
+                                 'work_exit_refused')
                 or (e['kind'] == 'tool_started' and e.get('side_effect') is not False)):
             return False
         if e['kind'] == 'status_changed':

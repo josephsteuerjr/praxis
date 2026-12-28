@@ -376,6 +376,18 @@ def iter_records(peer_id: str | int, *, max_records: int | None = MAX_READ_RECOR
     wanted = None if message_id is None else int(message_id)
     needle = None if wanted is None else str(wanted)
     type_token = json.dumps(kind) if kind is not None else None
+    if wanted is not None and max_records is None and index is None and older_revisions is None:
+        import forks_runtime
+        store = forks_runtime.active()
+        if store is not None:
+            import forks_archive
+            with store.lock:
+                forks_archive.check(store, peer)
+                matches = [json.loads(raw) for (raw,) in store.db.execute('''
+                    SELECT body FROM archive_receipt INDEXED BY archive_mid
+                    WHERE peer=? AND mid=? ORDER BY offset''', (peer,wanted))]
+            yield from (r for r in matches if kind is None or r.get('kind') == kind)
+            return
     if (_map and raise_io and not strict and max_records is not None
             and wanted is None and kind is None and older_revisions is None):
         lines = _iter_lines(archive_path(peer), raise_io=True, _map_bytes=True)
@@ -486,6 +498,16 @@ def _cached_archive_index(peer_id: str | int) -> _ArchiveIndex | None:
 
 def _append(peer_id: str | int, row: dict) -> bool:
     peer = _peer(peer_id)
+    import forks_runtime
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_archive
+        return forks_archive.append(store, peer, row)
+    with forks_runtime.legacy_write(MEM_DIR):
+        return _append_legacy(peer, row)
+
+
+def _append_legacy(peer, row):
     path = archive_path(peer)
     key = _line_key(row)
     encoded = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -519,13 +541,22 @@ def _append(peer_id: str | int, row: dict) -> bool:
     return True
 
 
+def reply_scope(msg):
+    """Only an ordinary reply header with no peer override proves a local id."""
+    header = getattr(msg, 'reply_to', None)
+    if header is None or getattr(header, 'reply_to_msg_id', None) != getattr(msg, 'reply_to_msg_id', None):
+        return None
+    return 'peer_override' if getattr(header, 'reply_to_peer_id', None) is not None else 'local'
+
+
 def observe_message(*, peer_id: str | int, topic_id: int | None,
                     message_id: int, sender_id: int | None,
                     sender_name: str, reply_to_message_id: int | None,
                     timestamp, text: str, topic_title: str = "",
                     media: str = "", outgoing: bool = False,
                     edited_at=None, revision_order: int | None = None,
-                    origin: str = "", life_source: dict | None = None) -> bool:
+                    origin: str = "", life_source: dict | None = None,
+                    reply_scope: str | None = None) -> bool:
     """Append one exact admitted Telegram message, idempotently."""
 
     peer = _peer(peer_id)
@@ -550,6 +581,8 @@ def observe_message(*, peer_id: str | int, topic_id: int | None,
         "media": str(media or "")[:1000],
         "outgoing": bool(outgoing),
     }
+    if reply_to is not None and reply_scope in ('local', 'peer_override', 'topic_attachment'):
+        row['reply_scope'] = reply_scope
     if origin:
         if origin not in ("live", "backfill"):
             raise ValueError("unknown archive origin")
@@ -770,15 +803,19 @@ def latest_message(peer_id: str | int, message_id: int) -> dict | None:
     """Return the current archived state for one Telegram message id."""
 
     wanted = _positive(message_id, optional=False)
-    with _LOCK:
-        index = _cached_archive_index(peer_id)
-        # A complete fresh index can prove absence. Existing edits, ambiguous
-        # routes and even tombstones without an original require normal replay.
-        if index is not None and wanted not in index.routes and wanted not in index.deleted:
-            return None
-    candidates = [row for (_topic, mid), row
-                  in _latest_message_states(_peer(peer_id), message_id=wanted).items()
-                  if mid == wanted]
+    import forks_runtime
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_archive
+        states = forks_archive.latest(store, _peer(peer_id), wanted)
+    else:
+        with _LOCK:
+            index = _cached_archive_index(peer_id)
+            # Only a complete fresh index can prove absence.
+            if index is not None and wanted not in index.routes and wanted not in index.deleted:
+                return None
+        states = _latest_message_states(_peer(peer_id), message_id=wanted)
+    candidates = [row for (_topic, mid), row in states.items() if mid == wanted]
     for row in reversed(candidates):
         if row.get("kind") == "deletion":
             return dict(row)
@@ -789,13 +826,16 @@ def observe_deletion(*, peer_id: str | int, message_id: int, timestamp,
                      topic_id: int | None = None, topic_title: str = "",
                      sender_id: int | None = None, sender_name: str = "",
                      reply_to_message_id: int | None = None,
-                     outgoing: bool = False, origin: str = "") -> bool:
+                     outgoing: bool = False, origin: str = "",
+                     _receipt_out: dict | None = None) -> bool:
     """Append one terminal deletion tombstone without erasing the audit history."""
 
     peer = _peer(peer_id)
     message = _positive(message_id, optional=False)
     previous = latest_message(peer, message)
     if previous and previous.get("kind") == "deletion" and previous.get("origin", "") == origin:
+        if _receipt_out is not None:
+            _receipt_out.update(previous)
         return False
     if previous:
         topic_id = previous.get("topic_id")
@@ -826,19 +866,25 @@ def observe_deletion(*, peer_id: str | int, message_id: int, timestamp,
     if origin == "live":
         sid, direction, line = epoch_life_signature(row)
         row["life_source"] = dict(source_id=sid, direction=direction, line=line)
-    return _append(peer, row)
+    added = _append(peer, row)
+    if _receipt_out is not None:
+        # Another handler may have won the append between lookup and write.
+        # Reuse its stamped Life line, even after a late original enriched the view.
+        _receipt_out.update(row if added else latest_message(peer, message) or {})
+    return added
 
 
 def append_deletion_retry(
     *, peer_id: str | int, message_id: int, timestamp, attempts: int = 3,
-    delay_sec: float = 0.02, origin: str = "",
+    delay_sec: float = 0.02, origin: str = "", _receipt_out: dict | None = None,
 ) -> bool:
     """Retry a canonical deletion append after a transient filesystem failure."""
     last: Exception | None = None
     for attempt in range(max(1, int(attempts))):
         try:
             return observe_deletion(
-                peer_id=peer_id, message_id=message_id, timestamp=timestamp, origin=origin)
+                peer_id=peer_id, message_id=message_id, timestamp=timestamp, origin=origin,
+                _receipt_out=_receipt_out)
         except Exception as exc:
             last = exc
             if attempt + 1 < max(1, int(attempts)):
@@ -875,6 +921,17 @@ def record_topic(peer_id: str | int, topic_id: int, title: str, *,
     if str(origin or "").strip():
         row["origin"] = str(origin).strip()[:32]
     return _append(peer, row)
+
+
+def _map_reader(peer):
+    """Service mode never consults the JSON export, even on the first read."""
+    import contextlib
+    import forks_runtime
+    store = forks_runtime.active()
+    if store is None:
+        return contextlib.nullcontext()
+    import forks_archive_map
+    return forks_archive_map.read(store, _peer(peer))
 
 
 def _empty_projection(peer_id: str) -> dict:
@@ -1066,6 +1123,10 @@ def _rebuild_projection_unlocked(peer_id: str | int, *, _preview=None) -> dict:
     peer = _peer(peer_id)
     signature = _archive_signature(peer)
     projection = _projection_from_rows(peer, _preview=_preview)
+    return _export_projection(peer, signature, projection)
+
+
+def _export_projection(peer, signature, projection):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     GROUPS_DIR.mkdir(parents=True, exist_ok=True)
     target = projection_path(peer)
@@ -1083,11 +1144,20 @@ def _rebuild_projection_unlocked(peer_id: str | int, *, _preview=None) -> dict:
 
 
 def rebuild_projection(peer_id: str | int) -> dict:
+    with _map_reader(peer_id) as db:
+        if db is not None:
+            import forks_archive_map
+            peer = _peer(peer_id)
+            return _export_projection(peer, _archive_signature(peer), forks_archive_map.projection(db, peer))
     with _LOCK:
         return _rebuild_projection_unlocked(peer_id)
 
 
 def projection(peer_id: str | int, *, _preview=None) -> dict:
+    with _map_reader(peer_id) as db:
+        if db is not None:
+            import forks_archive_map
+            return forks_archive_map.projection(db, _peer(peer_id))
     with _LOCK:
         peer = _peer(peer_id)
         target = projection_path(peer)
@@ -1127,6 +1197,10 @@ def projection(peer_id: str | int, *, _preview=None) -> dict:
 
 def topics(peer_id: str | int, *, limit: int = 50, _preview=None) -> list[dict]:
     cap = max(1, min(MAX_SEARCH_RESULTS, int(limit)))
+    with _map_reader(peer_id) as db:
+        if db is not None:
+            import forks_archive_map
+            return list(forks_archive_map.topics(db, _peer(peer_id), cap, export=True).values())
     rows = list(projection(peer_id, _preview=_preview).get("topics", {}).values())
     rows.sort(key=lambda item: (
         str(item.get("last_timestamp") or ""),
@@ -1157,6 +1231,10 @@ def branch_containers(peer_id: str | int) -> dict:
     Возвращает ТОЛЬКО артефакты: {ветка: место (id темы или None для General)}.
     Ветка без корня в архиве не попадает сюда вовсе — про неё мы честно не знаем.
     """
+    with _map_reader(peer_id) as db:
+        if db is not None:
+            import forks_archive_map
+            return forks_archive_map.branches(db, _peer(peer_id))
     branches: set[int] = set()
     own: dict[int, int | None] = {}
     for row in iter_records(peer_id):
@@ -1180,6 +1258,10 @@ def branch_containers(peer_id: str | int) -> dict:
 
 def topic_title(peer_id: str | int, topic_id: int | None) -> str:
     key = "root" if topic_id is None else str(_positive(topic_id, optional=False))
+    with _map_reader(peer_id) as db:
+        if db is not None:
+            import forks_archive_map
+            return _real_title(forks_archive_map.title(db, _peer(peer_id), key))
     return _real_title(projection(peer_id).get("topics", {}).get(key, {}).get("title"))
 
 
@@ -1190,10 +1272,56 @@ def _tokens(value: str) -> tuple[str, ...]:
     return values[:32]
 
 
+DISPUTED = '[Спорная версия: архивная правка не подтверждена в Life. Не считать действующей.] '
+
+
+def _archive_warning(row):
+    if not row.get('disputed'):
+        return ''
+    # Name the relationship, never quote Life from another topic here.
+    relation = row.get('life_relation')
+    if relation == 'same':
+        return DISPUTED + '[Ниже — запись, подтверждённая в Life; спорна отдельная архивная правка.] '
+    if relation == 'other':
+        return DISPUTED + '[В Life подтверждена другая версия; ниже — свидетельство архива.] '
+    if relation == 'missing':
+        return DISPUTED + '[В Life нет подтверждённой версии; ниже — свидетельство архива.] '
+    return DISPUTED
+
+
+def _file_view(pins, row):
+    # One peer-wide Life election per read, not per message. Keep the physical
+    # archive states untouched: latest_message also supplies admission evidence.
+    if pins and row and row['kind'] == 'message':
+        state = pins.get(row['message_id'])
+        if state is not None:
+            return state.view(row)
+    return row
+
+
+def _archive_view(db, peer, row):
+    """Attach uncertainty to a detached read, never to the canonical receipt.
+
+    A newer Life edit can resolve the dispute before its archive write. Even
+    then a read of the pinned archive version itself is not standing speech.
+    """
+    if db is None:
+        from forks_file_view import for_peer
+        return _file_view(for_peer(peer), row)
+    if row and row['kind'] == 'message':
+        import forks_archive
+        mid = row['message_id']
+        if forks_archive.was_disputed(db, peer, mid):
+            from forks_file_view import view
+            winner, _, _ = forks_archive._winner(db, (str(peer), mid))
+            return view(row, winner, forks_archive.disputed(db, peer, mid))
+    return row
+
+
 def search(peer_id: str | int, query: str, *, topic_id: int | None = None,
            limit: int = 12, _states: dict | None = None,
-           _deletions_checked: bool = False,
-           _excluded_topics: frozenset = frozenset()) -> list[dict]:
+           _deletions_checked: bool = False, _pins=None,
+           _excluded_topics: frozenset = frozenset(), _check_routes=False) -> list[dict]:
     """Bounded lexical search inside one root peer, optionally one exact topic.
 
     `_states` — уже собранные текущие состояния этой же комнаты (тот же словарь, что
@@ -1208,7 +1336,23 @@ def search(peer_id: str | int, query: str, *, topic_id: int | None = None,
     cap = max(1, min(MAX_SEARCH_RESULTS, int(limit)))
     ranked: list[tuple[float, str, dict]] = []
     peer = _peer(peer_id)
+    with _map_reader(peer) as db:
+        if db is not None:
+            import forks_archive_map
+            import forks_archive
+            import memory_provenance as proof
+            # A deleted high-scoring witness must not displace a live hit.
+            hidden = {mid for mid, in db.execute('SELECT DISTINCT mid FROM archive_receipt '
+                      'INDEXED BY archive_disputed WHERE peer=? AND revision=4', (peer,))
+                      if (winner := forks_archive._winner(db, (peer, mid))[0])
+                      and proof.telegram_revision_kind(winner) == 'delete'}
+            hits = forks_archive_map.search(db, peer, query, terms, wanted_topic, cap,
+                                            _excluded_topics, _check_routes, hidden=hidden)
+            return [item for row in hits if (item := _archive_view(db, peer, row))['kind'] != 'deletion']
     latest = _latest_message_states(peer, suppress_deleted=True) if _states is None else _states
+    if _pins is None:
+        from forks_file_view import for_peer
+        _pins = for_peer(peer)
     deleted = {row.get("message_id") for row in latest.values()
                if row.get("kind") == "deletion" and str(row.get("peer_id")) == peer}
     if _states is not None and not _deletions_checked:
@@ -1240,6 +1384,10 @@ def search(peer_id: str | int, query: str, *, topic_id: int | None = None,
         hits = sum(hay.count(term) for term in terms)
         if not hits:
             continue
+        if _pins:
+            row = _file_view(_pins, row)
+            if row['kind'] == 'deletion':
+                continue
         score = float(hits) + (3.0 if phrase and phrase in hay else 0.0)
         ranked.append((score, str(row.get("timestamp") or ""), row))
     ranked.sort(
@@ -1332,13 +1480,13 @@ def _format_message(row: dict, *, max_text: int = 1200,
         body = (body[:cap]
                 + f"…[ОБРЕЗАНО: показано {cap} из {len(body)} символов; целиком — "
                   f"group_context(action=\"message\", limit={row.get('message_id')})]")
-    if as_self:
+    if as_self and not row.get('disputed'):
         # Её слова — и только они. Ни один символ конверта не уезжает в роль
         # `assistant`: там он был образцом для подделки, а не координатой.
         return body
     head = (f"[{topic_mark}; message #{row.get('message_id')}; "
             f"{timestamp}{edited}; {sender}{reply}")
-    return f"{head}] {body}"
+    return _archive_warning(row) + f"{head}] {body}"
 
 
 def context(peer_id: str | int, *, topic_id: int | None, limit: int = 80,
@@ -1426,8 +1574,21 @@ def context_rows(peer_id: str | int, *, topic_id: int | None, limit: int = 80,
         return (int(row.get("message_id") or 0) == wanted
                 or row.get("reply_to_message_id") == wanted)
 
-    latest = {mid: row for (_topic, mid), row in _latest_message_states(peer_id, suppress_deleted=True).items()
-              if _in_branch(row)}
+    with _map_reader(peer_id) as db:
+        if db is not None:
+            import forks_archive_map
+            latest, count_own, count_all = forks_archive_map.context(
+                db, _peer(peer_id), wanted, members, whole_room, cap)
+            latest = {mid: _archive_view(db, _peer(peer_id), row) for mid, row in latest.items()}
+        else:
+            from forks_file_view import for_peer
+            latest = {mid: row for (_topic, mid), row in _latest_message_states(peer_id, suppress_deleted=True).items()
+                      if _in_branch(row)}
+            count_own = sum(_narrow(row) for row in latest.values())
+            count_all = len(latest)
+            pins = for_peer(_peer(peer_id))
+            if pins:
+                latest = {mid: _file_view(pins, row) for mid, row in latest.items()}
 
     # Порядок — по времени, КОГДА СКАЗАНО, а не когда отредактировано. Иначе правка
     # недельной давности переезжает в конец ленты и вытесняет сегодняшний разговор:
@@ -1465,7 +1626,8 @@ def context_rows(peer_id: str | int, *, topic_id: int | None, limit: int = 80,
         reserved = [row for row in ordered if _narrow(row)][-floor:]
         keys = {int(row.get("message_id") or 0) for row in reserved}
         rest = [row for row in ordered if int(row.get("message_id") or 0) not in keys]
-        selected = sorted(reserved + rest[-(cap - len(reserved)):], key=_order)
+        left = cap - len(reserved)
+        selected = sorted(reserved + (rest[-left:] if left else []), key=_order)
     elif members is not None:
         # ⚠ Оговорка `wanted is not None` здесь была дырой ровно в том случае, ради
         # которого правка и делалась: в General форума ветка — корневая, `topic_id`
@@ -1550,16 +1712,16 @@ def context_rows(peer_id: str | int, *, topic_id: int | None, limit: int = 80,
                     else:
                         dropped_near = rest
                     break
+            own = row.get('outgoing') is True and row['kind'] == 'message' and not row.get('disputed')
             picked[mid] = {
-                "self": (row.get("outgoing") is True and row.get("kind") == "message"),
+                "self": own,
                 "line": line,
                 # Второй рендер снимается только с ЕЁ строк и тем же потолком, каким
                 # уже отрисована первая: иначе роль показывала бы больше или меньше
                 # текста, чем расписка.
                 "role_line": (_format_message(row, max_text=width, thread_word=word,
                                               as_self=True)
-                              if (row.get("outgoing") is True
-                                  and row.get("kind") == "message") else line),
+                              if own else line),
             }
             used += len(line) + 1
 
@@ -1573,8 +1735,8 @@ def context_rows(peer_id: str | int, *, topic_id: int | None, limit: int = 80,
     # читала «в соседних ветках ещё 49», когда там было несколько тысяч. И совет был
     # ложный: упирается не `limit`, а бюджет символов, и рост limit ничего не даёт.
     shown = len(picked) + (1 if root_line else 0)
-    rest_own = max(0, len([r for r in ordered if _narrow(r)]) - shown)
-    rest_all = max(0, len(ordered) - shown)
+    rest_own = max(0, count_own - shown)
+    rest_all = max(0, count_all - shown)
     marks = []
     if rest_own:
         marks.append(f"в этой ветке выше ещё {rest_own}")
@@ -1760,6 +1922,10 @@ def epoch_occurrence_row(occurrence: dict, *, deleted_later: bool = False,
         return dict(self=False, service=True, line=line, role_line=line)
     row = occurrence["row"]
     envelope = {k: v for k, v in row.items() if k not in ("text", "media")}
+    # The producer's Life line is a join witness, not a second message body.
+    # Keep its revision and direction here; the occurrence retains all bytes.
+    if isinstance(envelope.get("life_source"), dict):
+        envelope["life_source"] = {k: v for k, v in envelope["life_source"].items() if k != "line"}
     head = "[archive " + json.dumps(envelope, ensure_ascii=False, sort_keys=True,
                                    separators=(",", ":")) + "]"
     media, text = str(row.get("media") or ""), str(row.get("text") or "")
@@ -1776,11 +1942,14 @@ def epoch_occurrence_row(occurrence: dict, *, deleted_later: bool = False,
         own = False
     rendered = {"self": own, "line": line, "role_line": body if own else line,
                 "archive_occurrence": {key: occurrence[key] for key in ("offset", "sha256")},
-                "archive_residual": True}
+                "archive_residual": True, "archive_view": 2}
     if deleted_later:
         rendered["deleted_later"] = True
     if elsewhere:
         rendered["other_topic"] = True
+    if occurrence.get('archive_only'):
+        rendered.update(archive_only=True, disputed=True, self=False,
+                        line=DISPUTED + line, role_line=DISPUTED + line)
     return rendered
 
 
@@ -1825,6 +1994,8 @@ def epoch_rows(peer_id: str | int, *, since_message_id: int, topic_id: int | Non
             return True
         return _narrow(row)
 
+    from forks_file_view import for_peer
+    pins = for_peer(_peer(peer_id))
     picked: list[dict] = []
     for row in iter_records(peer_id):
         if row.get("kind") not in ("message", "deletion"):
@@ -1832,7 +2003,9 @@ def epoch_rows(peer_id: str | int, *, since_message_id: int, topic_id: int | Non
         mid = int(row.get("message_id") or 0)
         if not mid or mid < since or not _in_branch(row):
             continue
-        own = (row.get("outgoing") is True and row.get("kind") == "message")
+        if pins:
+            row = _file_view(pins, row)
+        own = (row.get("outgoing") is True and row.get("kind") == "message" and not row.get('disputed'))
         line = _format_message(row, max_text=EPOCH_TEXT_CHARS, thread_word=word)
         picked.append({
             "self": own, "line": line,
@@ -1847,6 +2020,7 @@ def epoch_rows(peer_id: str | int, *, since_message_id: int, topic_id: int | Non
     if wanted is not None:
         root_row = latest_message(peer_id, wanted)
         if root_row is not None and int(root_row.get("message_id") or 0) < since:
+            root_row = _file_view(pins, root_row)
             root_line = _format_message(root_row, thread_word=word)
             lines.insert(0, {"self": False, "line": root_line, "role_line": root_line,
                              "service": True})
@@ -1870,7 +2044,16 @@ def map_text(peer_id: str | int, *, current_topic: int | None = None,
     """
     known = frozenset(artifacts or ())
     rows = []
-    for item in topics(peer_id, limit=limit, _preview=_preview):
+    with _map_reader(peer_id) as db:
+        if db is not None:
+            import forks_archive_map
+            peer = _peer(peer_id)
+            shown = forks_archive_map.topics(db, peer, max(1, min(MAX_SEARCH_RESULTS, int(limit)))).values()
+            total = min(MAX_MAP_TOPICS, forks_archive_map.count(db, peer, 'topics'))
+        else:
+            shown = topics(peer_id, limit=limit, _preview=_preview)
+            total = len(projection(peer_id).get("topics", {}) or {})
+    for item in shown:
         topic = item.get("topic_id")
         ours = not_a_forum or (topic in known)
         word = "reply thread" if ours else "topic"
@@ -1895,7 +2078,6 @@ def map_text(peer_id: str | int, *, current_topic: int | None = None,
     # ⚠ Единственное место во всей сборке, где обрезка молчала совсем: карта отдавала 30
     # веток из 280 и ничем не показывала, что остальные есть. Молчаливый срез выглядит
     # как полный список — и она отвечает, будто это вся комната.
-    total = len(projection(peer_id).get("topics", {}) or {})
     if total > len(rows):
         rows.append(f"- …ещё {total - len(rows)} веток этой комнаты не показано "
                     f"(карта отдаёт {len(rows)} самых свежих из {total}; "
@@ -1991,7 +2173,7 @@ def _preview_body(row: dict, cap: int) -> tuple[str, str]:
                    f"limit={int(row.get('message_id') or 0)})]")
 
 
-def _hidden_note(hidden: list[dict]) -> str:
+def _hidden_note(hidden: list[dict], *, total=None) -> str:
     """Что в этой теме новее показанной реплики, но здесь не показано — по номерам, без
     текста: удалённые сообщения и те, что уже стоят выше выдержками по запросу. Без
     пометки строка выдавала бы себя за последнее сказанное в теме, а это не так."""
@@ -2001,7 +2183,7 @@ def _hidden_note(hidden: list[dict]) -> str:
              + ("deleted" if row.get("kind") == "deletion"
                 else "quoted in the excerpts above")
              for row in hidden]
-    more = len(names) - 3
+    more = (len(names) if total is None else total) - 3
     if more > 0:
         names = names[:3] + [f"+{more} more"]
     return " [newer in this topic, not shown here: " + ", ".join(names) + "]"
@@ -2026,7 +2208,8 @@ def _preview_base_line(pick: dict, place: str) -> str:
     guest = json.dumps({"topic_title": _one_line(_real_title(pick.get("topic_title"))),
                         "sender_name": _one_line(pick.get("sender_name")), "text": body},
                        ensure_ascii=False)
-    return (f"{_PREVIEW_MARK}[{place}; message #{pick['message_id']}; {stamp}{edited}{sender}] "
+    warning = _archive_warning(pick)
+    return (f"{_PREVIEW_MARK}{warning}[{place}; message #{pick['message_id']}; {stamp}{edited}{sender}] "
             f"guest fields: {guest}{clipped}")
 
 
@@ -2128,6 +2311,13 @@ def orientation_bundle(peer_id: str | int, *, current_topic: int | None,
 
     if str(cross_topics or "off").casefold() != "map":
         return ""
+    with _map_reader(peer_id) as db:
+        return _orientation_bundle(db, peer_id, current_topic, query, max_chars, not_a_forum,
+                                   artifacts, confirmed_forum, current_members)
+
+
+def _orientation_bundle(db, peer_id, current_topic, query, max_chars, not_a_forum,
+                        artifacts, confirmed_forum, current_members):
     budget = max(1000, min(MAX_CONTEXT_CHARS, int(max_chars)))
     head = ("Map of reply threads in this ONE room (aggregate only; no history merged):\n"
             if not_a_forum else
@@ -2141,12 +2331,17 @@ def orientation_bundle(peer_id: str | int, *, current_topic: int | None,
                        and current_topic in current_members)
     preview = confirmed_place
     states = None
+    pins = None
     has_query = bool(_tokens(query))
-    if preview or has_query:
+    if db is None and (preview or has_query):
+        from forks_file_view import for_peer
+        pins = for_peer(_peer(peer_id))
         # Один проход по текущим состояниям архива на выдержки и витрину вместе: он и
         # так случался на каждом ходе с запросом — вторая такая же работа не нужна.
         with _LOCK:
-            if preview and not has_query:
+            # The cached widths know only the archive. A Life-only deletion
+            # can change which message is first without changing that file.
+            if preview and not has_query and not pins:
                 cached = projection(peer_id)["queryless_preview_topics"]
                 members = {"root" if topic is None else str(topic) for topic in current_members}
                 neighbors = [(stamp, mid, key, width) for key, (stamp, mid, width) in cached.items()
@@ -2167,10 +2362,10 @@ def orientation_bundle(peer_id: str | int, *, current_topic: int | None,
     excerpt_head = ""
     if has_query:
         if confirmed_place:
-            hits = search(peer_id, query, limit=6, _states=states, _deletions_checked=True,
-                          _excluded_topics=current_members)
+            hits = search(peer_id, query, limit=6, _states=states, _deletions_checked=True, _pins=pins,
+                          _excluded_topics=current_members, _check_routes=True)
         else:
-            hits = [row for row in search(peer_id, query, limit=12, _states=states, _deletions_checked=True)
+            hits = [row for row in search(peer_id, query, limit=12, _states=states, _deletions_checked=True, _pins=pins)
                     if row.get('topic_id') != current_topic][:6]
         if hits:
             excerpt_head = (("Query-relevant excerpts from OTHER threads of this same room "
@@ -2190,9 +2385,15 @@ def orientation_bundle(peer_id: str | int, *, current_topic: int | None,
                 return before + after
         return fitted
     if preview:
-        lines, total = _preview_lines(
-            states, current_members=current_members, artifacts=artifacts,
-            quoted=frozenset(int(row.get("message_id") or 0) for row in hits))
+        quoted = frozenset(int(row.get("message_id") or 0) for row in hits)
+        if db is not None:
+            import forks_archive_map
+            lines, total = forks_archive_map.previews(db, _peer(peer_id), current_members, quoted, artifacts)
+        else:
+            if pins:
+                states = {key: _file_view(pins, row) for key, row in states.items()}
+            lines, total = _preview_lines(
+                states, current_members=current_members, artifacts=artifacts, quoted=quoted)
         value += _preview_section(lines, total, budget - len(value))
     return value
 
@@ -2219,8 +2420,11 @@ def describe(peer_id: str | int, *, action: str, topic_id: int | None = None,
                         not_a_forum=whole_room, artifacts=artifacts)
     if action == "search":
         rows = search(peer_id, query, topic_id=topic_id, limit=limit)
-        return "\n".join(_format_message(row, thread_word=thread_word) for row in rows) \
-            or "(nothing found in this group)"
+        result = "\n".join(_format_message(row, thread_word=thread_word) for row in rows)
+        scope = f'topic #{topic_id}' if topic_id else 'this group'
+        return (f'[Archive search: {scope}, last {MAX_READ_RECORDS} records at most, '
+                f'up to {limit} hits; older or missing replies may be absent.]\n'
+                + (result or '(nothing found in this window)'))
     if action == "context":
         wide = bool(whole_room or members is not None)
         return context(peer_id, topic_id=topic_id, limit=limit, max_chars=max_chars,
@@ -2246,13 +2450,18 @@ def message_text(peer_id: str | int, *, message_id: int) -> str:
         wanted = _positive(message_id, optional=False)
     except ValueError as exc:
         return f"message: {exc}"
-    latest = latest_message(peer_id, wanted)
+    with _map_reader(peer_id) as db:
+        latest = _archive_view(db, _peer(peer_id), latest_message(peer_id, wanted))
     if latest is None:
         return f"(message #{wanted} is not in this group's archive)"
     return _format_message(latest, max_text=MAX_CONTEXT_CHARS)
 
 
 def archived_message_count(peer_id: str | int) -> int:
+    with _map_reader(peer_id) as db:
+        if db is not None:
+            import forks_archive_map
+            return forks_archive_map.count(db, _peer(peer_id))
     return int(projection(peer_id).get("message_count") or 0)
 
 
@@ -2273,7 +2482,7 @@ def mark_backfill(peer_id: str | int, *, limit: int, scanned: int,
                   complete: bool) -> dict:
     """Write a disposable resume receipt after a canonical backfill batch."""
 
-    with _LOCK:
+    with _map_reader(peer_id), _LOCK:
         peer = _peer(peer_id)
         row = {
             "schema": "praxis.group.backfill.v1", "peer_id": peer,

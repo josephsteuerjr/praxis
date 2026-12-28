@@ -396,6 +396,40 @@ class ToolProfileRuntimeTests(test_layer7.Base):
                 self.assertEqual(restored["messages"], saved["messages"])
                 self.assertEqual(restored["tools"], saved["tools"])
 
+    def test_interrupted_inbox_after_exit_refused(self):
+        self.initialize()
+        self._interrupted_exit()
+
+    def test_interrupted_inbox_after_exit_refused_without_profile(self):
+        self._interrupted_exit()
+
+    def _interrupted_exit(self):
+        import work_exit
+        self.channel = agent.ChannelContext(chat_id='-1001__topic__1', room_id='-1001', principal_id='100',
+            owner=True, is_dm=False, known=True, addressed=True, address_message_id=7, address_kind='direct')
+        context = self.run_context('exit-refused-inbox')
+        inbox = mock.Mock()
+        inbox.take.side_effect = [None, 'LATE-ADDRESS']
+        inbox.has_pending.return_value = False
+        token = agent._TURN_ADDRESSED_INBOUND.set(inbox)
+        try:
+            first = SimpleNamespace(blocks=[dict(type='tool_use', name='end_turn', id='early',
+                                    input={'outcome':'done'})], text='', stop_reason='tool_use')
+            with mock.patch.dict(os.environ, PRAXIS_CONTINUITY='1', PRAXIS_WORK_EXIT='decision-v1',
+                                 PRAXIS_WORK_CONTINUATIONS='3', PRAXIS_CHAT_REPLY_HAND='on'):
+                work_exit.bind(self.manager, context, 'batch', 'code-01234567', kind='event')
+                with self.assertRaisesRegex(RuntimeError, 'provider stopped'):
+                    self.voice(context, [first, RuntimeError('provider stopped')])
+        finally:
+            agent._TURN_ADDRESSED_INBOUND.reset(token)
+        self.pause(context)
+        saved = self.results(context, 'model_input')[-1]
+        self.assertIn('LATE-ADDRESS', str(saved['messages']))
+        self.assertTrue(any(e['kind'] == 'work_exit_refused' for e in self.manager.events(context.run_id)))
+        plan = run_resume.plan_resume(self.manager, context.run_id)
+        self.assertEqual(plan.kind, 'continue_checkpoint', plan.reason)
+        self.assertEqual(plan.checkpoint['messages'], saved['messages'])
+
     def test_interrupted_inbox_survives_structured_chat_continuation(self):
         self.initialize()
         self.channel = agent.ChannelContext(

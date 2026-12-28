@@ -1,31 +1,16 @@
 # -*- coding: utf-8 -*-
 """Адресный рефлекс памяти (desire-a03780224e).
 
-Собирает открытые нити ЛЮДЕЙ, названных этим ходом транспортом, — типизированно
-и с источником. Рендер не угадывает: frame_layout._working печатает ровно то,
-что положено сюда как snap['addressed_threads'], а при пустоте — названную пустоту.
-
-Контракт:
-- присутствие определяет ТРАНСПОРТ (sender_id окна комнаты + principal хода),
-  не появление имени в тексте (правило из _present_by_transport);
-- источник нитей: раздел «Открытые нити» досье (people.LOOPS) и pending-следы
-  telegram-followup ledger, ключуемые по peer/user id;
-- каждая строка несёт происхождение: (досье) или (follow-up);
-- пусто — значит пусто: никакой подстановки «открытых нитей вообще».
+Для «в работе» собираем только ожидающие ответа реплики из telegram-followup.
+Участники определяются по транспорту, а не по упоминанию имени. Открытые нити
+досье остаются в карточках: присутствие в комнате не делает их текущим делом.
 """
 
 from __future__ import annotations
 
-import re
 import time
 
-import people
-
-MAX_ITEMS = 6          # строк в зону «в работе»
-MAX_CHARS = 200        # на строку
-FOLLOWUP_MAX_AGE = 72 * 3600  # pending-след живёт 72ч, как и в ledger
-
-_WAKE = re.compile(r"\[\s*x\s*\]", re.IGNORECASE)  # закрытые ([x]) нити не поднимаем
+MAX_ITEMS = 6
 
 
 def _present_ids(ctx) -> set[str]:
@@ -45,42 +30,6 @@ def _present_ids(ctx) -> set[str]:
     if principal:
         out.add(str(principal))
     return out
-
-
-def _loops_for(slug: str) -> list[str]:
-    """Открытые (не [x]) нити из досье, в порядке файла."""
-    try:
-        _, body = people.read(slug)
-    except Exception:
-        return []
-    raw = str(body.get(people.LOOPS, "") or "").splitlines()
-    out = []
-    for line in raw:
-        s = line.strip()
-        if not s or _WAKE.search(s):
-            continue
-        out.append(re.sub(r"\s+", " ", s))
-    return out
-
-
-def _slug_map(ids: set[str]) -> dict[str, str]:
-    """tg-id → слаг одним проходом по досье (не скан на каждый id)."""
-    try:
-        seen_once: dict[str, str] = {}
-        dup: set[str] = set()
-        for path in sorted(people.PEOPLE_DIR.glob("*.md")):
-            if path.stem.startswith("_"):
-                continue
-            tg = people.telegram_id(path.stem)
-            if not tg or tg not in ids:
-                continue
-            if tg in seen_once:
-                dup.add(tg)  # расщепление — не угадываем, какого из двух (как slug_for_principal)
-            else:
-                seen_once[tg] = path.stem
-        return {tg: slug for tg, slug in seen_once.items() if tg not in dup}
-    except Exception:
-        return {}
 
 
 def _pending_followups(ids: set[str], peer: object) -> list[dict]:
@@ -115,15 +64,7 @@ def collect(ctx=None) -> tuple[str, ...]:
     lines: list[str] = []
     seen: set[str] = set()
 
-    # 1) нити досье присутствующих (один проход по досье)
-    for tg, slug in sorted(_slug_map(ids).items()):
-        for loop in _loops_for(slug):
-            line = f"{tg} (досье): {loop[:MAX_CHARS]}"
-            if line not in seen:
-                seen.add(line)
-                lines.append(line)
-
-    # 2) pending follow-up следы (мой след без ответа). Выжимка — МОИ слова адресату:
+    # Выжимка — МОИ слова адресату:
     # 15.11.2026 «Имя (follow-up, без ответа): текст» читалось как реплика адресата
     # (её собственная проверка кадра, AbstractDL #126467), поэтому направление и автор
     # названы словами, как в остальных следах ledger («я сказала: …»).

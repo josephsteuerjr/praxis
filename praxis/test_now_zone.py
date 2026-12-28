@@ -118,7 +118,8 @@ PARAGRAPH = ("Он сказал, что архитектура памяти об
 # 718 -> 736 и 1944 -> 1962, 15.11.2026: подпись «повод этого хода: » (+18) у счётчика ленты —
 # она прочла «1 сообщение от 1 человека» как описание всего блока текущего сообщения.
 # 14.12. Сигнал обращения и область выборки ожидающих ответа реплик с переносом (+86).
-PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 822, 1190, 2048, 968
+# Привязка только по tg, повод по origin отдельно от размера карты ответов: −13.
+PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 809, 1190, 2035, 968
 # Третье слагаемое живёт константой рядом с остальными, а не выводится в тесте: если гуттер
 # реплики однажды подорожает, это обязано краснить именно здесь.
 PRICE_REPLY = 2
@@ -381,7 +382,8 @@ class SixLinesAlwaysAndThreeDifferentZeros(ZoneBase):
         self.assertIn("AbstractDL Chat", zone)
         self.assertIn("Пётр", zone)
         self.assertIn("обращение 182 с назад", zone)
-        self.assertIn("3 сообщения от 3 человек", zone)
+        self.assertIn("основной повод хода: #555", zone)
+        self.assertIn("карта ответов: 3 записи", zone)
         for line in zone.split("\n"):
             if line.startswith("  ") and line[2:3] != " ":
                 self.assertNotEqual(line[12:13], frame_layout.DASH,
@@ -767,20 +769,20 @@ class InAGroupThePeopleStayApart(ZoneBase):
         full = group_context._format_message(row)
         self.assertIn("message #553", full, "архивная строка потеряла адрес")
 
-    def test_the_feed_line_counts_the_same_people_the_turn_carries(self):
+    def test_the_feed_distinguishes_origin_from_older_reply_addresses(self):
         ctx = self.group()
         zone = zone_of(self.turn(ctx=ctx)["tail"])
         feed = next(ln for ln in zone.split("\n") if ln.startswith("  лента"))
-        authors = {row[1] for row in ctx.reply_targets}
-        self.assertIn(f"повод этого хода: {len(ctx.reply_targets)} сообщения от {len(authors)} человек",
-                      feed)
-        self.assertIn("рядом идут чужие ветки", feed)
+        self.assertIn(f"основной повод хода: #{ctx.origin_message_id}", feed)
+        self.assertIn(f"карта ответов: {len(ctx.reply_targets)} записи", feed)
+        self.assertNotIn("чужие ветки", feed)
 
     def test_a_single_voice_room_does_not_claim_foreign_threads(self):
         ctx = self.group(reply_targets=((553, "Пётр", "а что"),))
         zone = zone_of(self.turn(ctx=ctx)["tail"])
         feed = next(ln for ln in zone.split("\n") if ln.startswith("  лента"))
-        self.assertIn("повод этого хода: 1 сообщение от 1 человека", feed)
+        self.assertIn("основной повод хода: #555", feed)
+        self.assertIn("карта ответов: 1 запись", feed)
         self.assertNotIn("чужие ветки", feed)
 
 

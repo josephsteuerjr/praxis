@@ -281,6 +281,57 @@ def read_text(slug: str) -> str:
     return _read(path_for(slug))
 
 
+# Only formation owns this namespace. A broken receipt is not an unmarked,
+# author-written fact. Older dossier bullets have no confidence suffix.
+CLAIM_MARKER = re.compile(r'\[source:clm-', re.I)
+CLAIM_ADDRESS = re.compile(r'\[source:(clm-[0-9a-f]{16})(?:\]|\|)')
+_CLAIM_FACT = re.compile(
+    r'- \[(public|private)\] \(s([123])\) (.+) (_\(\d{4}-\d{2}-\d{2}\)_) '
+    r'\[source:(clm-[0-9a-f]{16})(?:\|([a-z]+))?\]')
+
+
+def prompt_dossier(slug: str, text: str, *, wanted: set[str] | None = None) -> str:
+    """Read-only projection: never promote a stale or altered formation copy.
+
+    Retain the author's other lines verbatim. The directness of a claim comes
+    from its evidence, not from the confidence recorded by the harvester.
+    """
+    if not CLAIM_MARKER.search(text):
+        return text
+    import forks_runtime
+    import forks_proof
+    import forks_freshness
+    store = forks_runtime.active()
+    if store is None:
+        return text
+    if PEOPLE_DIR.resolve() != store.root / 'people':
+        raise RuntimeError('participant dossier root does not match active Store')
+    names = _claim_names(slug, parse(text)[0])
+    out = []
+    for raw in text.splitlines(keepends=True):
+        if not CLAIM_MARKER.search(raw):
+            out.append(raw)
+            continue
+        line = raw.rstrip('\r\n')
+        m = _CLAIM_FACT.fullmatch(line)
+        if not m:
+            continue
+        visibility, salience, statement, date, cid, confidence = m.groups()
+        if wanted is not None and cid not in wanted:
+            continue
+        meta = forks_proof.person_claim(store, cid)
+        if (not meta or _slug(meta['subject']) not in names
+                or meta['_statement'] != statement or meta['visibility'] != visibility
+                or meta['salience'] != int(salience)
+                or (confidence and confidence != meta['confidence'])):
+            continue
+        label = memory_provenance.claim_prompt_label(meta['_automatic_kind'])
+        out.append(f'- [{visibility}] (s{salience}) [{label}] {statement} {date} '
+                   f'[source:{cid}]' + raw[len(line):])
+        forks_freshness.note_claim(meta)
+    return ''.join(out)
+
+
 def _tail_lines(text: str, limit: int) -> str:
     """Хвост текста по строкам под лимит знаков: свежее важнее давнего.
 
@@ -301,6 +352,11 @@ def _tail_lines(text: str, limit: int) -> str:
             break
     kept.reverse()
     out = "\n".join(kept)
+    if len(out) > limit and CLAIM_MARKER.search(out):
+        # Never orphan the claim label or a piece of its source address.
+        import forks_runtime
+        if forks_runtime.active() is not None:
+            return ''
     if len(out) > limit:
         out = "…" + out[-(max(0, limit - 1)):]
     return out
@@ -344,9 +400,21 @@ def frame_view(text: str, *, limit: int, speaker: bool = False,
 
 
 def write(slug: str, name: str, body: dict[str, str]) -> None:
+    import forks_runtime
+    store = forks_runtime.active()
     p = path_for(slug)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(render(name, body), encoding="utf-8")
+    if store is None:
+        p.write_text(render(name, body), encoding="utf-8")
+    else:
+        from core.file_state import replace_text
+        import memory_index
+        with store.lock:
+            store.check()
+            if p.parent.resolve() != store.root / 'people':
+                raise RuntimeError('dossier outside active Store')
+            replace_text(p, render(name, body))
+            memory_index.upsert(p)
 
 
 def set_role(slug: str, name: str, role: str) -> None:
@@ -818,15 +886,13 @@ def set_prose(slug: str, name: str, *, who: str | None = None,
     write(slug, nm, body)
 
 
-def _trusted_claim_facts(slug: str, include_private: bool = True) -> list[dict]:
-    """Current person-claim projections rendered from claims, never dossier text."""
-    name, _ = read(slug)
+def _claim_names(slug: str, name: str) -> set[str]:
     # Aliases are navigation aids, never automatic identity authority.  Claims may
     # bind to the canonical dossier slug or to a unique canonical dossier title;
     # an ambiguous title fails closed just like a duplicate telegram_id binding.
     names = {_slug(slug)}
     title_key = _slug(name) if name else ""
-    if title_key:
+    if title_key and title_key not in names:
         title_owners = []
         for path in sorted(PEOPLE_DIR.glob("*.md")) if PEOPLE_DIR.exists() else []:
             if path.stem.startswith("_"):
@@ -836,11 +902,26 @@ def _trusted_claim_facts(slug: str, include_private: bool = True) -> list[dict]:
                 title_owners.append(path.stem)
         if title_owners == [slug]:
             names.add(title_key)
-    claims = BASE / "memory" / "life" / "claims"
-    evidence = memory_provenance.claim_evidence_index(BASE / "memory")
+    return names
+
+
+def _trusted_claim_facts(slug: str, include_private: bool = True, *, limit=None) -> list[dict]:
+    """Current person-claim projections rendered from claims, never dossier text."""
+    names = _claim_names(slug, read(slug)[0])
+    import forks_runtime
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_proof
+        if PEOPLE_DIR.resolve() != store.root / 'people':
+            raise RuntimeError('participant claim root does not match active Store')
+        sources = forks_proof.person_claims(store, names, include_private, limit)
+    else:
+        claims = BASE / "memory" / "life" / "claims"
+        evidence = memory_provenance.claim_evidence_index(BASE / "memory")
+        sources = (memory_provenance.claim_source(path, evidence_index=evidence)
+                   for path in sorted(claims.glob("*.md")))
     rows: list[dict] = []
-    for path in sorted(claims.glob("*.md")) if claims.exists() else []:
-        declared, meta = memory_provenance.claim_source(path, evidence_index=evidence)
+    for declared, meta in sources:
         if (declared not in memory_provenance.AUTOMATIC_CLAIM_KINDS
                 or not meta.get("_automatic_eligible")
                 or meta.get("kind") != "person"
@@ -917,7 +998,7 @@ def compact_profile(slug: str, *, include_private: bool = True,
 
     rows = [name or slug]
     if trusted_only:
-        trusted = _trusted_claim_facts(slug, include_private)
+        trusted = _trusted_claim_facts(slug, include_private, limit=max(1, int(max_facts)))
         for row in trusted[:max(1, int(max_facts))]:
             label = memory_provenance.claim_prompt_label(row["source_type"])
             rows.append(

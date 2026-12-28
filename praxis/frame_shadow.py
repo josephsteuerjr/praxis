@@ -818,8 +818,8 @@ def _block_mail() -> str | None:
         log.debug("frame_shadow: mailbox.json не разобрался", exc_info=True)
         letters = "не прочитался (отказ прибора, не пустота ящика)"
     return ("почтовый ящик — локатор, не индекс. Писем на момент заморозки: "
-            f"{letters}. Индекс не в кадре; письмо — mail_read, список — "
-            "manage_mail; индекс приедет сам, если речь зайдёт о почте.\n"
+            f"{letters}. Если доступна mail_read: список открытых — mail_read(hash='#index'), "
+            "письмо — mail_read(hash=…).\n"
             "[из: memory/mailbox.json · её №8: локатор живёт в эпохе]")
 
 
@@ -1180,6 +1180,12 @@ def _lifted_source(ctx, audience: str = "other") -> tuple[str, dict | None]:
     private_hidden = 0
     if audience != "owner":
         body, private_hidden = strip_private_blocks(body)
+    import people
+    projected = people.prompt_dossier(path.stem, body)
+    claims_projected = projected != body
+    if claims_projected:
+        header = header.replace('байты файлов', 'проекция досье с проверкой источников claim')
+        body = projected
     try:
         import rooms as rooms_mod
         her = rooms_mod.transfer_of(chat_id)
@@ -1189,6 +1195,7 @@ def _lifted_source(ctx, audience: str = "other") -> tuple[str, dict | None]:
         transfer = TRANSFER_DM_DEFAULT
     return header, {"path": path, "raw": raw, "sha": sha, "foot": foot,
                     "body": body, "transfer": transfer,
+                    "claims_projected": claims_projected,
                     "private_hidden": private_hidden}
 
 
@@ -1221,6 +1228,9 @@ def _render_lifted(header: str, src: dict | None,
     except Exception:
         fresh_mark = ""
 
+    description = ('проверенные строки claim; sha256 — полного файла'
+                   if src.get('claims_projected') else 'байты как в файле')
+
     def assemble(shown: str, cut: bool) -> str:
         # ЕЁ слово 21.08 (№8): «вся будущая обрезка только явно, с исходным размером,
         # sha и способом поднять полное тело».
@@ -1237,7 +1247,7 @@ def _render_lifted(header: str, src: dict | None,
                 f"↓ [досье собеседника · {path.name} · {len(raw)} байт · "
                 f"sha256 {sha[:12]}{fresh_mark} · перенос: {src['transfer']}]\n"
                 "   поднято кодом (черновик): собеседник этого потока · на границе эпохи\n"
-                f"——— тело {path.name}, байты как в файле ———\n"
+                f"——— тело {path.name}, {description} ———\n"
                 f"{shown}{cut_note}\n"
                 f"——— конец тела {path.name} · sha256 {sha[:12]} ———\n"
                 + src["foot"])

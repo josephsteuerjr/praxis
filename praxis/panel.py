@@ -1436,6 +1436,7 @@ def proposals_list() -> dict:
             "status": t.get("status"), "zone": t.get("zone"),
             "files": t.get("files") or [], "diffstat": t.get("diffstat") or "",
             "tests_ok": tests_status == "passed", "tests_status": tests_status,
+            "tests_basis": t.get("tests_basis"),
             "tests": (tests.get("summary") or "").splitlines()[:1],
             "created": t.get("created"), "decided_by": t.get("decided_by") or "",
             "reason": t.get("reason") or "",
@@ -1450,7 +1451,7 @@ def proposal_view(pid: str) -> dict | None:
     t = selfdev.get(str(pid))
     if not t:
         return None
-    out = dict(t)
+    out = selfdev.current_item(t)
     out["diff"] = selfdev.diff_text(str(pid))
     return out
 
@@ -1866,7 +1867,10 @@ def brain_catalog() -> dict:
     cat = brain.catalog()
     try:
         import memory_life as life
-        evs = [e for e in life.iter_events(kinds={"brain_switch"}) if e.get("chat_id") is None]
+        import forks_runtime
+        store = forks_runtime.active()
+        evs = (store.recent_shifts(5, lane='brain') if store is not None else
+               [e for e in life.iter_events(kinds={"brain_switch"}) if e.get("chat_id") is None])
         cat["switches"] = list(reversed(evs[-5:]))
     except Exception:
         cat["switches"] = []

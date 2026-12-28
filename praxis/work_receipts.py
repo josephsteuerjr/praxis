@@ -325,6 +325,19 @@ def _worker(reader, tid, uid, payload=None):
                        and checkpoint.get("request_sha256") == target["revision"], "wrong_generation")
         return dict(target, source_key=f"forge:{tid}:{uid}", generation=generation or "", result_sha=sha,
                     quiet=True, status="cancelled", forge_status="stopped")
+    if raw_status == "error" and generation is None:
+        # No worker was born to write a checkpoint. A replacement launch can
+        # even leave an older checkpoint behind. Pin the launcher's receipt to
+        # both files, not just the stable assignment or the absence of a PID.
+        _, request_sha = reader.read(where / "request.json")
+        release, _ = reader.read(where / "root-released.json")
+        _check(request.get("status") == "starting" and request.get("supervisor_publication_required") is True
+               and not any(request.get(k) for k in ("supervisor_pid", "supervisor_started_at", "process_identity"))
+               and release.get("unit_id") == uid and release.get("failed_start_for") == request_sha
+               and release.get("result_sha256") == sha, "unconfirmed_launch_failure")
+        return dict(target, source_key=f"forge:{tid}:{uid}", generation="", result_sha=sha,
+                    reply_complete=False, quiet=result.get("reported_inline") is True,
+                    status=_STATUS[raw_status], forge_status=raw_status)
     checkpoint, _ = reader.read(where / "checkpoint.json")
     _check(_valid(generation, r"[a-f0-9]{32}") and generation == checkpoint.get("generation")
            and checkpoint.get("unit_id") == uid and checkpoint.get("task_id") == tid
@@ -431,8 +444,7 @@ CRITIC_STATE_FILES = ("stop.json", "stop-request.json", "state.json", "custody-r
 def _outcome(reader, child, directory, record):
     import forge_review
     subject = forge_review.validate_snapshot(directory, record["subject_sha256"], reader=reader)
-    expected = {f"{side}/{name}" for side, rows in subject["manifests"].items()
-                for name, entry in rows.items() if entry["exists"]}
+    expected = forge_review.required_files(subject)
     critics, versions = [], []
     for unit in record["units"]:
         uid = unit["id"]
@@ -791,6 +803,57 @@ def resolve(base: Path, event: dict) -> dict:
     return _inspect(base, _resolve, event)
 
 
+def pending_can_wake(base, target, *, pause=True):
+    """No result file does not imply a running assignment after a Stop.
+
+    This read can only deny a proposed route. It is not a result receipt.
+    Check every assigned member, even those after an unfinished one.
+    """
+    from forge_outcome import Execution, execution
+    try:
+        reader = _Reader(base)
+        tid = target['task_id']
+        current = _lookup(reader, tid, target['agent_id'])
+        if not matches_target(target, current):
+            return False
+        review = current['kind'] == 'review'
+        family = 'verifications' if current['kind'] == 'verify' else 'agents'
+        units = (zip(current['members'], current['assignments'], strict=True) if review
+                 else [(current['agent_id'], current['revision'])])
+        for uid, version in units:
+            if version is None:
+                # The subscription can precede admission. Publication cannot:
+                # a reservation or refused spawn may never acquire a request.
+                return False
+            where = reader.tasks / tid / family / uid
+            raw = reader.raw(where / 'result.json', optional=True)
+            _result_stop(reader, where, _sha(raw) if raw is not None else '')
+            if raw is None:
+                info, _ = reader.read(where / 'state.json', optional=True)
+                if info.get('status') in ('unknown', 'lost', 'stopped', 'cancelled'):
+                    return False
+                if family == 'agents':
+                    # A waiting worker can have relinquished its process. Its
+                    # replacement may already have refused this exact restart;
+                    # neither a result nor an automatic retry follows then.
+                    handoff, _ = reader.read(where / 'handoff.json', optional=True)
+                    if handoff.get('restart_requested') and handoff.get('state') in ('waiting', 'returned'):
+                        launch = handoff.get('wait_launch_id')
+                        refused, _ = reader.read(where / 'wait-restart-refused.json', optional=True)
+                        if not launch or refused.get('wait_launch_id') == launch:
+                            return False
+            elif not review:
+                return False  # Result appeared during the check. Re-read it normally.
+            else:
+                state = execution(critic_object(raw).get('status'))
+                if state == Execution.UNKNOWN or (pause and state == Execution.CANCELLED):
+                    return False
+        reader.finish()
+        return True
+    except (_Unresolved, OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
 def recover(base: Path, task_id: str, agent_id: str, *, read_limit=None) -> dict:
     """Inspect a missing wake by exact saved wait coordinates. No delivery implied."""
     return _inspect(base, _recover, task_id, agent_id, read_limit=read_limit)
@@ -879,10 +942,13 @@ def _poll_snapshot(base, tid, uid, tool, reader):
                          and view["result_sha256"] == sha == fact["result_sha"]
                          and view["request_sha256"] == request_sha)
                 if preview:
-                    # Forge's abbreviated status is still a read of this version.
-                    # It does not contain the worker's reply.
+                    # The exact reply can fit even when the trace cannot. Bind
+                    # any displayed result fields, but never certify a preview
+                    # as presentation of the entire worker record.
                     valid = (valid and view.get("view_truncated") is True
-                             and view["status"] == result["status"] and "result" not in view)
+                             and view["status"] == result["status"]
+                             and ("result" not in view or "result" in result)
+                             and all(_canonical(view[k]) == _canonical(result[k]) for k in fields & view.keys()))
                 else:
                     valid = (valid and not view.get("view_truncated")
                              and ("result" in view) == ("result" in result)

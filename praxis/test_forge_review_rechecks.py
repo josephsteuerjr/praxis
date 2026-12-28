@@ -170,6 +170,56 @@ class Rechecks(unittest.TestCase):
         self.assertEqual(w.offered(state['messages']), [])
         self.assertEqual(self.f.judge(*self.result)['verdict'], 'clear')
 
+    def test_nested_excerpts_and_two_batches_of_citations_replay(self):
+        f = self.f
+        f.freeze({'a': '0123456789', 'b': 'second'})
+        q = question('Compare?', 'candidate/a', 'candidate/b')
+        turns = [_tools(read('a'), read('b')), _tools(note(questions=[q]), read('a'))]
+        turns.extend(_tools(note(), read('a', i, 1)) for i in range(10))
+        turns.append(_tools(note(), read('b')))
+        reply = answer('Compare?', ('candidate/a', '23'), ('candidate/b', 'second'))
+        reply['citations'][0]['offset'] = 2
+        state = self.drive([*turns, _tools(note(answers=[reply])), _final(f.report)], protocol=w.CURRENT)
+        self.assertEqual(state['review_book']['answers'][0]['evidence'][0]['start'], 2)
+        self.assertEqual(f.judge(*self.result)['verdict'], 'clear')
+
+    def test_identical_quotes_bind_independent_offsets_not_each_other(self):
+        f = self.f
+        f.freeze({'a': 'ab---ab'})
+        src = w.Source(f.root, f.subject, f.expected)
+        book = {'reads': {'candidate/a': {'ranges': [[0, 7]]}}}
+        refs = [dict(path='candidate/a', quote='ab', offset=i) for i in (0, 5)]
+        got = w._cited_evidence(book, ['candidate/a'], refs, [], src)
+        self.assertEqual([r['start'] for r in got], [0, 5])
+        refs[1].pop('offset')
+        with self.assertRaisesRegex(ValueError, 'this batch'):
+            w._cited_evidence(book, ['candidate/a'], refs, [], src)
+
+    def test_wrong_earlier_offset_does_not_close_a_question(self):
+        q = question('Earlier?', 'candidate/a')
+        reply = answer('Earlier?', ('candidate/a', 'x'))
+        reply['citations'][0]['offset'] = 1
+        state = self.drive([_tools(read('a')), _tools(note(questions=[q]), read('b')),
+                            _tools(note(answers=[reply])), _final(self.f.report)], protocol=w.CURRENT)
+        self.assertEqual(state['review_book']['questions'], [q])
+        self.assertEqual(self.f.judge(*self.result)['verdict'], 'insufficient')
+
+    def test_repeat_loop_still_stops_and_keeps_memo(self):
+        q = question('Earlier?', 'candidate/a')
+        turns = [_tools(read('a'), read('b')), _tools(note(questions=[q]), read('a'))]
+        turns.extend(_tools(note(memo='still unresolved'), read('a')) for _ in range(9))
+        state = self.drive(turns, protocol=w.CURRENT)
+        self.assertEqual(state['model_stop_reason'], 'review_no_progress')
+        self.assertEqual(w.stamp(state)['partial_review']['questions'], [q])
+
+    def test_loop_longer_than_stall_threshold_is_still_a_repeat(self):
+        self.f.freeze({'a': '0123456789', 'b': 'second'})
+        q = question('Compare?', 'candidate/a', 'candidate/b')
+        turns = [_tools(read('a'), read('b')), _tools(note(questions=[q]), read('a'))]
+        turns.extend(_tools(note(), read('a', i % 9, 1)) for i in range(20))
+        state = self.drive(turns, protocol=w.CURRENT)
+        self.assertEqual(state['model_stop_reason'], 'review_no_progress')
+
     def test_old_packed_windows_keep_original_prompt_tools_and_stall_rule(self):
         req = dict(task_id='code-1', id='agent-1', self_review={'subject_sha256': 'a' * 64})
         sub = dict(criteria='trial', scope='selected paths', manifests={})

@@ -28,7 +28,7 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 ## Reading the source
 
 This branch combines Hélène 3.7.2 with the Praxis cloud snapshot from
-26 December 2026 UTC. For the exact sources of the published packages, use
+28 December 2026 UTC. For the exact sources of the published packages, use
 [the v3.7.2 tag](https://github.com/josephsteuerjr/praxis/tree/v3.7.2) or
 [the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.7.2/Helene-3.7.2-source.zip).
 
@@ -81,6 +81,14 @@ delivery of long replies. The desktop keeps the message box visible in
 narrow windows. The bundled Relay supports video reading, including optional
 follow-up requests for details within a clip.
 [Release notes and downloads](https://github.com/josephsteuerjr/praxis/releases/tag/v3.6.0).
+
+## Cloud snapshot, 28 December 2026
+
+Praxis now indexes conversation history in SQLite and keeps archived messages
+separate from the current exchange. Reviewers can inspect dependencies of a
+change, and the agent can reuse a test run for the same source tree. With
+`PRAXIS_WORK_EXIT=decision-v1`, a turn that requires a decision on a work item
+cannot end with a note alone. See [source bindings](SOURCE-SNAPSHOTS.md).
 
 ## Cloud snapshot, 26 December 2026
 

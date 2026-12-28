@@ -279,6 +279,7 @@ class _OneMind(asyncio.Lock):
         super().__init__()
         self._parked = 0
         self._generation = 0
+        self._ticket = 0
         self._recipient = None
         self._handover_finished = None
 
@@ -296,6 +297,7 @@ class _OneMind(asyncio.Lock):
                     continue
                 await super().acquire()
                 if self._handover_finished is None or self._recipient is asyncio.current_task():
+                    self._ticket += 1
                     return True
                 # A reservation was made after this waiter had joined the FIFO.
                 super().release()
@@ -325,6 +327,11 @@ class _OneMind(asyncio.Lock):
         # release() precedes the recipient's final receipt cleanup. That gap
         # is still reserved for the original worker, including its generation.
         return self._handover_finished is None and not self.locked() and self._parked == 0
+
+    @property
+    def ticket(self) -> int | None:
+        """Process-local acquisition ID. No holder in the release-to-waiter gap."""
+        return self._ticket if self.locked() else None
 
     @property
     def generation(self) -> int:
@@ -439,7 +446,7 @@ class _ActiveAddressedInbox:
         self.observed = None
         self._coverage_blocked = False
         self._read_ids = set()
-        self._presenting = {wake.message_id}
+        self._presenting = {wake.message_id: wake.revision_source_id}
         self._presenting_keys = {_group_wake_key(chat_id, wake)}
         self._pending = deque()
         self._seen = {wake.message_id}
@@ -448,6 +455,7 @@ class _ActiveAddressedInbox:
         self._first_frame_addresses = {event.message_id for event in (wake, *opening)
                                        if event.addressed and not event.unread_during_turn}
         self._first_request = True
+        self.profile_retry = False
         self._input_revised = False
         # The active pass, not the mutable registry anchor, owns FIFO authority.
         # A later registry replacement may belong to the successor and must never
@@ -501,7 +509,7 @@ class _ActiveAddressedInbox:
                     or (deleted and message_id in self._first_frame_media)):
                 self._input_revised = True
             if deleted:
-                self._presenting.discard(message_id)
+                self._presenting.pop(message_id, None)
                 self._first_frame_addresses.discard(message_id)
             elif (updated is not None and int(message_id) in self._read_ids
                     and int(message_id) not in self._presenting):
@@ -518,7 +526,7 @@ class _ActiveAddressedInbox:
         with self._lock:
             if self._opening:
                 item = "\n\n".join(_addressed_item(self.chat_id, wake) for wake in self._opening)
-                self._presenting.update(wake.message_id for wake in self._opening)
+                self._presenting.update((wake.message_id, wake.revision_source_id) for wake in self._opening)
                 self._presenting_keys.update(_group_wake_key(self.chat_id, wake)
                                              for wake in self._opening)
                 self.frontier = max(self.frontier or 0, *(wake.message_id for wake in self._opening))
@@ -527,7 +535,7 @@ class _ActiveAddressedInbox:
             if not self._pending:
                 return None
             wake = self._pending.popleft()
-            self._presenting.add(wake.message_id)
+            self._presenting[wake.message_id] = wake.revision_source_id
             self._presenting_keys.add(_group_wake_key(self.chat_id, wake))
             # Late attachments remain queued for a normal media-aware pass. A
             # text-only injection must not let this or subsequent IDs cover them.
@@ -543,7 +551,18 @@ class _ActiveAddressedInbox:
 
     def pending_ids(self):
         with self._lock:
-            return {wake.message_id for wake in self._pending}
+            # The initial anchor belongs to the pass itself. Later take()
+            # only stages an address: even a re-opened anchor must survive
+            # terminal cleanup if admission then refused that request.
+            pending = {wake.message_id for wake in self._pending}
+            if not self._first_request:
+                pending.update(self._presenting.keys() - {None})
+            return pending
+
+    def presenting_sources(self):
+        with self._lock:
+            # A duplicate put() may update _known, not the body staged by take().
+            return {mid: source for mid, source in self._presenting.items() if mid is not None}
 
     def read_ids(self):
         with self._lock:
@@ -564,11 +583,22 @@ class _ActiveAddressedInbox:
         with self._lock:
             return self._opening_ids & self._read_ids
 
-    def presented(self, run_id: str = "") -> None:
+    def presented(self, run_id: str = "", *, check_profile=None) -> None:
+        # Intake can replace the source cut while the first frame is being
+        # built. No lock is held over a model call. Once presented, the run's
+        # own tools (e.g. compact_write) can legitimately advance that cut.
+        if self._first_request and not _store_wake_current(self.chat_id, frame_epoch.bound_tape(self.chat_id)):
+            raise RuntimeError('group memory changed before provider request')
         with self._lock:
             if self._input_revised or any(addressed_replies.covered(self.chat_id, mid)
                                            for mid in self._first_frame_addresses):
                 raise RuntimeError("addressed input changed before provider request")
+            if check_profile is not None:
+                # This file can change independently of the SQL generation.
+                # Re-arm even an ambient wake on rejection, before reading IDs.
+                self.profile_retry = True
+                check_profile()
+                self.profile_retry = False
             if not self._coverage_blocked:
                 self._read_ids.update(self._presenting)
             self._presenting.clear()
@@ -650,7 +680,7 @@ def _wake_from_state(data: dict) -> GroupWake:
     media = tuple(_media_from_state(ref) for ref in data.get("media_snapshot") or ())
     anchor_raw = data.get("anchor_media_snapshot")
     anchor = None if anchor_raw is None else tuple(_media_from_state(ref) for ref in anchor_raw)
-    return GroupWake(
+    wake = GroupWake(
         message_id=int(data["message_id"]), message_ts=float(data["message_ts"]),
         kind=str(data.get("kind") or ""), speaker=str(data.get("speaker") or ""),
         sender_id=(int(data["sender_id"]) if data.get("sender_id") is not None else None),
@@ -672,6 +702,8 @@ def _wake_from_state(data: dict) -> GroupWake:
         revision_source_id=str(data.get("revision_source_id") or ""),
         revision_order=int(data.get("revision_order") or 0),
     )
+    # A queued wake can predate the split between evidence and dialogue.
+    return _project_archive_wake(wake)
 
 
 def _group_wake_state_snapshot() -> dict:
@@ -1624,7 +1656,8 @@ def _forget_unadmitted_source(chat_id, source_id):
             pass
 
 
-async def _buf_push_admitted(chat_id: str, line: str, *, record_life=True, **kwargs):
+async def _buf_push_admitted(chat_id: str, line: str, *, record_life=True,
+                             direction: str | None = None, **kwargs):
     """Persist before exposing a line to a loop-owned conversation buffer/arm.
 
     Failed writes are not silently admitted. JSONL is replay/dedupe authority
@@ -1632,7 +1665,8 @@ async def _buf_push_admitted(chat_id: str, line: str, *, record_life=True, **kwa
     """
     if record_life and not _under_tests():
         actor = kwargs.get("author") or line.split(":", 1)[0]
-        direction = "out" if actor.strip().casefold() == "praxis" else "in"
+        if direction is None:  # Legacy callers without a transport direction.
+            direction = "out" if actor.strip().casefold() == "praxis" else "in"
         source_id = kwargs.get("source_id")
         try:
             ok = await _record_life_message_offloop(
@@ -2641,6 +2675,7 @@ async def _backfill_group_context(peer_id: str, entity, *, limit: int) -> dict:
                 peer_id=peer, topic_id=route.topic_id, message_id=mid,
                 sender_id=sender_id, sender_name=name,
                 reply_to_message_id=getattr(msg, "reply_to_msg_id", None),
+                reply_scope=group_context.reply_scope(msg),
                 timestamp=getattr(msg, "date", None),
                 edited_at=getattr(msg, "edit_date", None),
                 text=getattr(msg, "message", "") or "",
@@ -2784,13 +2819,8 @@ def _group_context_frozen(chat_id: str, policy: dict, *, epoch_sink=None) -> tup
         frame_epoch.require_servable(selection)
         if epoch_sink is not None:
             epoch_sink.update(selection)
-        rows = selection["rows"]
-        # Complete producer batches alone concatenate without injecting paragraph
-        # separators into a split Telegram answer. Missing/reordered receipts stay
-        # separate; never infer a batch from neighbouring IDs or equal text.
-        from dialogue_projection import epoch_rows
-        logical_rows = epoch_rows(rows)
-        return "\n".join(row["line"] for row in logical_rows), _fold_service_rows(logical_rows)
+        from dialogue_projection import epoch_snapshot
+        return epoch_snapshot(selection)
     if limit > 0 and _group_archive_enabled():
         route = _route_from_state(chat_id)
         # Слой B: спрашиваем реестр и читаем комнату целиком там, где Telegram ПРЯМО
@@ -2909,8 +2939,21 @@ def _group_trigger_snapshot(chat_id: str, *, mid, message_ts: float,
     return wake
 
 
+def _project_archive_wake(wake):
+    from dialogue_projection import bind_trigger, epoch_snapshot, is_archive_evidence
+    selected = wake.epoch_snapshot
+    if not selected or not any(map(is_archive_evidence, selected.get('rows', ()))):
+        return wake
+    selected = dict(selected)
+    selected.pop('archive_trigger', None)
+    selected = bind_trigger(selected, wake.message_id, wake.sender_id, wake.revision_source_id)
+    text, turns = epoch_snapshot(selected)
+    return replace(wake, epoch_snapshot=selected, context_snapshot=text, turns_snapshot=turns)
+
+
 def _freeze_group_wake_epoch(chat_id: str, wake: GroupWake) -> GroupWake:
     """Freeze E against the same detached selection as this wake's tape."""
+    wake = _project_archive_wake(wake)
     selected = wake.epoch_snapshot
     if selected and "envelope" not in selected:
         # Freeze E now, before a delayed wake can observe a new compact/boundary.
@@ -3485,15 +3528,17 @@ def _drop_pending_message_media(chat_id: str, message_id: int) -> None:
         _pending_media.pop(chat_id, None)
 
 
-def _sync_buffer_from_hot(chat_id: str) -> bool:
+def _sync_buffer_from_hot(chat_id: str, *, authoritative: bool = False) -> bool:
     """Rebuild the string mirror from current hot records after a revision."""
 
     try:
         rows = memory_life.hot_records(chat_id, BUF_MAXLEN)
     except Exception:
+        if authoritative:
+            raise
         log.debug("hot buffer sync failed [%s]", chat_id, exc_info=True)
         return False
-    if not rows:
+    if not rows and not authoritative:
         return False
     _buf[chat_id].clear()
     _buffer_message_ids[chat_id].clear()
@@ -3557,6 +3602,15 @@ def _group_message_conversations(peer_id: str, message_id: int) -> tuple[str, ..
     return tuple(sorted(found))
 
 
+def _deletion_life_chats(peer_id, mid, row, conversations):
+    import forks_runtime
+    store = forks_runtime.active()
+    if store is None:
+        return conversations
+    import forks_archive
+    return (forks_archive.deletion_chat(store, peer_id, mid, forks_archive._chat(peer_id, row)),)
+
+
 def _deletion_projection_conversations(peer_id: str, previous: dict | None) -> tuple[str, ...]:
     """Authoritative state keys for one archived Telegram deletion.
 
@@ -3565,7 +3619,8 @@ def _deletion_projection_conversations(peer_id: str, previous: dict | None) -> t
     routes).  They are observations, not routing evidence, and must never turn one
     Telegram deletion into a tombstone fanout.
 
-    The root conversation always receives the terminal marker.  A recorded topic is
+    The root always participates in withdrawal. In SQL mode only the selected Life
+    address receives a persistent marker (see _deletion_life_chats). A recorded topic is
     accepted only through the durable place resolver: true topics remain separate,
     while historical pseudo-topics collapse to their room or real containing topic.
     Unreadable/ambiguous route knowledge therefore degrades to the root, not to a newly
@@ -3745,6 +3800,115 @@ def _build_refreshed_group_wake(chat_id, wake, *, message_id=None, query=None,
     return refreshed
 
 
+def _store_wake_current(chat_id, tape):
+    """A detached wake survives ordinary appends, not a changed source or route."""
+    import forks_runtime
+    store = forks_runtime.active()
+    if store is None or not frame_epoch.room_enabled(chat_id):
+        return True
+    if not tape or str(tape.get('chat')) != str(chat_id):
+        return False
+    import forks_archive
+    route = _route_from_state(chat_id)
+    scope = telegram_routes.read_scope(route.peer_id, route.topic_id)
+    old = tape['scope']
+    return (old.get('peer_id') == route.peer_id and old.get('topic_id') == route.topic_id
+            and old.get('whole_room') == scope.whole_room
+            and set(old.get('members') or ()) == set(scope.members or ())
+            and tape.get('store_cut') == forks_archive.store_cut(store, chat_id, route.peer_id))
+
+
+def _reselect_store_wake(chat_id, wake):
+    """Refresh pending text without reassigning the original address or authority.
+
+    The normal edit handler refreshes a live anchor. A waiting passenger, an
+    edit recovered during startup or a failed refresh can still leave a durable
+    wake with an obsolete *query*, not just an obsolete tape. Check each address
+    against the peer-wide elected version. Unknown is not evidence of deletion.
+    """
+    import forks_runtime
+    import memory_provenance
+    store = forks_runtime.active()
+    if store is None or not frame_epoch.room_enabled(chat_id):
+        return wake, set()
+    # Even a newly prepared tape may have been paired with an older trigger
+    # (epoch repair restores its original query). Validate those few addresses
+    # separately. A current anchor needs no second tape build.
+    fresh = (wake if _store_wake_current(chat_id, wake.epoch_snapshot) and not wake.epoch_snapshot.get('held')
+             else _build_refreshed_group_wake(chat_id, wake))
+    if fresh is None or fresh.epoch_snapshot is None:
+        raise RuntimeError('pending group wake could not refresh its sources')
+    tape = fresh.epoch_snapshot
+    removed, revised, keep = set(), set(), []
+    with store.lock:
+        if not _store_wake_current(chat_id, tape):
+            raise RuntimeError('group memory changed during wake refresh')
+        _, includes = memory_life._group_scope(chat_id)
+        peer = tape['scope']['peer_id']
+        for event in _events_of(wake):
+            mid = event.message_id
+            if mid is None and not event.addressed:
+                keep.append(event)
+                continue
+            row = store.db.execute('SELECT body FROM ev INDEXED BY ev_winner '
+                                   'WHERE peer=? AND mid=? AND current=1', (peer, mid)).fetchone()
+            if row is None:
+                # A failed original Life write is still recoverable from a
+                # selected, live occurrence. Never use the old wake as proof.
+                import forks_archive
+                originals = [r['row'] for r in tape.get('residuals', ()) if 'row' in r
+                             and r['row'].get('message_id') == mid and r['row'].get('kind') == 'message'
+                             and r['row'].get('origin') == 'live' and not forks_archive.is_revision(r['row'])
+                             and not r['row'].get('outgoing') and r['row'].get('sender_id') == event.sender_id]
+                if len(originals) != 1 or event.revision_source_id != str(mid):
+                    raise RuntimeError(f'pending address #{mid} has no verified current source')
+                original = originals[0]
+                body = ' '.join(filter(None, (original.get('media'), original.get('text')))).strip()
+                keep.append(replace(event, query=body[:4000], inbound_text=body,
+                                    speaker=original['sender_name']))
+                continue
+            record = json.loads(row[0])
+            _, kind = memory_provenance.telegram_revision(record)
+            if kind == 'delete' or not includes(record['chat_id'], mid):
+                removed.add(mid)
+                continue
+            if record['source_id'] != event.revision_source_id:
+                revised.add(mid)
+                body = record['text']
+                if kind == 'edit':
+                    # Preserve the original delivery identity (no manufactured
+                    # sender prefix) when the exact Telegram update survives.
+                    matches = store.db.execute('SELECT body FROM archive_receipt INDEXED BY archive_mid '
+                                               'WHERE peer=? AND mid=?', (peer, mid))
+                    for (raw,) in matches:
+                        entry = json.loads(raw)
+                        if (entry.get('origin') == 'live' and entry.get('sender_id') == event.sender_id
+                                and group_context.epoch_life_signature(entry) == (record['source_id'], 'in', body)):
+                            body = ' '.join(filter(None, (entry.get('media'), entry.get('text')))).strip()
+                            body = body or '[empty message after edit]'
+                            break
+                event = replace(event, query=body[:4000], inbound_text=body,
+                                speaker=record['actor'], revision_source_id=record['source_id'],
+                                revision_order=int((record.get('meta') or {}).get('revision_order') or 0))
+            keep.append(event)
+    if not keep:
+        return None, removed
+    if fresh is wake and not removed and not revised and tuple(keep) == _events_of(wake):
+        return wake, set()
+    # Keep independent passenger snapshots detached. The anchor alone owns
+    # the frame. A passenger promoted later must prove its own cut again.
+    keep = [_without_wake_media(_plain_wake(item), revised | removed) for item in keep]
+    result = _join_wake(chat_id, keep) if wake.addressed and len(keep) > 1 else keep[0]
+    if result is None:
+        raise RuntimeError('all pending addresses changed while refreshing the wake')
+    result = replace(result, epoch_repair_ids=wake.epoch_repair_ids,
+                   epoch_snapshot=tape, context_snapshot=fresh.context_snapshot,
+                   turns_snapshot=fresh.turns_snapshot, occurrence_sidecar=None,
+                   reply_targets_snapshot=tuple(row for row in result.reply_targets_snapshot
+                                                if row[0] not in removed))
+    return _project_archive_wake(result), removed
+
+
 _WAKE_REFRESH_LOCKS = {}
 
 
@@ -3859,6 +4023,34 @@ def _revision_reception_order(peer_id: str, message_id: int, source_id: str) -> 
     return _revision_reception_counter
 
 
+def _prior_group_delivery(peer_id, mid, *, edit_source=None):
+    """Return (prior, archive_only) before any Life, buffer or wake admission.
+
+    Telegram can deliver an old edit again under another topic, or as a
+    NewMessage already carrying edit_date. A later confirmed edit retires the
+    warning, not the historical pin. A failed pin lookup must propagate.
+    """
+    import forks_runtime
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_archive
+        with store.lock:
+            forks_archive.check(store, peer_id)
+            pinned = (forks_archive.was_disputed(store.db, peer_id, mid) if edit_source is None
+                      else forks_archive.preserved_edit(store.db, peer_id, mid, edit_source))
+            if pinned:
+                return None, True
+    else:
+        import forks_dated
+        if forks_dated.legacy_pin(peer_id, mid, edit_source):
+            return None, True
+    try:
+        return group_context.latest_message(peer_id, mid), False
+    except Exception:
+        log.exception("group prior state unavailable [%s] #%s", peer_id, mid)
+        return None, False
+
+
 @client.on(getattr(events, "MessageEdited", events.NewMessage)())
 @_with_edit_completion
 async def on_edited(event, *, _admission_completion=None) -> None:
@@ -3966,13 +4158,10 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         # когда каталог приезжал между ними. Якорь — archived topic_id оригинала,
         # прогнанный через ТОТ ЖЕ каталожный гейт: фантом из старого канона не
         # воскресает, настоящая тема остаётся собой, General — комнатой.
-        try:
-            prior = await asyncio.to_thread(
-                group_context.latest_message, peer_id, int(mid))
-        except Exception:
-            prior = None
-            log.debug("прежняя запись оригинала не прочиталась [%s] #%s",
-                      peer_id, mid, exc_info=True)
+        prior, archive_only = await asyncio.to_thread(
+            _prior_group_delivery, peer_id, int(mid), edit_source=base_source_id)
+        if archive_only:
+            return  # already in the immutable archive; not a new admission
         if isinstance(prior, dict) and prior.get("kind") == "message":
             try:
                 prior_topic = int(prior.get("topic_id"))
@@ -4132,19 +4321,6 @@ async def on_edited(event, *, _admission_completion=None) -> None:
         if raw_topic_title:
             _topic_titles[cache_key] = raw_topic_title
 
-    try:
-        added = await asyncio.to_thread(
-            group_context.observe_message,
-            peer_id=peer_id, topic_id=route.topic_id, message_id=mid,
-            sender_id=sender_id, sender_name=name,
-            reply_to_message_id=reply_to_mid, timestamp=message_ts,
-            edited_at=edited_at, text=text, topic_title=raw_topic_title,
-            media=media, revision_order=reception_order, origin="live",
-        )
-    except Exception:
-        added = False
-        log.exception("group edit archive failed [%s] #%s; live revision continues",
-                      chat_id, mid)
     body = " ".join(part for part in (media, text) if part).strip()
     if not body:
         body = "[empty message after edit]"
@@ -4153,15 +4329,31 @@ async def on_edited(event, *, _admission_completion=None) -> None:
     source_id = _edit_revision_source_id(
         int(mid), edited_at, text=text, media=media,
     )
-    _revision_order_by_chat_source[(chat_id, source_id)] = reception_order
     revision = source_id.split(":edit:", 1)[-1]
     marker = f"[edited #{mid} at {revision}{reply_mark}]"
+    buffer_line = f"{name} {marker}: {body}"
+    try:
+        added = await asyncio.to_thread(
+            group_context.observe_message,
+            peer_id=peer_id, topic_id=route.topic_id, message_id=mid,
+            sender_id=sender_id, sender_name=name,
+            reply_to_message_id=reply_to_mid, timestamp=message_ts,
+            reply_scope=group_context.reply_scope(msg),
+            edited_at=edited_at, text=text, topic_title=raw_topic_title,
+            media=media, revision_order=reception_order, origin="live",
+            life_source=dict(source_id=source_id, direction="in",
+                             line=memory_life.canonical_event_text(buffer_line, "in")),
+        )
+    except Exception:
+        added = False
+        log.exception("group edit archive failed [%s] #%s; live revision continues",
+                      chat_id, mid)
+    _revision_order_by_chat_source[(chat_id, source_id)] = reception_order
     try:
         edit_ts = float(edited_at.timestamp())
     except Exception:
         edit_ts = time.time()
     live_meta = _meta.get(chat_id) or {}
-    buffer_line = f"{name} {marker}: {body}"
     existing_source = _buffer_revision_source(chat_id, int(mid))
     stale_revision = _revision_is_stale(
         existing_source, source_id, chat_id=chat_id)
@@ -4319,10 +4511,12 @@ async def on_deleted(event) -> None:
         except Exception:
             log.exception("group deletion prior state unavailable [%s] #%s", peer_id, mid)
         archive_failed = False
+        receipt = {}
         try:
             added = await asyncio.to_thread(
                 group_context.append_deletion_retry,
                 peer_id=peer_id, message_id=mid, timestamp=deleted_ts, origin="live",
+                _receipt_out=receipt,
             )
         except Exception:
             added = False
@@ -4344,25 +4538,33 @@ async def on_deleted(event) -> None:
         # Continue through every rebuildable projection: their own source/dedupe identity
         # makes this idempotent, while returning here would strand stale life/recall state.
 
+        if receipt.get("kind") == "deletion":
+            previous = receipt
         conversations = _deletion_projection_conversations(peer_id, previous)
         if not conversations:
             continue
-        for chat_id in conversations:
-            sender_name = str(previous.get("sender_name") or "unknown")
+        destinations = _deletion_life_chats(peer_id, mid, previous, conversations)
+        for chat_id in dict.fromkeys((*destinations, *conversations)):
             reply_to_mid = previous.get("reply_to_message_id")
             reply_mark = (f", reply to #{reply_to_mid}"
                           if reply_to_mid is not None else "")
             marker = f"[deleted #{mid}{reply_mark}]"
             topic_title = str(previous.get("topic_title") or "")
             live_meta = _meta.get(chat_id) or {}
-            buffer_line = (
-                f"Telegram {marker}: message removed"
-                + (f" (former sender: {sender_name})" if sender_name != "unknown" else "")
-            )
-            _replace_buffer_message(chat_id, mid, buffer_line, deleted=True,
-                                    source_id=f"{mid}:delete")
+            # A failed append must not inherit the previous message's Life source.
+            tombstone = receipt if receipt.get("kind") == "deletion" else dict(
+                kind="deletion", message_id=mid, sender_name=previous.get("sender_name"),
+                reply_to_message_id=reply_to_mid)
+            buffer_line = group_context.epoch_life_signature(tombstone)[2]
+            if chat_id in destinations:
+                _replace_buffer_message(chat_id, mid, buffer_line, deleted=True,
+                                        source_id=f"{mid}:delete")
+            elif _buffer_revision_source(chat_id, mid):
+                # Withdraw the stale mirror, but do not create a new buffer
+                # which no Life cursor can account for on rollback.
+                _replace_buffer_message(chat_id, mid, '', deleted=True)
             projection = {}
-            persisted = await _record_life_message_offloop(
+            persisted = chat_id in destinations and await _record_life_message_offloop(
                 chat_id, buffer_line, actor="Telegram", direction="in",
                 source_id=f"{mid}:delete", is_dm=False, ts=deleted_ts,
                 dedupe_key=f"telegram:{chat_id}:{mid}:delete:in",
@@ -4910,6 +5112,39 @@ async def _complete_chat_health(outcome, availability):
             log.exception("chat availability: completion persistence failed")
 
 
+async def _project_overtaking_revision(peer_id, mid, row):
+    source, direction, line = group_context.epoch_life_signature(row)
+    deleted = row["kind"] == "deletion"
+    if direction != "in" or not (source == f"{mid}:delete" if deleted
+                                 else source.startswith(f"{mid}:edit:")):
+        # A NewMessage with edit_date and a stamped bare mid is an original.
+        return
+    if deleted:
+        # Local buffer sightings cannot fan out terminal markers.
+        chats = _deletion_life_chats(peer_id, mid, row, _deletion_projection_conversations(peer_id, row))
+    else:
+        import forks_archive
+        target = forks_archive._chat(peer_id, row)
+        if row.get('origin') != 'live':
+            # An archive backfill is not live admission. The SQL reader can
+            # apply a proved newer correction at its own verified cut.
+            return
+        chats = (target,)
+    stamp = row["deleted_at" if deleted else "edited_at"]
+    ts = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    order = None if deleted else int(row.get("revision_order") or 0)
+    for chat in chats:
+        if not _current_revision_is_stale(chat, mid, source, order):
+            _replace_buffer_message(chat, mid, line, deleted=deleted, source_id=source)
+        saved = await _record_life_message_offloop(
+            chat, line, actor="Telegram" if deleted else row["sender_name"],
+            direction=direction, source_id=source, is_dm=False, ts=ts,
+            dedupe_key=f"telegram:{chat}:{source}:in", revision_order=order)
+        if not saved:
+            raise OSError('Overtaking group revision not persisted')
+    return chats
+
+
 @client.on(events.NewMessage(incoming=True))
 @_with_inflight_new_message
 async def on_new(event) -> None:
@@ -5139,9 +5374,7 @@ async def on_new(event) -> None:
     media_scope = download_scope
     ref, media_error = await _capture_typed_media(
         msg, chat_id=chat_id, scope=media_scope, caption=text)
-    if ref is not None:
-        _pending_media[chat_id].append(ref)
-    elif media_error:
+    if ref is None and media_error:
         media = media_error
     body = " ".join(x for x in (media, text) if x)  # медиа-конверт: тег + подпись
     try:
@@ -5185,92 +5418,68 @@ async def on_new(event) -> None:
     # Preserve the delayed original as audit evidence, but never let it resurrect into
     # live buffer, follow-up matching or a wake when a newer current revision already exists.
     current_revision = None
+    original_archived = False
+    archive_only = False
     if mid is not None:
         if is_private:
             existing_source = _buffer_revision_source(chat_id, int(mid))
             if _revision_is_stale(existing_source, str(mid), chat_id=chat_id):
                 current_revision = {"source_id": existing_source}
         elif _group_archive_enabled():
-            try:
-                observed = await asyncio.to_thread(
-                    group_context.latest_message, peer_id, int(mid))
-                if (isinstance(observed, dict)
-                        and (observed.get("kind") == "deletion" or observed.get("edited_at"))):
-                    current_revision = observed
-                    await asyncio.to_thread(
+            observed, archive_only = await asyncio.to_thread(_prior_group_delivery, peer_id, int(mid))
+            if archive_only or (isinstance(observed, dict)
+                    and (observed.get("kind") == "deletion" or observed.get("edited_at"))):
+                current_revision = observed
+                try:
+                    original_archived = await asyncio.to_thread(
                         group_context.observe_message,
                         peer_id=peer_id, topic_id=route.topic_id, message_id=mid,
                         sender_id=sender_id, sender_name=name,
                         reply_to_message_id=reply_to_mid, timestamp=message_ts,
+                        reply_scope=group_context.reply_scope(msg),
                         edited_at=getattr(msg, "edit_date", None),
                         text=text, topic_title=raw_topic_title, media=media,
                         origin="live", life_source=dict(source_id=str(mid), direction="in",
                                                        line=memory_life.canonical_event_text(
                                                            f"{name}{reply_mark}: {body}", "in")),
                     )
-            except Exception:
-                log.exception("late original current-state check failed [%s] #%s", chat_id, mid)
+                except Exception:
+                    if archive_only:
+                        raise
+                    log.exception("late original archive failed [%s] #%s", chat_id, mid)
     retained_admission = _INFLIGHT_NEW_MESSAGES.get(_incoming_message_key(event))
     retrying_admission = (retained_admission is not None
                           and retained_admission.get("chat_id") == chat_id
                           and retained_admission.get("revision") is not None)
-    if current_revision is not None and not retrying_admission:
-        await _record_life_message_offloop(
+    if archive_only or (current_revision is not None and not retrying_admission):
+        if is_private and not _life_source_persisted(chat_id, current_revision['source_id']):
+            raise OSError('DM revision is not durable; retry admission after the edit')
+        if not is_private:
+            destinations = () if archive_only else await _project_overtaking_revision(
+                peer_id, int(mid), current_revision)
+            if archive_only or (destinations and chat_id not in destinations):
+                import forks_runtime
+                store = forks_runtime.active()
+                if archive_only or store is not None:
+                    # Neither a disputed edit nor a revision already durable
+                    # elsewhere authorizes a new Life lineage. Keep only the
+                    # original's real address and bytes in the archive.
+                    if not original_archived:
+                        import forks_archive
+                        if store is None and archive_only:
+                            return  # rollback keeps the original archive, not a new Life grant
+                        if store is None or not await asyncio.to_thread(
+                                forks_archive.has_original, store, peer_id, int(mid), route.topic_id,
+                                sender_id, text, media):
+                            raise OSError('Delayed original archive not confirmed')
+                    return
+        saved = await _record_life_message_offloop(
             chat_id, f"{name}{reply_mark}: {body}", actor=name, direction="in",
             source_id=mid, is_dm=is_private, ts=message_ts,
             dedupe_key=f"telegram:{chat_id}:{mid}:in",
         )
-        current_source = str(current_revision.get("source_id") or "")
-        if not current_source and current_revision.get("kind") == "deletion":
-            current_source = f"{mid}:delete"
-        if not current_source and current_revision.get("edited_at"):
-            current_source = _edit_revision_source_id(
-                int(mid), current_revision.get("edited_at"),
-                text=str(current_revision.get("text") or ""),
-                media=str(current_revision.get("media") or ""),
-            )
-        projection_chats = {chat_id}
-        if not is_private:
-            if current_revision.get("kind") == "deletion":
-                # A delayed original must obey the same narrow terminal route as the
-                # deletion handler.  Local buffer sightings are stale observations and
-                # cannot recreate/fan out tombstones after the canonical delete won.
-                projection_chats = set(
-                    _deletion_projection_conversations(peer_id, current_revision))
-            else:
-                projection_chats.update(_group_message_conversations(peer_id, int(mid)))
-                topic_id = current_revision.get("topic_id")
-                projection_chats.add(
-                    telegram_topics.TopicRoute(peer_id, topic_id).conversation_id)
-        current_line = (
-            f"Telegram [deleted #{mid}]: message removed"
-            if current_revision.get("kind") == "deletion" else
-            f"{current_revision.get('sender_name') or name} "
-            f"[edited #{mid} at {current_revision.get('edited_at')}]: "
-            f"{' '.join(part for part in (current_revision.get('media'), current_revision.get('text')) if part)}"
-        )
-        for projection_chat in projection_chats:
-            if current_source:
-                _replace_buffer_message(
-                    projection_chat, int(mid), current_line,
-                    deleted=current_revision.get("kind") == "deletion",
-                    source_id=current_source,
-                )
-                await _record_life_message_offloop(
-                    projection_chat, current_line,
-                    actor=("Telegram" if current_revision.get("kind") == "deletion"
-                           else str(current_revision.get("sender_name") or name)),
-                    direction="in", source_id=current_source, is_dm=is_private,
-                    ts=(time.time() if current_revision.get("kind") == "deletion" else
-                        float(datetime.datetime.fromisoformat(
-                            str(current_revision.get("edited_at")).replace("Z", "+00:00")
-                        ).timestamp())),
-                    dedupe_key=f"telegram:{projection_chat}:{current_source}:in",
-                    revision_order=(int(current_revision.get("revision_order") or 0)
-                                    if current_revision.get("edited_at") else None),
-                )
-            else:
-                _sync_buffer_from_hot(projection_chat)
+        if not saved:
+            raise OSError('Delayed original not persisted')
         try:
             matched = telegram_followups.LEDGER.observe_incoming(
                 peer_id=peer_id, sender_id=sender_id, message_id=mid, text=body,
@@ -5303,8 +5512,9 @@ async def on_new(event) -> None:
         return True
 
     life_started = time.perf_counter()
+    # NewMessage(incoming=True) is authoritative even for a namesake of Praxis.
     await _buf_push_admitted(chat_id, f"{name}{reply_mark}: {body}", author=name, is_dm=is_private,
-              name=buffer_name,
+              name=buffer_name, direction="in",
               source_id=mid, ts=message_ts,
               capture_live=(not bool(media or ref) and
                             (is_private or (peer_id == '-1001240718803' and
@@ -5315,6 +5525,8 @@ async def on_new(event) -> None:
               ordinary_root=(not is_private and room_nature is False and chat_id == peer_id))
     if not await reconcile_current_input():
         return  # deletion or failed revision has no speaking admission
+    if ref is not None and current_source == str(mid):
+        _pending_media[chat_id].append(ref)
     intake_recorded = time.perf_counter()
     await _note_chat_health("saved", health_kind)
     # ⚠ ГЕЙТ ЛИЧЕК СТОИТ ЗДЕСЬ, А НЕ ВЫШЕ — И ЭТО СУТЬ, А НЕ ОФОРМЛЕНИЕ.
@@ -5350,6 +5562,7 @@ async def on_new(event) -> None:
                 peer_id=peer_id, topic_id=route.topic_id, message_id=mid,
                 sender_id=sender_id, sender_name=name,
                 reply_to_message_id=reply_to_mid, timestamp=message_ts,
+                reply_scope=group_context.reply_scope(msg),
                 edited_at=getattr(msg, "edit_date", None),
                 text=text, topic_title=raw_topic_title, media=media,
                 origin="live", life_source=dict(source_id=str(mid), direction="in",
@@ -6177,7 +6390,16 @@ def _report_prepared(entry):
     _report_authority(row)
     if rooms.is_frozen(entry["peer_id"], strict=True):
         raise ValueError("report conversation frozen")
-    return True
+    # A reset is published before its arbiter updates the run manifest.
+    # Recheck both under the same lock order as ordinary report admission.
+    from contextlib import ExitStack
+    directory = manager.path(rid)
+    with manager._locked(directory), ExitStack() as locks:
+        reports.check_resets(manager, reports.report_authors(row) | {rid}, locks)
+        owner = manager._manifest_locked(directory)
+        if owner.get('control') or owner.get('status') != 'running':
+            raise ValueError('linked report sender is no longer active')
+        return True
 
 
 def _sync_linked_report(row, req, dispatch):
@@ -6187,7 +6409,9 @@ def _sync_linked_report(row, req, dispatch):
     rep = row["report"]
     delivery = rep["delivery"]
     key = delivery["idempotency_key"]
-    entry = outbox.get(key)
+    # A complete ACK line may be visible even when its fsync failed. As for
+    # ordinary reports, require journal and directory sync on every readback.
+    entry = outbox.get(key, confirm_intent=True)
     if not dispatch:
         return entry
     if entry:
@@ -6214,14 +6438,14 @@ def _sync_linked_report(row, req, dispatch):
                                         call_id=delivery["call_id"], purpose=reports.PURPOSE)
         except telegram_outbox.TelegramOutboxConflict:
             # The key may have been acquired after get(). Read and verify, never dispatch.
-            return outbox.get(key)
+            return outbox.get(key, confirm_intent=True)
     reports.check_entry(row, entry)
     try:
         _threadsafe_result(lambda: _send_direct_outbox_entry(entry), 30)
     except Exception:
         # An exception, even a timeout after the receipt was written, is not the outcome.
         pass
-    return outbox.get(key)
+    return outbox.get(key, confirm_intent=True)
 
 
 def _require_direct_outbox_proof(entry: dict, *, final: bool = False):
@@ -7096,11 +7320,14 @@ async def _reconcile_direct_outbox_entry(entry: dict) -> bool:
     if key.startswith("linked-report:"):
         import work_reporting
         try:
-            if await asyncio.to_thread(work_reporting.reconcile, agent.BASE, entry):
+            # The scan can return a cached snapshot. Only project the exact
+            # row after fresh confirmation; leave a failed check retryable.
+            current = await asyncio.to_thread(_direct_outbox().get, key, confirm_intent=True)
+            if current == entry and await asyncio.to_thread(work_reporting.reconcile, agent.BASE, current):
                 _DIRECT_OUTBOX_RECONCILED.add(key)
                 return True
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("linked report receipt held [%s] (%s)", key, type(exc).__name__)
         return False
     purpose = str(entry.get("purpose") or "")
     if not purpose.startswith("tool:"):
@@ -8005,6 +8232,7 @@ async def _run_pass(chat_id: str) -> None:
     group_retry_scheduled = False  # post-lock mode sensor already owns the next retry
     attempted_wake = wake
     group_state_persisted = True
+    notice_ids = set()
     cancellation_seen = False
     delivery_run_id = ""
     delivery_message_ids: list[str] = []
@@ -8044,6 +8272,10 @@ async def _run_pass(chat_id: str) -> None:
 
             waiter = asyncio.current_task()
             with _WAITING_CHATS.waiting(kind, still_current):
+                # Correlate with the other pass's timing line, not with a chat
+                # guessed from overlapping wall times. FIFO/handover can put
+                # more than one acquisition between this snapshot and our own.
+                holder_at_request = getattr(_ONE_MIND, "ticket", None)
                 await _ONE_MIND.acquire()
         finally:
             if is_dm:
@@ -8053,6 +8285,7 @@ async def _run_pass(chat_id: str) -> None:
         raise
     try:
         mind_acquired = time.perf_counter()
+        mind_ticket = getattr(_ONE_MIND, "ticket", None)
         if not is_dm:
             # Edits can revise the immutable wake while this pass waits for the global
             # lock; deletion can withdraw it entirely.  Rebind at the last safe point so
@@ -8079,6 +8312,28 @@ async def _run_pass(chat_id: str) -> None:
             # Resume can return a filtered projection without changing the
             # authoritative queue. Compare the queue generation, not that view.
             attempted_wake = _group_wakes.get(chat_id)
+            import forks_runtime
+            if forks_runtime.active() is not None and frame_epoch.room_enabled(chat_id):
+                # Recheck after resume: a passenger may now own the frame.
+                selected, removed = await asyncio.to_thread(_reselect_store_wake, chat_id, wake)
+                if _group_wakes.get(chat_id) is not attempted_wake:
+                    return  # concurrent admission owns the next pass
+                if selected is not wake:
+                    notice_ids.update(removed)
+                    keys = [_group_wake_key(chat_id, e) for e in _events_of(wake)]
+                    if removed or keys != [_group_wake_key(chat_id, e) for e in _events_of(selected)]:
+                        # Persist revised keys before creating a durable run.
+                        # Never overwrite the owners held aside by resume.
+                        offered = {e.message_id for e in _events_of(wake)}
+                        held = [e for e in _events_of(attempted_wake) if e.message_id not in offered]
+                        if held:
+                            selected = _join_wake(chat_id, [*held, *_events_of(selected)], removed_ids=removed)
+                        if selected is None:
+                            _group_wakes.pop(chat_id, None)
+                        else:
+                            _group_wakes[chat_id] = selected
+                        return
+                    wake = selected
             # The first read happened before a potentially minutes-long wait for the global
             # cognitive lock. Re-read now, at the last safe point before context/model work:
             # a room frozen while we waited must not receive a reply from the old wake.
@@ -8284,10 +8539,10 @@ async def _run_pass(chat_id: str) -> None:
                 topic_orient = f"{topic_orient}\n\n{cross}" if topic_orient else cross
         inbound_token = agent._TURN_ADDRESSED_INBOUND.set(inbox)
         log.info("telegram_pass_timing chat_id=%s message_id=%s one_mind_wait_ms=%.3f "
-                 "pre_voice_ms=%.3f", chat_id,
+                 "pre_voice_ms=%.3f mind_ticket=%s holder_at_request=%s", chat_id,
                  meta.get("origin_message_id") if is_dm else getattr(wake, "message_id", None),
                  (mind_acquired - mind_requested) * 1000,
-                 (time.perf_counter() - mind_acquired) * 1000)
+                 (time.perf_counter() - mind_acquired) * 1000, mind_ticket, holder_at_request)
         topic_token = _TURN_TOPIC_ROUTE.set(route)
         try:
             if is_dm:
@@ -8345,7 +8600,7 @@ async def _run_pass(chat_id: str) -> None:
             return
         if envelope.failed:
             delivery_run_id = str(envelope.run_id or "")
-            terminal = is_dm or not wake.addressed
+            terminal = is_dm or (not wake.addressed and not inbox.profile_retry)
             log.error("durable turn failed before delivery [%s]", delivery_run_id or chat_id)
             if cancellation_seen:
                 raise asyncio.CancelledError
@@ -8548,6 +8803,7 @@ async def _run_pass(chat_id: str) -> None:
                         peer_id=route.peer_id, topic_id=route.topic_id,
                         message_id=int(sent.id), sender_id=_self_id,
                         sender_name="Praxis", reply_to_message_id=chunk_reply_to,
+                        reply_scope='topic_attachment' if index else 'local',
                         timestamp=sent_ts, text=chunk,
                         topic_title=_topic_titles.get(
                             (route.peer_id, int(route.topic_id)), ""
@@ -8652,7 +8908,6 @@ async def _run_pass(chat_id: str) -> None:
                 remaining_wake = registry.get(chat_id)
                 if remaining_wake is not None:
                     registry[chat_id] = _mark_shown(remaining_wake, finished_inbox)
-        notice_ids = set()
         if _FOCUS_YIELD is not None and _FOCUS_YIELD.addressed(chat_id, meta):
             _FOCUS_YIELD.finished_pass(meta, delivery_run_id)
         _ONE_MIND.release()
@@ -8793,7 +9048,13 @@ async def _maybe_pay_refresh_debt(place: str) -> None:
         return
     _REFRESH_LAST_PAID[place] = now
     try:
-        debt = await _in_refresh_executor(memory_life.refresh_debt, place)
+        import forks_runtime
+        store = forks_runtime.active()
+        if store is None:
+            debt = await _in_refresh_executor(memory_life.refresh_debt, place)
+        else:
+            await _in_refresh_executor(memory_life.offer_refresh_if_due, store, place)
+            return
     except Exception:
         log.warning("refresh [%s]: долг не посчитался", place, exc_info=True)
         return
@@ -12022,6 +12283,7 @@ async def _fire_linked_window(t: dict) -> bool | None:
     """A single fresh private turn, not a presentation claim or a report retry."""
     import run_context
     import tasks
+    import work_exit
     import work_lifecycle as work
     import work_return
 
@@ -12043,6 +12305,8 @@ async def _fire_linked_window(t: dict) -> bool | None:
                 or not agent.run_is_terminal(t["linked"]["origin"]["run_id"])
                 or not work_return._allow(agent.BASE, row, agent._runs())):
             return False
+        if work_exit.enabled() and not agent.linked_report_available(reporting_only=row["phase"] == "reporting"):
+            return False  # Keep the one-shot alarm due. Receipt checks need no new alarm.
         return tasks.claim_open(t["id"], "linked_window", run_id=rid, linked_alarm=t)
 
     async def claim():
@@ -12051,6 +12315,8 @@ async def _fire_linked_window(t: dict) -> bool | None:
 
     def confirm(opened):
         from core import notices
+        if work_exit.enabled() and opened == rid:
+            work_exit.bind(agent._runs(), agent._runs().context(rid), t['id'], root, kind='alarm')
         if opened != rid or not tasks.confirm_work_run(t["id"], None, rid,
                 handoff=lambda: notices.bind_alarm_run(t["id"], rid)):
             raise ValueError("linked window claim changed before handoff")
@@ -14176,6 +14442,26 @@ async def _queued_moderation_pass() -> None:
         _MODERATION_QUEUED = False
 
 
+def _moderation_evidence(peer, mid):
+    # A moderation fact can be queued before normal intake, including on
+    # catch-up. A disputed historical edit is not grounds for a live action.
+    import forks_runtime
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_archive
+        with store.lock:
+            row = group_context.latest_message(peer, mid)
+            if row and row.get('kind') == 'message':
+                shown = group_context._archive_view(store.db, str(peer), row)
+                if shown.get('disputed') or shown['kind'] == 'deletion':
+                    return None
+            return row
+    import forks_dated
+    if forks_dated.legacy_pin(peer, mid):
+        return None
+    return group_context.latest_message(peer, mid)
+
+
 async def _run_moderation_event_pass() -> None:
     """Deliver privacy-minimal moderation review facts as one live wake."""
     global _MODERATION_PRIORITY_PENDING
@@ -14233,8 +14519,7 @@ async def _run_moderation_event_pass() -> None:
                 peer, mid = payload.get("peer_id"), payload.get("message_id")
                 sender = payload.get("sender_id")
                 try:
-                    row = await asyncio.to_thread(
-                        group_context.latest_message, peer, int(mid))
+                    row = await asyncio.to_thread(_moderation_evidence, peer, int(mid))
                 except Exception:
                     row = None
                     log.debug("moderation wake: сообщение %s не поднялось", mid,
@@ -15088,7 +15373,8 @@ def _restored_buffer_partition(restored: dict[str, list[str]]) -> tuple[dict[str
     for raw_cid, lines in restored.items():
         cid = str(raw_cid)
         try:
-            canonical = str(telegram_routes.place_of(cid) or cid)
+            # An immutable Life binding survives a later registry change.
+            canonical = str(memory_life.place_key(cid) or cid)
         except Exception:
             log.debug("буфер: canonical place не определилось [%s]", cid, exc_info=True)
             canonical = cid
@@ -15124,6 +15410,15 @@ async def _stop_runner_services(matrix_service, loop_probe, shared_stt) -> None:
 
 async def main() -> None:
     global _LOOP, _GROUP_WAKE_RECOVERY_DONE
+    import forks_runtime
+    projected = forks_runtime.active() is not None
+    if projected and not (frame_epoch.enabled() and '*' in frame_epoch.rooms()):
+        # A rolling buffer has neither the selected revisions nor a verifiable
+        # wake cut. Treat mismatched opt-in as a configuration error, not a
+        # process crash that could cause bootguard to roll back the reader.
+        log.critical('Store requires PRAXIS_FRAME_EPOCH=1 and PRAXIS_FRAME_EPOCH_ROOMS=* '
+                     'for all Telegram groups. Configure both or roll back offline.')
+        raise SystemExit(78)
     matrix_service = None
     startup_started = time.monotonic()
     _LOOP = asyncio.get_running_loop()  # единственный живой луп — для sync-обёрток тулов
@@ -15158,7 +15453,8 @@ async def main() -> None:
         raise SystemExit("Не залогинен. Сначала: python mtproto_login.py send  -> потом ... code <код>")
     # Build day and evidence caches concurrently with durable run recovery.
     # This task never owns the Telegram dispatcher or a place writer lock.
-    asyncio.create_task(asyncio.to_thread(memory_life.warm_ingress))
+    if not projected:
+        asyncio.create_task(asyncio.to_thread(memory_life.warm_ingress))
     asyncio.create_task(asyncio.to_thread(agent.body_client.warm_prompt_probe))
     _start_dialog_warmup()  # HOTFIX 07.07: кэш имён диалогов греется фоном с самого коннекта
     asyncio.create_task(asyncio.to_thread(_bridge_canary))
@@ -15243,6 +15539,11 @@ async def main() -> None:
                         len(absorbed_buffers), sample)
         restored_meta = bufstore.meta_load()
         for cid, lines in restored.items():
+            if projected:
+                # Enrollment requires completed legacy migration. A stale mirror
+                # is neither a fresh batch nor a fallback for an empty hot cut.
+                _sync_buffer_from_hot(cid, authoritative=True)
+                continue
             _buf[cid].extend(lines[-BUF_MAXLEN:])
             try:
                 meta = restored_meta.get(cid) if isinstance(restored_meta.get(cid), dict) else {}
@@ -15322,4 +15623,6 @@ if __name__ == "__main__":
     # НЕ client.loop.run_until_complete: с telethon>=1.39 client.loop — динамический
     # get_running_loop(), у которого столько же «лупов», сколько тредов его спрашивало.
     # asyncio.run — честный один луп на весь процесс (см. _main_loop).
-    asyncio.run(main())
+    import forks_service
+    with forks_service.runner():
+        asyncio.run(main())

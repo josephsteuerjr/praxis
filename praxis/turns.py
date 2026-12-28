@@ -314,7 +314,9 @@ def _clip(turn: dict) -> dict:
             break
         kept.append(l)
         total += len(l)
+    stamp = turn.get("tape_stamp")
     return {
+        **({"tape_stamp": stamp} if isinstance(stamp, str) and len(stamp) <= 96 else {}),
         "ts": float(turn.get("ts") or time.time()),
         "kind": str(turn.get("kind") or "chat"),
         "chat_id": str(turn["chat_id"]) if turn.get("chat_id") is not None else None,
@@ -804,13 +806,12 @@ def format_line(t: dict) -> str:
                  else f"разбужена событием почты (связи не было: {state})"
                  if state else "разбужена событием почты")
     elif kind == "wake":
-        # Её собственный будильник. Разница с окном ровно в связи — и связь берётся ИЗ
-        # ЗАПИСИ, снятой в момент подъёма. Утверждать её задним числом нельзя: ровно так
-        # («Telegram жив» безусловно) врал этот журнал про окна, пока не поймали.
+        # В этот вид попадают и события без будильника. Нельзя восстановить
+        # автора по виду хода, как и неизвестное состояние связи.
         state = str(t.get("telegram") or "")
-        where = ("своё пробуждение по будильнику (Telegram открыт)" if state == "connected"
-                 else f"своё пробуждение по будильнику (связи не было: {state})" if state
-                 else "своё пробуждение по будильнику")
+        where = ("пробуждение (Telegram открыт)" if state == "connected"
+                 else f"пробуждение (связи не было: {state})"
+                 if state in ("closed_for_window", "disconnected") else "пробуждение")
     elif kind == "task_window":
         # ⚠ Здесь стояло «(Telegram жив)», и это было неправдой безусловно:
         # вызывающий — mtproto_runner._task_window — на время окна НАМЕРЕННО отключал
@@ -921,7 +922,51 @@ def tail_block(n: int = 3, scope: str = "owner", chat_id=None, budget: int = 900
     return "\n".join(clipped)[:budget]
 
 
-def recent_work_note(chat_id, scope: str, budget: int) -> dict | None:
+def tape_stamp(tape: dict, count: int | None = None) -> str:
+    """Bind a turn to its selected sources, not merely its chat or last message.
+
+    An append to an unchanged conversation still permits a handoff. A replacement
+    anywhere in that prefix, including an archive-only occurrence or its scope,
+    invalidates quotes even if the epoch number was reused after a restore. Never
+    serialize the receipt ledger or hold a reference to a detached wake here.
+    """
+    rows = tape.get('rows')
+    if not rows or not tape.get('complete') or not tape.get('scope') or not tape.get('store_cut'):
+        return ''
+    count = len(rows) if count is None else count
+    if not 0 < count <= len(rows):
+        return ''
+    selected = [tape.get(k) for k in ('chat', 'scope', 'boundary', 'summary', 'store_cut')]
+    selected.append(rows[:count])
+    raw = json.dumps(selected, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return f'{count}:{hashlib.sha256(raw.encode()).hexdigest()}'
+
+
+def _current_turn(row: dict, tape: dict | None) -> bool:
+    if tape is None:  # legacy projection or non-group audience
+        return True
+    stamp = str(row.get('tape_stamp') or '')
+    count = stamp.partition(':')[0]
+    return (row.get('scope') == 'group' and str(row.get('chat_id')) == str(tape.get('chat'))
+            and count.isdecimal() and len(stamp) <= 96 and stamp == tape_stamp(tape, int(count)))
+
+
+def _frame_line(row: dict, tape: dict | None) -> str:
+    if _current_turn(row, tape):
+        return format_line(row)
+    return _historical_line(row)
+
+
+def _historical_line(row: dict) -> str:
+    # Every free-form field can replay old input (tool results, reasons, her own
+    # words too). Keep its outcome without altering the original or manual read.
+    delivery = row.get('delivery')
+    return (f"историческая запись, текст не сверен с этой лентой (recent_turns); "
+            f"вызовов в записи: {len(row.get('tools') or [])}, "
+            f"доставка: {delivery if delivery and delivery in _DELIVERY_RANK else '?'}")
+
+
+def recent_work_note(chat_id, scope: str, budget: int, *, tape=None) -> dict | None:
     """One authored handoff, exact chat/topic and disclosure scope only.
 
     Do not search backwards for a nicer note: a newer empty turn supersedes it.
@@ -934,7 +979,7 @@ def recent_work_note(chat_id, scope: str, budget: int) -> dict | None:
         row = next((dict(t) for t in reversed(_load_ring())
                     if str(t.get('chat_id')) == str(chat_id)
                     and t.get('scope') == scope and t.get('kind') == 'chat'), None)
-    if not row or not str(row.get('note') or '').strip():
+    if not row or not str(row.get('note') or '').strip() or not _current_turn(row, tape):
         return None
     note = str(row['note'])
     clipped = len(note) > budget
@@ -948,8 +993,12 @@ def recent_work_note(chat_id, scope: str, budget: int) -> dict | None:
                 read_more='recent_turns; full results via read_run_result(run_id, result_id)')
 
 
-def state_line(boot_ts: float | None = None) -> str:
-    """Одна строка для STATE (owner tier-0): самое свежее прожитое — факт, не припоминание."""
+def state_line(boot_ts: float | None = None, *, tape=None, conversation=None) -> str:
+    """Last global turn. Quote it in a conversation only for that exact chat and scope.
+
+    A private wake has no chat: two absent IDs do not link two independent
+    tasks. A standalone diagnostic without a channel keeps its global view.
+    """
     with _LOCK:
         ring = _load_ring()
         last = ring[-1] if ring else None
@@ -961,11 +1010,19 @@ def state_line(boot_ts: float | None = None) -> str:
     if not last:
         return cut
     pre = "(до рестарта) " if boot_ts and float(last.get("ts") or 0) < boot_ts else ""
-    line = f"последний прожитый ход {pre}— {format_line(last)}"
+    if conversation is not None and not (
+            conversation[0] is not None and str(last.get("chat_id")) == str(conversation[0])
+            and last.get("scope") == conversation[1] and last.get("kind") == "chat"):
+        import praxis_time
+        when = praxis_time.local_from(last["ts"]).isoformat(timespec="seconds")
+        line = (f"Другой контекст {pre}· {when} · memory/.state/turns.jsonl; "
+                f"{_historical_line(last)}")
+    else:
+        line = f"последний прожитый ход {pre}— {_frame_line(last, tape)}"
     return f"{line}\n{cut}" if cut else line
 
 
-def chat_catchup_line(chat_id, boot_ts: float) -> str:
+def chat_catchup_line(chat_id, boot_ts: float, *, tape=None) -> str:
     """Catch-up после рестарта: последний ход в ЭТОМ чате из прошлой жизни процесса.
     Ответ на «что я делала перед сном» — фактом, не припоминанием модели."""
     if chat_id is None:
@@ -973,7 +1030,7 @@ def chat_catchup_line(chat_id, boot_ts: float) -> str:
     with _LOCK:
         rows = [t for t in _load_ring()
                 if str(t.get("chat_id")) == str(chat_id) and float(t.get("ts") or 0) < boot_ts]
-    return format_line(rows[-1]) if rows else ""
+    return _frame_line(rows[-1], tape) if rows else ""
 
 
 def day_line(now: float | None = None, hours: float = 24.0) -> str:

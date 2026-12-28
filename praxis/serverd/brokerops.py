@@ -946,7 +946,7 @@ def _read_meta(directory: Path) -> tuple[dict, str]:
     """
     path = directory / "meta.json"
     try:
-        row = json.loads(path.read_text(encoding="utf-8"))
+        row = hostproc.read_record(path)
     except FileNotFoundError:
         return {}, ""
     except (OSError, ValueError) as exc:

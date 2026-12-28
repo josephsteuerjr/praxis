@@ -815,11 +815,16 @@ class ArityAndShapesOfNeighboursAreUntouched(FrameBase):
         with mock.patch.dict(os.environ, {"PRAXIS_PROMPT_CACHE": "0"}):
             self.assertIsInstance(agent._system("a", "b"), str)
 
-    def test_terminal_tool_loop_keywords_did_not_move(self):
+    def test_terminal_tool_loop_preserves_existing_calls_and_optional_resume_receipt(self):
         params = inspect.signature(agent._terminal_tool_loop).parameters
         self.assertEqual(set(params),
                          {"system", "messages", "tools", "max_iters", "tool_trace",
-                          "start_iteration"})
+                          "start_iteration", "wake_marks"})
+        # A resumed wait may acknowledge its preview only after the first
+        # model response. Ordinary callers and their mocks pass no new key.
+        self.assertIs(params['wake_marks'].default, None)
+        self.assertTrue(all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params.values()))
+        inspect.signature(agent._terminal_tool_loop).bind(system='', messages=[], tools=[])
 
     def test_the_receipt_payload_line_stayed_literal(self):
         """test_system_not_repr читает исходник `_model_call` и требует этой строки."""

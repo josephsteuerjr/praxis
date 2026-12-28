@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import memory_provenance
+import forks_runtime
 
 SCHEMA_VERSION = "praxis.memory.fts.v8"
 _LOCK = threading.RLock()
@@ -170,6 +171,8 @@ def _recover_stale_refresh_claims(*, memory_dir: Path) -> None:
                 os.close(fd)
 
 def request_refresh(*, memory_dir: Path, reason: str = "explicit-recall") -> bool:
+    if forks_runtime.active() is not None:
+        return False
     path = _refresh_request_path(Path(memory_dir))
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -187,6 +190,8 @@ def request_refresh(*, memory_dir: Path, reason: str = "explicit-recall") -> boo
     except OSError: return False
 
 def refresh_requested(*, memory_dir: Path) -> bool:
+    if forks_runtime.active() is not None:
+        return False
     request = _refresh_request_path(Path(memory_dir))
     for path in [request, *request.parent.glob("recall_refresh.claim.*.json")]:
         try: data = json.loads(path.read_text(encoding="utf-8"))
@@ -203,6 +208,8 @@ def refresh_requested(*, memory_dir: Path) -> bool:
 
 def claim_refresh_request(*, memory_dir: Path) -> Path | None:
     """Claim a request and retain shared builder ownership until ack/restore."""
+    if forks_runtime.active() is not None:
+        return None
     fd = acquire_builder_lock(memory_dir=memory_dir)
     if fd is None:
         return None
@@ -741,6 +748,12 @@ def index_runs_enabled() -> bool:
         "1", "true", "yes", "on"}
 
 
+def require_legacy() -> None:
+    if forks_runtime.active() is not None:
+        from forks_legacy import OFFLINE
+        raise RuntimeError(OFFLINE)
+
+
 def iter_sources(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
                  include_runs: bool | None = None) -> list[Source]:
     """Return a stable, explicit list of canonical sources eligible for recall.
@@ -748,6 +761,7 @@ def iter_sources(*, base: Path, memory_dir: Path, skills_dir: Path | None = None
     `include_runs=None` — спросить рычаг `index_runs_enabled()`; явное значение —
     как раньше (автоматический путь передаёт False сам).
     """
+    require_legacy()
     if include_runs is None:
         include_runs = index_runs_enabled()
     base, memory_dir = Path(base), Path(memory_dir)
@@ -765,6 +779,10 @@ def iter_sources(*, base: Path, memory_dir: Path, skills_dir: Path | None = None
         if event_id in current_life_event_ids
         and memory_provenance.event_automatic_recall_allowed(row)
     )
+    # Only affected groups depend on Life as well as their own archive. Do
+    # not re-tokenize every group on every conversation message.
+    import forks_file_view
+    group_versions, held = forks_file_view.recall_state(memory_dir)
     if memory_dir.exists():
         for path in _memory_files(memory_dir, "*.md", include_runs=include_runs):
             if (not path.is_file() or not _inside(path, memory_dir)
@@ -822,7 +840,10 @@ def iter_sources(*, base: Path, memory_dir: Path, skills_dir: Path | None = None
                     "automatic_event_ids": automatic_life_event_ids,
                     "current_event_ids": current_life_event_ids,
                     "current_event_digest": current_life_event_digest,
+                    "held_life_ids": held,
                 } if kind == "life_event" else None)
+                if kind == 'group_message' and path in group_versions:
+                    meta = {'file_pins': group_versions[path]}
                 rows.append(Source(path, _rel(path, base), kind, visibility, meta))
         # Inventory history is canonical JSON rather than JSONL.  Index only the
         # newest timestamped snapshot per device: CURRENT.{json,md} are derived
@@ -1137,8 +1158,21 @@ def _current_group_rows(path: Path, *, cooperative: bool = False) -> tuple[list[
     # unknown-topic marker can arrive after the archived original, too.
     deleted = {mid for (_, mid), (_, item) in latest.items()
                if item.get("kind") == "deletion"}
-    return [item for (_, mid), (_, item) in latest.items()
-            if mid not in deleted or item.get("kind") == "deletion"], corrupt
+    current = [item for (_, mid), (_, item) in latest.items()
+               if mid not in deleted or item.get("kind") == "deletion"]
+    # Explicit recall rebuilds candidate windows from this same stream. A Life
+    # deletion need not have touched the archive or the stale FTS index at all.
+    import group_context as gc
+    if path.parent.parent == gc.GROUPS_DIR:
+        from forks_file_view import for_peer
+        peer = next((r['peer_id'] for r in current if r.get('peer_id')), None)
+        if peer and gc.archive_path(peer) == path:
+            pins = for_peer(peer)
+            if pins:
+                current = [gc._file_view(pins, item) for item in current]
+                current = [dict(item, text=gc._archive_warning(item) + str(item.get('text') or ''))
+                           if item.get('disputed') else item for item in current]
+    return current, corrupt
 
 
 def _source_chunks(source: Source) -> tuple[list[dict], int]:
@@ -1287,6 +1321,12 @@ def _source_chunks(source: Source) -> tuple[list[dict], int]:
                 continue
             parsed.append(item)
         current_ids = set((source.meta or {}).get("current_event_ids") or ())
+        held = (source.meta or {}).get('held_life_ids')
+        if held:
+            from forks_file_view import LIFE_NOTICE
+            for item in parsed:
+                if item.get('id') in held:
+                    item['text'] = LIFE_NOTICE + item['text']
         stream_ctx = contextlib.nullcontext(
             [json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n"
              for item in parsed
@@ -1317,6 +1357,12 @@ def _project_stream(source: Source, numbered: Iterable[tuple[int, str]],
             continue
         if not isinstance(item, dict):
             corrupt += 1
+            continue
+        if source.kind == 'run_event' and (item.get('projection') == 'memory_navigate'
+                or (isinstance(item.get('metadata'), dict)
+                    and item['metadata'].get('projection') == 'memory_navigate')):
+            # Keep full replay evidence in the WAL. A manual lookup, its
+            # cursor, or the enclosing script must not create another hit.
             continue
         text = _json_text(item)
         automatic_text = text
@@ -1383,6 +1429,10 @@ def _source_snapshot(source: Source) -> str:
     # Refresh old group projections on the next maintenance pass even if
     # their archive bytes did not change. Other source snapshots stay valid.
     kind = "group_message.v2" if source.kind == "group_message" else source.kind
+    if source.kind == 'group_message' and (source.meta or {}).get('file_pins'):
+        kind += ':' + source.meta['file_pins']
+    if source.kind == 'life_event' and (source.meta or {}).get('held_life_ids'):
+        kind += ':held:' + hashlib.sha256(json.dumps(sorted(source.meta['held_life_ids'])).encode()).hexdigest()
     return f"{kind}\x00{stat.st_size}\x00{stat.st_mtime_ns}"
 
 
@@ -1503,6 +1553,7 @@ def _insert_source(db: sqlite3.Connection, source: Source, memory_dir: Path,
 def rebuild(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
             db_path: Path | None = None) -> dict:
     """Atomically rebuild the disposable database from canonical sources."""
+    require_legacy()
     base, memory_dir = Path(base), Path(memory_dir)
     path = Path(db_path) if db_path is not None else _db_path(memory_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1574,6 +1625,7 @@ def ensure(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
     и `search` делал его дважды: здесь и в `_canonical_candidates`. Умолчание `None`
     сохраняет прежнее поведение для всех, кто зовёт `ensure` в одиночку.
     """
+    require_legacy()
     path = Path(db_path) if db_path is not None else _db_path(Path(memory_dir))
     if sources is None:
         sources = iter_sources(base=Path(base), memory_dir=Path(memory_dir),
@@ -1834,9 +1886,10 @@ def _explicit_source(rel: str, *, base: Path, memory_dir: Path,
             kind, visibility = selected
             meta = None
             if kind == "life_event":
+                import forks_file_view
                 evidence = memory_provenance.claim_evidence_index(resolved_memory)
-                meta = {"current_event_ids": frozenset(
-                    evidence.get("current_event_ids") or ())}
+                meta = {"current_event_ids": frozenset(evidence.get("current_event_ids") or ()),
+                        "held_life_ids": forks_file_view.recall_state(resolved_memory)[1]}
             return Source(path, rel, kind, visibility, meta)
     return None
 
@@ -2422,6 +2475,11 @@ def search(query: str, *, base: Path, memory_dir: Path, skills_dir: Path | None 
     skills_dir = Path(skills_dir) if skills_dir is not None else None
     purpose = ("automatic" if purpose == "automatic"
                else "audit" if purpose == "audit" else "explicit")
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_legacy
+        return forks_legacy.search(store, query, base=base, memory_dir=memory_dir,
+                                   skills_dir=skills_dir, limit=limit, scope=scope, purpose=purpose)
     if purpose == "automatic":
         return _automatic_search(
             query, base=base, memory_dir=memory_dir, skills_dir=skills_dir,
@@ -2549,7 +2607,11 @@ def _canonical_journal_upsert_source(path: str | Path, *, base: Path,
 
 def upsert(path: str | Path, *, base: Path, memory_dir: Path,
            skills_dir: Path | None = None, db_path: Path | None = None) -> dict:
-    """Refresh one eligible source; rebuild if the database is absent or incompatible."""
+    """Point refresh in active mode; only offline legacy can rebuild a missing index."""
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_legacy
+        return forks_legacy.upsert(store, path, base=base, memory_dir=memory_dir)
     base, memory_dir = Path(base), Path(memory_dir)
     database = Path(db_path) if db_path is not None else _db_path(memory_dir)
     current = _meta(database)

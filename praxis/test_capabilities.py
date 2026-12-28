@@ -139,6 +139,8 @@ class TestSnapshot(Base):
         self.assertIsNot(s1, s0, "правка INDEX.md должна сбросить кэш")
 
     def test_cache_after_web_search_creates_llm_json(self):
+        from unittest.mock import patch
+        self.enterContext(patch.object(capabilities.selfdev, 'POLICY_FILE', self.tmp / 'memory/selfdev_policy.json'))
         orig_path = llm.CONFIG_PATH
         orig_cache = dict(llm._CACHE)
 

@@ -19,8 +19,7 @@ Praxis mailroom — толстый клиент почты: поллинг, хэ
 `mail_draft_reply(hash, body)` — ставит черновик (status=drafted). НЕ отправляет — это делает
 mailroom по approve. Так она остаётся тонкой и безопасной (human-in-the-loop на отправке).
 
-Честный индекс `index_block()` инжектится ей в контекст (хартбит/таск-окно/owner-личка): она
-ЗНАЕТ, что в ящике, не тратя tool-call на «проверить». Тул — только чтобы ДЕЙСТВОВАТЬ.
+В обычном ходе `mail_read(hash="#index")` открывает тот же локальный срез `index_block()`.
 """
 from __future__ import annotations
 
@@ -45,6 +44,7 @@ BASE = Path(os.environ.get("PRAXIS_BASE") or Path(__file__).resolve().parent)
 MAILBOX = BASE / "memory" / "mailbox.json"
 
 HASH_LEN = 4  # короткий base32 (32^4 ≈ 1M) — не слишком длинный, коллизии редки и обрабатываются
+INDEX_LIMIT = 12
 OPEN_STATUSES = ("new", "drafted", "approved")  # «в ящике» для индекса
 _B32 = "abcdefghijklmnopqrstuvwxyz234567"  # base32 без padding, нижний регистр
 
@@ -298,11 +298,8 @@ def send_approved(h: str, *, expected_draft: str | None = None) -> str:
     return out
 
 
-def index_block(max_items: int = 12, *, exclude_hashes: set[str] | None = None) -> str:
-    """Честный компактный индекс ящика для её контекста (хэш · от · тема · статус).
-
-    Она видит это всегда-свежим и потому ДЕЙСТВУЕТ тулом (mail_read/mail_draft_reply),
-    а не ПРОВЕРЯЕТ тулом. Пусто — вернуть '' (блок не инжектится)."""
+def index_block(max_items: int = INDEX_LIMIT, *, exclude_hashes: set[str] | None = None) -> str:
+    """Локальный срез открытых писем (хэш · от · тема · статус), не весь ящик."""
     excluded = exclude_hashes or set()
     items = [entry for entry in list_open() if entry.get("hash") not in excluded][:max_items]
     if not items:

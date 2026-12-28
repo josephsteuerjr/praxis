@@ -287,7 +287,7 @@ class TestIndexAndAddress(Base):
 
 
 class TestAgentMailTools(Base):
-    """Тонкие тулы agent + честный индекс. Ящик — owner-only, в группу не течёт."""
+    """Ящик в любом чате: локатор и явное чтение индекса, не системная власть."""
 
     def _one(self):
         return mailroom.ingest([_msg("Hope <h@x.com>", "Re: agents", "вопрос про память",
@@ -351,8 +351,10 @@ class TestAgentMailTools(Base):
                                          origin_text="что там в почте?")
         _p, asked_system, asked = agent._build_prompt_parts(
             owner=True, is_dm=True, scope="owner", ctx=asked_ctx)
-        self.assertIn(h, asked, "при обращении к почте честный индекс обязан приехать")
-        self.assertNotIn(h, asked_system, "и там он тоже не системная власть")
+        self.assertNotIn(h, asked, "текст человека не выбирает письма за неё")
+        self.assertIn("#index", asked)
+        self.assertIn(h, agent.tool_mail_read(hash="#index"), "её явный вызов открывает индекс")
+        self.assertNotIn(h, asked_system, "ящик не системная власть")
         # ⚠ Ярлык тира приезжает в кадр ЗАГОЛОВКОМ секции — капсом, между правилами
         # `────`. Литерал ярлыка в кадре больше не встречается, и это не пропажа:
         # заголовок виден сильнее прежней JSON-строки.

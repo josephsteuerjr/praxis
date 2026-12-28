@@ -7,6 +7,7 @@ Only a matching final receipt closes the case; recovering an unknown is read-onl
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 import logging
 import re
 
@@ -105,6 +106,45 @@ def _available(runner, row: dict) -> bool:
         raise ValueError('continuity transport status unavailable') from exc
 
 
+class _AuthorHeld(ValueError):
+    """A local control hold, not a delivery failure or an unknown send."""
+
+
+def _check_author(row, runner, locks=None):
+    import step_control
+    # Run controls govern transmission, not the optional turn-exit protocol.
+    # Switching that protocol off must not release a held draft on the next tick.
+    # A return or a later DM can author the report. Neither the accepting
+    # conversation nor the outbox's synthetic schedule id identifies that run.
+    rid = row['continuity'].get('decided_by')
+    if not isinstance(rid, str) or not rid:
+        raise _AuthorHeld('missing report author; inspect work decisions')
+    manager = runner.agent._runs()
+    directory = manager.path(rid)
+    cancel = manager.base / 'memory/.control/run-cancel' / (directory.name + '.json')
+    if locks is not None:
+        # Same order as linked close / owner RPC. No outbox lock, await or
+        # second manager call inside: serialize only the local wire decision.
+        locks.enter_context(manager._locked(directory))
+        locks.enter_context(step_control.request_lock(cancel))
+        manifest = manager._manifest_locked(directory)
+    else:
+        manifest = manager.manifest(rid)
+    context = manifest.get('context')
+    if not isinstance(context, dict) or context.get('run_id') != rid:
+        raise _AuthorHeld('report author identity mismatch')
+    status = manifest.get('status')
+    if not isinstance(status, str) or status not in run_manager.RUN_STATUSES:
+        raise _AuthorHeld(f'author {rid}: missing or invalid run status')
+    if manifest.get('control') or status in ('paused', 'cancelled'):
+        raise _AuthorHeld(f'author {rid}: {status}; inspect run control')
+    try:
+        cancel.lstat()  # Also hold an unreadable exact-run reset before ledger arbitration.
+    except FileNotFoundError:
+        return
+    raise _AuthorHeld(f'author {rid}: run-cancel marker present')
+
+
 def _check_destination(row: dict, intent: dict, runner) -> None:
     import agent
     peer = intent["peer_id"]
@@ -120,6 +160,7 @@ def _check_destination(row: dict, intent: dict, runner) -> None:
         raise ValueError('continuity contact authority changed')
     if rooms.is_frozen(peer, strict=True):
         raise ValueError("continuity report conversation frozen")
+    _check_author(row, runner)
     if not _available(runner, row):
         raise ValueError('continuity report delivery paused')
 
@@ -147,6 +188,20 @@ def _archive_notice(row: dict, key: str) -> None:
     c.setdefault('notices', {})[key] = c['report']
     c['report'] = {}
     row.update(status='ready' if c['wait_for'] == 'ready' else 'waiting', phase='execute')
+
+
+def withdraw_notice(row: dict, run_id: str, reason: str) -> None:
+    """Under the card lock, revoke the sole authority to send this notice."""
+    report = _report(row, 'verifying')
+    if (report.get('state') not in ('ready', 'queued') or not report.get('notice_revision')
+            or 'attempt_event_id' in report or 'receipt' in report):
+        raise ValueError('notice is not withdrawable before wire admission')
+    key = _key(row['id'], report['notice_revision'])
+    if report['state'] == 'queued' and (report.get('outbox_key') != key
+                                        or report.get('durable_wire') is not True):
+        raise ValueError('cannot prove pre-wire notice; verify the outbox first')
+    report.update(state='withdrawn', withdrawn_by=run_id, reason=reason)
+    _archive_notice(row, key)
 
 
 def _suppress(snapshot: dict, outbox) -> None:
@@ -216,6 +271,7 @@ def claim_transport(entry: dict, runner, *, outbox) -> None:
         # last read. Claim and startup release both lock card -> outbox.
         if outbox.get(entry["key"], verify_file=False, confirm_intent=True) != entry:
             raise ValueError("continuity report attempt changed before admission")
+        _check_author(row, runner, locks)
         if not _available(runner, row):  # The journal lock and fsync can block.
             raise ValueError('continuity report delivery paused')
         staged, previous = row, report.copy()
@@ -224,7 +280,8 @@ def claim_transport(entry: dict, runner, *, outbox) -> None:
 
     work_id = _work_id(entry)
     try:
-        work_cases.update(work_id, claim)
+        with ExitStack() as locks:
+            work_cases.update(work_id, claim)
     except OSError:
         # A failed directory sync or journal append can leave our new TASK.md
         # visible. Only this live, still-pre-RPC stack knows it did not send.
@@ -361,8 +418,10 @@ async def _one(runner, row: dict, outbox) -> None:
     if entry is not None and entry.get("state") == "pending" and entry.get("attempts") == 0:
         try:
             await asyncio.wait_for(runner._send_direct_outbox_entry(entry), 30)
-        except runner.agent.DurableSideEffectPending:
-            pass  # The outbox owns exact pre-wire recovery.
+        except runner.agent.DurableSideEffectPending as exc:
+            # Preserve the safe local diagnosis, not arbitrary transport text.
+            if isinstance(exc.__cause__, _AuthorHeld):
+                _LOG.warning('continuity report is held [%s] (%s)', row['id'], exc.__cause__)
         except Exception as exc:
             _LOG.warning("continuity report send unresolved [%s] (%s)", row["id"], type(exc).__name__)
         # Network return/exception isn't delivery evidence. Read the journal.
@@ -398,5 +457,7 @@ async def tick(runner) -> None:
             if outbox is None:
                 outbox = runner._direct_outbox()
             await _one(runner, row, outbox)
+        except _AuthorHeld as exc:
+            _LOG.warning('continuity report is held [%s] (%s)', row['id'], exc)
         except (ValueError, OSError, run_manager.RunError, work_store.WorkConflict, telegram_outbox.TelegramOutboxError) as exc:
             _LOG.warning("continuity report is held [%s] (%s)", row.get("id"), type(exc).__name__)

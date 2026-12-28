@@ -17,6 +17,26 @@ import unittest
 import bootguard
 
 
+def _own_children(test):
+    # waitpid(-1) observes ALL children, including those of earlier tests
+    # in the same shard. Keep the supervisor and every assertion together
+    # in a fresh interpreter, without reaping a neighbour's processes.
+    from functools import wraps
+    @wraps(test)
+    def isolated(self):
+        code = textwrap.dedent(f'''\
+            import sys, unittest
+            from test_bootguard_reaper import TheSupervisorBuriesOrphansWhileTheRunnerLives as T
+            name = {test.__name__!r}
+            setattr(T, name, getattr(T, name).__wrapped__)
+            result = unittest.TextTestRunner().run(T(name))
+            sys.exit(not result.wasSuccessful())
+        ''')
+        subprocess.run([sys.executable, '-B', '-c', code], check=True,
+                       cwd=pathlib.Path(__file__).resolve().parent, timeout=30)
+    return isolated
+
+
 @unittest.skipUnless(hasattr(os, "WNOHANG"), "зомби бывают только на POSIX")
 class TheSupervisorBuriesOrphansWhileTheRunnerLives(unittest.TestCase):
 
@@ -46,16 +66,23 @@ class TheSupervisorBuriesOrphansWhileTheRunnerLives(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected,
                                  "Popen остался думать, что ребёнок жив")
 
+    @_own_children
     def test_an_orphan_is_reaped_before_the_runner_finishes(self):
         """Сирота — внук, чей родитель умер раньше. Он переезжает к нам, и мы обязаны
         его сжать НЕ ДОЖИДАЯСЬ конца раннера: именно этого и не делал прежний код."""
+        if sys.platform.startswith('linux'):
+            import ctypes
+            self.assertEqual(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0), 0)  # PR_SET_CHILD_SUBREAPER
         # Внук живёт дольше своего родителя: родитель выходит сразу, внук — через миг.
         orphan_parent = self._spawn("""
             import subprocess, sys
             subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"])
             sys.exit(0)
             """)
-        orphan_parent.wait()
+        self.assertEqual(orphan_parent.wait(), 0)
+        if sys.platform.startswith('linux'):
+            # Prove adoption without consuming the exit status.
+            os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         # Раннер живёт дольше внука — значит сжать внука можно только во время ожидания.
         runner = self._spawn("import time; time.sleep(1.5); raise SystemExit(3)")
         code = bootguard._wait_runner_reaping(runner, poll=0.01)
@@ -65,6 +92,7 @@ class TheSupervisorBuriesOrphansWhileTheRunnerLives(unittest.TestCase):
         with self.assertRaises(ChildProcessError):
             os.waitpid(-1, os.WNOHANG)
 
+    @_own_children
     def test_a_runner_that_outlives_many_orphans_still_reports_its_code(self):
         for _ in range(5):
             self._spawn("import sys; sys.exit(0)")

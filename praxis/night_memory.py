@@ -11,7 +11,7 @@
 * soul/ не трогаем; автоудаления записей нет (mark_superseded помечает).
 * Идемпотентность: повторный прогон ночи того же дня = ноль дублей — per-step
   маркеры в sleep.json `steps[day]` + append-only квитанции + идемпотентность
-  гномов по (gnome, subject, day).
+  гномов по (gnome, subject, day); для активных свёрток — с версией сводки.
 * Отмена/пропуск шага — строка с reason в квитанции, не молчание.
 * Гномы только читают и пишут JSONL-вердикты; в их промпте нет дневника,
   диалогов и soul — только срез артефактов с ID и датами.
@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import json
 import logging
@@ -27,6 +28,9 @@ import os
 import re
 import time
 from pathlib import Path
+
+import forks_night
+import forks_runtime
 
 log = logging.getLogger("praxis-night-memory")
 
@@ -129,6 +133,9 @@ def open_offers() -> dict:
 
 def recent_compacts(since_ts: float, limit: int = 40) -> list[dict]:
     """Мета свежих компактов всех мест за окно (чтение каталога, без модели)."""
+    store = forks_runtime.active()
+    if store is not None:
+        return forks_night.recent_compacts(store, since_ts, limit)
     ml = _memory_life()
     out: list[dict] = []
     if not ml.COMPACTS_DIR.exists():
@@ -156,7 +163,10 @@ def recent_compacts(since_ts: float, limit: int = 40) -> list[dict]:
 
 
 def known_places() -> list[str]:
-    """Все места, у которых есть состояние жизни (memory/.state/life/*.json)."""
+    """Все места текущей проекции (вне неё — memory/.state/life/*.json)."""
+    store = forks_runtime.active()
+    if store is not None:
+        return forks_night.places(store)
     ml = _memory_life()
     if not ml.STATE_DIR.exists():
         return []
@@ -165,6 +175,9 @@ def known_places() -> list[str]:
 
 def last_activity_ts(place: str) -> float | None:
     """Время последнего события горячего окна места (None — окна нет)."""
+    store = forks_runtime.active()
+    if store is not None:
+        return forks_night.last_activity(store, place)
     ml = _memory_life()
     try:
         state = ml._load_state(place)
@@ -214,24 +227,25 @@ def _day_key() -> str:
     return praxis_time.day_key()
 
 
-def _gnome_done(gnome: str, subject: str, day: str) -> bool:
-    """Идемпотентность гнома: (gnome, subject, day) уже есть с вердиктом."""
-    for rec in _read_jsonl(GNOME_VERDICTS_PATH):
-        if (rec.get("gnome") == gnome and rec.get("subject") == subject
-                and rec.get("day") == day and rec.get("verdict") is not None):
-            return True
-    return False
+def _gnome_done(gnome: str, day: str, *, versioned=False) -> set:
+    """One receipt pass per auditor, not per room or dossier."""
+    return {(rec['subject'], rec.get('version')) if versioned else rec['subject']
+            for rec in _read_jsonl(GNOME_VERDICTS_PATH)
+            if rec.get('gnome') == gnome and rec.get('day') == day
+            and (not versioned or isinstance(rec.get('version'), str))
+            and rec.get('verdict') is not None and isinstance(rec.get('subject'), str)}
 
 
-def _gnome_record(gnome: str, subject: str, day: str, verdict: dict, detail: str = "") -> None:
+def _gnome_record(gnome: str, subject: str, day: str, verdict: dict, detail: str = "",
+                  *, version: str = '') -> None:
     _append_jsonl(GNOME_VERDICTS_PATH, {"gnome": gnome, "subject": subject, "day": day,
+                                        **({'version': version} if version else {}),
                                         "verdict": verdict, "detail": detail[:400],
                                         "ts": _utc_now_iso()})
 
 
-def _fact_rows(slug: str) -> list[str]:
+def _fact_rows(body: dict) -> list[str]:
     import people
-    _, body = people.read(slug)
     out = []
     for line in (body.get(people.FACTS) or "").splitlines():
         s = line.strip()
@@ -250,37 +264,54 @@ def gnome_compact_audit(day: str | None = None) -> list[dict]:
     day = day or _day_key()
     cutoff = time.time() - GNOME_COMPACT_WINDOW_H * 3600.0
     verdicts: list[dict] = []
+    store = forks_runtime.active()
     try:
         compacts = recent_compacts(cutoff)
     except Exception:
+        if store is not None:
+            raise  # Let the night step report the failed read, not zero compacts.
         compacts = []
+    done = _gnome_done("compacts", day, versioned=store is not None)
     for meta in compacts:
         cid = str(meta.get("id") or "")
-        if not cid or _gnome_done("compacts", cid, day):
+        if not cid or (store is None and cid in done):
             continue
         # сырьё — только МЕТАДАННЫЕ исходных событий (id/salience/тип/дата):
         # сырые тексты переписок гному не дают (B4); судит по сводке компакта
         lines: list[str] = []
+        if store is not None:
+            try:
+                inputs = forks_night.audit_inputs(store, meta, done)
+                if inputs is None:
+                    continue
+                events, body, version = inputs
+            except forks_night.PendingRevision:
+                receipt(_run_id(), day, "compact_audit", "skipped",
+                        reason=f"{cid}: жду сверки архива с Life")
+                continue
+        else:
+            events, body, version = {}, "", ""
+            try:
+                events = {str(e.get("id")): e for e in
+                          ml.iter_events(chat_id=meta.get("chat_id"), limit=4000)}
+            except Exception:
+                log.debug("gnome/compacts: события %s не прочитались", cid, exc_info=True)
+            try:
+                body = ml.compact_text(cid, meta.get("chat_id"))[:8000]
+            except Exception:
+                log.debug("gnome/compacts: свёртка %s не прочиталась", cid, exc_info=True)
         try:
-            events = {str(e.get("id")): e for e in
-                      ml.iter_events(chat_id=meta.get("chat_id"), limit=4000)}
             for sid in (meta.get("source_event_ids") or [])[:120]:
                 ev = events.get(str(sid))
                 if ev is not None:
                     try:
-                        ts = time.strftime("%Y-%m-%d %H:%M",
-                                           time.gmtime(float(ev.get("ts") or 0)))
+                        ts = time.strftime("%Y-%m-%d %H:%M", time.gmtime(ml._epoch(ev.get("ts"))))
                     except (TypeError, ValueError):
                         ts = "?"
                     lines.append(f"- [{sid}] salience s{ev.get('salience')} · "
                                  f"{str(ev.get('kind') or 'event')} · {ts}")
         except Exception:
             log.debug("gnome/compacts: события %s не прочитались", cid, exc_info=True)
-        body = ""
-        try:
-            body = ml.compact_text(cid, meta.get("chat_id"))[:8000]
-        except Exception:
-            pass
         if not lines and not body:
             continue
         sysmsg = (_GNOME_SYS_HEAD +
@@ -296,8 +327,16 @@ def gnome_compact_audit(day: str | None = None) -> list[dict]:
         verdict = {"verdict": str(data.get("verdict") or "unverifiable"),
                    "detail": str(data.get("detail") or "")[:300]} if data else \
                   {"verdict": "unverifiable", "detail": "аудитор не ответил"}
-        _gnome_record("compacts", cid, day, verdict)
-        verdicts.append({"compact_id": cid, **verdict})
+        # Never hold the gate across a model call. A rewrite preserves cid;
+        # a source edit can invalidate the compact without changing its recap.
+        with store.lock if store is not None else contextlib.nullcontext():
+            if store is not None and not forks_night.audit_current(store, meta, version):
+                receipt(_run_id(), day, 'compact_audit', 'skipped',
+                        reason=f'{cid}: свёртка или её источники изменились за время аудита')
+            else:
+                _gnome_record('compacts', cid, day, verdict, version=version)
+                done.add((cid, version) if version else cid)
+                verdicts.append({'compact_id': cid, **({'version': version} if version else {}), **verdict})
         service_turns.checkpoint("night", "compact_audit")
     return verdicts
 
@@ -313,11 +352,12 @@ def gnome_contradiction_audit(day: str | None = None) -> list[dict]:
     verdicts: list[dict] = []
     if not people.PEOPLE_DIR.exists():
         return verdicts
+    done = _gnome_done("contradictions", day)
     for path in sorted(people.PEOPLE_DIR.glob("*.md")):
         slug = path.stem
-        if slug.startswith("_") or _gnome_done("contradictions", slug, day):
+        if slug.startswith("_") or slug in done:
             continue
-        rows = _fact_rows(slug)
+        rows = _fact_rows(people.read(slug)[1])
         if len(rows) < 2:
             continue
         sysmsg = (_GNOME_SYS_HEAD +
@@ -335,6 +375,21 @@ def gnome_contradiction_audit(day: str | None = None) -> list[dict]:
     return verdicts
 
 
+def _room_feeds(day, done):
+    store = forks_runtime.active()
+    if store is None:
+        for place in known_places():
+            if f"room:{place}" not in done:
+                yield place, last_activity_ts(place), place
+        return
+    for peer, feed in forks_night.room_feeds(store, done).items():
+        if feed is None:
+            receipt(_run_id(), day, "freshness", "skipped",
+                    reason=f"room:{peer}: жду сверки архива с Life")
+        else:
+            yield peer, *feed
+
+
 def freshness_candidates(day: str | None = None) -> list[dict]:
     """Гном 3 — страж свежести (детерминированный, без модели): кто старше порогов.
 
@@ -346,10 +401,11 @@ def freshness_candidates(day: str | None = None) -> list[dict]:
     import praxis_time
     today = praxis_time.today()
     out: list[dict] = []
+    done = _gnome_done("freshness", day)
     if people.PEOPLE_DIR.exists():
         for path in sorted(people.PEOPLE_DIR.glob("*.md")):
             slug = path.stem
-            if slug.startswith("_") or _gnome_done("freshness", slug, day):
+            if slug.startswith("_") or slug in done:
                 continue
             verified, against = people.last_verified(slug)
             age_days = None
@@ -380,10 +436,7 @@ def freshness_candidates(day: str | None = None) -> list[dict]:
     # комната не возвращается в кандидаты каждую ночь, тихая несверенная — кандидат.
     try:
         import rooms as _rooms
-        for place in known_places():
-            if _gnome_done("freshness", f"room:{place}", day):
-                continue
-            last_ts = last_activity_ts(place)
+        for place, last_ts, feed in _room_feeds(day, done):
             if last_ts is None:
                 continue
             feed_age = int((time.time() - float(last_ts)) / 86400.0)
@@ -406,10 +459,14 @@ def freshness_candidates(day: str | None = None) -> list[dict]:
             age_days = feed_age  # возраст тишины ленты; дата сверки — отдельным полем
             out.append({"kind": "room", "place": place, "age_days": age_days,
                         "last_verified": lv or None})
+            if feed != place:
+                out[-1]['feed'] = feed
             _gnome_record("freshness", f"room:{place}", day,
                           {"stale": True, "age_days": age_days},
                           detail=f"лента {feed_age}д, сверка {lv or 'не сверена'}")
     except Exception:
+        if forks_runtime.active() is not None:
+            raise
         log.debug("gnome/freshness: комнаты не прочитались", exc_info=True)
     return out
 
@@ -444,7 +501,6 @@ def verify_pass(candidates: list[dict]) -> dict:
     import praxis_time
     today = praxis_time.today().strftime("%Y-%m-%d")
     counts = {"confirmed": 0, "refuted": 0, "unverifiable": 0}
-    lines: list[str] = []
     if not candidates:
         return {**counts, "failed": 0, "deferred": 0, "lines": []}
     # B5: кандидаты сверх лимита не исчезают молча — квитанция + отложенный счёт
@@ -456,12 +512,22 @@ def verify_pass(candidates: list[dict]) -> dict:
                        f"остаток {deferred} вернётся следующей ночью")
     # Сборка материалов по кандидатам — читаем всё живое, что есть
     blocks: list[str] = []
+    store = forks_runtime.active()
+    recent_people = None
+    sources = set()
+    profiles = []
+    dossiers = []
     for cand in cands:
         if cand.get("kind") == "person":
             slug = str(cand.get("slug") or "")
-            nm, body = people.read(slug)
-            facts = _fact_rows(slug)
-            verified, _against = people.last_verified(slug)
+            if store is not None:
+                version, raw = forks_night.dossier(store, slug)
+                dossiers.append((slug, version))
+                nm, body = people.parse(raw)
+            else:
+                nm, body = people.read(slug)
+            facts = _fact_rows(body)
+            verified = body.get(people.VERIFIED_KEY, '')[:10]
             head = [f"### {slug} ({nm or 'без имени'})",
                     f"last_verified: {verified or 'не сверено'} (возраст {cand.get('age_days')}д)"]
             for key in (people.WHO, people.NOW):
@@ -470,32 +536,62 @@ def verify_pass(candidates: list[dict]) -> dict:
             head.append("Факты:\n" + ("\n".join(facts[:30]) or "(нет)"))
             # свежие события ленты, где человек упомянут по имени/алиасу — живой источник
             try:
-                names = {n.casefold() for n in ([nm] + people.aliases(slug)) if n.strip()}
-                recent = ml.iter_events(kinds={"conversation_message"}, limit=2000)[-400:]
-                hits = [f"- [{e.get('id')}] {str(e.get('text') or '')[:160]}"
-                        for e in recent
-                        if names and any(n in str(e.get("text") or "").casefold() for n in names)]
-                head.append("Живые упоминания в ленте (хвост):\n" + ("\n".join(hits[-15:]) or "(нет)"))
+                aliases = body.get(people.ALIASES_KEY, '').split(',')
+                names = {n.strip().casefold() for n in [nm, *aliases] if n.strip()}
+                if store is not None:
+                    if recent_people is None:
+                        recent_people = forks_night.recent(store, 400)
+                    recent = recent_people
+                else:
+                    recent = ml.iter_events(kinds={"conversation_message"}, limit=2000)[-400:]
+                matches = [e for e in recent if names and any(
+                    n in str(e.get("text") or "").casefold() for n in names)][-15:]
+                if store is not None:
+                    sources.update((e['id'], None) for e in matches)
+                hits = [f"- [{e.get('id')}] {str(e.get('text') or '')[:160]}" for e in matches]
+                head.append("Живые упоминания в ленте (хвост):\n" + ("\n".join(hits) or "(нет)"))
             except Exception:
+                if store is not None:
+                    raise
                 log.debug("verify: лента для %s не прочиталась", slug, exc_info=True)
             blocks.append("\n".join(head))
         else:
             place = str(cand.get("place") or "")
             try:
-                prof = rooms.profile_read(place)
+                if store is not None:
+                    import forks_documents
+                    feed = str(cand.get('feed') or place)
+                    if (not ml._GROUP_KEY.fullmatch(feed) or feed.partition('__topic__')[0] != place
+                            or rooms.ROOMS_DIR.resolve() != store.root / 'rooms'):
+                        raise RuntimeError('night verification room outside active Store')
+                    profile = forks_documents.snapshot(store, place)
+                    profiles.append(profile)
+                    prof = rooms.parse_profile(profile.raw)
+                else:
+                    prof = rooms.profile_read(place)
                 head = [f"### room:{place}",
                         f"профиль: {prof.get('title') or '(без имени)'}; режим {prof['header'].get('mode')}",
                         f"последнее сообщение ленты: {cand.get('age_days')}д назад"]
-                recent = ml.iter_events(chat_id=place, limit=6)
+                if store is not None:
+                    recent = forks_night.recent(store, 6, feed)
+                    sources.update((e['id'], feed) for e in recent)
+                    if feed != place:
+                        head.append(f"место последней активности: {feed}")
+                else:
+                    recent = ml.iter_events(chat_id=place, limit=6)
                 head.append("Хвост ленты:\n" + ("\n".join(
                     f"- {str(e.get('text') or '')[:160]}" for e in recent) or "(пусто)"))
             except Exception:
+                if store is not None:
+                    raise
                 head = [f"### room:{place}", "профиль/лента не прочитались"]
             blocks.append("\n".join(head))
     verdicts: list[dict] = []
     data_parsed_ok = True
     voice_ok = _llm().configured("voice")
     if voice_ok:
+        if store is not None:
+            forks_night.validate(store, sources, profiles, dossiers)
         try:
             resp = _llm().chat("voice", system=VERIFY_SYS,
                                messages=[{"role": "user", "content": "\n\n".join(blocks)[:60000]}],
@@ -518,6 +614,18 @@ def verify_pass(candidates: list[dict]) -> dict:
         return {**counts, "failed": len(cands), "deferred": deferred,
                 "lines": [f"{c.get('slug') or c.get('place')}: не сверено ({reason})"
                           for c in cands]}
+    # Never hold the admission gate over the voice call. Re-elect its sources
+    # and apply the reply in the same cut, excluding concurrent Life edits.
+    with store.lock if store is not None else contextlib.nullcontext():
+        if store is not None:
+            forks_night.validate(store, sources, profiles, dossiers)
+        return _apply_verdicts(cands, verdicts, data_parsed_ok, counts, today, deferred)
+
+
+def _apply_verdicts(cands, verdicts, data_parsed_ok, counts, today, deferred):
+    import people
+    import rooms
+    lines: list[str] = []
     # Скоуп ночи (судейский фикс): голос решает только по предъявленным
     # кандидатам — вердикт о субъекте вне списка не применяется, иначе одна
     # ночь получала бы право писать в любые досье, включая фантомы.

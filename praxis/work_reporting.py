@@ -135,6 +135,7 @@ def decision(row, choice, origin, base, ctx, manager):
     else:
         _check(claim.get("close_only") and claim["run_id"] == origin["run_id"],
                "promised final decision needs the owning private return")
+        _prior_releases(base, row, manager, choice.get('results', ()), origin['run_id'])
     report.update(decision_revision=row["revision"] + 1, decision_call_key=origin["call_key"])
     if action == "block" and "blocked_by" in choice:
         report["interim"] = True
@@ -532,6 +533,19 @@ def _read_binding(root, version, report, request_sha256, receipt):
     return work.digest(fields)
 
 
+def _confirmed_receipt(row):
+    """I/O at resume admission is a hold, not a change of principal."""
+    import agent
+    import work_return
+    try:
+        saved = agent._TELETHON["linked_report"](row, None, False)
+    except (OSError, telegram_outbox.TelegramOutboxIntegrityError) as exc:
+        if not isinstance(exc, OSError) and not isinstance(exc.__cause__, OSError):
+            raise  # A malformed journal is not a transient sync error.
+        raise work_return.TemporarilyStopped("cannot confirm linked report receipt") from exc
+    return check_entry(row, saved)
+
+
 def _recorded_read(base, ctx, manager, journal, plan):
     """A third window read a receipt but never owned the decision or the send.
 
@@ -541,7 +555,6 @@ def _recorded_read(base, ctx, manager, journal, plan):
     # Live nested hands carry context and run_id only, not a resume plan.
     if getattr(plan, "kind", None) != "replay_model_tool_response":
         return None
-    import agent
     import work_return
     done = {e["call_id"] for e in journal if e["kind"] == "tool_result"}
     pending_reads = [e for e in journal if e["kind"] == "linked_report_read" and e["reader"] not in done]
@@ -578,7 +591,7 @@ def _recorded_read(base, ctx, manager, journal, plan):
     body, d = rep["draft"]["text"], rep["delivery"]
     _check(rid not in (author, d["run_id"]) and "cancel_reason" not in choice
            and choice.get("report_text", body) == body, "recorded report read changed")
-    receipt = check_entry(prior, agent._TELETHON["linked_report"](prior, None, False))
+    receipt = _confirmed_receipt(prior)
     _check(marker["binding"] == _read_binding(root, version, rep, origin, receipt),
            "recorded read differs from the accepted receipt")
     result = dict(state="accepted", revision=rev, receipt=receipt)
@@ -587,7 +600,6 @@ def _recorded_read(base, ctx, manager, journal, plan):
 
 def _private_receipt(base, ctx, manager, row, entry, journal, plan):
     """Reconstruct one lost local ResultRef. Never enter dispatch, even on late acceptance."""
-    import agent
     import work_closing as closing
     rid, revision = ctx.run_id, entry["revision"]
     _check(not row.get("claim") and work.last_decision(row)["revision"] == revision,
@@ -615,7 +627,7 @@ def _private_receipt(base, ctx, manager, row, entry, journal, plan):
         d = rep["delivery"]
         _check("cancel_reason" not in choice and d["run_id"] == rid and d["call_id"] == issued["call_id"]
                and choice.get("report_text", rep["draft"]["text"]) == rep["draft"]["text"]
-               and d["receipt"] == check_entry(row, agent._TELETHON["linked_report"](row, None, False)),
+               and d["receipt"] == _confirmed_receipt(row),
                "accepted outbox receipt differs")
         result["receipt"] = d["receipt"]
     else:
@@ -687,9 +699,6 @@ def _claim_release(row, manager, history, released):
     """A failed or ambiguous return must never fall back to the original acceptance."""
     import work_closing as closing
     import work_return
-    _check((released["action"] == "run_done" and released["status"] == "done") or
-           (released.get("status") == "failed" and (released["claim"].get("close_only") or {}).get("action") == "block"),
-           "no completed return to decide")
     claim = released["claim"]
     rid = claim["run_id"]
     _, manifest = work_return._matching(manager, row["root_id"], claim, row)
@@ -700,6 +709,11 @@ def _claim_release(row, manager, history, released):
     previous = work_return._terminal_evidence(manager, claim, manifest)
     _report_journal(manager, previous)
     seal = claim.get("close_only")
+    import work_exit
+    _check((released['action'] == 'run_done' and released['status'] == 'done') or
+           (released['status'] == 'failed' and ((seal or {}).get('action') == 'block' or
+            (not seal and released['action'] == 'run_ended_after_response' and work_exit.exhausted(previous)))),
+           'no completed return to decide')
     prior = None
     if seal:
         prior = history[seal["revision"] - 1]
@@ -775,16 +789,119 @@ def _report_evidence(manager, row, key):
     return work_return.presentation_valid(manager, row, key)
 
 
+def _reconciled_release(base, row, manager, entry, active_id):
+    """Use the original presentation, never the cancelled turn as a decision.
+
+    Revalidate the two independent receipts (failed diagnostic and work
+    reconciliation) on every use, including immediately before delivery.
+    """
+    import work_bridge
+    import work_closing as closing
+    import work_receipts
+    import work_return
+    claim = entry['problem']['reconciled_run']
+    rid = claim['run_id']
+    _check(work._authored(row, entry, 'coding_session') and
+           row['calls'][entry['origin']['call_key']]['receipt'].get('problem') == entry['problem'] and
+           claim.get('created') and claim.get('proof') and claim.get('presented') == claim['keys'] and
+           not claim.get('stop_requested') and not claim.get('close_only') and
+           work_return._presenting_claim(row, rid) == claim, 'unverified reconciled return')
+    evidence = _private_evidence(manager, entry['origin']['run_id'], active_id, pause=True)
+    closing._decision_result(manager, row, entry, evidence)
+    _, manifest = work_return._matching(manager, row['root_id'], claim, row)
+    _check(manifest and manifest['status'] == 'cancelled' and not manifest.get('control'),
+           'reconciled return still active')
+    # A reset is published before its arbiter updates the WAL. If close
+    # wins the race the outstanding marker can be the only trace of it.
+    try:
+        (manager.base / 'memory/.control/run-cancel' / (rid + '.json')).lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise work.Conflict('cannot verify interrupted return controls') from exc
+    else:
+        raise work.Conflict('independent control on interrupted return')
+    journal = work_return._terminal_evidence(manager, claim, manifest)
+    errors = [e for e in journal if e['kind'] == 'tool_uncertain_error']
+    fixes = [e for e in journal if e['kind'] == 'tool_reconciled']
+    changes = [e for e in journal if e['kind'] == 'status_changed']
+    _check(len(errors) == len(fixes) == 1 and len(changes) >= 3, 'ambiguous failed read')
+    error, fix = errors[0], fixes[0]
+    failed, paused, closed = changes[-3:]
+    cid = error['call_id']
+    starts = closing._events(journal, 'tool_started', cid)
+    _check(len(starts) == 1 and [e for e in journal if e['kind'] in work.run_manager.TOOL_OUTCOME_KINDS
+                                 and e.get('call_id') == cid] == [fix], 'ambiguous tool resolution')
+    start = starts[0]
+    args = start['args']
+    output = next((e for e in reversed(journal) if e['kind'] == 'model_output' and e['seq'] < start['seq']), None)
+    _check(output, 'missing diagnostic request')
+    # A user can pause an already paused run. Closing it clears manifest.control
+    # without a status transition for that pause. Never borrow this presentation
+    # after another intervention, even if the final close was ours.
+    controls = [e for e in journal if e['seq'] > output['seq'] and
+                (e['kind'] == 'control_requested' or e.get('control_action'))]
+    _check(controls == [paused, closed], 'independent control on interrupted return')
+    _, answer = closing._pair(manager, rid, output, journal)
+    _check(start['tool'] == fix['tool'] == 'coding_agent' and args.get('action') == 'poll' and
+           args.get('task_id') == row['root_id'] and work_bridge.direct_block(answer, cid, 'coding_agent', args)
+           and work_receipts.lookup(base, row['root_id'], args.get('agent_id'))['reason'] == 'nested_unit'
+           and start['seq'] < error['seq'] < failed['seq'] < fix['seq'] < paused['seq'] < closed['seq']
+           and fix.get('side_effect') == start.get('side_effect') and fix.get('evidence')
+           and fix.get('idempotency_key') == start.get('idempotency_key', '') and fix['outcome'] == 'failed'
+           and failed['to_status'] == paused['from_status'] == 'in_doubt'
+           and failed.get('details') == dict(call_id=cid, tool='coding_agent')
+           and paused['to_status'] == closed['from_status'] == 'paused'
+           and paused.get('control_action') == 'resolve_in_doubt' and closed.get('control_action') == 'cancel'
+           and paused.get('details') == dict(resolved_call_id=cid, outcome='failed')
+           and fix.get('resolved_by') == paused.get('requested_by') == closed.get('requested_by') == 'praxis:self',
+           'expected a failed nested diagnostic and explicit close')
+    # Historical records have no structured cause or inner call_id. Accept
+    # only the exact old local conflict, never an arbitrary transport failure.
+    import run_resume
+    try:
+        _check(error.get('name') == 'coding_agent-uncertain-error' and
+               run_resume.read_full_result_bytes(manager, rid, error['result']) ==
+               b'[tool_error Conflict] unconfirmed worker result during linked poll',
+               'unexpected diagnostic error')
+    except (work.run_manager.RunError, run_resume.ResumeEvidenceError, OSError) as exc:
+        raise work.Conflict('cannot verify failed diagnostic') from exc
+    # Exclude only the diagnostic failure proved above, never edit its WAL.
+    _report_journal(manager, [e for e in journal if e is not error])
+    keys = work.claim_keys(claim)
+    _check(keys and all(row['results'][k].get('settled') == rid for k in keys),
+           'reconciled presentation not settled')
+    return set(keys), None
+
+
+def _prior_releases(base, row, manager, results, active_id, *, checked=None):
+    """A new presentation cannot release an older, interrupted one for it."""
+    owners = {(row['results'][k].get('shown') or {}).get('run_id') for k in results}
+    if not owners:
+        return
+    for event in row['history']:
+        if event is checked or event['action'] != 'reconcile':
+            continue
+        claim = (event.get('problem') or {}).get('reconciled_run') or {}
+        if claim.get('proof') and claim['run_id'] in owners and claim.get('run_unverified'):
+            _reconciled_release(base, row, manager, event, active_id)
+
+
 def _released(base, row, manager, cutoff, results, active_id):
     """Rebuild the same basis at decision and send, even after the phase has changed."""
     import work_closing as closing
     import work_return
     history = row["history"][:cutoff]
     released = next((e for e in reversed(history)
-                     if e["action"] in ("run_done", "run_ended_after_response")), None)
+                     if e["action"] in ("run_done", "run_ended_after_response") or
+                     (e['action'] == 'reconcile' and
+                      ((e.get('problem') or {}).get('reconciled_run') or {}).get('proof'))), None)
     polls = set()
     if released:
-        keys, pause = _claim_release(row, manager, history, released)
+        if released['action'] == 'reconcile':
+            keys, pause = _reconciled_release(base, row, manager, released, active_id)
+        else:
+            keys, pause = _claim_release(row, manager, history, released)
         source_journal = None
     else:
         source_journal = _accept_release(base, row, manager, history)
@@ -843,6 +960,7 @@ def _released(base, row, manager, cutoff, results, active_id):
             if rid != row["source_run"]:
                 _private_evidence(manager, rid, active_id, pause=True)
     keys = sorted(keys | polls | set(results))
+    _prior_releases(base, row, manager, keys, active_id, checked=released)
     _check(work_return._unchanged(base, row, keys) and all(
         _report_evidence(manager, row, k) for k in keys), "presentation changed")
     basis = dict(released=work.digest(released), keys=keys)
@@ -908,6 +1026,31 @@ def _later_owner(base, row, manager, entry, ctx, withdraw):
     _check(original["status"] in ("failed", "done") and not (original.get("control") or {}).get("action"),
            "decision window not released")
     return work_return._terminal_evidence(manager, {"run_id": prior}, original)
+
+
+def report_authors(row):
+    """The decision and the first draft may belong to different runs."""
+    revision = row['report']['decision_revision']
+    entry = row['history'][revision - 1]
+    authors = {entry['origin']['run_id']}
+    for event in row['history'][revision:]:
+        if event['action'] == 'report' and (event.get('report_snapshot') or {}).get('draft'):
+            authors.add(event['origin']['run_id'])
+            break
+    return authors
+
+
+def check_resets(manager, authors, locks=None):
+    import step_control
+    for rid in sorted(authors):
+        marker = manager.base / 'memory/.control/run-cancel' / (manager.path(rid).name + '.json')
+        if locks is not None:
+            locks.enter_context(step_control.request_lock(marker))
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        raise work.Conflict('linked report reset requested')
 
 
 def admit(base, ctx, manager, req):
@@ -1048,6 +1191,8 @@ def guard(manager, row, claim, entry, journal, req, *, started, resume=False, pr
            and set(args) == {"action", "task_id", "work"} and args["task_id"] == row["root_id"],
            "report must name the current decision")
     _, decision_result = closing._decision_result(manager, row, entry, prior or journal)
+    if not entry.get('report_basis'):
+        _prior_releases(manager.base, row, manager, entry['results'], rid)
     out = next(e for e in reversed(journal) if e["kind"] == "model_output")
     inputs, answer = closing._pair(manager, rid, out, journal)
     original, = closing._events(journal, "model_input", out["call_id"])
@@ -1129,7 +1274,6 @@ def report_intent(row, revision):
 
 def confirm_closed(manager, row, journal, entry, *, archived=False):
     """Bind the current projection to a real delivery or an explicit, direct withdrawal."""
-    import agent
     import work_closing as closing
     import work_bridge
     rep = row.get("report")
@@ -1139,7 +1283,7 @@ def confirm_closed(manager, row, journal, entry, *, archived=False):
            "report acceptance required before closing")
     d = rep["delivery"]
     if state(row) == "accepted":
-        _check(d["receipt"] == check_entry(row, agent._TELETHON["linked_report"](row, None, False)),
+        _check(d["receipt"] == _confirmed_receipt(row),
                "missing outbox receipt")
     event = report_intent(row, entry["revision"])
     origin = event["origin"]
@@ -1195,6 +1339,20 @@ def execute(base, root, execution, ctx, raw, manager):
                 binding=_read_binding(root, row["revision"], rep, origin["request_sha256"], receipt))
         return dict(state="accepted", receipt=receipt, revision=revision)
 
+    def read_accepted(expected):
+        # A crash can leave the projection ahead of the original ResultRef.
+        # Preserve its structured unknown on I/O failure: confirm_closed can
+        # then verify the exact late receipt, without rewriting that result.
+        try:
+            saved = agent._TELETHON["linked_report"](row, req, False)
+        except (OSError, telegram_outbox.TelegramOutboxIntegrityError):
+            if (ctx.run_id, origin["call_id"]) != (d["run_id"], d["call_id"]):
+                raise
+            return dict(state="unknown", receipt=None, revision=revision)
+        receipt = check_entry(row, saved)
+        _check(receipt == expected, "report receipt changed")
+        return accepted(receipt)
+
     with work.work_store._Lock(work._location(base, root)):
         row = work.read(base, root)
         rep = row["report"]
@@ -1222,10 +1380,11 @@ def execute(base, root, execution, ctx, raw, manager):
                 draft(row, choice["report_text"])
         _check(rep["draft"], "author report_text before sending")
         if state(row) == "accepted":
-            return accepted(check_entry(row, agent._TELETHON["linked_report"](row, req, False)))
+            return read_accepted(d["receipt"])
         source(base, row, manager)
         fresh = state(row) == "ready"
         if fresh:
+            check_resets(manager, report_authors(row) | {ctx.run_id})
             if any(e.get("origin") == origin and e.get("report_state") == "ready"
                    for e in row["history"][revision:]):
                 return dict(state="ready", error="held_before_intent", revision=revision)
@@ -1285,7 +1444,5 @@ def execute(base, root, execution, ctx, raw, manager):
             result["error"] = now["error"]
     if result["state"] == "accepted":
         # A concurrent reconciler won the race with an inconclusive first read.
-        receipt = check_entry(row, agent._TELETHON["linked_report"](row, req, False))
-        _check(receipt == result["receipt"], "concurrent report receipt changed")
-        return accepted(receipt)
+        return read_accepted(result["receipt"])
     return result

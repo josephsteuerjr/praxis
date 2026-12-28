@@ -72,8 +72,13 @@ class AuthoredNoteLedger:
         return events
 
     def states(self) -> dict[str, dict[str, Any]]:
+        return self.states_from(self.events())
+
+    @staticmethod
+    def states_from(events) -> dict[str, dict[str, Any]]:
+        """Same current view for the ledger and a verified read of its bytes."""
         states: dict[str, dict[str, Any]] = {}
-        for event in self.events():
+        for event in events:
             note_id = str(event.get("note_id") or "")
             if not _NOTE_ID_RE.fullmatch(note_id):
                 continue

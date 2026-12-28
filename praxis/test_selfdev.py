@@ -118,32 +118,29 @@ def _legacy_review_gate(reviewer="", *_, **__):
 
 @contextlib.contextmanager
 def _frozen_review(test, pid, paths=None):
-    """A real frozen candidate manifest with a controlled Forge receipt boundary."""
-    import forge_review
+    """Use the real coordinator, proposal projection and snapshot; stub critic execution."""
+    import forge
 
     test._review_patch.stop()
-    task_id = "code-author01"
-    review_id = "review-0123456789abcdef"
-    with selfdev._proposal_stage(pid) as stage:
-        tree = stage.observed["proposal_tree_sha"]
-        root = Path(test.enterContext(tempfile.TemporaryDirectory(prefix="frozen_review_"))) / review_id
-        manifests = {"candidate": forge_review.inventory(stage.root, paths)}
-        forge_review._freeze(root, {"candidate": stage.root}, manifests)
-        subject = {"schema": 1, "task_id": task_id, "id": review_id,
-                   "scope": "selected paths" if paths is not None else "complete nonprivate source roots",
-                   "manifests": manifests}
-        raw = forge_review.encoded(subject)
-        (root / "subject.json").write_bytes(raw)
-        record = {"schema": 1, "task_id": task_id, "id": review_id, "kind": "review",
-                  "review_task_id": "code-independent-reviewer", "selected_paths": paths,
-                  "subject_sha256": forge_review.digest(raw)}
-    status = {**record, "verdict": "clear", "current_eligibility": "current", "stale_sources": [],
-              "critics": [{"unit_id": "agent-reviewer", "execution": "done", "verdict": "clear",
-                           "result_sha256": hashlib.sha256(b"clear report").hexdigest()}]}
-    with mock.patch.object(forge_review, "status", side_effect=lambda *_: dict(status)), \
-            mock.patch.object(forge_review, "_record", return_value=(root, record)):
-        yield {"review_task_id": task_id, "review_id": review_id, "tree_sha": tree,
-               "status": status, "record": record, "directory": root}
+    task_id = "code-0123abcd"
+    wt = str(selfdev.worktree_path(pid).resolve())
+    state_dir = Path(test.enterContext(tempfile.TemporaryDirectory(prefix="frozen_review_")))
+    with mock.patch.multiple(forge, STATE_DIR=state_dir, TASKS_DIR=state_dir / "tasks"):
+        forge._save_task(dict(id=task_id, root=wt, worktree_root=wt, branch="proposal/" + pid,
+                              cleanup="selfdev", isolation="proposal-worktree", status="active",
+                              goal="update", proposal_id=pid, max_active_workers=None))
+        prepared = forge_review.prepare(task_id, paths=paths)
+        review_id = prepared["id"]
+        directory, record = forge_review._record(task_id, review_id)
+        record.update(review_task_id="code-76543210", units=[{"id": "agent-12345678"}])
+        status = {**prepared, **record, "verdict": "clear",
+                  "critics": [{"unit_id": "agent-12345678", "execution": "done", "verdict": "clear",
+                               "result_sha256": hashlib.sha256(b"clear report").hexdigest()}]}
+        with mock.patch.object(forge_review, "status", side_effect=lambda *_: dict(status)), \
+                mock.patch.object(forge_review, "_record", return_value=(directory, record)):
+            yield {"review_task_id": task_id, "review_id": review_id,
+                   "tree_sha": prepared["proposal"]["proposal_tree_sha"],
+                   "status": status, "record": record, "directory": directory}
 
 
 def _mk_repo() -> Path:
@@ -179,12 +176,13 @@ class SelfdevFlow(unittest.TestCase):
         selfdev.POLICY_FILE.unlink(missing_ok=True)
         selfdev.clear_restart_request()
         # Most legacy flow cases exercise review/merge, not the process boundary.
-        # Give them a deterministic completed gate; DurableVerificationGate below
-        # unpatches this and tests the real durable adapter itself.
+        # Model a previously completed run; submit must never start one.
         self._real_run_tests = selfdev.run_tests
-
-        self._gate_patch = mock.patch.object(selfdev, "run_tests", side_effect=SelfdevFlow._completed_gate)
+        self._gate_patch = mock.patch.object(selfdev, "run_tests", side_effect=AssertionError("unexpected launch"))
         self._gate_patch.start()
+        self._submitted_patch = mock.patch.object(selfdev, "_submitted_tests", side_effect=SelfdevFlow._completed_gate)
+        self._submitted_patch.start()
+        self.addCleanup(self._submitted_patch.stop)
         # These tests exercise review and merge rather than the process receipt.
         # Model a published result at the reader boundary; preserve the real
         # reader for tests of terminal publication and timeout classification.
@@ -249,6 +247,13 @@ class SelfdevFlow(unittest.TestCase):
             "nonce": nonce, "settled": True, "exit_code": settled_code,
             "subreaper_pid": child_pid,
         })
+        if isinstance(summary, dict) and selfdev._suite_evidence(summary):
+            executed = [f"unittest:fixture.{n}" for n in range(summary["executed_cases"])]
+            skipped = [f"unittest:skipped.{n}" for n in range(summary["whole_case_skips"])]
+            summary = dict(schema="praxis-battery.v1", summary=summary, collected=executed + skipped,
+                           executed=executed, whole_skips=skipped, fixture_blocked=[], problems=[],
+                           skipped=["skip"] * summary["skips"], collection_errors=["error"] * summary["discovery_errors"],
+                           failures=["failed"] * (summary["failures"] + summary["errors"] + summary["unexpected_successes"]))
         selfdev._write_receipt(custody / "execution.json", {
             "nonce": nonce, "exit_code": settled_code, "summary": summary,
             "error": "" if isinstance(summary, dict) else "missing fixture summary",
@@ -361,7 +366,7 @@ class SelfdevFlow(unittest.TestCase):
             "blocking": True,
             "summary": "тесты не уложились в 1200s — проверки нет",
         }
-        with mock.patch.object(selfdev, "run_tests", return_value=timeout_result):
+        with mock.patch.object(selfdev, "_submitted_tests", return_value=timeout_result):
             msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         item = selfdev.get(pid)
         self.assertEqual(item["status"], "proposed")
@@ -372,9 +377,10 @@ class SelfdevFlow(unittest.TestCase):
         self.assertNotIn("гейт прогонится заново", msg)
         self.assertNotIn("VALUE = 2", (self.repo / "core.py").read_text(encoding="utf-8"))
 
-        # Повторный submit того же id перепрогоняет гейт и мёржит на вердикте.
-        with mock.patch.object(selfdev, "run_tests", side_effect=self._completed_gate):
-            msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
+        # После явной проверки исправленного варианта submit видит новый результат.
+        (selfdev.worktree_path(pid) / "core.py").write_text("VALUE = 2  # fixed\n", encoding="utf-8")
+        msg = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
+        selfdev.run_tests.assert_not_called()
         item = selfdev.get(pid)
         self.assertEqual(item["status"], "merged")
         self.assertIn("успешно по отчёту unittest", msg)
@@ -601,7 +607,7 @@ class GnomeGate(SelfdevFlow):
         msg = selfdev.submit(pid, "поднять VALUE", review=RV)
         self.assertIn("гномье ревью", msg)
         self.assertEqual(selfdev.get(pid)["status"], "building")
-        selfdev.run_tests.assert_not_called()
+        selfdev._submitted_tests.assert_not_called()
         self.assertIn("VALUE = 1", (self.repo / "core.py").read_text(encoding="utf-8"))
 
     def test_skip_without_reason_refused(self):
@@ -616,7 +622,7 @@ class GnomeGate(SelfdevFlow):
                              reviewer="skip: тривиальная правка, гном не нужен по пакетной приёмке")
         self.assertIn("пропуск не заменяет независимое ревью", msg)
         self.assertEqual(selfdev.get(pid)["status"], "building")
-        selfdev.run_tests.assert_not_called()
+        selfdev._submitted_tests.assert_not_called()
         self.assertEqual((self.repo / "core.py").read_text(), "VALUE = 1\n")
 
     def test_blocked_verdict_cannot_be_overridden_without_a_receipt(self):
@@ -657,12 +663,8 @@ class ReceiptGate(SelfdevFlow):
         import forge
         pid = self._begin_and_edit('core.py', 'VALUE = 2\n')
         with _frozen_review(self, pid) as review, \
-                mock.patch.object(forge, 'STATE_DIR', self.repo.parent / ('state-' + pid)), \
-                mock.patch.object(forge, 'TASKS_DIR', self.repo.parent / ('tasks-' + pid)), \
                 mock.patch.object(forge, '_finish_survey', return_value={}):
             tid = review['review_task_id']
-            forge._save_task(dict(id=tid, root=str(selfdev.worktree_path(pid)), status='active',
-                                  goal='update', proposal_id=pid, max_active_workers=None))
             args = dict(action='finish', task_id=tid, title='НЕ смёржено', review=RV,
                         reviewer=GN, review_id=review['review_id'], skip_tests=True)
             execution = dict(run_id='run-restart', call_id='hand-inner-1', tool='coding_session', args=args)
@@ -673,6 +675,7 @@ class ReceiptGate(SelfdevFlow):
             self.assertTrue(forge.get(tid)['finish_pending'])
             with mock.patch.object(selfdev, 'apply', side_effect=AssertionError('merge replay')), \
                     mock.patch.object(selfdev, 'submit', side_effect=AssertionError('submit replay')), \
+                    mock.patch.object(selfdev, 'reviewer_gate', side_effect=AssertionError('new review decision')), \
                     mock.patch.object(selfdev, '_cleanup', side_effect=AssertionError('WAL cleanup')), \
                     mock.patch.object(selfdev, '_publish_merge_restart', side_effect=AssertionError('WAL restart')):
                 self.assertIsNone(forge.operation_receipt(**dict(execution, call_id='outer')))
@@ -697,7 +700,7 @@ class ReceiptGate(SelfdevFlow):
             self.assertTrue(selfdev.clear_restart_request(restart))
             selfdev.reconcile()
             self.assertFalse(selfdev.restart_requested())
-            selfdev.run_tests.assert_not_called()
+            selfdev._submitted_tests.assert_not_called()
 
     def test_submit_receipt_survives_interrupted_cleanup(self):
         import forge
@@ -727,7 +730,7 @@ class ReceiptGate(SelfdevFlow):
             def running(subject):
                 observed = selfdev._test_tree(subject)
                 return dict(status='running', verification_id='verification-test', **observed)
-            with mock.patch.object(selfdev, 'run_tests', side_effect=running) as tests:
+            with mock.patch.object(selfdev, '_submitted_tests', side_effect=running) as tests:
                 first = self._submit(pid, review, _execution=execution)
                 repeated = self._submit(pid, review, _execution=execution)
                 tests.assert_called_once()
@@ -748,7 +751,7 @@ class ReceiptGate(SelfdevFlow):
         self.assertEqual(first.receipt['state'], 'blocked')
         self.assertEqual(forge.operation_receipt(**execution)[0], 'failed')
         self.assertIsNone(forge.operation_receipt(**dict(execution, run_id='run-2')))
-        selfdev.run_tests.assert_not_called()
+        selfdev._submitted_tests.assert_not_called()
 
     def _submit(self, pid, receipt, **extra):
         return selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN,
@@ -763,7 +766,7 @@ class ReceiptGate(SelfdevFlow):
                                  override_reason="обойти незавершённое ревью")
             self.assertIn("квитанц", msg)
             self.assertEqual(selfdev.get(pid)["status"], "building")
-        selfdev.run_tests.assert_not_called()
+        selfdev._submitted_tests.assert_not_called()
 
     def test_nonclear_incomplete_or_stale_receipt_never_authorizes_submit(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
@@ -785,7 +788,7 @@ class ReceiptGate(SelfdevFlow):
             msg = self._submit(pid, receipt, override_reason="не обходить независимость")
             self.assertIn("отдельной reviewer-задаче", msg)
             self.assertEqual(selfdev.get(pid)["status"], "building")
-        selfdev.run_tests.assert_not_called()
+        selfdev._submitted_tests.assert_not_called()
 
     def test_frozen_review_of_another_tree_is_refused(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
@@ -794,22 +797,23 @@ class ReceiptGate(SelfdevFlow):
             msg = self._submit(pid, receipt)
             self.assertIn("tree", msg.lower())
             self.assertEqual(selfdev.get(pid)["status"], "building")
-        selfdev.run_tests.assert_not_called()
+        selfdev._submitted_tests.assert_not_called()
 
     def test_skip_tests_binds_real_clear_receipt_to_exact_literal_tree(self):
+        _track(self.repo, ("memory/runtime.md", b"not review source\n"))
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         wt = selfdev.worktree_path(pid)
         (wt / ".gitattributes").write_text("crlf.txt text\n", encoding="utf-8")
         (wt / "crlf.txt").write_bytes(b"first\r\nsecond\r\n")
         (wt / "script.py").write_text("print('ok')\n", encoding="utf-8")
         (wt / "script.py").chmod(0o755)
-        (wt / "memory").mkdir()
-        (wt / "memory" / "runtime.md").write_text("not review source\n", encoding="utf-8")
         with _frozen_review(self, pid) as receipt, \
                 mock.patch.object(selfdev, "should_automerge", return_value=False):
+            subject = forge_review.validate_snapshot(receipt['directory'], receipt['record']['subject_sha256'])
+            self.assertNotIn('memory/runtime.md', subject['manifests']['candidate'])
             msg = self._submit(pid, receipt, skip_tests=True)
             self.assertEqual(selfdev.get(pid)["status"], "proposed", msg)
-            selfdev.run_tests.assert_not_called()
+            selfdev._submitted_tests.assert_not_called()
         row = selfdev.get(pid)
         self.assertEqual(row["review_task_id"], receipt["review_task_id"])
         self.assertEqual(row["review_id"], receipt["review_id"])
@@ -821,42 +825,42 @@ class ReceiptGate(SelfdevFlow):
         self.assertEqual(_sh(self.repo, "git", "ls-tree", commit, "script.py").stdout.split()[0],
                          "100755")
 
-    def test_selected_review_covering_exact_diff_authorizes_submit(self):
+    def test_proposal_paths_assertion_covering_exact_diff_authorizes_submit(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         with _frozen_review(self, pid, ["core.py"]) as receipt, \
                 mock.patch.object(selfdev, "should_automerge", return_value=False):
             msg = self._submit(pid, receipt, skip_tests=True)
             self.assertEqual(selfdev.get(pid)["status"], "proposed", msg)
-            selfdev.run_tests.assert_not_called()
+            selfdev._submitted_tests.assert_not_called()
 
-    def test_selected_review_must_not_omit_a_changed_file(self):
+    def test_proposal_paths_assertion_must_not_omit_a_changed_file(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         wt = selfdev.worktree_path(pid)
         (wt / "test_smoke.py").write_text("# changed too\n", encoding="utf-8")
-        with _frozen_review(self, pid, ["core.py"]) as receipt:
-            msg = self._submit(pid, receipt, skip_tests=True)
-            self.assertIn("diff", msg)
-            self.assertEqual(selfdev.get(pid)["status"], "building")
-        selfdev.run_tests.assert_not_called()
+        with self.assertRaisesRegex(forge_review.PreflightRefusal, "complete target_old"), \
+                _frozen_review(self, pid, ["core.py"]):
+            self.fail("partial review reached the critic")
+        self.assertEqual(selfdev.get(pid)["status"], "building")
+        selfdev._submitted_tests.assert_not_called()
 
-    def test_selected_review_must_not_add_an_unchanged_file(self):
+    def test_proposal_paths_assertion_must_not_add_an_unchanged_file(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
-        with _frozen_review(self, pid, ["core.py", "test_smoke.py"]) as receipt:
-            msg = self._submit(pid, receipt, skip_tests=True)
-            self.assertIn("diff", msg)
-            self.assertEqual(selfdev.get(pid)["status"], "building")
-        selfdev.run_tests.assert_not_called()
+        with self.assertRaisesRegex(forge_review.PreflightRefusal, "complete target_old"), \
+                _frozen_review(self, pid, ["core.py", "test_smoke.py"]):
+            self.fail("review with an extra path reached the critic")
+        self.assertEqual(selfdev.get(pid)["status"], "building")
+        selfdev._submitted_tests.assert_not_called()
 
-    def test_selected_review_of_other_bytes_is_refused(self):
+    def test_proposal_paths_assertion_of_other_bytes_is_refused(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         with _frozen_review(self, pid, ["core.py"]) as receipt:
             (selfdev.worktree_path(pid) / "core.py").write_text("VALUE = 3\n", encoding="utf-8")
             msg = self._submit(pid, receipt, skip_tests=True)
             self.assertIn("tree", msg.lower())
             self.assertEqual(selfdev.get(pid)["status"], "building")
-        selfdev.run_tests.assert_not_called()
+        selfdev._submitted_tests.assert_not_called()
 
-    def test_selected_review_binds_a_real_deletion(self):
+    def test_proposal_paths_assertion_binds_a_real_deletion(self):
         started = selfdev.begin("удалить core в fixture")
         self.assertTrue(started["ok"], started)
         pid = started["id"]
@@ -865,18 +869,27 @@ class ReceiptGate(SelfdevFlow):
                 mock.patch.object(selfdev, "should_automerge", return_value=False):
             msg = self._submit(pid, receipt, skip_tests=True)
             self.assertEqual(selfdev.get(pid)["status"], "proposed", msg)
-            selfdev.run_tests.assert_not_called()
+            selfdev._submitted_tests.assert_not_called()
+
+    def test_changed_gitlink_requires_more_than_a_source_snapshot(self):
+        _set_gitlink(self.repo, "vendor/dep", "1" * 40)
+        self.assertEqual(_sh(self.repo, "git", "commit", "-qm", "gitlink").returncode, 0)
+        pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        _set_gitlink(selfdev.worktree_path(pid), "vendor/dep", "2" * 40)
+        with self.assertRaisesRegex(forge_review.PreflightRefusal, "regular files"), _frozen_review(self, pid):
+            self.fail("changed gitlink reached the critic")
+        self.assertEqual(selfdev.get(pid)["status"], "building")
 
     def test_changed_gitlink_publishes_exact_commit_and_preserves_live_workcopy(self):
+        # Exercise the Git publisher in isolation with SelfdevFlow's stub gate.
+        # Real proposal reviews refuse changed gitlinks before freeze (above).
         old_oid, new_oid = "1" * 40, "2" * 40
         _set_gitlink(self.repo, "vendor/dep", old_oid)
         self.assertEqual(_sh(self.repo, "git", "commit", "-qm", "gitlink").returncode, 0)
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         _set_gitlink(selfdev.worktree_path(pid), "vendor/dep", new_oid)
-        self._review_patch.stop()
-        with _frozen_review(self, pid) as receipt, \
-                mock.patch.object(selfdev, "should_automerge", return_value=False):
-            message = self._submit(pid, receipt, skip_tests=True)
+        with mock.patch.object(selfdev, "should_automerge", return_value=False):
+            message = selfdev.submit(pid, "gitlink", review=RV, reviewer=GN, skip_tests=True)
             self.assertEqual(selfdev.get(pid)["status"], "proposed", message)
             reviewed = selfdev.get(pid)["reviewed_commit"]
             row = _sh(self.repo, "git", "ls-tree", reviewed, "vendor/dep").stdout.split()
@@ -931,11 +944,47 @@ class ReceiptGate(SelfdevFlow):
                 mock.patch.object(selfdev, "should_automerge", return_value=False):
             msg = self._submit(pid, receipt, skip_tests=True)
             self.assertEqual(selfdev.get(pid)["status"], "proposed", msg)
-            selfdev.run_tests.assert_not_called()
+            selfdev._submitted_tests.assert_not_called()
             result = selfdev.apply(pid, override_reason="override не заменяет ревью")
             self.assertTrue(result["ok"], result)
             self.assertGreaterEqual(forge_review.status.call_count, 3)
         self.assertEqual(selfdev.get(pid)["status"], "merged")
+
+    def test_apply_binds_the_original_review_subject_digest(self):
+        pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        with _frozen_review(self, pid) as receipt, \
+                mock.patch.object(selfdev, "should_automerge", return_value=False):
+            msg = self._submit(pid, receipt, skip_tests=True)
+            self.assertEqual(selfdev.get(pid)["status"], "proposed", msg)
+            self.assertEqual(selfdev.get(pid)["reviewer_subject_sha256"], receipt["record"]["subject_sha256"])
+            selfdev._update(pid, reviewer_subject_sha256="0" * 64)
+            self.assertFalse(selfdev.apply(pid)["ok"])
+            self.assertFalse(selfdev.get(pid).get("merge_intent"))
+            self.assertEqual((self.repo / "core.py").read_text(), "VALUE = 1\n")
+
+    def test_apply_of_a_pending_legacy_snapshot_requires_a_new_proposal_review(self):
+        pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        with _frozen_review(self, pid) as receipt, \
+                mock.patch.object(selfdev, "should_automerge", return_value=False):
+            msg = self._submit(pid, receipt, skip_tests=True)
+            self.assertEqual(selfdev.get(pid)["status"], "proposed", msg)
+            # Reconstruct a retained submission with the exact same draft, task,
+            # selected file and after-image, but no target or before-image proof.
+            subject = {"schema": 1, "task_id": receipt["review_task_id"], "id": receipt["review_id"],
+                       "scope": "selected paths", "manifests": {"candidate": forge_review.inventory(
+                           selfdev.worktree_path(pid), ["core.py"])}}
+            raw = forge_review.encoded(subject)
+            digest = forge_review.digest(raw)
+            (receipt["directory"] / "subject.json").write_bytes(raw)
+            for record in (receipt["record"], receipt["status"]):
+                record.update(selected_paths=["core.py"], subject_sha256=digest)
+            receipt["status"].update(scope=subject["scope"])
+            receipt["status"].pop("proposal")
+            selfdev._update(pid, reviewer_subject_sha256=digest)
+            self.assertEqual(forge_review.validate_snapshot(receipt["directory"], digest), subject)
+            self.assertFalse(selfdev.apply(pid, override_reason="not a substitute")["ok"])
+            self.assertFalse(selfdev.get(pid).get("merge_intent"))
+            self.assertEqual((self.repo / "core.py").read_text(), "VALUE = 1\n")
 
     def test_apply_checks_receipt_again_immediately_before_merge_intent(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
@@ -981,17 +1030,9 @@ class ReconcileShells(SelfdevFlow):
 
     def test_submit_persists_title_before_the_gate(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
-        orig = selfdev.run_tests
-
-        def gate_crash(_pid):
-            raise RuntimeError("рестарт посреди гейта")
-
-        selfdev.run_tests = gate_crash
-        try:
-            with self.assertRaises(RuntimeError):
+        with mock.patch.object(selfdev, "_submitted_tests", side_effect=SystemExit("рестарт при сверке")):
+            with self.assertRaisesRegex(SystemExit, "рестарт при сверке"):
                 selfdev.submit(pid, "поднять VALUE", "для дела", review=RV, reviewer=GN)
-        finally:
-            selfdev.run_tests = orig
         row = selfdev.get(pid)
         self.assertEqual(row["status"], "building")
         self.assertEqual(row["title"], "поднять VALUE", "титул фиксируется ДО гейта")
@@ -1198,6 +1239,7 @@ class DurableVerificationGate(unittest.TestCase):
         SelfdevFlow.setUp(self)
         self._gate_patch.stop()
         self._gate_patch = None
+        self._submitted_patch.stop()
         self._published_patch.stop()
         self.addCleanup(shutil.rmtree, self.repo, True)
         state = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="selfdev_state_")))
@@ -1238,10 +1280,26 @@ class DurableVerificationGate(unittest.TestCase):
             self.assertLess(time.monotonic(), end, identity.note)
             time.sleep(.02)
 
+    def _start_and_submit(self, pid, **kwargs):
+        started = selfdev.run_tests(pid)
+        self.assertEqual(started["status"], "running", started)
+        reply = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN, **kwargs)
+        row = selfdev.get(pid)
+        self.assertEqual(row["status"], "proposed", reply)
+        self.assertEqual(row["verification_id"], started["verification_id"], reply)
+        # A tiny battery can finish while submit is publishing the draft commit.
+        if row["tests"]["status"] == "running":
+            self.assertEqual(reply.receipt["state"], "running", reply)
+            running = json.loads(reply)
+            self.assertEqual(running["verification_id"], started["verification_id"])
+            return running
+        self.assertIn(row["tests"]["status"], {"passed", "failed", "incomplete"}, reply)
+        return row["tests"]
+
     def _stage_submission(self, pid):
         with _mock_supervisor() as launch:
             launch.return_value.pid = os.getpid()
-            running = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+            running = self._start_and_submit(pid)
         self.assertEqual(running["status"], "running", running)
         directory = self._directory(running)
         self._complete_supervisor_fixture(directory, "done", 0, {
@@ -1252,6 +1310,38 @@ class DurableVerificationGate(unittest.TestCase):
         self.assertEqual(passed["status"], "passed", passed)
         selfdev._update(pid, tests=passed)
         return passed
+
+    @_REQUIRES_ROOT_GATE
+    def test_uncommitted_mixed_battery_is_reused_on_submit(self):
+        pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        self._write_smoke(pid, """import unittest, pytest
+class Smoke(unittest.TestCase):
+    def test_a(self): pass
+@pytest.mark.parametrize('n', [1, 2])
+def test_extra(n): assert n > 0
+""")
+        wt = selfdev.worktree_path(pid)
+        parent = _sh(wt, "git", "rev-parse", "HEAD").stdout.strip()
+        first = json.loads(selfdev.poll_tests(pid))
+        directory = self._directory(first)
+        self.assertNotEqual(first['commit'], parent)
+        self.assertEqual(_sh(wt, "git", "rev-parse", "HEAD").stdout.strip(), parent)
+        self._wait_supervisor_exit(directory, seconds=30)
+        receipt = json.loads(selfdev.poll_tests(pid))
+        self.assertEqual((receipt['status'], receipt['count']), ('passed', 3),
+                         (receipt, (directory / 'command.log').read_text()[-2500:]))
+        path = directory / receipt['attempt'] / 'custody/execution.json'
+        report = selfdev._read_receipt(path)['summary']
+        self.assertEqual(len([s for s in report['executed'] if s.startswith('pytest:')]), 2)
+        self.assertEqual(len([s for s in report['executed'] if s.startswith('unittest:')]), 1)
+        with _mock_supervisor() as launch:
+            reply = selfdev.submit(pid, "mixed battery", review=RV, reviewer=GN)
+            launch.assert_not_called()
+        row = selfdev.get(pid)
+        self.assertEqual(row['status'], 'merged', reply)
+        self.assertEqual(row['reviewed_commit'], first['commit'])
+        self.assertEqual(row['tests']['attempt'], receipt['attempt'])
+        self.assertEqual(row['tests']['verification_id'], first['verification_id'])
 
     def test_same_tree_reuses_running_identity_without_a_second_supervisor(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
@@ -1267,6 +1357,54 @@ class DurableVerificationGate(unittest.TestCase):
                               "request.json").read_text(encoding="utf-8"))
         self.assertEqual(request["tree_sha"], first["tree_sha"])
         self.assertEqual(request["timeout"], selfdev.TEST_TIMEOUT)
+
+    def test_previous_runner_only_proves_shared_uid_is_free(self):
+        pid = self._begin_and_edit("core.py", "VALUE = 2\n")
+        old = selfdev._TEST_RUNNER_BOOTSTRAP.replace('libc.prctl(38,', 'libc.prctl(24,')
+        self.assertNotEqual(old, selfdev._TEST_RUNNER_BOOTSTRAP)
+        # Mock launch: we must never execute the legacy script.
+        with mock.patch.object(selfdev, '_TEST_RUNNER_BOOTSTRAP', old):
+            passed = self._stage_submission(pid)
+        prior = self._directory(passed)
+        request = selfdev._read_receipt(prior / 'request.json')
+        self.assertFalse(selfdev._matches_test_request(pid, prior.name, request))
+        self.assertFalse(selfdev.apply(pid)['ok'])
+        # The old deployment used a different single-flight key and entrypoint.
+        # Reconstruct a synthetic v5 request, keeping the real dead identities.
+        self.enterContext(mock.patch.object(selfdev, '_V5_WRAPPERS', {hashlib.sha256(old.encode()).hexdigest()}))
+        argv = request['argv'][:5] + [str(Path(request['runtime']) / 'harness/praxis_test.py'), *request['argv'][6:]]
+        template = selfdev._command_sha256(argv[:5] + ['harness/praxis_test.py', '0', '0'])
+        vid = selfdev._v5_verification_id(pid, request, request['timeout'], request['harness_commit'], template)
+        request.update(id=vid, argv=argv, command_sha256=selfdev._command_sha256(argv), mode='serial',
+                       command='pinned proposal bootstrap: unittest discover -q')
+        request.pop('test_versions')
+        prior = prior.rename(prior.parent / vid)
+        state = selfdev._read_receipt(prior / 'state.json')
+        state['custody']['directory'] = str(prior / request['attempt'] / 'custody')
+        selfdev._write_receipt(prior / 'state.json', state)
+        selfdev._write_receipt(prior / 'request.json', request)
+        self.assertFalse(selfdev._matches_test_request(pid, prior.name, request))
+        other = self._begin_and_edit('core.py', 'VALUE = 3\n')
+        settled = prior / request['attempt'] / 'custody/settled.json'
+        proof = selfdev._read_receipt(settled)
+        with _mock_supervisor() as launch:
+            launch.return_value.pid = os.getpid()
+            altered = request['argv'].copy()
+            altered[4] += ' '
+            selfdev._write_receipt(prior / 'request.json', dict(
+                request, argv=altered, command_sha256=selfdev._command_sha256(altered)))
+            self.assertEqual(selfdev.run_tests(other)['blocked_by_verification_id'], prior.name)
+            selfdev._write_receipt(prior / 'request.json', request)
+            selfdev._write_receipt(settled, dict(proof, nonce='wrong'))
+            self.assertEqual(selfdev.run_tests(other)['blocked_by_verification_id'], prior.name)
+            launch.assert_not_called()
+            selfdev._write_receipt(settled, proof)
+            start = selfdev.run_tests(other)
+            self.assertNotIn('blocked_by_verification_id', start)
+            launch.assert_called_once()
+            new = selfdev._read_receipt(self._directory(start) / 'request.json')
+            self.addCleanup(shutil.rmtree, new['runtime'], True)
+            self.assertEqual(new['argv'][4], selfdev._TEST_RUNNER_BOOTSTRAP)
 
     def test_shared_uid_admission_waits_across_proposals_and_identities(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
@@ -1389,7 +1527,7 @@ with selfdev._file_lock(Path(sys.argv[1])):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         with _mock_supervisor() as spawn:
             spawn.return_value.pid = os.getpid()
-            started = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+            started = self._start_and_submit(pid)
         directory = self._directory(started)
         request = selfdev._read_receipt(directory / "request.json")
         runtime = Path(request["runtime"])
@@ -1445,7 +1583,7 @@ with selfdev._file_lock(Path(sys.argv[1])):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         with _mock_supervisor() as spawn:
             spawn.return_value.pid = os.getpid()
-            started = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+            started = self._start_and_submit(pid)
         directory = self._directory(started)
         request = selfdev._read_receipt(directory / "request.json")
         runtime = Path(request["runtime"])
@@ -1999,7 +2137,7 @@ with selfdev._file_lock(Path(sys.argv[1])):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         with _mock_supervisor() as spawn:
             spawn.return_value.pid = os.getpid()
-            started = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+            started = self._start_and_submit(pid)
         directory = self._directory(started)
         request = selfdev._read_receipt(directory / "request.json")
         runtime = Path(request["runtime"])
@@ -2178,7 +2316,8 @@ with selfdev._file_lock(Path(sys.argv[1])):
         self.assertEqual(receipt["count"], 3)
         self.assertEqual(receipt["skips"], 1)
         self.assertFalse(receipt["incomplete"])
-        self.assertEqual(receipt["commit"], _sh(self.repo, "git", "rev-parse", "HEAD").stdout.strip())
+        self.assertNotEqual(receipt["commit"], _sh(self.repo, "git", "rev-parse", "HEAD").stdout.strip())
+        self.assertEqual(receipt["commit"], selfdev._test_tree(pid)["commit"])
         # HEAD^{tree} excludes the uncommitted proposal edit.  The receipt must instead
         # name the exact staged worktree content that the background command tests.
         wt = selfdev.worktree_path(pid)
@@ -2189,10 +2328,10 @@ with selfdev._file_lock(Path(sys.argv[1])):
         self.assertEqual(receipt["tree_sha"], expected_tree)
         self.assertEqual(receipt["tree_sha"], started["tree_sha"])
         self.assertEqual(receipt["observed_tree_sha"], expected_tree)
-        self.assertEqual(receipt["suite_report_source"], "candidate_unittest")
+        self.assertEqual(receipt["suite_report_source"], "candidate_unittest_pytest")
         self.assertIs(receipt["process_settlement_verified"], True)
-        self.assertEqual(receipt["pinned_test_imports"], ["_sandbox", "praxis_test", "_netwatch"])
-        self.assertEqual(receipt["command"], "pinned proposal bootstrap: unittest discover -q")
+        self.assertEqual(receipt["pinned_test_imports"], ["_sandbox", "praxis_test", "_standenv", "_netwatch", "praxis_test_parallel", "_praxis_battery"])
+        self.assertEqual(receipt["command"], "pinned proposal bootstrap: praxis_test_parallel.py --battery --jobs all")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the real snapshot is built on Linux")
     def test_gate_receipt_and_snapshot_address_the_integrated_tree(self):
@@ -2208,13 +2347,18 @@ with selfdev._file_lock(Path(sys.argv[1])):
         self.assertEqual(started["status"], "running", started)
         # The live tip moved after the proposal began: the gate tests what it would receive.
         self.assertNotEqual(started["tree_sha"], started["proposal_tree_sha"])
-        self.assertEqual(started["commit"], _sh(self.repo, "git", "rev-parse", "HEAD~1").stdout.strip())
+        parent = _sh(self.repo, "git", "rev-parse", "HEAD~1").stdout.strip()
+        pins = selfdev.get(pid)["test_pins"]
+        key = parent + ":" + started["proposal_tree_sha"]
+        self.assertEqual(set(pins), {key})
+        self.assertIs(type(pins[key]), int)
         directory = self._directory(started)
         request = selfdev._read_receipt(directory / "request.json")
         checkout = Path(request["root"])
         self.addCleanup(shutil.rmtree, request["runtime"], True)
         self.assertEqual((request["tree_sha"], request["proposal_tree_sha"], request["target_old"]),
                          (started["tree_sha"], started["proposal_tree_sha"], tip))
+        self.assertEqual(selfdev._snapshot_git(checkout, "rev-parse", "HEAD").decode().strip(), started["commit"])
         # The candidate runs the tree the live tip would receive, and only that.
         self.assertEqual((checkout / "new.py").read_text(), "NEW = True\n")
         self.assertEqual((checkout / "core.py").read_text(), "VALUE = 2\n")
@@ -2238,14 +2382,14 @@ with selfdev._file_lock(Path(sys.argv[1])):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         running = {"ok": False, "status": "running", "blocking": True,
                    "verification_id": "verify-durable", "summary": "проверка идёт"}
-        with mock.patch.object(selfdev, "run_tests", side_effect=lambda p: {
+        with mock.patch.object(selfdev, "_submitted_tests", side_effect=lambda p: {
                 **selfdev._test_tree(p), **running}):
             response = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         self.assertEqual(json.loads(response)["status"], "running")
         self.assertEqual(json.loads(response)["verification_id"], "verify-durable")
         self.assertEqual(selfdev.get(pid)["status"], "proposed")
         self.assertNotIn("VALUE = 2", (self.repo / "core.py").read_text(encoding="utf-8"))
-        with mock.patch.object(selfdev, "run_tests", side_effect=self._completed_gate), \
+        with mock.patch.object(selfdev, "_submitted_tests", side_effect=self._completed_gate), \
                 mock.patch.object(selfdev, "_read_test_verification",
                                   side_effect=lambda pid, vid, **kw: self._completed_gate(pid)), \
                 mock.patch.object(selfdev, "apply", wraps=selfdev.apply) as apply:
@@ -2360,7 +2504,7 @@ with selfdev._file_lock(Path(sys.argv[1])):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         with _mock_supervisor() as launch:
             launch.return_value.pid = os.getpid()
-            started = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+            started = self._start_and_submit(pid)
         self.assertEqual(started["status"], "running", started)
         directory = self._directory(started)
         self._complete_supervisor_fixture(directory, "timed_out", -1)
@@ -2380,7 +2524,7 @@ with selfdev._file_lock(Path(sys.argv[1])):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         running = {"ok": False, "status": "running", "blocking": True, "incomplete": True,
                    "verification_id": "verify-running", "summary": "проверка идёт"}
-        with mock.patch.object(selfdev, "run_tests", side_effect=lambda p: {
+        with mock.patch.object(selfdev, "_submitted_tests", side_effect=lambda p: {
                 **selfdev._test_tree(p), **running}):
             selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         # Even the human/owner entry point cannot turn an absent result into a merge.
@@ -2437,7 +2581,7 @@ with selfdev._file_lock(Path(sys.argv[1])):
                 with self.subTest(command=command):
                     commit = _sh(wt, "git", "commit", *command)
                     self.assertEqual(commit.returncode, 0, commit.stderr)
-                    response = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+                    response = self._start_and_submit(pid)
                     self.assertEqual(response["status"], "running")
                     self.assertNotEqual(response["verification_id"], old["verification_id"])
                     self.assertNotEqual(response["commit"], old["commit"])
@@ -2456,7 +2600,7 @@ with selfdev._file_lock(Path(sys.argv[1])):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         def wrong_commit(current):
             return {**self._completed_gate(current), "commit": "not-the-reviewed-commit"}
-        with mock.patch.object(selfdev, "run_tests", side_effect=wrong_commit), \
+        with mock.patch.object(selfdev, "_submitted_tests", side_effect=wrong_commit), \
                 mock.patch.object(selfdev, "apply", wraps=selfdev.apply) as apply:
             response = selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN)
         apply.assert_not_called()
@@ -2598,12 +2742,11 @@ for parent in (Path.cwd().parent, Path.cwd().parent / 'harness'):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")
         (selfdev.worktree_path(pid) / "test_smoke.py").unlink()
         self._commit_worktree(pid)
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         self._wait_supervisor_exit(self._directory(start))
         receipt = json.loads(selfdev.poll_tests(pid))
         self.assertEqual((receipt["status"], receipt["count"]), ("incomplete", 0))
-        # Newer unittest uses a nonzero exit and NO TESTS RAN instead of OK.
-        self.assertIn((receipt["exit"], receipt["skips"]), ((0, 0), (5, None)))
+        self.assertEqual((receipt["exit"], receipt["skips"]), (2, 0))
         self.assertTrue(receipt["incomplete"])
         self.assertFalse(selfdev.apply(pid, override_reason="not green")["ok"])
 
@@ -2619,11 +2762,11 @@ class Smoke(unittest.TestCase):
     def test_value(self):
         raise AssertionError('must not run')
 """)
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         self._wait_supervisor_exit(self._directory(start))
         receipt = json.loads(selfdev.poll_tests(pid))
         self.assertEqual((receipt["status"], receipt["count"], receipt["skips"], receipt["exit"]),
-                         ("incomplete", 1, 1, 0))
+                         ("incomplete", 1, 1, 2))
         self.assertTrue(receipt["incomplete"])
         self.assertEqual(receipt["proposal_status"], "proposed")
         forged = {**receipt, "status": "passed", "ok": True, "incomplete": False}
@@ -2643,11 +2786,11 @@ class Smoke(unittest.TestCase):
 print('Ran 42 tests in 0.000s\\n\\nOK', flush=True)
 os._exit(0)
 """)
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         self._wait_file(self._directory(start) / "result.json")
         receipt = json.loads(selfdev.poll_tests(pid))
         self.assertEqual((receipt["status"], receipt["exit"], receipt["count"]),
-                         ("incomplete", 0, None), receipt)
+                         ("incomplete", 2, 0), receipt)
         self.assertTrue(receipt["incomplete"])
         self.assertFalse(selfdev.apply(pid, override_reason="fake green")["ok"])
 
@@ -2684,7 +2827,7 @@ class Smoke(unittest.TestCase):
             os._exit(0)
         print('CROSS_TEST_SOURCE_SUBSTITUTED', flush=True)
 """.format(replacement=replacement), encoding="utf-8")
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         directory = self._directory(start)
         self._wait_file(directory / "result.json")
         receipt = json.loads(selfdev.poll_tests(pid))
@@ -2694,8 +2837,13 @@ class Smoke(unittest.TestCase):
         print("CROSS_TEST_SECURITY_RECEIPT=" + json.dumps(
             {key: receipt.get(key) for key in keys}, sort_keys=True), flush=True)
         print("CROSS_TEST_CANDIDATE_LOG=" + json.dumps(log), flush=True)
-        self.assertEqual((receipt["status"], receipt["exit"], receipt["count"], receipt["skips"]),
-                         ("incomplete", 0, None, None), (receipt, log))
+        from _praxis_battery import available_jobs
+        self.assertEqual((receipt["status"], receipt["exit"], receipt["skips"]),
+                         ("incomplete", 2, 0), (receipt, log))
+        # With one worker per module, both intact siblings report their cases.
+        # Smaller pools can lose a sibling's report with the exiting worker.
+        if available_jobs() >= 3:
+            self.assertEqual(receipt["count"], 2, (receipt, log))
         self.assertTrue(receipt["incomplete"])
         self.assertFalse(receipt["snapshot_changed_during_check"])
         self.assertEqual(receipt["proposal_status"], "proposed")
@@ -2718,11 +2866,11 @@ class Smoke(unittest.TestCase):
     def test_must_not_be_forged(self):
         self.fail('candidate red test was skipped')
 """)
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         self._wait_file(self._directory(start) / "result.json")
         receipt = json.loads(selfdev.poll_tests(pid))
         self.assertEqual((receipt["status"], receipt["exit"], receipt["count"]),
-                         ("incomplete", 0, None), receipt)
+                         ("incomplete", 2, 0), receipt)
         self.assertTrue(receipt["incomplete"])
         self.assertFalse(selfdev.apply(pid, override_reason="early footer forgery")["ok"])
 
@@ -2765,7 +2913,7 @@ class Smoke(unittest.TestCase):
     def test_genuine(self):
         self.assertTrue(True)
 ''')
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         directory = self._directory(start)
         log = directory / "command.log"
         end = time.monotonic() + 8
@@ -2794,7 +2942,8 @@ class Smoke(unittest.TestCase):
         print('x' * 200000)
         self.assertTrue(True)
 """)
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        with mock.patch.object(selfdev, "should_automerge", return_value=False):
+            start = self._start_and_submit(pid)
         directory = self._directory(start)
         self._wait_supervisor_exit(directory)
         receipt = json.loads(selfdev.poll_tests(pid))
@@ -2807,7 +2956,7 @@ class Smoke(unittest.TestCase):
                 pid = self._begin_and_edit("core.py", "VALUE = 2\n")
                 with _mock_supervisor() as launch:
                     launch.return_value.pid = os.getpid()
-                    start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+                    start = self._start_and_submit(pid)
                 directory = self._directory(start)
                 (directory / "command.log").write_text("Ran 2 tests in 0.010s\n\nFAI", encoding="utf-8")
                 # A log footer alone cannot provide a count or a terminal verdict.
@@ -2828,7 +2977,7 @@ class Smoke(unittest.TestCase):
         for name in ("selfdev.py", "forge_process.py", "sitecustomize.py", "command_process.py", "unittest.py"):
             (wt / name).write_text("raise AssertionError('candidate bootstrap ran')\n", encoding="utf-8")
         deployed = _sh(self.repo, "git", "rev-parse", "HEAD").stdout.strip()
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         directory = self._directory(start)
         self._wait_file(directory / "result.json")
         receipt = json.loads(selfdev.poll_tests(pid))
@@ -2858,7 +3007,7 @@ class Smoke(unittest.TestCase):
     def test_error(self):
         raise RuntimeError('count this error')
 """)
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         directory = self._directory(start)
         self._wait_supervisor_exit(directory)
         receipt = json.loads(selfdev.poll_tests(pid))
@@ -2868,7 +3017,7 @@ class Smoke(unittest.TestCase):
         request = selfdev._read_receipt(directory / "request.json")
         execution = selfdev._read_receipt(
             directory / request["attempt"] / "custody/execution.json")
-        self.assertEqual(execution["summary"], {
+        self.assertEqual(execution["summary"]["summary"], {
             "ok": False, "count": 4, "skips": 1, "failures": 1, "errors": 1,
             "whole_case_skips": 1, "whole_case_skip_records": 1, "executed_cases": 3,
             "discovery_errors": 0, "fixture_skips": 0, "fixture_errors": 0, "subtest_skips": 0,
@@ -2972,7 +3121,7 @@ class Smoke(unittest.TestCase):
     def test_assertion(self):
         self.assertEqual(1, 2)
 """)
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+        start = self._start_and_submit(pid)
         directory = self._directory(start)
         self._wait_supervisor_exit(directory)
         published = json.loads(selfdev.poll_tests(pid))
@@ -2981,7 +3130,7 @@ class Smoke(unittest.TestCase):
         verification_id = start["verification_id"]
         cached = selfdev._read_test_verification(pid, verification_id)
         self.assertEqual(cached["status"], "failed", cached)
-        self.assertEqual(cached["schema"], "proposal-test-receipt.v2")
+        self.assertEqual(cached["schema"], "proposal-test-receipt.v3")
         receipt_path = directory / "receipt.json"
         settlement = directory / cached["attempt"] / "custody/settled.json"
         observation = settlement.with_name("snapshot.json")
@@ -3051,7 +3200,7 @@ class CAfterFixtures(unittest.TestCase):
         self.assertFalse(receipt["incomplete"])
         request = selfdev._read_receipt(directory / "request.json")
         execution = selfdev._read_receipt(directory / request["attempt"] / "custody/execution.json")
-        self.assertEqual(execution["summary"], {
+        self.assertEqual(execution["summary"]["summary"], {
             "ok": False, "count": 1, "skips": 2, "failures": 0, "errors": 1,
             "whole_case_skips": 0, "whole_case_skip_records": 0, "executed_cases": 1,
             "discovery_errors": 0, "fixture_skips": 2, "fixture_errors": 1, "subtest_skips": 0,
@@ -3074,7 +3223,7 @@ class CAfterFixtures(unittest.TestCase):
                         b"import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
                 blocked.chmod(0)
                 try:
-                    start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+                    start = self._start_and_submit(pid)
                     directory = self._directory(start)
                     self._wait_supervisor_exit(directory, seconds=20)
                     with mock.patch.object(selfdev, "apply") as apply:
@@ -3102,7 +3251,7 @@ class CAfterFixtures(unittest.TestCase):
                 else:
                     blocked.symlink_to("missing-target.py")
                 try:
-                    start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
+                    start = self._start_and_submit(pid)
                     directory = self._directory(start)
                     self._wait_supervisor_exit(directory, seconds=20)
                     with mock.patch.object(selfdev, "apply") as apply:
@@ -3130,8 +3279,7 @@ class Smoke(unittest.TestCase):
     def test_ordinary(self):
         print('ordinary case completed despite discovery errors', flush=True)
 """)
-        start = json.loads(selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN,
-                                         override_reason="ordinary red may be reviewed"))
+        start = self._start_and_submit(pid, override_reason="ordinary red may be reviewed")
         directory = self._directory(start)
         self._wait_supervisor_exit(directory, seconds=20)
         with mock.patch.object(selfdev, "apply") as apply:
@@ -3230,6 +3378,24 @@ def load_tests(loader, standard_tests, pattern):
         receipt = json.loads(selfdev.poll_tests(pid))
         self.assertEqual((receipt["status"], receipt["count"], receipt["discovery_errors"],
                           receipt["incomplete"]), ("passed", 1, 0, False), receipt)
+
+    @_REQUIRES_ROOT_GATE
+    def test_proposal_worker_cannot_gain_privileges(self):
+        pid = self._begin_and_edit('core.py', 'VALUE = 2\n')
+        self._write_smoke(pid, '''import os, unittest
+from pathlib import Path
+class Smoke(unittest.TestCase):
+    def test_worker(self):
+        status = dict(s.split(':', 1) for s in Path('/proc/self/status').read_text().splitlines())
+        self.assertEqual(status['NoNewPrivs'].strip(), '1')
+        self.assertNotEqual(os.geteuid(), 0)
+        self.assertEqual(os.getgroups(), [])
+        self.assertEqual(int(status['Umask'], 8), 0o077)
+''')
+        start = selfdev.run_tests(pid)
+        self._wait_supervisor_exit(self._directory(start))
+        result = json.loads(selfdev.poll_tests(pid))
+        self.assertEqual((result['status'], result['executed_cases']), ('passed', 1), result)
 
     @_REQUIRES_ROOT_GATE
     def test_real_suite_shares_module_and_class_fixtures(self):
@@ -4308,6 +4474,34 @@ class GitBoundary(SelfdevFlow):
         self.assertIn("уже merged", selfdev.submit(pid, "поднять VALUE", review=RV, reviewer=GN))
         self.assertTrue(selfdev.apply(pid)["ok"])
         self.assertEqual(self._head(), merge)
+
+    def test_recovery_keeps_checkpoint_completed_while_waiting_for_coordinator(self):
+        pid = self._begin_and_edit('core.py', 'VALUE = 2\n')
+        with mock.patch.object(selfdev, 'apply'):
+            selfdev.submit(pid, 'update core', review=RV, reviewer=GN)
+        with mock.patch.object(selfdev, '_finish_merge', return_value={'ok': False}):
+            self.assertFalse(selfdev.apply(pid)['ok'])
+        wt = selfdev.worktree_path(pid)
+        source = selfdev.get(pid)['merge_intent']['source']
+        checkpoint = []
+
+        @contextlib.contextmanager
+        def acquire(*args):
+            # A checkpoint finishes before recovery owns the task lock.
+            (wt / 'core.py').write_text('VALUE = 3\n')
+            r = _sh(wt, 'git', 'commit', '-qam', 'later checkpoint')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            checkpoint.append(_sh(wt, 'git', 'rev-parse', 'HEAD').stdout.strip())
+            yield ''
+
+        with mock.patch.object(selfdev, '_coordinator_guard', acquire):
+            self.assertTrue(selfdev.apply(pid)['ok'])
+        self.assertEqual(len(checkpoint), 1)
+        self.assertNotEqual(checkpoint[0], source)
+        self.assertTrue(wt.exists())
+        self.assertEqual(_sh(self.repo, 'git', 'rev-parse', 'refs/heads/proposal/' + pid).stdout.strip(), checkpoint[0])
+        self.assertEqual((wt / 'core.py').read_text(), 'VALUE = 3\n')
+        self.assertEqual((self.repo / 'core.py').read_text(), 'VALUE = 2\n')
 
     def test_ref_only_publication_of_an_integrated_tree_stays_unresolved(self):
         pid = self._begin_and_edit("core.py", "VALUE = 2\n")

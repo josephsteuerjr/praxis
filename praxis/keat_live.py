@@ -173,17 +173,10 @@ def _scheduled_wake_payload(task, occurrence):
     description and later accepting an arbitrary rendering would not authorize
     the bytes actually sent to the model.
     """
-    if task.get('kind') == 'message':
-        try:
-            import tasks
-            seed = tasks.message_reassessment_prompt(task)
-        except Exception:
-            seed = "A scheduled person-addressed intention is due for fresh reassessment."
-    else:
-        goal = str(task.get('goal') or '').strip()
-        seed = (f"Ты просила разбудить себя вот с чем: {goal}" if goal else
-                "Ты просила разбудить себя в этот момент.")
-    return {'role': 'user', 'content': seed + "\n\n[твой будильник]"}
+    import tasks
+    goal = (tasks.message_reassessment_prompt(task) if task.get('kind') == 'message'
+            else str(task.get('goal') or '').strip())
+    return {'role': 'user', 'content': tasks.wake_seed(goal, task)}
 
 
 def issue_scheduled_wake(task, occurrence):

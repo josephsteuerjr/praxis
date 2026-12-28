@@ -459,13 +459,28 @@ def _line(row: dict, *, owner_context: bool, fresh: bool) -> str:
             return f"• {mark}  Forge · узел {who} закончил, {when}"
         return f"• {mark}  {place} · {who} — {what}, {when}"
     if kind == "node":
-        return f"• {mark}  {gist}, {when}"
+        # A previous abbreviated public line is not a new event or a read gist.
+        return f"• {mark if fresh else 'подробности'}  {gist}, {when}"
     return f"• {mark}  {place} · {who} — {what}, {when}: «{gist}»"
+
+
+def _mark_shown(items, ids, run_id, owner_context, now):
+    for row in items:
+        if row.get('id') not in ids:
+            continue
+        runs = row.setdefault('shown_runs', {})
+        runs[run_id] = int(runs.get(run_id) or 0) + 1
+        if row.get('shown_first_at') is None:
+            row['shown_first_at'] = now
+        if owner_context and row.get('kind') == 'node' and row.get('shown_detail_at') is None:
+            row['shown_detail_at'] = now
+    _save(items)
 
 
 def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
                     busy_label: str = "", mid_turn: bool = False,
-                    now: float | None = None, window: bool | None = None) -> str:
+                    now: float | None = None, window: bool | None = None,
+                    defer_marks: list | None = None) -> str:
     """Текст блока для ЭТОГО ввода модели или '' — и пометка «показано» в накопителе.
 
     run_id/run_kind — живой run (без него не зовут: fail-closed на аудиторию);
@@ -473,6 +488,7 @@ def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
     owner_context — владельческая аудитория (содержимое личек видно);
     mid_turn — итерация тул-цикла: только то, чего этот run ещё не видел;
     window — это её собственный ход (окно, пробуждение, пульс); None = по виду run.
+    defer_marks — для необязательного яруса: вызвать отложенную отметку только после отбора.
     """
     if not enabled() or not run_id:
         return ""
@@ -483,6 +499,7 @@ def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
     with _locked():
         items = _prune(_load(), now)
         rows: list[tuple[dict, bool]] = []
+        read_nodes = []
         for row in items:
             kind = row.get("kind")
             shown_runs = row.get("shown_runs") if isinstance(row.get("shown_runs"), dict) else {}
@@ -503,23 +520,48 @@ def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
                 if window and kind == "dm" and row.get("owner"):
                     continue          # реплика владельца в ЛС окну уже пришла строкой владельца (F7)
                 fresh = row.get("shown_first_at") is None   # НОВОЕ — по записи, не по run (F6)
+                if (kind == "node" and not fresh
+                        and (not owner_context or row.get('shown_detail_at') is not None)):
+                    # Completion details stay in the accumulator. Unlike a room
+                    # message, a node may have no chat whose next turn clears it.
+                    if not mid_turn:
+                        read_nodes.append(row)
+                    continue
             else:
                 continue
-            if mid_turn and seen_here:
+            if mid_turn and seen_here and kind != 'node':
                 continue              # посреди хода — только новое для этого run
             rows.append((row, bool(fresh)))
-        if not rows:
+        if not rows and not read_nodes:
             return ""
         # Непоказанные вперёд, внутри — новые первыми; прочитанные — после (F3): свежая
         # реплика владельца не хоронится за шестью старыми пометками.
-        rows.sort(key=lambda pair: (0 if pair[1] else 1, -float(pair[0].get("ts") or 0)))
+        # Unseen node details (including legacy rows with unknown audience) go
+        # after fresh events but before repeated room lines that could starve them.
+        rows.sort(key=lambda pair: (0 if pair[1] else 1 if pair[0]['kind'] == 'node' else 2,
+                                    -float(pair[0].get("ts") or 0)))
         shown, rest = rows[:ROWS], rows[ROWS:]
-        for row, _fresh in shown:
-            row.setdefault("shown_runs", {})
-            row["shown_runs"][run_id] = int(row["shown_runs"].get(run_id) or 0) + 1
-            if row.get("shown_first_at") is None:
-                row["shown_first_at"] = now
-        _save(items)
+        if shown:
+            ids = {row['id'] for row, _ in shown}
+            if defer_marks is None:
+                _mark_shown(items, ids, run_id, owner_context, now)
+            else:
+                def selected():
+                    # Do not keep the lock during prompt assembly or overwrite
+                    # incoming events / concurrent clears with the preview.
+                    with _locked():
+                        _mark_shown(_prune(_load(strict=True), now), ids, run_id, owner_context, now)
+                defer_marks.append(selected)
+    history = ""
+    if read_nodes:
+        if not owner_context and len(read_nodes) == 1 and not shown:
+            history = _line(read_nodes[0], owner_context=False, fresh=False)
+        else:
+            history = f"Forge · прочитано: {len(read_nodes)}"
+            if owner_context:
+                history += " (история: memory/.state/notices.json)"
+    if not shown:
+        return history
     head = "Пока ты занята" + (f" ({busy_label})" if busy_label else "") + ":"
     if mid_turn:
         head = "Пока ты работала, пришло:"
@@ -533,8 +575,9 @@ def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
             by_place[place] = by_place.get(place, 0) + 1
         spread = ", ".join(f"{n} в {place}" for place, n in by_place.items())
         lines.append(f"…и ещё {len(rest)} ({spread})")
-    lines.append("Это не будильник: закончишь текущее — зайдёшь в тот чат как обычно и "
-                 "решишь сама.")
+    lines.append("Уведомления не причина этого хода.")
+    if history:
+        lines.append(history)
     return "\n".join(lines)
 
 

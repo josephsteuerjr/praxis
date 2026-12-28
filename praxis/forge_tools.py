@@ -1,6 +1,19 @@
 """Forge team schema additions, kept separate from Praxis's authored tool text."""
 
 
+def delegate_pages_enabled(request: dict) -> bool:
+    """The waiting parent must have been offered the descendant page reader."""
+    return (request.get("worker_context") or {}).get("delegate_pages") == 1
+
+
+def agent_paging_schema():
+    return {
+        'offset': {'type': 'integer', 'description': 'Zero-based list row or payload Unicode character; continue with next_offset until null.'},
+        'limit': {'type': 'integer', 'description': 'Maximum rows (list: up to 30) or characters (payload: up to 8000). Pages may be shorter to fit.'},
+        'list_sha256': {'type': 'string', 'description': 'Pass the list page hash on continuation to refuse changed membership/order. Status is live.'},
+    }
+
+
 def source_selection_schema(*, nested=False):
     guidance = ("Select only a subset of the exact source revisions already granted to you; "
                 "omitted carries no source bytes." if nested else
@@ -22,9 +35,9 @@ def extend(tools,obj):
                   'disposition':{'type':'string','enum':['integrated','irrelevant','deferred']},
                   'phase':{'type':'string'},'success_criteria':{'type':'array','items':{'type':'string'}}})
     agent.update({'payload_sha256':{'type':'string'},'kind':{'type':'string','enum':['payload','result','request']},
-                  'offset':{'type':'integer'},'limit':{'type':'integer'},'after_seq':{'type':'integer'}})
+                  **agent_paging_schema(),'after_seq':{'type':'integer'}})
     agent['sources']=source_selection_schema()
-    by_name['coding_agent']['description']='Spawn/poll/stop/list a real fresh-context team member, record exact-result disposition, or drain the durable queue. payload reads an exact result/request/payload page: pass payload_sha256 (result_sha256 is also accepted for kind=result); follow next_offset until complete. events reads ordered durable events. Parent identity is runtime-owned; queued editing workers share one root. Read-only critics advise; acceptance never relabels their findings.'
+    by_name['coding_agent']['description']='Spawn/poll/stop/list a real fresh-context team member, record exact-result disposition, or drain the durable queue. list shows nonterminal agents first; continue with list_sha256 and offset=next_offset. payload reads an exact result/request/payload page: pass payload_sha256 (result_sha256 is also accepted for kind=result); follow next_offset until complete. events reads ordered durable events. Parent identity is runtime-owned; queued editing workers share one root. Read-only critics advise; acceptance never relabels their findings.'
     swarm=properties('coding_swarm');swarm['action']['enum']+=['checkpoint','rework','spawn','send','cancel','view','cast']
     swarm['result_sha256']={'type':'string'}
     by_name['coding_swarm']['description']=(
@@ -45,7 +58,7 @@ def extend(tools,obj):
             'agent_id':{'type':'string'},'expected_generation':{'type':'string'},
             'host_binding':{'type':'string','description':'Explicit verified-local-execution-host attestation; never infer from a missing PID.'},
             'reason':{'type':'string','description':'Concrete execution-host verification and recovery reason.'}},['task_id','action'])},
-        {'name':'coding_review','description':'Use list to find review and merge IDs quickly (unchecked). Use status with review_id for a verdict. Status without an ID rechecks every snapshot and can take minutes. Prepare/start/inspect independent frozen source review or a separate isolated A/L/B/M merger, retain findings, request review of fixes and record an explicit author decision. A=base,L=authored local,B=incoming,M=candidate. This never applies live code; critics remain advisory.',
+        {'name':'coding_review','description':'Use list to find review and merge IDs quickly (unchecked). Use status with review_id for a verdict. Status without an ID rechecks every snapshot and can take minutes. Prepare/start/inspect independent frozen source review or a separate isolated A/L/B/M merger, retain findings, request review of fixes and record an explicit author decision. A=base,L=authored local,B=incoming,M=candidate. On self proposals prepare reviews the exact diff by default; submit/apply need current independent CLEAR. This never applies live code.',
          'input_schema':obj({'task_id':{'type':'string'},'action':{'type':'string','enum':['list','prepare','start','status','decide','prepare_merge','start_merge','rework_merge','verification_plan','bind_verification']},
             'review_id':{'type':'string'},'criteria':{'type':'string'},'previous_review_id':{'type':'string'},'merge_id':{'type':'string'},
             'paths':{'type':'array','items':{'type':'string'}},'base':{'type':'string'},'local':{'type':'string'},'incoming':{'type':'string'},
@@ -63,7 +76,9 @@ def extend(tools,obj):
         'criteria':'Concrete review criteria or correction brief.',
         'previous_review_id':'Previous review whose findings the new revision must address.',
         'merge_id':'Finished isolated merger whose exact A/L/B/M composition should be reviewed.',
-        'paths':'Optional exact relative source paths; the recorded scope says when review is partial.',
+        'paths':('For a self proposal, omit to review the exact target_old → integrated tree diff (including deletions '
+                 'and modes), with frozen before-images and the candidate tree available for context. If supplied, '
+                 'list all and only changed paths. Other snapshots: optional exact relative source paths.'),
         'base':'Directory of original base A.','local':'Directory of authored local source L.',
         'incoming':'Directory of incoming source B.','critics':'Explicit independent critic count, from 1 through 8; default 1.',
         'max_iters':'Per-unit model turn allowance; zero retains the configured Forge default.',
@@ -73,8 +88,6 @@ def extend(tools,obj):
         'reason':'Concrete reason for the author decision.'}
     descriptions.update({'payload_sha256':'Exact SHA of the full immutable payload or result/request record.',
         'kind':'Record type to page: immutable payload or exact result/request JSON.',
-        'offset':'Unicode character offset returned by the previous content page.',
-        'limit':'Maximum page length; outputs expose the next offset explicitly.',
         'after_seq':'Last consumed event sequence, for ordered journal paging.'})
     review_schema=next(t for t in tools if t['name']=='coding_review')['input_schema']['properties']
     review_schema['model']['description'] = ('start uses the bound review route; an explicit model must match it. '

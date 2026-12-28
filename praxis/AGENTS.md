@@ -127,7 +127,10 @@ detached workers, supervisors, параллельный `git rebase`, `coding_pr
 
 1. Сначала `git diff --check`, статические guards и узкие однопроцессные тесты, если они безопасны.
 2. Создать точный clean commit и перенести именно его в отдельный Linux checkout под `/tmp`.
-3. Дважды выполнить полный `python praxis_test.py discover -q` на одном и том же commit. Rust gate:
+3. Один полный прогон на всех доступных ядрах (Егор, 27.12.2026): в предложении —
+   `proposal(action="test", id=…)`. Для отдельного стенда из чистого Linux checkout —
+   `python -I -B praxis_test_parallel.py --battery --result-json /путь/вне/дерева.json`.
+   Это не замена квитанции предложения. `submit` проверяет, не запускает. Rust gate:
    `cargo test` и `cargo clippy -- -D warnings` для затронутого workspace.
 4. До live создать новый rollback tag/tar и immutable release ref. Не передвигать старые rollback
    refs и не force-update bare `master`.

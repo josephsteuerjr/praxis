@@ -120,7 +120,7 @@ def project(selection, history, user_msg, *, reply_hand=True):
     if not ids:
         return history, user_msg, ''
     p = plan(ids)
-    rows = selection['rows']
+    rows = dialogue.active_rows(dialogue.presentation_rows(selection))
     logical = dialogue.epoch_rows(rows)
     if history:
         expected_history, expected = dialogue.epoch_dialogue(rows)

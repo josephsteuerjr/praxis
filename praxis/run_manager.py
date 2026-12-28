@@ -209,6 +209,16 @@ def _atomic_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
 def _atomic_json(path: Path, data: dict) -> None:
     raw = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _atomic_bytes(path, raw)
+    # Opt-in offline discovery only. A recap, promotion or crash-tail replay
+    # can replace an already terminal manifest. Never gate a run on its hint.
+    if (os.name == 'posix' and path.name == 'manifest.json' and data.get('status') in ('done', 'failed')
+            and os.path.lexists(path.parent.parent.parent.parent / '.state' / 'forks-run-watch')):
+        try:
+            from forks_run_review import note_closed
+            note_closed(path, data)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning('Run discovery hint lost; reconcile with inventory --all')
 
 
 def _append_jsonl(path: Path, row: dict) -> None:
@@ -2810,6 +2820,10 @@ class RunManager:
                 # A current receipt carries its call identity independently of the WAL envelope.
                 # Historical refs lack this field; do not backfill their immutable bytes.
                 ref["call_id"] = str(call_id)
+            if (normalized_metadata or {}).get('projection') == 'memory_navigate':
+                # A cursor of an explicit memory lookup is another view of it,
+                # not a new independent run source for general recall.
+                ref['projection'] = 'memory_navigate'
             event_data: dict[str, Any] = {"result": ref, "name": str(name)}
             if call_id:
                 event_data["call_id"] = str(call_id)
@@ -3021,6 +3035,8 @@ class RunManager:
                 "path": locator.source_path if locator is not None else f"results/{path.name}",
                 "size": size,
             }
+            if hot_ref.get('projection') == 'memory_navigate':
+                common['projection'] = 'memory_navigate'
             if verify_sha256:
                 if locator is not None:
                     common["sha256"] = locator.body_sha256
@@ -3470,6 +3486,20 @@ class RunManager:
             return manifest
 
 
+def _promotion_event(kind, source):
+    import forks_runtime
+    import memory_life
+    store = forks_runtime.active()
+    if store is None:
+        return next((row for row in reversed(memory_life.iter_events(kinds={kind}))
+                     if str(row.get('source_id') or '') == source), None)
+    with store.lock:
+        store.check()
+        row = store.db.execute('''SELECT id FROM promotion WHERE kind=? AND source=?
+                                  ORDER BY ts DESC,id DESC LIMIT 1''', (kind,source)).fetchone()
+        return memory_life.get_event(row[0]) if row else None
+
+
 def life_event_promotion(context: RunContext, recap_path: Path, manifest: dict) -> str:
     """Idempotently promote a terminal run into the existing append-only life spine.
 
@@ -3495,9 +3525,7 @@ def life_event_promotion(context: RunContext, recap_path: Path, manifest: dict) 
                 if not artifact_id:
                     continue
                 source_id = f"{context.run_id}:{artifact_id}"
-                existing = next((row for row in reversed(memory_life.iter_events(
-                    kinds={"artifact_receipt"}))
-                    if str(row.get("source_id") or "") == source_id), None)
+                existing = _promotion_event('artifact_receipt', source_id)
                 if existing is not None:
                     artifact_refs.append(str(existing.get("id") or ""))
                     continue
@@ -3522,9 +3550,9 @@ def life_event_promotion(context: RunContext, recap_path: Path, manifest: dict) 
                 )
                 artifact_refs.append(str(receipt.get("id") or ""))
 
-    for row in reversed(memory_life.iter_events(kinds={"run_episode"})):
-        if str(row.get("source_id") or "") == context.run_id:
-            return str(row.get("id") or "")
+    prior = _promotion_event('run_episode', context.run_id)
+    if prior:
+        return str(prior['id'])
     recap_rel = str((manifest.get("recap") or {}).get("path") or recap_path.name)
     text = (f"Run {context.run_id} завершён ({manifest.get('status')}): {context.goal}; "
             f"recap={context.context_snapshot.rsplit('/', 1)[0]}/{recap_rel}")

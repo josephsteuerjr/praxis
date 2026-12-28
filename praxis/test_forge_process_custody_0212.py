@@ -394,6 +394,49 @@ while time.monotonic() < end:
         settled = self._read(self.directory / "sustained-writer" / "custody" / "settled.json")
         self.assertIs(settled["stopped"], True)
 
+    @unittest.skipUnless(getattr(os, 'geteuid', lambda: -1)() == 0, 'demoted command')
+    def test_demoted_command_cannot_gain_privileges(self):
+        code = '''import os
+from pathlib import Path
+status = dict(s.split(':', 1) for s in Path('/proc/self/status').read_text().splitlines())
+assert status['NoNewPrivs'].strip() == '1'
+assert (os.geteuid(), os.getegid(), os.getgroups()) == (65534, 65534, [])
+assert int(status['Umask'], 8) == 0o077
+'''
+        proc = CommandProcess([sys.executable, '-I', '-c', code], cwd='/',
+                              stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                              custody_directory=self.directory / 'secure',
+                              child_uid=65534, child_gid=65534)
+        self.addCleanup(proc.stop_tree)
+        self.assertEqual(proc.wait(timeout=5), 0)
+
+    @unittest.skipUnless(getattr(os, 'geteuid', lambda: -1)() == 0, 'demoted command')
+    def test_preexec_refusal_settles_without_executing_command(self):
+        marker = self.directory / 'unexpected'
+        custody = self.directory / 'refusal'
+        # Run a real fork with a simulated OS refusal before dropping privileges.
+        code = '''import command_child, sys
+def refuse(*args):
+    raise PermissionError('demotion refused')
+command_child._demote = refuse
+sys.exit(command_child.main(sys.argv[1]))
+'''
+        custody.mkdir()
+        (custody / 'request.json').write_text(json.dumps({
+            'nonce': 'refused', 'child_uid': 65534, 'child_gid': 65534,
+            'shell': False, 'command': [sys.executable, '-c',
+                'import pathlib, sys; pathlib.Path(sys.argv[1]).touch()', str(marker)],
+            'execution_channel': True,
+        }))
+        subprocess.run([sys.executable, '-B', '-c', code, str(custody)],
+                       cwd=Path(command_child.__file__).parent, timeout=5, check=True,
+                       capture_output=True)
+        self.assertFalse(marker.exists())
+        settled = self._read(custody / 'settled.json')
+        self.assertEqual((settled['nonce'], settled['settled'], settled['exit_code']),
+                         ('refused', True, 127))
+        self.assertIsNone(self._read(custody / 'execution.json')['summary'])
+
     @unittest.skipUnless(getattr(os, 'geteuid', lambda: -1)() == 0 and Path('/dev/full').exists(),
                          'demoted command and a failing diagnostic sink')
     def test_diagnostic_sink_failure_preserves_settlement(self):

@@ -18,6 +18,8 @@ import time
 import uuid
 from pathlib import Path
 
+import pre_model_timing
+
 
 PROTOCOL = "praxis.host.v2"
 RUN_DIR = Path(os.environ.get("PRAXIS_SERVERD_RUN") or "/run/praxis-serverd")
@@ -740,14 +742,15 @@ def prompt_status_scope(*, reuse=False):
 
 def prompt_status() -> dict:
     frame = getattr(_prompt, "frame", None)
-    if frame is None:
-        return status()
-    if "status" not in frame:
+    if frame is not None and "status" in frame:
+        return frame["status"]
+    # The first reader may be a capabilities description, not state.server_body.
+    # Charge each actual observation once, including failures, never cache hits.
+    with pre_model_timing.span("serverd.prompt_status"):
         result = status()
-        if not result.get("ok"):
-            return result
+    if frame is not None and result.get("ok"):
         frame["status"] = result
-    return frame["status"]
+    return result
 
 
 def audit_verify() -> dict:

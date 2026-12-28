@@ -1,3 +1,19 @@
+## Развилки (опциональный режим сервера)
+
+- `forks_dated.py`: однократное разрешение исторических ревизий на закрытой копии и проверка квитанции при восстановлении.
+- `forks_file_view.py`: выбор версии Life и показ спора из квитанции после возврата на файлы. `test_forks_return_view.py`, `test_bootguard_forks_return.py`.
+- `forks_survey.py`: отдельная опись правок без пары без открытия Store. `forks_places.py`, `forks_trail.py`, `forks_notes.py`: ручной поиск по разговорам, номера ответов и собственные записки.
+- `forks_service.py`, `bootguard.py`, `mailroom_bot.py`, `mtproto_runner.py`: выбор режима, переходы, отказ от несовместимого отката. `forks_runtime.py`: Gate, намерение записи, сверка и обслуживание проекции.
+- `forks_events.py`, `forks_import.py`, `forks_folds.py`, `forks_compact.py`, `memory_life.py`: версии, импорт графа, покрытие, показ и авторские операции. `run_manager.py`, `identity.py`: точечное чтение квитанций и изменений.
+- `forks_archive.py`, `forks_archive_map.py`, `archive_repair.py`, `group_context.py`, `frame_epoch.py`: второй архив, его карта, технические свёртки, выборка и сверка перед показом. `frame_continuation.py`, `turns.py`, `agent.py`, `forks_documents.py`: актуальность текста до модели.
+- `forks_navigation.py`, `forks_selection.py`, `forks_recall.py`, `forks_runs.py`: явная выборка, поправки, подсказки, поиск версий. `forks_legacy.py`, `memory_index.py`, `memory_fts.py`, `memory_catalog.py`, `praxis_app.py`: ограниченный прежний поиск.
+- `forks_history.py`, `forks_semantic.py`: словарь и очередь локальных векторов. `forks_run_review.py`: операторский отбор. `forks_proof.py`, `forks_night.py`: formation, ревизии и ночные источники. `forks_inspect.py`, `forks_author.py`: каталог свёрток, ручная работа, долг обновления. `forks_freshness.py`: повторная проверка сохранённых запросов. `forks_rehearse.py`: репетиция перехода на копии. `bench_semantic.py`: проверка с локальными весами.
+- `test_forks_*.py`: регрессии и сквозные проверки. `bench_forks.py`, `bench_increment.py`, `bench_documents.py`: синтетика с реальным сборщиком и подменённой моделью.
+
+## Настоящее
+
+- `dialogue_projection.py`, `mtproto_runner.py`, `group_compaction.py`, `agent.py`: архив перед диалогом, реальный повод и роли. `frame_trace.py`, `frame_dossiers.py`: раздельный учёт досье. `tasks.py`, `keat_live.py`, `core/notices.py`, `turns.py`: источники пробуждения и история. `mailroom.py`: индекс по запросу. `serverd_client.py`, `serverd/{brokerops,hostproc}.py`: замер и сбор статуса. Проверки: `test_present_*.py`, `serverd/test_present_status.py`.
+
 ## Forge finish/submit, связанный возврат, OpenAI
 
 - `forge_finish.py`, `forge.py`, `selfdev.py`, `agent.py`: идентичность операции, её квитанция в карточке и восстановление без повторного исполнения. `test_forge_contract_0610.py`, `test_selfdev.py`, `test_pass23.py`, `test_truth_agent.py`.
@@ -20,13 +36,25 @@
 
 ## Continuity 4.5
 
+- R4: `test_r4.py` проверяет переход между обычными личными окнами, отказ и успешный выход через настоящий цикл; `test_exit_tools.py` — прямые предложения инструментов и сохранение будильника. Запускать pytest после импорта `praxis_test` в изолированном Linux.
+
+- `work_return.manual_repeat` и `work_bridge.poll` — проверенное повторное чтение без правки соседнего дела (`test_two_clocks.py`). `work_exit`, `work_reporting`, `work_delivery`, `work_cases` — окно сверки, долг и контроль автора (`test_exit_recovery.py`, `test_delivery_interlock.py`). Эти сценарии требуют pytest после импорта `praxis_test`; штатный unittest не собирает отдельные функции pytest.
+
+- `work_return.needs_decision`, `work_bridge.result_page` — повторные чтения, страницы и решение; `work_lifecycle` — ручная пауза Forge; `tasks.add` — происхождение обычного напоминания. Сквозные сценарии: `test_decision27.py`.
+
+- `work_reporting._reconciled_release`: основание решения после отказа вложенного опроса и закрытия старой попытки (`test_nested_return.py`).
+- `work_exit.py` (кандидат) — выбор по карточкам хода, подсказка перед выходом, проверка исчерпания; `agent.py` — кадр, закрывающие вызовы, текст и восстановление. `work_bridge.py`, `forge.py`, `mtproto_runner.py` привязывают точные ID; `work_store.py` хранит автора решения старого будильника. Проверки: `test_work_exit.py`, `test_work_five_returns.py`.
+
 - `agent.tool_remind_self`, `tasks`, `mtproto_runner._fire_linked_window` — одноразовый личный возврат на связи; `test_work_linked_window.py` проверяет также паузу и слова владельца.
 - `work_closing.report_tail` различает отзыв и отправку; `test_linked_report_basis.py`, `test_linked_poll_recovery.py`, `test_work_notice_input.py` проверяют порядок чтения, решения и отправки.
 
 - `work_frame.py` — срез дел для входа модели; `agenda_forge.linked_summary` и `work_agenda` — адресная проверка источника. `test_work_frame.py`, `test_work_chat.py`, `test_agenda_forge_dm.py`.
 - `work_bridge`, `work_cases`, `work_lifecycle`, `work_reporting`, `work_delivery` — выбор отчёта и промежуточная доставка. `test_work_reporting_choice.py`, `test_work_blocker_notice.py`, `test_work_five_returns.py`.
 - `work_lifecycle.wait_effect`, `work_barrier`, `work_return` — смысл ожидания и проверка при возобновлении. `test_linked_wait_pause.py`.
-- `forge_review_windows`, `forge_review_worker`, `forge_outcome` — протокол v4 и чтение старых проверок. `test_forge_review_rechecks.py`.
+- `forge_review_windows`, `forge_review_worker`, `forge_outcome` — протокол v5 и чтение старых проверок. `test_forge_review_rechecks.py`, `test_forge_review_stop.py`.
+- `forge_review_diff.py` — точный diff и контекст предложения; `test_forge_review_diff.py`.
+- `_praxis_battery.py` — совместный режим `praxis_test_parallel.py --battery`. Полная опись и исходы: `test_praxis_battery.py`. Сверка прошлых запусков: `test_selfdev_shared_uid.py`.
+- `test_forge_delegate_results.py`, `test_forge_loaned_slots.py` — страницы ответов и одновременная передача мест.
 
 ## Continuity 0–2
 
@@ -267,7 +295,7 @@
 | `hand_bridge.py` | Приватный Unix IPC живой foreground-команды: peer identity, exact request cache, scoped lifetime, drain начатых вызовов после выхода скрипта; durable parent dispatch в agent. |
 | `hands.py` | Пол рук на чистом Python: снимок и публикация файла с проверкой записанного, поиск отдельным процессом, скелет, запуск. |
 | `selfgit.py` | Автокоммиты изменений собственного дерева и provenance core edits. |
-| `selfdev.py` | Sovereign worktree proposal/test/review/merge/restart workflow с rollback и durable override reason. Submit/apply требуют актуальную независимую Forge CLEAR-квитанцию, сверяют полный frozen candidate snapshot с точным proposal tree и повторяют проверку перед merge; `skip_tests` пропускает только полный прогон. Привилегированный Git — только через проверенную границу и controlled repository; гейт и apply адресуют integrated tree. Снимок полностью буквальный и до discovery проверен на чтение отдельным UID; destination хранит witness неизменяемых управляемых байтов, буквально проверяет diff и сохраняет несвязанные runtime/старую нормализацию (`_composition`, `snapshot_composition`, `_destination_ready`, `_destination_witness`; `docs/proposal-test-gate-cutover.md`). |
+| `selfdev.py` | Sovereign worktree proposal/test/review/merge/restart workflow с rollback и durable override reason. Submit/apply требуют актуальную независимую Forge CLEAR-квитанцию, сверяют весь diff, замороженное дерево и результат явного прогона без повторного запуска; `skip_tests` пропускает только полный прогон. Привилегированный Git — только через проверенную границу и controlled repository; гейт и apply адресуют integrated tree. Снимок полностью буквальный и до discovery проверен на чтение отдельным UID; destination хранит witness неизменяемых управляемых байтов, буквально проверяет diff и сохраняет несвязанные runtime/старую нормализацию (`_composition`, `snapshot_composition`, `_destination_ready`, `_destination_witness`; `docs/proposal-test-gate-cutover.md`). |
 | `_sandbox.py`, `praxis_test.py`, `conftest.py` | Test-only перенаправление `PRAXIS_BASE` в disposable tree до импорта runtime-модулей; bare unittest не является поддержанным локальным entrypoint. |
 
 ## Привилегированный Linux host

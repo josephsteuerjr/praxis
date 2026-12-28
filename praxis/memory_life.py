@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 import memory_provenance
+import forks_runtime
 from self_model import FileLock
 
 log = logging.getLogger("praxis-life")
@@ -525,6 +526,8 @@ def _bind_place_locked(place: str, keys) -> int:
             data[key] = place
             added += 1
     if added:
+        if forks_runtime.active() is not None:
+            raise ValueError('place migration requires leaving the offline experiment')
         path = bindings_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_json(path, data)
@@ -594,6 +597,10 @@ def adopt_place(chat_id: str | int) -> str:
             return place
         if bindings().get(key) != place:
             bind_place(place, [key])
+        store = forks_runtime.active()
+        if store is not None:
+            store.check(key)
+            return place  # alias cursors were checked during offline admission
         orphan = STATE_DIR / f"{_safe(key)}.json"
         if orphan.exists():
             try:
@@ -729,6 +736,14 @@ def _append_record(record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = (_jsonl_line(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
                + "\n").encode("utf-8")
+    store = forks_runtime.active()
+    if store is not None:
+        return store.append(record, path, payload, lambda: _write_day(path, payload))
+    with forks_runtime.legacy_write(MEM_DIR):
+        _write_day(path, payload)
+
+
+def _write_day(path, payload):
     flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
@@ -752,7 +767,8 @@ def _append_record(record: dict) -> None:
         after = path.stat()
     if written != len(payload):
         raise OSError("short canonical event append")
-    _note_indexed_append(path, json.loads(payload), before, after, payload)
+    if forks_runtime.active() is None:
+        _note_indexed_append(path, json.loads(payload), before, after, payload)
 
 
 def _note_indexed_append(path, record, before, after, payload):
@@ -803,7 +819,7 @@ def _note_indexed_append(path, record, before, after, payload):
             if not events_cache_enabled() or held + after.st_size > _EVENTS_CACHE_LIMIT:
                 _EVENT_LOOKUPS.pop(key, None)
                 return
-            ids, dedupe, native = hit[1:]
+            ids, dedupe, native, certified = hit[1:]
             ids.setdefault(str(record.get("id")), []).append(record)
             if record.get("kind") == "conversation_message":
                 if record.get("dedupe_key"):
@@ -811,7 +827,7 @@ def _note_indexed_append(path, record, before, after, payload):
                 tg = memory_provenance.telegram_message_key(record)
                 if tg is not None:
                     native.setdefault(tg[1], []).append(record)
-            _EVENT_LOOKUPS[key] = (new_lookup, ids, dedupe, native)
+            _EVENT_LOOKUPS[key] = (new_lookup, ids, dedupe, native, certified)
 
 
 def canonical_event_text(text: str, direction: str = "internal") -> str:
@@ -1067,7 +1083,7 @@ def _event_file_records(path: Path, *, strict: bool = False, _edit=None) -> list
     if enabled and stable and len(data) == stat.st_size and (not data or data.endswith(b"\n")):
         overflow = None
         day = _EventDay(records)
-        if complete and len(data) <= _EVENTS_CACHE_LIMIT:
+        if clean and complete and len(data) <= _EVENTS_CACHE_LIMIT:
             day._index_bytes(data, hit, signature)
         with _EVENTS_CACHE_GUARD:
             held = sum(sig[0] for name, (sig, _rows) in _EVENTS_CACHE.items() if name != key)
@@ -1164,6 +1180,16 @@ def iter_events(*, chat_id: str | int | None = None, kinds: set[str] | None = No
         return [_event_copy(rec) for _order, rec in matched]
     exact_edit = (strict and type(where) is EditSource and ':edit:' in where.value
                   and kinds == {'conversation_message'})
+    if exact_edit and chat_id is not None:
+        store = forks_runtime.active()
+        head = where.value.partition(':')[0]
+        if store is not None and head.isdecimal() and 0 < int(head) < 2**63:
+            with store.lock:
+                store.check(chat_id)
+                rows = store.db.execute('''SELECT body FROM ev INDEXED BY ev_mid
+                    WHERE place=? AND mid=? ORDER BY ts,id''', (store.resolve(chat_id),int(head)))
+                matches = [event for (raw,) in rows if where(event := json.loads(raw))]
+                return matches[-limit:] if limit is not None else matches
     for path in _event_paths(strict=strict):
         rows = (_event_file_records(path, strict=True, _edit=where.value) if exact_edit
                 else _event_file_records(path, strict=strict))
@@ -1187,6 +1213,12 @@ def iter_events(*, chat_id: str | int | None = None, kinds: set[str] | None = No
 
 
 def get_event(event_id: str) -> dict | None:
+    store = forks_runtime.active()
+    if store is not None:
+        with store.lock:
+            store.check()
+            row = store.db.execute('SELECT body FROM ev WHERE id=?', (event_id,)).fetchone()
+            return json.loads(row[0]) if row else None
     for rec in reversed(iter_events()):
         if rec.get("id") == event_id:
             return rec
@@ -1200,15 +1232,15 @@ _EVENT_LOOKUPS = {}
 _EVENT_LOOKUPS_LOCK = threading.RLock()
 
 
-def _lookup_day_locked(path):
+def _lookup_day_locked(path, *, strict=False):
     """Materialize one day under _EVENT_LOOKUPS_LOCK, always stat before reading."""
     st = path.stat()  # an unreadable source is not proof of no duplicate
     stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     key = str(path)
     cached = _EVENT_LOOKUPS.get(key)
-    if cached is None or cached[0] != stamp:
+    if cached is None or cached[0] != stamp or (strict and not cached[4]):
         ids, dedupe, native = {}, {}, {}
-        records = _event_file_records(path)
+        records = _event_file_records(path, strict=strict)
         for row in records:
             ids.setdefault(str(row.get("id")), []).append(row)
             if row.get("kind") != "conversation_message":
@@ -1218,13 +1250,16 @@ def _lookup_day_locked(path):
             tg = memory_provenance.telegram_message_key(row)
             if tg is not None:
                 native.setdefault(tg[1], []).append(row)
-        cached = (stamp, ids, dedupe, native)
+        certified = isinstance(records, _EventDay) and records._bytes_hash is not None
+        cached = (stamp, ids, dedupe, native, certified)
         # Honor the existing cache switch/byte budget. Big days are queried
         # correctly without retaining a second unbounded history index.
         held = sum(v[0][2] for k, v in _EVENT_LOOKUPS.items() if k != key)
         end = path.stat()
         stable = stamp == (end.st_dev, end.st_ino, end.st_size,
                            end.st_mtime_ns, end.st_ctime_ns)
+        if strict and not stable:
+            raise OSError('Life day changed during pinned revision lookup')
         if (stable and isinstance(records, _EventDay) and events_cache_enabled()
                 and held + st.st_size <= _EVENTS_CACHE_LIMIT):
             _EVENT_LOOKUPS[key] = cached
@@ -1250,6 +1285,25 @@ def _lookup_events(*, event_id=None, dedupe_key=None, native_id=None) -> list[di
                             (cached[3], int(native_id)))
             found.extend(_event_copy(row) for row in index.get(value, ()))
     return sorted(found, key=lambda r: (_epoch(r.get("ts")), str(r.get("id", ""))))
+
+
+def pinned_revisions(peer, mids):
+    """Current Life versions behind the archive exceptions of one Telegram peer.
+
+    Use the existing day index once per pass. A tolerant parse which skipped a
+    broken line is not evidence of an absent deletion. Do not trust that cache.
+    """
+    paths = _event_paths(strict=True)
+    found = []
+    with _EVENT_LOOKUPS_LOCK:
+        for path in paths:
+            native = _lookup_day_locked(path, strict=True)[3]
+            for mid in mids:
+                found.extend(_event_copy(row) for row in native.get(mid, ())
+                             if memory_provenance.telegram_message_key(row) == (peer, mid))
+    found.sort(key=lambda row: (_epoch(row['ts']), row['id']))
+    return {memory_provenance.telegram_message_key(row)[1]: row
+            for row in memory_provenance.current_conversation_events(found)}
 
 
 def _warm_revision_places(days, cursors):
@@ -1398,6 +1452,17 @@ def record_edit_batch(chat_id, edits):
     """
     place = adopt_place(chat_id)
     with _state_write_guard(place):
+        if forks_runtime.active() is not None:
+            saved = []
+            for line, kwargs in edits:
+                try:
+                    record_message(chat_id, line, **kwargs)
+                except Exception:
+                    log.exception('offline edit not acknowledged [%s]', chat_id)
+                    saved.append(False)
+                else:
+                    saved.append(True)
+            return saved
         batch = (place, _load_state(place, rebuild=True), [])
         saved = []
         for line, kwargs in edits:
@@ -1449,8 +1514,14 @@ def record_message(chat_id: str | int, line: str, *, actor: str = "", direction:
         # Место закреплено ДО замка: один и тот же точный ключ используется для всего
         # read/derive/save, даже если изменяемый реестр маршрутов уточнится посередине.
         locked_at = time.perf_counter()
-        state = _load_state(place, rebuild=True) if _edit_batch is None else _edit_batch[1]
-        dup = _recent_duplicate(chat_id, dedupe_key, state)
+        store = forks_runtime.active()
+        if store is not None:
+            dup = store.duplicate(chat_id, dedupe_key)
+            if dup:
+                return dup
+        else:
+            state = _load_state(place, rebuild=True) if _edit_batch is None else _edit_batch[1]
+            dup = _recent_duplicate(chat_id, dedupe_key, state)
         if dup:
             if _edit_batch is not None:
                 return dup  # the batch always projects, including duplicate-only retries
@@ -1475,6 +1546,10 @@ def record_message(chat_id: str | int, line: str, *, actor: str = "", direction:
             },
         )
         appended_at = time.perf_counter()
+        if store is not None:
+            # SQL has already elected the current lineage. Keep the legacy
+            # cursor dirty until its next explicit rebuild from originals.
+            return rec
         revision_kind = memory_provenance.telegram_revision_kind(rec)
         lineage = []
         telegram_key = memory_provenance.telegram_message_key(rec)
@@ -1553,6 +1628,14 @@ def note_message_revision(chat_id: str | int, message_id: int, line: str, *,
         chat_id = place
         # 26.09: только записи этого сообщения — место спрашивается у них одних.
         wanted = int(message_id)
+        store = forks_runtime.active()
+        if store is not None:
+            with store.lock:
+                store.check(chat_id)
+                if not store.db.execute('SELECT 1 FROM ev WHERE place=? AND mid=? LIMIT 1',
+                                        (chat_id, wanted)).fetchone():
+                    raise ValueError('revision has no original in the enrolled copy')
+            return {'chat_id': chat_id, 'message_id': wanted, 'matched': True, 'collapsed': 0}
         messages = [row for row in _lookup_events(native_id=wanted)
                     if _same_place(row.get("chat_id"), chat_id)]
         lineage_ids = _telegram_lineage_event_ids(messages, message_id)
@@ -1618,7 +1701,17 @@ def hot_records(chat_id: str | int, limit: int | None = None) -> list[dict]:
     для них выводится из имени актора, и это единственное место, где догадка допустима.
     """
     rows: list[dict] = []
-    for item in (_load_state(chat_id).get("hot") or []):
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_events
+        with store.lock:
+            store.check(chat_id)
+            items = forks_events.hot(store.db, store.resolve(chat_id), limit=limit)
+    else:
+        projected = MEM_DIR / '.state' / 'forks2.sqlite3'
+        pending = projected.exists() and _state_path(chat_id).with_suffix('.dirty').exists()
+        items = _load_state(chat_id, rebuild=pending).get('hot') or []
+    for item in items:
         if not isinstance(item, dict):
             continue
         line = str(item.get("line") or "")
@@ -1700,7 +1793,7 @@ def _shared_epoch_root(chat_id, place, tape_peer, whole_topic):
 
 def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
                    tape_peer: str | int | None = None, _joins=None,
-                   whole_topic=None) -> dict:
+                   whole_topic=None, _presentable=None) -> dict:
     """One coherent read of uncovered bytes and independently proved coverage.
 
     Absence in hot is not evidence of a fold. State-only/changed residuals and
@@ -1819,6 +1912,8 @@ def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
                 summary += separator + extra
     else:
         summary = render_context_summary(presentable, max_chars=summary_max_chars)
+    if _presentable is not None:
+        _presentable.update(presentable)
     snapshot = copy.deepcopy(dict(place=place, boundary=boundary, hot=hot,
                                   covered_event_ids=sorted(covered),
                                   current_event_ids=sorted(current_ids),
@@ -2070,8 +2165,9 @@ def _compact_prompt_row(item: dict) -> str:
     # говорил, КАКИЕ строки её. 21.09 в окне абстракта Hope сказала 18 реплик, Praxis — две,
     # и модель взяла в «я» самого разговорчивого ИИ: «Я — Hope (@ai_sapience_bot)» — четыре
     # свёртки подряд, две из них потом стояли в кадре текущей сводкой комнаты.
-    own = (str(item.get("direction") or "") == "out"
-           or str(item.get("actor") or "").strip().casefold() == "praxis")
+    direction = str(item.get("direction") or "").strip()
+    own = (direction == "out" if direction in ("in", "out")
+           else str(item.get("actor") or "").strip().casefold() == "praxis")
     return (f"<{ident}> [p={priority:.2f}; s={item.get('salience', 2)}] "
             f"{'[Я] ' if own else ''}{raw[:EVENT_CLIP_CHARS]}")
 
@@ -2373,6 +2469,8 @@ def _write_compact(chat_id, result: dict, *, tier: int, depth: int,
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".md.tmp")
         tmp.write_text(rendered, encoding="utf-8")
+        if forks_runtime.active() is not None:
+            forks_runtime.active().invalidate()
         tmp.replace(path)
     return meta
 
@@ -2477,6 +2575,14 @@ def _read_compact_candidate(path: Path, chat_id: str | int, *, full_text: bool =
 
 def _compact_candidates(compact_id: str, chat_id: str | int | None = None, *,
                         full_text: bool = False) -> list[tuple[dict, str]]:
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_inspect
+        row = forks_inspect.read(store, compact_id, chat_id)
+        if not row:
+            return []
+        meta, text, _, _ = row
+        return [(meta, text if full_text else _compact_recap(text.replace('\r\n', '\n').replace('\r', '\n')))]
     if not _COMPACT_ID_RE.fullmatch(str(compact_id or "")) or not COMPACTS_DIR.exists():
         return []
     # Компакт одного места мог быть записан под ключом ветки — ищем по всем ключам
@@ -2575,7 +2681,12 @@ def _write_episodes(chat_id, compact_id: str, inputs: list[dict], proposed: list
                 f"_Статус: {status}; compact: {compact_id}_\n\n{summary}\n\n"
                 f"## Events\n- " + "\n- ".join(meta["source_event_ids"]) + "\n")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body, encoding="utf-8")
+        store = forks_runtime.active()
+        if store is None:
+            path.write_text(body, encoding="utf-8")
+        else:
+            import forks_inspect
+            forks_inspect.episode(store, path, body)
         made.append(eid)
     return made
 
@@ -2981,6 +3092,15 @@ def _plan_authored_hot(rows: list[dict], pressure: dict, place: str, *,
     return plan
 
 
+def offer_refresh_if_due(store, place):
+    """Keep the cheap negative; serialize the final decision with author commits."""
+    import forks_inspect
+    if store.stale_candidate(place):
+        with _state_write_guard(place), forks_inspect.cut(store, place) as resolved:
+            if forks_inspect.has_debt(store.db, resolved):
+                compact_if_due(resolved, force=True)
+
+
 def compact_if_due(chat_id: str | int, *, force: bool = False) -> dict:
     """Publish a current acting-author offer; never generate or advance coverage.
 
@@ -2991,16 +3111,20 @@ def compact_if_due(chat_id: str | int, *, force: bool = False) -> dict:
     """
     chat_id = adopt_place(chat_id)
     with _state_write_guard(chat_id):
-        state = _load_state(chat_id, rebuild=True)
-        physical = list(state.get("hot") or [])
+        store = forks_runtime.active()
+        if store is None:
+            state = _load_state(chat_id, rebuild=True)
+            physical = list(state.get('hot') or [])
+            tiers: dict[int, int] = {}
+            for item in state.get('frontier') or []:
+                tier = int(item.get('tier') or 1)
+                tiers[tier] = tiers.get(tier, 0) + 1
+            tier_due = any(count >= TIER_HI for count in tiers.values())
+        else:
+            physical, tier_due = store.offer_state(chat_id)
         rows = _drop_unprovable_inputs(physical, chat_id)
         # Counts may over-offer stale/overlapping children. Only the author's exact
         # prepare path resolves leaves/bodies; this notification advances no coverage.
-        tiers: dict[int, int] = {}
-        for item in state.get("frontier") or []:
-            tier = int(item.get("tier") or 1)
-            tiers[tier] = tiers.get(tier, 0) + 1
-        tier_due = any(count >= TIER_HI for count in tiers.values())
         pressure = _fold_pressure(physical, place=chat_id, tape_chars=tape_chars_for(chat_id),
                                   tier_due=tier_due, force=force)
         plan = _plan_authored_hot(rows, pressure, chat_id, force=force)
@@ -3012,7 +3136,7 @@ def compact_if_due(chat_id: str | int, *, force: bool = False) -> dict:
                              pressure=pressure)
         else:
             clear_fold_offer(chat_id)
-        return {"ok": True, "folded": 0, "hot": len(state.get("hot") or []),
+        return {"ok": True, "folded": 0, "hot": len(physical),
                 "offered": offered,
                 "author_required": True, "plan": plan, "tiers": [], "degraded_tiers": []}
 
@@ -3281,8 +3405,11 @@ def _foldable_hot_rows(messages, current_event_ids, covered_events
 
 def _rebuild_state_locked(chat_id: str | int, *, persist: bool = True,
                           _capture: _RevisionProjection | None = None,
-                          evidence: dict | None = None, draft: bool = False) -> dict:
+                          evidence: dict | None = None, draft: bool = False,
+                          messages: list[dict] | None = None) -> dict:
     """Implementation of :func:`rebuild_state` under the exact-place state guard."""
+    if messages is not None and (persist or evidence is None):
+        raise ValueError('prepartitioned rows require offline evidence and a non-writing read')
     chat_id = str(chat_id)
     # Состав места, на котором мы сейчас пересоберём курсор, закрепляется в журнале.
     # Иначе достижимость исторических компактов из комнаты держалась бы на одном
@@ -3298,7 +3425,7 @@ def _rebuild_state_locked(chat_id: str | int, *, persist: bool = True,
     if persist and evidence is None:
         import room_revisions
         view, messages = room_revisions.read(chat_id, chat_id.partition("__topic__")[0], _capture)
-    else:
+    elif messages is None:  # Offline migration can supply one strict partition.
         # A draft is an ordinary read, not proof of absence. Only publication
         # re-decodes every day strictly and compares the exact complete interval.
         messages = iter_events(chat_id=chat_id, kinds={"conversation_message"}, strict=not (persist or draft),
@@ -3459,18 +3586,45 @@ def has_life_memory(chat_id: str | int) -> bool:
 
 def context_summary(chat_id: str | int, max_chars: int = 7000) -> str:
     """Current logarithmic frontier for the prompt. No raw event is treated as more truthful."""
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_folds
+        with store.lock:
+            store.check(chat_id)
+            return forks_folds.summary(store.db, store.resolve(chat_id), max_chars)
     if not has_life_memory(chat_id):
         return ""  # cold pre-PASS19/test tree: do not create runtime state merely by reading
     canonical, _legacy_seen = _canonical_compact_graph(chat_id)
     return render_context_summary(canonical, max_chars=max_chars)
 
 
-def render_context_summary(canonical: dict, max_chars: int = 7000) -> str:
+def _summary_block(meta, recap):
+    quality = "DEGRADED SOURCE EXCERPT" if meta["degraded"] else "CURRENT RECAP"
+    return (f"[compact {meta['id']} · tier {meta['tier']} · depth {meta['depth']}"
+            f"{' · continued' if meta['continued'] else ''} · {quality}]\n{recap}")
+
+
+def _summary_keep(widest, newest, remaining):
+    """Pairs of (key, chars); stop as soon as the next complete block won't fit."""
+    key, size = widest
+    yield key
+    used = size + 2
+    for other, size in newest:
+        if other == key:
+            continue
+        if used + size + 2 > remaining:
+            break
+        yield other
+        used += size + 2
+
+
+def render_context_summary(canonical: dict, max_chars: int = 7000, *, frontier_size=None) -> str:
     """Pure widest+recent projection of an already strict-presentable graph.
 
     Shared by the live summary reader and the coherent epoch snapshot. Omitted
     recaps stay on disk; the existing notices (including one oversized block)
-    travel with the selected text. This does not change event coverage.
+    travel with the selected text. This does not change event coverage. For an
+    indexed, already packed subset, frontier_size discloses the original count.
     """
     consumed = {
         source_id for meta, _recap in canonical.values()
@@ -3479,11 +3633,7 @@ def render_context_summary(canonical: dict, max_chars: int = 7000) -> str:
     frontier = sorted((item for compact_id, item in canonical.items() if compact_id not in consumed),
                       key=lambda item: (_epoch(item[0].get("first_ts"))
                                         or _epoch(item[0].get("created_at")), item[0].get("id", "")))
-    blocks = []
-    for meta, recap in frontier:
-        quality = "DEGRADED SOURCE EXCERPT" if meta["degraded"] else "CURRENT RECAP"
-        blocks.append(f"[compact {meta['id']} · tier {meta['tier']} · depth {meta['depth']}"
-                      f"{' · continued' if meta['continued'] else ''} · {quality}]\n{recap}")
+    blocks = [_summary_block(meta, recap) for meta, recap in frontier]
     if not blocks:
         return ""
     try:
@@ -3507,22 +3657,15 @@ def render_context_summary(canonical: dict, max_chars: int = 7000) -> str:
     widest = max(range(len(blocks)),
                  key=lambda i: (int(frontier[i][0].get("event_count") or 0),
                                 int(frontier[i][0].get("tier") or 0), i))
-    kept_idx = [widest]
-    used = len(blocks[widest]) + 2
-    for i in reversed(range(len(blocks))):
-        if i == widest:
-            continue
-        if used + len(blocks[i]) + 2 > remaining:
-            break
-        kept_idx.append(i)
-        used += len(blocks[i]) + 2
-    kept_idx.sort()
-    kept = [blocks[i] for i in kept_idx]
-    dropped = len(blocks) - len(kept)
+    newest = ((i, len(blocks[i])) for i in reversed(range(len(blocks))))
+    kept_idx = _summary_keep((widest, len(blocks[widest])), newest, remaining)
+    kept = [blocks[i] for i in sorted(kept_idx)]
+    total = len(blocks) if frontier_size is None else frontier_size
+    dropped = total - len(kept)
     head = _CONTINUITY_WARNING
     if dropped:
         head += (f"\n[СВОДКА ОБРЕЗАНА БЮДЖЕТОМ: показаны {len(kept)} компактов из "
-                 f"{len(blocks)} — самый широкий по охвату и самые свежие; остальные "
+                 f"{total} — самый широкий по охвату и самые свежие; остальные "
                  f"есть на диске и достаются recall]")
     body = "\n\n".join(kept)
     if len(body) > remaining:      # один блок крупнее всего бюджета — режем его явно
@@ -3955,6 +4098,11 @@ def _refresh_snapshot(chat_id: str, *, evidence: dict | None = None,
     else:
         evidence = evidence or memory_provenance.claim_evidence_index(MEM_DIR)
         presentable, coverage, _legacy = _both_graphs(chat, evidence=evidence)
+    return _refresh_from_graphs(chat, evidence, presentable, coverage, _debt_only=_debt_only)
+
+
+def _refresh_from_graphs(chat, evidence, presentable, coverage, *, _debt_only=False, receipts=None,
+                         receipts_only=False):
     events = evidence.get("events") or {}
 
     # 05.12: листья показных свёрток и «событие → кандидаты» строятся по требованию —
@@ -4059,7 +4207,7 @@ def _refresh_snapshot(chat_id: str, *, evidence: dict | None = None,
         "artifact_group": artifact_group,
     }
     receipts_by_group: dict[str, list[dict]] = {}
-    for row in (events.values() if groups else ()):
+    for row in (receipts(groups) if receipts is not None else events.values() if groups else ()):
         if isinstance(row, dict) and row.get("kind") == "memory_compact_refresh":
             receipts_by_group.setdefault(str(row.get("source_id") or ""), []).append(row)
     resolved_stale: set[str] = set()
@@ -4081,16 +4229,19 @@ def _refresh_snapshot(chat_id: str, *, evidence: dict | None = None,
                 valid_receipts,
                 key=lambda item: (item["refreshed_count"], item["receipt_event_id"]),
             )
-        initial = list(group["receipt"].get("replacement_compact_ids") or ())
-        replacements, covered = _refresh_choose_replacements(group, snapshot, initial)
-        group["replacement_compact_ids"] = replacements
-        group["covered_positions"] = covered
-        group["refreshed_count"] = len(covered)
-        group["remaining_count"] = len(group["target_ids"]) - len(covered)
         group["receipt_complete"] = bool(
             group["receipt"] and group["receipt"].get("remaining_count") == 0)
         if group["receipt_complete"]:
             resolved_stale.update(group["stale_ids"])
+        # Admission and receipt writes only project work proven complete. Do
+        # not plan new replacements for every group as a side effect of boot.
+        if not receipts_only:
+            initial = list(group["receipt"].get("replacement_compact_ids") or ())
+            replacements, covered = _refresh_choose_replacements(group, snapshot, initial)
+            group["replacement_compact_ids"] = replacements
+            group["covered_positions"] = covered
+            group["refreshed_count"] = len(covered)
+            group["remaining_count"] = len(group["target_ids"]) - len(covered)
     snapshot["resolved_stale"] = resolved_stale
     snapshot["unresolved_groups"] = [
         group for group in groups.values() if not group["receipt_complete"]]
@@ -4161,7 +4312,16 @@ def refresh_compacts(chat_id: str | int, compact_id: str | None = None, *,
 
 def refresh_debt(chat_id: str | int, *, evidence: dict | None = None) -> dict:
     """Exact unresolved stale artifacts, grouped by their current logical target."""
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_inspect
+        with forks_inspect.cut(store, chat_id) as place:
+            return _refresh_debt_result(forks_inspect.refresh_snapshot(store, place))
     snapshot = _refresh_snapshot(str(place_key(chat_id)), evidence=evidence, _debt_only=True)
+    return _refresh_debt_result(snapshot)
+
+
+def _refresh_debt_result(snapshot):
     stale = sorted(snapshot["unresolved_artifacts"], reverse=True)
     rows = []
     for compact_id in stale[:_REFRESH_SAMPLE]:
@@ -4189,10 +4349,10 @@ def refresh_debt(chat_id: str | int, *, evidence: dict | None = None) -> dict:
         })
     return {
         "chat_id": snapshot["chat_id"],
-        "covered": len(snapshot["coverage"]),
-        "presentable": len(snapshot["presentable"]),
+        "covered": snapshot.get("covered_count", len(snapshot["coverage"])),
+        "presentable": snapshot.get("presentable_count", len(snapshot["presentable"])),
         "needs_refresh": len(stale),
-        "resolved_stale": len(snapshot["resolved_stale"]),
+        "resolved_stale": snapshot.get("resolved_count", len(snapshot["resolved_stale"])),
         "unresolved_group_count": len(snapshot["unresolved_groups"]),
         "sample": rows, "sample_order": "newest_first",
         "sample_truncated": len(stale) > _REFRESH_SAMPLE,
@@ -4218,10 +4378,17 @@ def _state_status(chat_id: str | int, *, state: dict | None = None) -> dict:
 
 
 def stream_status(chat_id: str | int, *, evidence: dict | None = None) -> dict:
-    if evidence is None:
-        evidence = memory_provenance.claim_evidence_index(MEM_DIR)
-    out = _state_status(chat_id)
-    debt = refresh_debt(chat_id, evidence=evidence)
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_inspect
+        with forks_inspect.cut(store, chat_id) as place:
+            out = forks_inspect.stream(store.db, place)
+            debt = _refresh_debt_result(forks_inspect.refresh_snapshot(store, place))
+    else:
+        if evidence is None:
+            evidence = memory_provenance.claim_evidence_index(MEM_DIR)
+        out = _state_status(chat_id)
+        debt = refresh_debt(chat_id, evidence=evidence)
     out["compacts"] = {"covered": debt["covered"],
                        "presentable": debt["presentable"],
                        "needs_refresh": debt["needs_refresh"]}
@@ -4229,6 +4396,10 @@ def stream_status(chat_id: str | int, *, evidence: dict | None = None) -> dict:
 
 
 def status() -> dict:
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_inspect
+        return forks_inspect.status(store)
     streams = []
     for p in sorted(STATE_DIR.glob("*.json")) if STATE_DIR.exists() else []:
         if p.name in ("formation.json", "formation.request.json"):
@@ -4311,8 +4482,9 @@ _REFOLD: dict = {"running": False, "stop": False}
 _SECTION_RE = re.compile(r"(?m)^(?=## )")
 
 
-def _compact_row(meta: dict) -> dict:
-    recap = compact_text(str(meta.get("id") or ""), meta.get("chat_id"))  # уже «Суть»
+def _compact_row(meta: dict, *, recap=None) -> dict:
+    if recap is None:
+        recap = compact_text(str(meta.get("id") or ""), meta.get("chat_id"))  # уже «Суть»
     return {
         "id": str(meta.get("id") or ""), "chat_id": str(meta.get("chat_id") or ""),
         "tier": int(meta.get("tier") or 1), "depth": int(meta.get("depth") or 1),
@@ -4340,6 +4512,10 @@ def _place_compacts(chat_id: str | int | None, evidence: dict) -> list[dict]:
 def list_compacts(chat_id: str | int | None, *, tier: int | None = None, limit: int = 20,
                   since: str = "") -> list[dict]:
     """Свёртки места (или все при chat_id=all): ярус, обхват, первые слова сути."""
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_inspect
+        return forks_inspect.listing(store, chat_id, tier, since, limit)
     evidence = memory_provenance.claim_evidence_index(MEM_DIR)
     rows = _place_compacts(chat_id, evidence)
     if tier is not None:
@@ -4354,6 +4530,16 @@ def list_compacts(chat_id: str | int | None, *, tier: int | None = None, limit: 
 
 def read_compact(compact_id: str, chat_id: str | int | None = None) -> dict:
     """Одна свёртка целиком: шапка, суть и полный текст файла."""
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_inspect
+        row = forks_inspect.read(store, compact_id, chat_id)
+        if not row:
+            return {"ok": False, "reason": "unknown_compact"}
+        meta, text, current, archive_only = row
+        recap = _compact_recap(text)
+        return dict(ok=True, meta=dict(_compact_row(meta, recap=recap), presentable=current, archive_only=archive_only),
+                    recap=recap, open_threads=_compact_section(text, "Открытые нити"), text=text)
     candidates = _compact_candidates(compact_id, chat_id, full_text=True)
     if len(candidates) != 1:
         return {"ok": False, "reason": "unknown_compact"}
@@ -4397,38 +4583,57 @@ def _replace_recap(text: str, summary: str, open_threads: list[str] | None) -> s
 def rewrite_compact_text(compact_id: str, summary: str, *, chat_id: str | int | None = None,
                          open_threads: list[str] | None = None, why: str = "her_word") -> dict:
     """Переписать суть свёртки на месте: тот же id, та же шапка, прежний текст — в историю."""
+    store = forks_runtime.active()
     summary = str(summary or "").strip()
     if re.search(r"^## ", summary, re.M):
         return {"ok": False, "reason": "recap_h2_reserved_use_h3"}
     if not summary:
         return {"ok": False, "reason": "empty_summary"}
-    candidates = _compact_candidates(compact_id, chat_id)
-    if len(candidates) != 1:
-        return {"ok": False, "reason": "unknown_compact"}
-    meta, _old_recap = candidates[0]
-    chat = str(meta.get("chat_id") or "")
-    place = str(place_key(chat))
-    path = BASE / str(meta.get("path"))
-    stamp = _utc_iso().replace("-", "").replace(":", "")
-    history = _history_dir() / _safe(chat) / f"{compact_id}.{stamp}.md"
-    with _state_write_guard(place):
-        # 25.09 (ревью V4 F13): читать ПОД замком — иначе два переписывания одного id
-        # (рука и фоновый refold) теряют одно: второе кладёт в историю свой старый текст.
+    with contextlib.ExitStack() as stack:
+        # Read under the writer's lock: a competing rewrite must save the
+        # immediately preceding version, not the one seen before waiting.
+        if store is not None:
+            import forks_inspect
+            row = stack.enter_context(forks_inspect.source(store, compact_id, chat_id, rewrite=True))
+            if not row:
+                return {"ok": False, "reason": "unknown_compact"}
+            meta, old_text, _, archive_only = row
+            if archive_only:
+                return {'ok': False, 'reason': 'legacy_archive_only'}
+            place = store.resolve(meta['chat_id'])
+        else:
+            candidates = _compact_candidates(compact_id, chat_id)
+            if len(candidates) != 1:
+                return {"ok": False, "reason": "unknown_compact"}
+            meta, _ = candidates[0]
+            stack.enter_context(_state_write_guard(place_key(meta['chat_id'])))
+            try:
+                old_text = (BASE / meta['path']).read_text(encoding='utf-8')
+            except (OSError, ValueError):
+                return {"ok": False, "reason": "compact_unreadable"}
+        chat = meta['chat_id']
+        path = BASE / meta['path']
+        stamp = _utc_iso().replace("-", "").replace(":", "")
+        history = _history_dir() / _safe(chat) / f"{compact_id}.{stamp}.md"
         try:
-            old_text = path.read_text(encoding="utf-8")
-        except (OSError, ValueError):
-            return {"ok": False, "reason": "compact_unreadable"}
-        try:
-            new_text = _replace_recap(old_text, summary, open_threads)
+            new_text = _replace_recap(old_text.replace('\r\n','\n').replace('\r','\n'), summary, open_threads)
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
         history.parent.mkdir(parents=True, exist_ok=True)
         history.write_text(old_text, encoding="utf-8")
         tmp = path.with_suffix(".md.tmp")
         tmp.write_text(new_text, encoding="utf-8")
-        tmp.replace(path)
-        fresh_meta, fresh_recap = _read_compact_candidate(path, chat)
-        if not fresh_meta or fresh_meta != meta or fresh_recap != summary:
+        if store is None:
+            tmp.replace(path)
+        else:
+            candidate, recap = _read_compact_candidate(path, chat, staged_at=tmp)
+            if candidate != meta or recap != summary:
+                tmp.unlink()
+                return {'ok': False, 'reason': 'header_changed'}
+            store.replace_recap(place, meta, path, tmp)
+        if store is None:
+            fresh_meta, fresh_recap = _read_compact_candidate(path, chat)
+        if store is None and (not fresh_meta or fresh_meta != meta or fresh_recap != summary):
             # Шапка обязана остаться прежней байт в байт — иначе откат, свёртка не меняется.
             path.write_text(old_text, encoding="utf-8")
             return {"ok": False, "reason": "header_changed"}
@@ -4447,6 +4652,10 @@ def rewrite_compact_text(compact_id: str, summary: str, *, chat_id: str | int | 
 def refold_plan(chat_id: str | int | None = "all", *, tier: int | None = None,
                 since: str = "", limit: int = 0) -> list[tuple[str, str]]:
     """Что перевыпускать: листья раньше родителей, старое раньше нового. Без записи."""
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_inspect
+        return forks_inspect.refold_plan(store, chat_id, tier, since, limit)
     evidence = memory_provenance.claim_evidence_index(MEM_DIR)
     rows = _place_compacts(chat_id, evidence)
     plan: list[tuple[str, str]] = []
@@ -4692,6 +4901,9 @@ def group_compact_rows(chat_id: str | int, snapshot: dict, *, lineage=None) -> d
 
 def _group_fold_view(wake: str, state: dict, evidence: dict) -> tuple[dict, list, tuple]:
     """Re-elect the exact range and its scoped predecessor from one proof."""
+    import forks_file_view
+    pins = forks_file_view.for_peer(wake.partition('__topic__')[0])
+    held = {mid for mid, pin in pins.items() if pin.disputed}
     scope, includes = _group_scope(wake)
     lineage = {}
     for row in state["hot"]:
@@ -4705,12 +4917,18 @@ def _group_fold_view(wake: str, state: dict, evidence: dict) -> tuple[dict, list
     frontier = []
     for meta in state["frontier"]:
         resolved = memory_provenance.compact_evidence(meta["id"], evidence)
+        if held and any((memory_provenance.telegram_message_key(evidence['events'][eid]) or (None, None))[1] in held
+                        for eid in resolved.get('leaves', ())):
+            continue
         leaves = (evidence["events"][eid] for eid in resolved.get("leaves", ()))
         if resolved.get("valid") and all(includes(
                 event["chat_id"], (memory_provenance.telegram_message_key(event) or (None, None))[1])
                 for event in leaves):
             frontier.append(meta)
-    return _group_rows(state["hot"], lineage, includes), frontier, scope
+    rows = _group_rows(state["hot"], lineage, includes)
+    for mid in held:
+        rows.pop(mid, None)
+    return rows, frontier, scope
 
 
 def _group_refusal(reason, **facts):
@@ -4729,10 +4947,17 @@ def group_compact_prepare(place: str | int, from_id: int, to_id: int) -> dict:
     if type(from_id) is not int or type(to_id) is not int or not 0 < from_id <= to_id:
         return _group_refusal("invalid_message_range")
     chat = str(place_key(wake))
+    store = forks_runtime.active()
     with _state_write_guard(chat):
-        evidence = memory_provenance.claim_evidence_index(MEM_DIR)
-        state = _rebuild_state_locked(chat, persist=False, evidence=evidence, draft=True)
-        rows, frontier, _ = _group_fold_view(wake, state, evidence)
+        if store is None:
+            evidence = memory_provenance.claim_evidence_index(MEM_DIR)
+            state = _rebuild_state_locked(chat, persist=False, evidence=evidence, draft=True)
+            rows, frontier, _ = _group_fold_view(wake, state, evidence)
+        else:
+            import forks_compact
+            with store.lock:
+                store.check(wake)
+                rows, previous, _, _ = forks_compact.view(store,wake,chat)
         if from_id not in rows or to_id not in rows:
             candidates = [mid for mid in rows if from_id <= mid <= to_id]
             return _group_refusal("range_endpoint_unavailable", total=len(rows),
@@ -4740,13 +4965,16 @@ def group_compact_prepare(place: str | int, from_id: int, to_id: int) -> dict:
                                   available_overall=[min(rows), max(rows)] if rows else [],
                                   missing=sorted({from_id, to_id}.difference(rows)))
         selected = [(mid, row) for mid, row in rows.items() if from_id <= mid <= to_id]
-        previous = _previous_compact_for_fold(chat, {"frontier": frontier},
-                                              accepting_offer=False, evidence=evidence)
+        if store is None:
+            previous = _previous_compact_for_fold(chat, {"frontier": frontier},
+                                                  accepting_offer=False, evidence=evidence)
         if previous and previous.get("error"):
             return _group_refusal(previous["error"], previous_compact_id=previous["id"])
         payload = {"place": chat, "group_wake": wake, "kind": "hot", "from_id": from_id,
                    "to_id": to_id, "inputs": [row for _, row in selected], "tier": 1,
                    "depth": 1, "continued": True, "previous_compact": previous}
+        if store is not None:
+            payload["projection"] = store.incarnation
         messages = [{"id": mid, "event_id": row["id"], "source_id": row["source_id"],
                      "chat": row["chat"], "ts": row["ts"], "actor": row["actor"],
                      "direction": row["direction"], "line": row["line"]} for mid, row in selected]
@@ -4765,6 +4993,19 @@ def group_compact_write(place: str | int, snapshot: str, text: str) -> dict:
     if not result.get("ok"):
         result["error"] = result["reason"]
     return result
+
+
+@contextlib.contextmanager
+def _author_guard(chat_id, place):
+    store = forks_runtime.active()
+    with _state_write_guard(place):
+        if store is None:
+            yield None
+        else:
+            import forks_inspect
+            from forks_author import Author
+            with forks_inspect.cut(store, chat_id):
+                yield Author(store, chat_id, place)
 
 
 def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: str = "",
@@ -4797,10 +5038,14 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
         return {"ok": False, "reason": "fold_offers_unavailable", "sources": []}
     if source_kind == "offer" and not isinstance(offer, dict):
         return {"ok": False, "reason": "no_fold_offer", "sources": []}
-    with _state_write_guard(chat):
-        state = _rebuild_state_locked(chat)
-        physical = list(state.get("hot") or [])
-        hot = _current_fold_inputs(physical, chat)
+    with _author_guard(chat_id, chat) as author:
+        if author:
+            physical = author.hot()
+            hot = _drop_unprovable_inputs(physical, chat)
+        else:
+            state = _rebuild_state_locked(chat)
+            physical = list(state.get("hot") or [])
+            hot = _current_fold_inputs(physical, chat)
         pressure = _fold_pressure(physical, place=chat, tape_chars=tape_chars_for(chat))
         if source_kind == "offer":
             saved_keep = offer.get("keep")
@@ -4821,9 +5066,9 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
             return {"ok": False, "reason": plan["reason"], "sources": [],
                     "hot": len(physical), "pressure": pressure}
         candidate = None
-        refresh = ({"unresolved_groups": [], "artifact_group": {}} if hot_first else
-                   _refresh_snapshot(chat) if source_kind == "auto" else
-                   {"unresolved_groups": []})
+        refresh = {"unresolved_groups": [], "artifact_group": {}}
+        if not hot_first and source_kind == "auto":
+            refresh = author.refresh(compact_id or None) if author else _refresh_snapshot(chat)
         group = (_refresh_group(refresh, refresh["artifact_group"].get(compact_id, ""))
                  if compact_id else next(iter(refresh.get("unresolved_groups") or []), None))
         if compact_id and not group:
@@ -4839,11 +5084,15 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
                         "hot": len(physical)}
             if not rows and not group.get("receipt_complete"):
                 _append_refresh_receipt(chat, group, group["replacement_compact_ids"])
-                reconciled = _rebuild_state_locked(chat)
+                if author and not author.store.stale_candidate(chat):
+                    # No new fold was published to clear the previous hint.
+                    # Remeasure independent hot/tier pressure without forcing it.
+                    compact_if_due(chat)
+                count = len(physical) if author else len(_rebuild_state_locked(chat)["hot"])
                 return {"ok": True, "reason": "refresh_reconciled", "sources": [],
-                        "hot": len(reconciled["hot"])}
+                        "hot": count}
         if not rows and source_kind == "auto":
-            candidate = _tier_fold_candidate(chat, state)
+            candidate = author.tier() if author else _tier_fold_candidate(chat, state)
             if candidate:
                 kind, rows = "tier", candidate["inputs"]
             else:
@@ -4851,8 +5100,10 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
                 rows = hot[:int(plan.get("fold") or 0)]
         if not rows:
             return {"ok": True, "reason": "nothing_to_fold", "sources": [], "hot": len(physical)}
-        previous = (_previous_compact_for_fold(chat, state, accepting_offer=source_kind == "offer")
-                    if kind == "hot" else None)
+        previous = None
+        if kind == "hot":
+            previous = (author.previous(source_kind == "offer") if author else
+                        _previous_compact_for_fold(chat, state, accepting_offer=source_kind == "offer"))
         if previous and previous.get("error"):
             return {"ok": False, "reason": previous["error"],
                     "previous_compact_id": previous["id"], "sources": []}
@@ -4873,6 +5124,8 @@ def prepare_authored_fold(chat_id: str | int, *, limit: int = 50, compact_id: st
         payload = {"place": chat, "kind": kind, "inputs": selected,
                    "continued": bool(plan.get("continued") or len(selected) < len(rows)),
                    "tier": 1, "depth": 1}
+        if author:
+            payload.update(projection=author.store.incarnation, author_wake=author.wake)
         if kind == "refresh":
             payload.update(group_id=group["group_id"], target_ids=group["target_ids"],
                            root_ids=group["root_ids"], stale_ids=group["stale_ids"])
@@ -4948,9 +5201,12 @@ def prepare_repair_fold(chat_id: str | int, *, budget_chars: int | None = None) 
     """
     chat = str(adopt_place(chat_id))
     budget = PROMPT_BUDGET_CHARS if budget_chars is None else max(1, int(budget_chars))
-    with _state_write_guard(chat):
-        state = _rebuild_state_locked(chat)
-        hot = _current_fold_inputs(list(state.get("hot") or []), chat)
+    with _author_guard(chat_id, chat) as author:
+        if author:
+            hot = _drop_unprovable_inputs(author.hot(), chat)
+        else:
+            state = _rebuild_state_locked(chat)
+            hot = _current_fold_inputs(list(state.get("hot") or []), chat)
         selected, used = [], 0
         for row in hot[:-1]:
             size = len(json.dumps(row, ensure_ascii=False))
@@ -4967,6 +5223,8 @@ def prepare_repair_fold(chat_id: str | int, *, budget_chars: int | None = None) 
         payload = {"place": chat, "kind": "hot", "inputs": selected,
                    "continued": True, "tier": 1, "depth": 1,
                    "purpose": "owner_authorized_availability_repair"}
+        if author:
+            payload.update(projection=author.store.incarnation, author_wake=author.wake)
         selection = _save_fold_selection(payload)
         return {"ok": True, "selection": selection, "place": chat, "kind": "hot",
                 "sources": selected, "shown_complete": True, "source_chars": used,
@@ -5034,6 +5292,13 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
             or payload.get("place") != chat
             or payload.get("group_wake") != (str(chat_id) if group_range else None)):
         return {"ok": False, "reason": "selection_mismatch", "folded": 0}
+    store = forks_runtime.active()
+    if group_range and store is not None:
+        import forks_compact
+        return forks_compact.apply(store, str(chat_id), selection, payload, summary)
+    if store is not None:
+        import forks_author
+        return forks_author.apply(store, str(chat_id), selection, payload, summary, provenance)
     inputs = payload["inputs"]
     ids = [str(row["id"]) for row in inputs]
     with _state_write_guard(chat):
@@ -5192,9 +5457,19 @@ def _apply_selected_fold(chat_id: str | int, selection: str, text: str, *,
                             with telegram_routes.locked_read_scope(str(chat_id)) as latest:
                                 if latest != read_scope:
                                     return _group_refusal('room_scope_changed', folded=0, retained_text=summary)
-                                os.link(staged, target)
+                                store = forks_runtime.active()
+                                if store is None:
+                                    os.link(staged, target)
+                                else:
+                                    store.published(chat, target, staged)
                         else:
+                            if forks_runtime.active() is not None:
+                                raise ValueError('offline copy only supports group publication')
                             os.link(staged, target)
+        except forks_runtime.LinkedButUnconfirmed:
+            log.exception('compact linked; offline projection requires reconciliation')
+            return {'ok': False, 'reason': 'linked_reconciliation_required', 'linked': True,
+                    'compact_id': meta['id'], 'path': meta['path'], 'retained_text': summary}
         except memory_provenance.PublicationEvidenceChanged:
             # A late append requires a fresh proof, never publication on a stale
             # snapshot. Preserve the authored error contract and the model text.

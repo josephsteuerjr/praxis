@@ -213,7 +213,10 @@ class TestConfig(Base):
         """
         if not (llm.REPO / ".git").exists():
             self.skipTest("нет git-репозитория")
-        r = subprocess.run(["git", "-C", str(llm.REPO), "check-ignore", "-v",
+        # A controlled proposal snapshot is sealed by root and read by
+        # another uid. Limit this exception to these two read-only commands.
+        git = ['git', '-c', f'safe.directory={llm.REPO.resolve()}', '-C', str(llm.REPO)]
+        r = subprocess.run([*git, "check-ignore", "-v",
                             "memory/llm.json"],
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, "memory/llm.json обязан быть в .gitignore")
@@ -222,9 +225,9 @@ class TestConfig(Base):
                         f"правило игнора пришло из {source!r}, а не из .gitignore репо — "
                         "такая защита не переживёт клон")
         tracked = subprocess.run(
-            ["git", "-C", str(llm.REPO), "ls-files", "--error-unmatch", "memory/llm.json"],
+            [*git, "ls-files", "--error-unmatch", "memory/llm.json"],
             capture_output=True, text=True, timeout=20)
-        self.assertNotEqual(tracked.returncode, 0,
+        self.assertEqual(tracked.returncode, 1,
                             "файл уже отслеживается git — .gitignore на него не действует")
 
     def test_broken_json_keeps_last_good(self):

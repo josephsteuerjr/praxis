@@ -52,4 +52,5 @@ cairosvg>=2.7
 
 # Тестовый раннер нужен и в живом контейнере: Praxis читает diff и может запускать
 # узкие pytest-проверки перед принятием собственной правки.
-pytest>=8,<9
+# _praxis_battery uses this release's config reader and Python file matcher.
+pytest==8.4.2

@@ -549,11 +549,8 @@ class TestImmuneAutoZone(ImmuneBase):
     def setUp(self):
         super().setUp()
         # These cases exercise advisory immunity, not the durable process boundary.
-        # A completed deterministic gate keeps that distinction after submit became async.
-        self._gate_patch = mock.patch.object(
-            selfdev, "run_tests", side_effect=self._completed_gate)
-        self._gate_patch.start()
-        self.addCleanup(self._gate_patch.stop)
+        # Submit reads the result of a check Praxis already requested.
+        self.enterContext(mock.patch.object(selfdev, "_submitted_tests", side_effect=self._completed_gate))
         self.enterContext(mock.patch.object(selfdev, "_read_test_verification",
             side_effect=lambda pid, vid, **kw: self._completed_gate(pid)))
         self.enterContext(mock.patch.object(selfdev, "reviewer_gate",

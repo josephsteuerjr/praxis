@@ -501,6 +501,8 @@ def rebuild(people_hook: Callable[[str, str], str] | None = None, *,
             index_path: Path | None = None, extra_people: list[tuple[str, str]] | None = None,
             people_hooks: dict[str, str] | None = None) -> Path:
     """Rewrite the bounded navigation layer without changing canonical memory."""
+    import memory_fts
+    memory_fts.require_legacy()
     memory = Path(memory_dir) if memory_dir is not None else _memory()
     base = memory.parent
     people_root = Path(people_dir) if people_dir is not None else memory / "people"

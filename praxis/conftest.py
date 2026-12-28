@@ -19,8 +19,13 @@ _sandbox.install_live_tree_guard()
 # запустил. Тесты, которым нужен serverd НАМЕРЕННО, патчат SOCK/TOKEN_FILE у себя —
 # пин им не мешает (см. комментарий в _standenv.ENV_PIN).
 import _standenv
+import os
 
 _dropped_by_conftest = _standenv.sanitize()
+# Match the import-time offline client fixtures in praxis_test.py regardless
+# of which runner module pytest collects first.
+os.environ.setdefault('TELEGRAM_API_ID', '1')
+os.environ.setdefault('TELEGRAM_API_HASH', 'x')
 
 # Тот же вход, тот же детектор: под praxis_test.py ставится и sanitize, и
 # leak-детектор; под pytest до сих пор ставился только sanitize — и два теста

@@ -259,6 +259,11 @@ class ScanBudgetCase(unittest.TestCase):
                 budget.deadline = time.monotonic() - 1
             return real_parse(*args, **kwargs)
 
+        # A warm memo bypasses ast.parse; test_mod0 and mod39 also import
+        # mod0 with identical bytes. Require a cold, distinct parse per file.
+        for path in self.project.glob('*.py'):
+            with path.open('a', encoding='utf-8') as stream:
+                stream.write(f'# cold {path}\n')
         with mock.patch.object(forge_intelligence.ast, "parse",
                                side_effect=parse_and_run_out_of_time):
             spent = forge_intelligence.impact(self.project, ["mod0.py"], budget=budget)
@@ -333,10 +338,24 @@ class ScanBudgetCase(unittest.TestCase):
         self.assertFalse(payload["complete"])
         self.assertIn("ЧАСТИЧНЫЙ", payload["limits"]["note"])
 
+    def _limited_search(self, **limit):
+        # The isolated child imports a fresh module. Exercise its actual loop
+        # here for small thresholds, and the real child with its own cap below.
+        with mock.patch.multiple(brokerops, **limit):
+            return brokerops._search_without_rg(self.project, self.project, 'import', '',
+                                                forge_intelligence.Budget(label='search'))
+
+    def test_search_child_reports_real_hit_limit(self):
+        (self.project / 'many.py').write_text('import sys\n' * (brokerops.SEARCH_HIT_CAP + 1))
+        with mock.patch.object(brokerops.shutil, 'which', return_value=None):
+            stopped = brokerops.inspect(str(self.project), 'search', query='import')
+        self.assertTrue(stopped['ok'] and stopped['truncated'])
+        self.assertFalse(stopped['complete'])
+        self.assertEqual(stopped['hits'], brokerops.SEARCH_HIT_CAP)
+        self.assertIn('SEARCH_HIT_CAP', stopped['note'])
+
     def test_python_search_without_rg_has_a_budget_and_says_when_it_stopped(self):
-        with mock.patch.object(brokerops.shutil, "which", return_value=None), \
-             mock.patch.object(brokerops, "SEARCH_FILE_CAP", 4):
-            stopped = brokerops.inspect(str(self.project), "search", query="import")
+        stopped = self._limited_search(SEARCH_FILE_CAP=4)
         self.assertTrue(stopped["ok"], stopped)
         self.assertTrue(stopped["truncated"], stopped.get("limits"))
         self.assertIn("ЧАСТИЧНЫЙ", stopped["text"])
@@ -352,9 +371,7 @@ class ScanBudgetCase(unittest.TestCase):
         вовсе. Предел назван неверно + рычаг предложен мёртвый. Демон обязан говорить о СВОЁМ
         пределе правду и либо советовать работающее, либо признать, что рычага нет.
         """
-        with mock.patch.object(brokerops.shutil, "which", return_value=None), \
-             mock.patch.object(brokerops, "SEARCH_FILE_CAP", 7):
-            stopped = brokerops.inspect(str(self.project), "search", query="import")
+        stopped = self._limited_search(SEARCH_FILE_CAP=7)
         self.assertFalse(stopped["complete"], stopped.get("limits"))
         for place in (stopped["text"], stopped["note"]):
             self.assertIn("прочитано 7 файлов", place)      # СВОЁ число, не 12000 обхода
@@ -364,9 +381,7 @@ class ScanBudgetCase(unittest.TestCase):
             # он всё ещё приезжает в приписке бюджета, и противоречие обязано быть названо.
             self.assertIn("к search НЕ относится", place)
         # Кап находок — тот же класс: число из константы, а не из литерала в цикле.
-        with mock.patch.object(brokerops.shutil, "which", return_value=None), \
-             mock.patch.object(brokerops, "SEARCH_HIT_CAP", 2):
-            flooded = brokerops.inspect(str(self.project), "search", query="import")
+        flooded = self._limited_search(SEARCH_HIT_CAP=2)
         self.assertEqual(flooded["hits"], 2)
         self.assertIn("набрано 2 совпадений", flooded["text"])
         self.assertIn("SEARCH_HIT_CAP", flooded["note"])

@@ -28,6 +28,7 @@ import urllib.request
 from pathlib import Path
 
 import memory_provenance
+import forks_runtime
 
 log = logging.getLogger("praxis-mem")
 
@@ -68,7 +69,17 @@ def embedding_mode() -> str:
     return "off"
 
 
+def search_coverage() -> str:
+    """Report the narrower active corpus even for an empty manual result."""
+    if forks_runtime.active() is not None:
+        from forks_legacy import COVERAGE
+        return COVERAGE
+    return ''
+
+
 def retrieval_mode() -> str:
+    if forks_runtime.active() is not None:
+        return 'forks-markdown-manual'
     if embedding_mode() == "hosted-embeddings":
         return "hybrid-hosted-embeddings"
     if embedding_mode() == "legacy-ollama":
@@ -281,6 +292,7 @@ def build() -> dict:
     на диске не будет испорчен частичной/пустой записью.
     """
     import memory_fts
+    memory_fts.require_legacy()
     owner = memory_fts.acquire_builder_lock(memory_dir=MEM_DIR)
     if owner is None:
         return {"model": _index_model(), "files": {}, "records": [], "fts": {}}
@@ -332,6 +344,10 @@ def upsert(path: str | Path) -> None:
 
     Тихо ничего не делает, если Ollama недоступна (старый индекс не трогаем).
     """
+    if forks_runtime.active() is not None:
+        import memory_fts
+        memory_fts.upsert(path, base=BASE, memory_dir=MEM_DIR, skills_dir=SKILLS_DIR)
+        return
     p = Path(path).resolve()
     try:
         import memory_fts
@@ -545,6 +561,8 @@ def _fulltext_candidates(query: str, limit: int, scope: str,
                                  skills_dir=SKILLS_DIR, limit=limit, scope=scope,
                                  purpose=purpose)
     except Exception:
+        if forks_runtime.active() is not None:
+            raise  # Never turn an active read failure into a legacy repair request.
         if purpose == "automatic":
             return []
         # An interactive explicit recall is never allowed to turn a broken
@@ -661,11 +679,14 @@ def search(query: str, k: int = 6, scope: str = "owner", semantic: bool = False,
     # прогонов стали бы недостижимы вообще ни для кого, а прежний контракт «run context
     # остаётся явно доступным для аудита» — пустым словом.
     purpose = (purpose if purpose in ("automatic", "audit") else "explicit")
+    store = forks_runtime.active()
+    if store is not None and (purpose == 'automatic' or k <= 0):
+        return []  # Only the independent, scoped Store hints may enter a frame.
     lexical = _fulltext_candidates(query, max(24, k * 5), scope, purpose)
     # The legacy vector file has no canonical chunk locator/revision proof. It is
     # useful to rebuild offline, but an explicit live recall must not surface stale
     # vector text (nor call `_ensure_index`, which can synchronously corpus-scan).
-    vectors: list[dict] = [] if purpose == "explicit" else _vector_candidates(
+    vectors: list[dict] = [] if store is not None or purpose == "explicit" else _vector_candidates(
         query, max(24, k * 5), scope, purpose)
     pool: dict[tuple[str, str], dict] = {}
     for item in lexical + vectors:
@@ -682,6 +703,8 @@ def search(query: str, k: int = 6, scope: str = "owner", semantic: bool = False,
                                     "refs": list(item.get("refs") or []),
                                     "supersedes": list(item.get("supersedes") or []),
                                     "provenance": list(item.get("provenance") or [])})
+        if store is not None:
+            cur.update(version=item['version'], coverage=item['coverage'])
         cur["lexical"] = max(float(cur.get("lexical") or 0.0), float(item.get("lexical") or 0.0))
         cur["semantic"] = max(float(cur.get("semantic") or 0.0), float(item.get("semantic") or 0.0))
     if semantic and not vectors:
@@ -704,14 +727,19 @@ def search(query: str, k: int = 6, scope: str = "owner", semantic: bool = False,
                         text=item.get("text"), memory_dir=MEM_DIR,
                     )):
                 continue
-        sal = _salience(item["text"], item["path"]); rec = _recency(item["text"], item["path"])
-        rel = _reliability(item["text"], item["path"]); con = _contradiction(item["text"])
+        # Active candidates were bound to exact bytes; do not reopen a mutable
+        # locator (possibly a replaced link) to get an unverified header.
+        header_path = item["path"] if store is None else ''
+        sal = _salience(item["text"], header_path); rec = _recency(item["text"], item["path"])
+        rel = _reliability(item["text"], header_path); con = _contradiction(item["text"])
         # Contradictions are retrieval-worthy (small boost), but reliability remains visible separately.
         score = (0.46 * item["lexical"] + 0.42 * item["semantic"] +
                  0.04 * ((sal - 1) / 2) + 0.04 * rec + 0.04 * rel + 0.02 * con)
         if "устарело" in item["text"].casefold() or "superseded" in item["text"].casefold():
             score -= 0.12
-        ranked.append((score, {"text": item["text"], "source": item["source"],
+        active_meta = ({'version': item['version'], 'coverage': item['coverage']}
+                       if store is not None else {})
+        ranked.append((score, {**active_meta, "text": item["text"], "source": item["source"],
                                "path": item["path"], "score": round(score, 4),
                                "source_type": item.get("source_type") or "markdown",
                                "visibility": item.get("visibility") or "",
@@ -730,16 +758,21 @@ def search(query: str, k: int = 6, scope: str = "owner", semantic: bool = False,
                                               or _provenance(item["path"]))}))
     ranked.sort(key=lambda x: x[0], reverse=True)
     out = [item for score, item in ranked[:k] if score > 0.0]
+    if store is not None:
+        import forks_legacy
+        return forks_legacy.current(store, out)
     return out
 
 
 def _keyword_search(query: str, k: int = 6, scope: str = "owner") -> list[dict]:
     """Compatibility name: now a real ranked full-text search, not line grep."""
+    active = forks_runtime.active() is not None
     hits = _fulltext_candidates(query, k, scope, "explicit")
     return [{"text": h["text"], "source": h["source"], "path": h["path"],
              "score": round(float(h.get("lexical") or 0.0), 4),
              "signals": {"fulltext": round(float(h.get("lexical") or 0.0), 3)},
-             "provenance": _provenance(h["path"])} for h in hits]
+             **({'version': h['version'], 'coverage': h['coverage']} if active else {}),
+             "provenance": h['provenance'] if active else _provenance(h["path"])} for h in hits]
 
 
 # --------------------------------------------------------------------------- #

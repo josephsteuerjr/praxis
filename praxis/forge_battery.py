@@ -32,7 +32,8 @@ def _prepare(task_id,review_id):
             source=directory/'M'
         else:
             subject=review.validate_snapshot(directory,record['subject_sha256'])
-            if set(subject['manifests'])!={'candidate'}:raise review._InvalidReviewInput('plan verification on the originating merge record')
+            expected = {'candidate', 'base', 'diff'} if subject['scope'] == 'proposal diff' else {'candidate'}
+            if set(subject['manifests']) != expected:raise review._InvalidReviewInput('plan verification on the originating merge or review record')
             source=directory/'candidate'
         manifest=review.inventory(source)
         source_sha=review.digest(review.encoded(manifest))

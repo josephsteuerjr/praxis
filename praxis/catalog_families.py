@@ -93,8 +93,9 @@ def schema(name, description, properties, required=()):
 
 
 PROPOSAL_TOOL = schema("proposal",
-    "Work on your own core through a separate proposal worktree: start, inspect diff, "
-    "test a named proposal without merging, submit with own evidence and an exact Forge CLEAR receipt, list. "
+    "Start opens one core proposal worktree and its Forge coordinator. Edit that copy and inspect diff. "
+    "test starts or polls one sharded unittest + pytest run on all available CPUs without merging. "
+    "Submit checks that result without launching tests; it can merge immediately with your review and exact Forge CLEAR. "
     "skip_tests omits only the full test run; review_task_id/review_id and exact tree checks remain mandatory. "
     "risk manages advisory low-risk patterns; it does not grant authority or replace review.", {
         "action": field("Operation", enum=["start", "diff", "test", "submit", "list", "risk"]),
@@ -106,7 +107,7 @@ PROPOSAL_TOOL = schema("proposal",
         "checked": field("Submit: actual verification evidence"),
         "override_reason": field("Submit: red-test override; never overrides review"),
         "reviewer": field("Submit: display text only"),
-        "review_task_id": field("Submit: Forge task owning the review"),
+        "review_task_id": field("Submit: original Forge task_id used for coding_review prepare, NOT the critics' child task"),
         "review_id": field("Submit: current CLEAR review of this exact tree"),
         "skip_tests": field("Submit: skip tests only; review/tree gates remain", type="boolean"),
         "risk_action": field("risk: list (default), add or remove a pattern", enum=["list", "add", "remove"]),

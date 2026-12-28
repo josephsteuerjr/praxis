@@ -47,6 +47,7 @@ class ReportingChoice(unittest.TestCase):
         tool = copy.deepcopy(next(t for t in self.fx.tools if t['name'] == 'coding_session'))
         fields = tool['input_schema']['properties']['work']['properties']
         del fields['blocked_by']
+        fields.pop('automatic_return', None)  # also absent in that pre-upgrade offer
         tool = json.loads(json.dumps(tool))  # checkpoint boundary
         old = llm.tools_to_openai([tool])[0]['function']['parameters']
         short, extended, empty = old['properties']['work']['anyOf']

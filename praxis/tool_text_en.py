@@ -46,12 +46,11 @@ def sha8(text: str) -> str:
 # Кириллица, которая остаётся В ПЕРЕВОДЕ намеренно: это не проза, а ЛИТЕРАЛЫ, которые она
 # видит в собственном кадре и по которым сверяется. Перевести их значило бы заставить схему
 # врать про кадр: маркер обреза в ленте выглядит именно так, раздел досье называется именно
-# так, ярус ящика озаглавлен именно так, а время в листинге печатается её словами.
+# так, а время в листинге печатается её словами.
 # Список закрытый: всё, чего в нём нет, в описаниях должно быть по-английски.
 ALLOWED_LITERALS = (
     "[ОБРЕЗАНО: …]",      # group_context: маркер обрезанной строки ленты
     "сегодня 16:13",      # fs_ls: как печатается время её часами
-    "# Почтовый ящик",    # mail_read: заголовок яруса кадра
 )
 
 
@@ -237,11 +236,9 @@ EN: dict[str, dict] = {
                         "and your notes, not messages")},
     },
     "search_private_messages": {
-        "d": ("Explicitly search text across your own Telegram DMs. Nothing from DMs enters "
-              "ordinary context by itself: this hand runs only when you actually need the "
-              "search. Results are internal memory; the outbound advisor checks whether you "
-              "are disclosing sensitive personal or cross-chat information to the current "
-              "audience."),
+        "d": ("Explicitly search text across your own Telegram DMs. Results are internal memory. "
+              "You decide what to disclose to this audience; there is no automatic check "
+              "for other people's private information."),
         "p": {"query": "words or a phrase to search for",
               "limit": "how many results, 1-40 (default 20)"},
     },
@@ -683,12 +680,6 @@ EN: dict[str, dict] = {
               "max_results": "how many results, 1-12 (default 8)",
               "freshness": "only recent: day, week or month"},
     },
-    "mail_read": {
-        "d": ("Read one incoming letter by its short hash from the '# Почтовый ящик' index. "
-              "You only see what is in the box; you cannot poll — the index is your "
-              "knowledge of it. Returns the body."),
-        "p": {"hash": "short hash from the mailbox index"},
-    },
     "mail_draft_reply": {"p": {"hash": "short hash of the letter you are replying to"}},
     "send_email": {"p": {"subject": "subject line", "body": "the letter itself"}},
 }
@@ -710,7 +701,6 @@ BASE_SHA: dict[str, str] = {
 
     "journal": "a08afab7",
     "list_active_runs": "cfa9d0b6",
-    "mail_read": "bac05427",
     "manage_appetite": "4a190143",
 
 
@@ -738,7 +728,7 @@ BASE_SHA: dict[str, str] = {
     "restart_self": "28f18f81",
     "preview_reply": "da5ef5e8",
     "search_chats": "459f6478",
-    "search_private_messages": "22fcf861",
+    "search_private_messages": "f683bc59",
 
     "shell": "9ca80d1b",
     "voice_message": "6d240bef",

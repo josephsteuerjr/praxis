@@ -97,7 +97,8 @@ def prepare(*, ctx, selection, history, user_msg, messages, system, tools,
         # original renderer authoritative rather than guessing a new attachment.
         if not rows or any(row.get('service') for row in rows):
             return None
-        expected_history, expected_current = dialogue_projection.epoch_dialogue(rows)
+        view = dialogue_projection.presentation_rows(selection)
+        expected_history, expected_current = dialogue_projection.epoch_dialogue(view)
         if authored_group:
             import group_compaction
             expected_history, expected_current, _ = group_compaction.project(
@@ -120,7 +121,9 @@ def prepare(*, ctx, selection, history, user_msg, messages, system, tools,
         reused = 0
         # A saved first input includes the old range, urgency and moving end
         # marker. Only count the common prefix; never paste that input back.
-        canonical = authored_group or context_policy.read()['continuation_mode'] == 'canonical'
+        canonical = (authored_group or 'store_cut' in selection or bool(selection.get('late_joins'))
+                     or bool(selection.get('removed_mids'))
+                     or context_policy.read()['continuation_mode'] == 'canonical')
         schema = CANONICAL_SCHEMA if canonical else SCHEMA
         path = _path(ctx.chat_id)
         with frame_epoch.tape_store_guard(ctx.chat_id):
@@ -141,7 +144,7 @@ def prepare(*, ctx, selection, history, user_msg, messages, system, tools,
             # Re-render ONLY newly admitted source rows. Requiring an accepted
             # assistant occurrence avoids promoting an undelivered draft or
             # duplicating the old pending input after a silent/failed turn.
-            suffix = rows[len(saved['rows']):]
+            suffix = view[len(saved['rows']):]
             appended_history, current = dialogue_projection.epoch_dialogue(suffix)
             if not canonical and appended_history and current == expected_current:
                 projected = (copy.deepcopy(saved['messages'])

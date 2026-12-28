@@ -99,7 +99,7 @@ class Packing(unittest.TestCase):
         self.start()
         self.assertEqual(rt._read(self.request)['max_iters'], 0)
         state = self.run_critic()
-        self.assertEqual(state['review_book']['protocol'], w.PACKED)
+        self.assertEqual(state['review_book']['protocol'], w.CURRENT)
         self.assertEqual(state['max_iters'], 40)
         self.assertLessEqual(state['iteration'], state['max_iters'])
         self.assertEqual(state['iteration'], len(self.sdk.requests))
@@ -217,6 +217,10 @@ class Packing(unittest.TestCase):
         self.assertTrue(book['awaiting_note'])
         self.assertEqual(book['reads']['candidate/code.py']['ranges'], [[0, 8000]])
         self.assertEqual(state['model_stop_reason'], 'review_iteration_limit')
+        interrupted = review.status(self.tid, self.rid)['critics'][0]
+        self.assertEqual(interrupted['stop_reason'], 'review_iteration_limit')
+        self.assertEqual(interrupted['unverified_notes']['memo'], book['memo'])
+        self.assertNotIn('report', interrupted)
         self.assertEqual(review.status(self.tid, self.rid)['verdict'], 'insufficient')
 
     def test_holes_and_correction_preserve_unassessed_pack(self):

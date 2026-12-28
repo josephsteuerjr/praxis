@@ -78,7 +78,7 @@ class WorkerHandsContract(unittest.TestCase):
             run.assert_called_once_with("chosen")
             self.assertTrue(get.call_args_list)
             self.assertTrue(all(call.args == ("chosen",) for call in get.call_args_list))
-            update.assert_called_once_with("chosen", tests=gate)
+            update.assert_not_called()  # run_tests records the observation; polling cannot rewrite the decision
             list_items.assert_not_called()
             submit.assert_not_called()
             recover.assert_not_called()

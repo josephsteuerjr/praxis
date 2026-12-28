@@ -195,9 +195,15 @@ def _test_note(item: dict) -> str:
     state = selfdev.test_status(tests)
     return {
         "passed": f"зелёные; {summary}",
-        "timed_out": f"пропущены по таймауту; {summary}",
+        "timed_out": f"прерваны по таймауту; {summary}",
+        "skipped": f"явно пропущены; {summary}",
+        "running": f"идут; {summary}",
+        "not_started": f"не начались; {summary}",
+        "incomplete": f"не завершены; {summary}",
+        "stale": f"устарели; {summary}",
+        "failed": f"красные; {summary}",
         "not_run": "не запускались",
-    }.get(state, f"красные; {summary}")
+    }.get(state, f"результат не подтверждён; {summary}")
 
 
 def proposal_card(item: dict) -> str:

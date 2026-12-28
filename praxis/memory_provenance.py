@@ -828,7 +828,7 @@ def _write_private(target: Path, tag: bytes, *, create=False) -> None:
 
 
 class _EventCounts(dict):
-    """Counts for one day, with a proof of the complete decoded input to splitlines."""
+    """Counts for one day, with a proof of the complete decoded JSONL input."""
 
     __slots__ = ("prefix", "admitted")
     prefix: tuple[int, bytes] | None
@@ -858,7 +858,7 @@ def _event_file_index(path: Path, *, previous=None, strict_io=False
             # A returned evidence row is mutable. Reuse validation decisions,
             # never its object or values. Read *all* fields from the authenticated
             # bytes, including nested metadata, in their original line order.
-            prior_lines = text[:n].splitlines()
+            prior_lines = text[:n].split('\n')[:-1]  # only LF-terminated prefixes qualify
             prior_count = len(prior_lines)
             counts.admitted.extend(previous[0].admitted)
             for position in counts.admitted:
@@ -868,10 +868,13 @@ def _event_file_index(path: Path, *, previous=None, strict_io=False
     counts.prefix = ((len(text), hashlib.sha256(text.encode("utf-8")).digest())
                      if text.endswith("\n") else None)
     # Only complete days, only a cold parse. The digest covers precisely the
-    # strict UTF-8 input after universal newline decoding, before splitlines.
+    # strict UTF-8 input after universal newline decoding. Older valid JSON
+    # strings can contain literal U+2028, U+2029 or NEL; these are NOT rows.
     proof = (_day_tag(path, counts.prefix[1])
              if strict_io and previous is None and counts.prefix else None)
-    lines = text[start:].splitlines()
+    lines = text[start:].split('\n')
+    if lines[-1] == '':
+        lines.pop()
     if proof and proof[2]:
         global _VERIFIED_DAY_HITS
         try:

@@ -50,6 +50,7 @@ STATE = BASE / "memory" / ".boot.json"
 JOURNAL_DIR = BASE / "memory" / "journal"
 
 RESTART_CODE = 42
+MEMORY_UNAVAILABLE = 78  # mtproto_runner: service could not open its verified cut
 CORE_MODULES = ["agent", "consolidate", "heartbeat", "mtproto_runner", "matrix_adapter"]
 PANIC_SENTINEL = BASE / "memory" / ".panic"
 
@@ -82,10 +83,89 @@ def head_sha() -> str:
 
 def rollback(sha: str) -> bool:
     try:
+        # A code-only downgrade past the reader/writer protocol would start
+        # an old runner over stale cursors while mailbot still owns SQLite.
+        # Remain self-contained even if the candidate cannot be imported.
+        state = BASE / 'memory' / '.state'
+        try:
+            marker = (state / 'forks.mode').read_bytes()
+        except FileNotFoundError:
+            try:
+                enrolled = (state / 'forks.service').stat().st_size
+            except FileNotFoundError:
+                enrolled = 0
+            witnesses = ('forks.epoch', 'forks.archive-only.json', 'forks.dated.json')
+            if enrolled or any((state / name).exists() for name in witnesses):
+                log.critical('Missing memory mode; restore marker before code rollback')
+                return False
+            marker = b'legacy\n'
+        if marker != b'legacy\n' and (marker != b'active\n' or
+                _git('cat-file', '-e', f'{sha}:forks_service.py').returncode != 0 or
+                not _same_memory_format(sha)):
+            log.critical('Code-only rollback incompatible with memory mode; '
+                         'stop all writers and run forks_service rollback --offline first')
+            return False
+        # A same-format SQL reader may still lack the safe return to files.
+        # Check the target tree, not the (possibly broken) working copy.
+        if (_has_preserved_edits(state) and
+                _git('cat-file', '-e', f'{sha}:forks_file_view.py').returncode != 0):
+            log.critical('Code-only rollback lacks the file reader for preserved edits')
+            return False
         return _git("reset", "--hard", sha).returncode == 0
     except Exception:
         log.warning("rollback на %s не удался", sha, exc_info=True)
         return False
+
+
+def _has_preserved_edits(state):
+    """Standalone check of forks_dated.receipt and forks_service._archive_cut.
+
+    Receipt loss or corruption must not count as an empty set of pins.
+    """
+    import hashlib
+
+    def read(name):
+        try:
+            return (state / name).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    pin = read('forks.service')
+    raw = read('forks.dated.json')
+    archive = read('forks.archive-only.json')
+    seal = json.loads(archive) if archive is not None else {}
+    if not isinstance(seal, dict) or (archive is None and (state / 'forks.epoch').exists()):
+        raise ValueError('Missing or invalid archive-only receipt; reconcile offline')
+    if raw is None and pin in (None, b'', b'enrolled\n') and ':dated:' not in seal:
+        return False
+    digest = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    if (not digest or pin != f'dated-v4:{digest}\n'.encode('ascii') or
+            seal.get(':dated:') != digest):
+        raise ValueError('Missing or inconsistent dated receipt; reconcile offline')
+    data = json.loads(raw)
+    held = data.get('unconfirmed', [])
+    if data.get('schema') != 'praxis.forks.dated.v4' or not isinstance(held, list):
+        raise ValueError('Unknown dated receipt; reconcile offline')
+    return bool(held)
+
+
+def _same_memory_format(sha):
+    # Never import a candidate to discover whether it can read the active DB.
+    import ast
+    def version(source):
+        values = [ast.literal_eval(n.value) for n in ast.parse(source).body
+                  if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'VERSION'
+                                                       for t in n.targets)]
+        return values[0] if len(values) == 1 and type(values[0]) is int else None
+    target = _git('show', f'{sha}:forks_runtime.py')
+    # The working tree may itself have failed preflight. Only the admitted
+    # database, including committed WAL pages, tells us its format.
+    import sqlite3
+    from contextlib import closing
+    path = BASE / 'memory' / '.state' / 'forks2.sqlite3'
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        current, = db.execute('PRAGMA user_version').fetchone()
+    return current > 0 and target.returncode == 0 and version(target.stdout) == current
 
 
 def load_state() -> dict:
@@ -351,6 +431,8 @@ def run() -> None:
                 if rollback(target):
                     journal(f"откатила свою правку {head}: код не прошёл preflight — {err}. "
                             f"Вернулась на {target}. Посмотреть, что я сломала: git show {head}")
+                else:
+                    time.sleep(stuck_sleep)
                 state["early_fails"] = 0
                 save_state(state)
                 continue
@@ -368,6 +450,13 @@ def run() -> None:
         # Раннер уже сжат самим subprocess.run — здесь остаются только его осиротевшие дети.
         _reap_orphans()
 
+        if rc == MEMORY_UNAVAILABLE:
+            # Neither the time spent verifying a large store nor refusal to
+            # serve a stale one is evidence about the candidate's health.
+            log.error('Memory service unavailable; not marking good or rolling back code')
+            time.sleep(stuck_sleep)
+            continue
+
         d = decide_after(rc, elapsed, launch_sha, state.get("last_good"),
                          int(state.get("early_fails", 0)), grace, max_fails)
         state["early_fails"] = d["early_fails"]
@@ -381,6 +470,8 @@ def run() -> None:
             if rollback(d["to"]):
                 journal(f"моя правка {d['bad']} падает на старте (rc={rc}, прожила {elapsed:.0f}s) — "
                         f"откатила на {d['to']}. Посмотреть diff: git show {d['bad']}")
+            else:
+                time.sleep(stuck_sleep)
         save_state(state)
 
 

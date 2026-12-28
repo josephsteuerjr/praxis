@@ -116,9 +116,23 @@ def _write(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def read_record(path: Path) -> object:
+    """Read a complete operation JSON file, without building two I/O wrappers.
+
+    admin.status reads two small files per settled operation. Keep strict UTF-8
+    and read_text's universal newlines (including JSON error positions); no
+    remembered state, not even for terminal operations. Callers own errors.
+    """
+    with path.open("rb", buffering=0) as source:
+        text = source.read().decode("utf-8")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return json.loads(text)
+
+
 def _read(path: Path) -> dict:
     try:
-        d = json.loads(path.read_text(encoding="utf-8"))
+        d = read_record(path)
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}

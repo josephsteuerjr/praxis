@@ -26,6 +26,11 @@
     python praxis_test_parallel.py --jobs 4
     python praxis_test_parallel.py --verify        # + контрольный последовательный прогон
     python praxis_test_parallel.py test_turns test_rails_truth
+    python -I -B praxis_test_parallel.py --battery --jobs 8 --result-json /tmp/battery.json
+
+`--battery` — отдельный вход selfdev: всё дерево из cwd, unittest + pytest,
+доказательство по идентификаторам, без чтения и записи истории длительностей.
+Режимы выше по-прежнему запускают только unittest из каталога раннера.
 """
 from __future__ import annotations
 
@@ -254,6 +259,14 @@ def _show_incomplete(rows: list[dict]) -> None:
 
 
 def main() -> int:
+    if "--battery" in sys.argv or "--battery-worker" in sys.argv:
+        # -I excludes *both* the checkout and this pinned harness directory.
+        sys.path.insert(0, str(REPO))
+        # The script normally exists only as __main__. Resolve ordinary
+        # imports to this very copy too, before adding the candidate path.
+        sys.modules['praxis_test_parallel'] = sys.modules[__name__]
+        import _praxis_battery
+        return _praxis_battery.main(Path(__file__).resolve())
     if "--run-shard" in sys.argv:
         return run_shard_here(sys.argv[sys.argv.index("--run-shard") + 1].split(","))
 

@@ -88,6 +88,9 @@ def _derived_pins(env) -> dict:
         # поведение. Новое поведение прибито отдельно (test_room_memory_2509, env=on явно).
         "PRAXIS_FOLD_OFFER": "off",
         "PRAXIS_SERVERD_RUN": str(base / "no-serverd"),
+        # brokerops.configure(previous) recreates the saved directory during
+        # cleanup. Never let a test point that operation at /opt/praxis-serverd.
+        "PRAXIS_SERVERD_STATE": str(base / "serverd-state"),
         "TELEGRAM_SESSION": str(base / "praxis_test_session"),
     }
 

@@ -115,6 +115,8 @@ def provider(*args, **kwargs):
 def cold_provider(brief, wire):
     system = wire["system"]
     root = Path(re.search(r"^Exact task workspace address: (.*)$", system, re.M).group(1))
+    readers = brief.startswith('cold-read-')
+    brief = brief.replace('cold-read-', 'cold-')
     with (root / (brief + ".wire")).open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(dict(pid=os.getpid(), system=system, messages=wire["messages"]),
                                 ensure_ascii=False) + "\n")
@@ -122,6 +124,8 @@ def cold_provider(brief, wire):
                and isinstance(msg["content"], list) for item in msg["content"]
                if item.get("type") == "tool_result"]
     n = len(results)
+    if readers and brief != 'cold-parent':
+        assert 'edit' not in {schema['name'] for schema in wire['tools']}
     if brief == "cold-leaf":
         if not n:
             (root / "leaf-entered").touch()
@@ -129,6 +133,8 @@ def cold_provider(brief, wire):
             while not (root / "release-leaf").exists():
                 assert time.monotonic() < deadline, "fixture failed to release leaf"
                 time.sleep(.02)
+            if readers:
+                return tool('inspect', action='read', path='serial.txt')
             return tool("edit", action="replace", path="serial.txt", old="PM", new="PML")
         return reply("leaf settled")
     if brief not in {"cold-parent", "cold-middle"}:
@@ -137,12 +143,19 @@ def cold_provider(brief, wire):
     if not n:
         if parent:
             return tool("edit", action="write", path="serial.txt", content="P")
+        if readers:
+            return tool('inspect', action='read', path='serial.txt')
         return tool("edit", action="replace", path="serial.txt", old="P", new="PM")
     if n == 1:
+        if readers:
+            return tool('delegate', action='spawn', role='scout' if parent else 'reviewer',
+                        brief='cold-read-middle' if parent else 'cold-read-leaf')
         return tool("delegate", action="spawn", role="worker",
                     brief="cold-middle" if parent else "cold-leaf", success_criteria=["STAND-CHILD-CRITERION"])
     child = re.search(r"agent-[0-9a-f]{8}", results[1]).group()
     if n == 2:
+        if readers:
+            assert results[1].startswith('Queued ') and 'slots exhausted' in results[1], results[1]
         return tool("delegate", action="wait", agent_id=child)
     settled = json.loads(results[2])
     assert settled["status"] == "settled" and settled["agent_id"] == child, settled
@@ -152,6 +165,10 @@ def cold_provider(brief, wire):
                     result_sha256=settled["result_sha256"], disposition="integrated")
     if n == 4:
         assert json.loads(results[3])["disposition"] == "integrated"
+        if readers:
+            if not parent:
+                return tool('inspect', action='read', path='serial.txt')
+            return tool('edit', action='replace', path='serial.txt', old='P', new='PP')
         return tool("edit", action="replace", path="serial.txt",
                     old="PMLM" if parent else "PML", new="PMLMP" if parent else "PMLM")
     return reply("parent settled" if parent else "middle settled")
@@ -286,6 +303,25 @@ class TeamConsumers:
         kinds = [r["kind"] for r in events]
         self.assertLess(kinds.index("worker_yielded"), kinds.index("worker_reacquired"))
 
+    def test_one_slot_worker_scout_reviewer_chain(self):
+        forge._save_task(dict(forge.get(self.tid), max_active_workers=1))
+        (self.root / 'release-leaf').touch()
+        started = forge.agent(self.tid, 'spawn', brief='cold-read-parent')
+        aid = re.search(r'agent-[0-9a-f]{8}', started).group()
+        for role, answer in [('worker', 'parent settled'), ('scout', 'middle settled'), ('reviewer', 'leaf settled')]:
+            result = self.wait_result(aid)
+            self.assertEqual((result['role'], result['result']), (role, answer))
+            if role != 'reviewer':
+                self.assertEqual(result['iters_used'], 6)
+                wait = json.loads(result['trace'][2]['output'])
+                child = self.directory / 'agents' / wait['agent_id']
+                self.assertEqual(wait['result_sha256'], forge._result_identity(child/'result.json'))
+                self.assertEqual(forge._parent_of(self.tid, child.name), aid)
+                self.assertEqual(forge._read_json(child.parent/aid/'handoff.json')['state'], 'returned')
+                aid = child.name
+        self.assertEqual((self.root/'serial.txt').read_text(), 'PP')
+        self.assertEqual(len(forge._units(self.tid, 'agents')), 3)
+
     def test_coordinator_parallel_reads_review_repair_accept_dependent(self):
         plan = [{"id": "read-a", "role": "scout", "brief": "read-a"},
                 {"id": "read-b", "role": "scout", "brief": "read-b"},
@@ -369,6 +405,9 @@ class ProcessTeam(TeamConsumers, unittest.TestCase):
 class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
     process_mode = True
 
+    def test_one_slot_worker_scout_reviewer_chain(self):
+        self.exercise_wait(outage=False, readers=True)
+
     def test_same_logical_worker_returns_after_parent_and_child_owner_exit(self):
         self.exercise_wait(outage=False)
 
@@ -378,11 +417,11 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
     def test_post_spawn_log_close_failure_does_not_publish_terminal(self):
         self.exercise_wait(outage=2)
 
-    def exercise_wait(self, *, outage):
+    def exercise_wait(self, *, outage, readers=False):
         task = {**forge.get(self.tid), "goal": "STAND-EXACT-WORK", "base_commit": "a" * 40,
                 "max_active_workers": 1, "success_criteria": ["STAND-EXACT-CRITERION"]}
         forge._save_task(task)
-        started = forge.agent(self.tid, "spawn", brief="cold-parent", sources=[{
+        started = forge.agent(self.tid, "spawn", brief="cold-read-parent" if readers else "cold-parent", sources=[{
             "path": "seed.txt", "sha256": forge._hash(self.root / "seed.txt", full=True)}])
         self.assertRegex(started, r"agent-[0-9a-f]{8}", started)
         aid = re.search(r"agent-[0-9a-f]{8}", started).group()
@@ -406,7 +445,7 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
         forge._RUNNERS[pids[parent]].wait(timeout=6)
         for unit in (parent, middle):
             self.assertTrue(forge._writer_ended(unit))
-        self.assertEqual((self.root / "serial.txt").read_text(), "PM")
+        self.assertEqual((self.root / "serial.txt").read_text(), "P" if readers else "PM")
         # Different work can settle first; it is not a substitute for the selected leaf.
         other = self.root / "memory" / ".forge" / "tasks" / "code-neighbor" / "agents" / "agent-99999999"
         forge._atomic_json(other / "result.json", {"status": "done", "result": "NEIGHBOR-RESULT"})
@@ -429,7 +468,7 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
             )
             self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self.assertEqual(self.wait_result(aid)["result"], "parent settled")
-        self.assertEqual((self.root / "serial.txt").read_text(), "PMLMP")
+        self.assertEqual((self.root / "serial.txt").read_text(), "PP" if readers else "PMLMP")
         self.assertEqual({p.name for p in units.iterdir()}, {aid, middle.name, leaf_id})
         for brief, unit, waiting in (("cold-parent", parent, parent_wait), ("cold-middle", middle, middle_wait)):
             wire = [json.loads(line) for line in (self.root / (brief + ".wire")).read_text(encoding="utf-8").splitlines()]
@@ -451,7 +490,7 @@ class ColdWaitRecovery(TeamConsumers, unittest.TestCase):
             self.assertEqual(json.loads(exact["content"])["agent_id"], waiting["child_unit_id"])
         self.assertIn("consumer source", (self.root / "cold-parent.wire").read_text(encoding="utf-8"))
         self.assertNotIn("CHANGED-LIVE-SOURCE", (self.root / "cold-parent.wire").read_text(encoding="utf-8"))
-        if os.environ.get("PRAXIS_STAND_ROLLBACK") == "1":
+        if not readers and os.environ.get("PRAXIS_STAND_ROLLBACK") == "1":
             self.rehearse_post_drain_rollback(units)
 
     def assert_start_gap_held(self, middle, checkpoint, args):

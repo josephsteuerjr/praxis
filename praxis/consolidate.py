@@ -500,6 +500,13 @@ def run(days: list[str] | None = None, force: bool = False) -> str:
     mutation.  Legacy explicit migration helpers remain callable, but durable
     scheduled formation belongs to :mod:`formation`.
     """
+    import forks_runtime
+    if forks_runtime.active() is not None:
+        # Neither consume legacy journal markers nor walk the entire directory
+        # to mark a disabled rebuild as complete. Rollback can still run it.
+        return ("Forks: ручной индекс обновляется при записи; полная карта и legacy-индекс "
+                "обслуживаются отдельно вне проекции; автопереносов в durable memory: 0; "
+                "normative mutations: 0.")
     marks = _load_marks()
     if days is None:
         days = [d for d in _journal_days() if force or d not in marks]

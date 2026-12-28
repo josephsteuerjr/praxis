@@ -148,7 +148,7 @@ def _forge(fs, tid, run, _now, focused):
     out['result_delivery'] = work['delivery']
     if work['author_phase'] != out['state']:
         out['author_phase'] = work['author_phase']
-    if work['author_phase'] == 'blocked':
+    if work.get('automatic_return') is False:
         out['automatic_return'] = False
     if item.get('source_state'):
         out['source_state'] = item['source_state']

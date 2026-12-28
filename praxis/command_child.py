@@ -85,7 +85,7 @@ class _DiagnosticOutput:
 
 def _demote(uid, gid, libc):
     """Irrevocably drop the candidate, never the root subreaper."""
-    if libc.prctl(24, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS
+    if libc.prctl(38, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS (linux/prctl.h)
         raise OSError(ctypes.get_errno(), "PR_SET_NO_NEW_PRIVS")
     os.setgroups([])
     os.setgid(gid)
@@ -95,7 +95,7 @@ def _demote(uid, gid, libc):
 
 def _atomic(path, value):
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value), encoding="utf-8")
+    temporary.write_text(json.dumps(value, separators=(",", ":")), encoding="utf-8")
     temporary.replace(path)
 
 
@@ -186,7 +186,9 @@ def main(path):
         if output_write is not None:
             os.close(output_write)
             output_write = None
-    except OSError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
+        # CPython reports a failed preexec_fn as SubprocessError. No command
+        # ran; still go through waitpid/ECHILD before publishing settlement.
         # Do not let an unavailable diagnostic sink prevent settlement on launch failure.
         launch_error = f"command launch failed: {exc}\n"
         leader = None
@@ -239,7 +241,7 @@ def main(path):
             if not chunk:
                 evidence_eof = True
                 return
-            if len(evidence) + len(chunk) > _RESULT_LIMIT:
+            if len(evidence) + len(chunk) > (8 * 1024 * 1024 if external_runner else _RESULT_LIMIT):
                 evidence_overflow = True
                 evidence.clear()
                 evidence_eof = True
@@ -312,7 +314,7 @@ def main(path):
                 summary = json.loads(bytes(evidence).decode("utf-8"))
                 if not isinstance(summary, dict):
                     raise ValueError("execution summary is not an object")
-            except (UnicodeError, ValueError) as exc:
+            except (UnicodeError, ValueError, RecursionError) as exc:
                 error = f"invalid execution summary: {type(exc).__name__}"
         try:
             _atomic(directory / "execution.json", {

@@ -63,7 +63,7 @@ class ScheduledWakeCaptureTests(unittest.TestCase):
         task = self._task()
         state, seed = live.adopt_scheduled_wake(task)
         self.assertIsNotNone(state)
-        self.assertEqual(seed, 'Ты просила разбудить себя вот с чем: wake seed\n\n[твой будильник]')
+        self.assertEqual(seed, 'wake seed\n\n[расписание: wake, author=praxis]')
         self.assertIs(state, state)
         self.assertEqual(len(state.ledger.snapshot()['receipts']), 1)
         self.assertIsNone(live.capture_scheduled_wake(task, 'another rendering of the same intent'))
@@ -148,7 +148,7 @@ class ScheduledWakeCaptureTests(unittest.TestCase):
         selected = []
 
         def voice(seed, history, **kwargs):
-            self.assertEqual(seed, 'Ты просила разбудить себя вот с чем: wake seed\n\n[твой будильник]')
+            self.assertEqual(seed, 'wake seed\n\n[расписание: wake, author=praxis]')
             state = agent._KEAT_CAPTURE_STATE.get()
             messages = [{'role': 'user', 'content': seed}]
             with live.bind_turn(state, messages):
@@ -367,8 +367,8 @@ class ScheduledWakeCaptureTests(unittest.TestCase):
              patch.object(agent, '_self_intent_eligible', return_value=False):
             self.assertEqual(agent.wake_turn('wake seed', source_id=task), 'answer')
         self.assertEqual(voice.call_args.args[0],
-                         'Ты просила разбудить себя вот с чем: wake seed\n\n'
-                         '[твой будильник; Telegram открыт — связь живая]')
+                         'wake seed\n\n'
+                         '[расписание: wake, author=praxis; Telegram открыт — связь живая]')
 
     def test_agent_uses_preissued_state_without_runtime_recapture(self):
         state = live.capture_scheduled_wake({'task_id': '1234abcd', 'occurrence': 'one-shot'}, 'seed')

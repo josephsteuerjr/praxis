@@ -199,7 +199,7 @@ _VOID_PREFIX = "\x00void\x00"
 # заголовок. Ни один байт смысла при этом не теряется, но заголовок перестаёт кричать.
 _TIERS: tuple[tuple[str, str, str, str], ...] = (
     ("Canonical desire continuity", "ядро", "реестр воли", "активное и латентное"),
-    ("Mutable operational continuity", "прибор", "снято раннером на этом ходе", ""),
+    ("Mutable operational continuity", "прибор", "раннер: состояние и история", ""),
     ("Ранее в этом диалоге", "документ", "сводка компактирования", "то, что уехало за пределы last_n"),
     # ⚠ ЯРЛЫК ЭТОГО ТИРА ПЕРЕИМЕНОВАН НА ПРОДЕ 06.08, а таблица причин осталась со старым —
     # и тир молча получал `причина не названа`, то есть пятый вопрос по самому большому
@@ -225,7 +225,7 @@ _TIERS: tuple[tuple[str, str, str, str], ...] = (
     # «свежий срез» стояло над ДЕЛЬТОЙ пульса: mtproto_runner.py:5854 вырезает уже виденное,
     # то есть это не срез ящика, а то, что появилось с прошлого раза.
     ("Почтовый ящик", "документ", "индекс ящика",
-     "при почтовом событии или обращении; иначе локатор"),
+     "почтовое событие либо полный режим; иначе локатор"),
     ("Мои другие комнаты сейчас", "прибор", "живой съём комнат", "только owner-аудитория"),
     ("Кому я уже писала сегодня", "прибор", "журнал отправок", "сегодня"),
     # Тело этого тира иногда прямо говорит «сказать не могу» — обещать «виден до выбора»
@@ -997,7 +997,7 @@ def _speaker(ctx, speaker, snap: dict) -> tuple[Own, str]:
     # вопрос об ИДЕНТИФИКАЦИИ. Её слова: «`досье есть` — не эквивалент
     # `exact_transport_identity`: первое сообщает о памяти, второе — об основании
     # идентификации». Теперь два слота, и каждый отвечает за своё: кем этот аккаунт
-    # подтверждён и открыт ли по нему файл.
+    # подтверждён и есть ли по нему однозначная привязка. Это не обещание доставки тела.
     if principal is not None:
         bits.append(own(f"tg {principal}"))
         bits.append(own("личность установлена транспортом"))
@@ -1129,21 +1129,20 @@ def _dialogue(snap: dict) -> list[Own]:
 
 
 def _feed(ctx, snap: dict) -> tuple[Own, str]:
-    dialogue = _dialogue(snap)
+    bits = _dialogue(snap)
+    # The runner binds one immutable origin. Its rolling address book can
+    # include older traffic, omit the origin or contain several namesakes.
+    origin = getattr(ctx, "origin_message_id", None)
+    if isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
+        bits.append(own(f"основной повод хода: #{origin}"))
     targets = tuple(getattr(ctx, "reply_targets", ()) or ()) if ctx is not None else ()
     if not targets:
-        if dialogue:
+        if bits:
             # Ленты соседей нет, а сам разговор доставлен — молчать о нём было бы
             # четвёртым нулём: «до решения не дошли» там, где решение принято.
-            return DOT.join(dialogue + [own("карта адресных ответов этому ходу не собрана")]), ""
+            return DOT.join(bits + [own("карта адресных ответов этому ходу не собрана")]), ""
         return own("пусто: карта адресных ответов этому ходу не собрана"), "empty"
-    authors = {str(row[1]) for row in targets if len(row) > 1}
-    # 15.11.2026: «1 сообщение от 1 человека» стояло рядом с блоком текущего сообщения из
-    # восьми реплик, и она прочла его как описание всего блока. Это повод ЭТОГО хода
-    # (адресные входы, на которые можно ответить), а не объём ленты, — так и подписано.
-    bits = dialogue + [own("повод этого хода: "
-                           + _plural(len(targets), "сообщение", "сообщения", "сообщений")
-                           + " от " + _plural(len(authors), "человека", "человек", "человек"))]
+    bits.append(own("карта ответов: " + _plural(len(targets), "запись", "записи", "записей")))
     # В личке адресат задан каналом. addressed отражает сигнал маршрутизации,
     # а is_dm бывает True и у собственного пробуждения без собеседника.
     if getattr(ctx, "chat_id", None) is not None:
@@ -1153,8 +1152,6 @@ def _feed(ctx, snap: dict) -> tuple[Own, str]:
             bits.append(own("есть сигнал обращения ко мне"))
         else:
             bits.append(own("явный сигнал обращения ко мне не отмечен"))
-    if ctx is not None and not getattr(ctx, "is_dm", True) and len(authors) > 1:
-        bits.append(own("рядом идут чужие ветки"))
     return DOT.join(bits), ""
 
 
@@ -1180,11 +1177,8 @@ def _working(ctx, snap: dict) -> tuple[Own, str]:
     # лучше ассоциации».
     #
     threads = tuple(snap.get("addressed_threads") or ())
-    # 07.10: источник — addressed_threads.collect (proposal 05f8ad68): транспортное
-    # присутствие + principal → досье LOOPS + pending follow-ups. Строки несут чужой
-    # текст (выжимки sent_excerpt, формулировки нитей) — каждая через inline():
-    # перенос → ⟨CR⟩, «» → <>, SLOT_SEP недостижим, иначе реплика человека
-    # расщепляла бы слот кадра (BLOCK-дефект ревью 6aa57124).
+    # Только pending follow-ups. Текст адресата и выжимка проходят через inline(),
+    # чтобы их кавычки и переносы не образовали новый слот кадра.
     bits.append(DOT.join([inline(item) for item in threads]) if threads
                 else own("ожидающие ответа реплики не найдены в этой выборке · задачи Forge здесь не учитываются"))
     included, offered = snap.get("tiers_included"), snap.get("tiers_offered")

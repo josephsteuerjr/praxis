@@ -700,6 +700,7 @@ def run(depth: str | None = None) -> str:
         night_lines.append("ночной цикл честности: сбой блока (сырьё сохранено)")
     # --- конец шагов C1 ---------------------------------------------------- #
     service_turns.checkpoint("night", "night_memory")
+    import forks_runtime
     svs = consolidate.run()
     service_turns.checkpoint("night", "index")
     try:  # PASS 19: после forward harvest — итеративное копание по fresh compact frontier
@@ -782,11 +783,12 @@ def run(depth: str | None = None) -> str:
         log.exception("сон: инвентаризация компьютера упала")
         inventory_line = "сбой"
     service_turns.checkpoint("night", "inventory")
-    try:
-        import memory_catalog
-        memory_catalog.rebuild()
-    except Exception:
-        log.exception("сон: карта памяти не пересобралась")
+    if forks_runtime.active() is None:
+        try:
+            import memory_catalog
+            memory_catalog.rebuild()
+        except Exception:
+            log.exception("сон: карта памяти не пересобралась")
     service_turns.checkpoint("night", "catalog")
     try:  # 12.09: ретенция прогонов — снимки старше недели, события старше 60 дней
         import runs_prune

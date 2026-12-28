@@ -107,6 +107,35 @@ def require_servable(selection):
                        ("chat", "scope", "capacity", "complete", "n", "summary_policy")})
 
 
+def _dialogue_order(rows, peer_id):
+    """Telegram supergroups share one sequence of message numbers. Incoming
+    timestamps have second precision, local send receipts fractional seconds.
+    Break ties only among original messages of this peer within one second.
+    Never reorder journal records, edits, placeholders or the frozen prefix.
+    """
+    if not str(peer_id).startswith('-100'):
+        return rows
+    from itertools import groupby
+    from memory_life import _epoch
+
+    def second(row):
+        mid = str(row.get('source_id') or '')
+        if (row.get('source') == 'telegram' and not row.get('state_residual')
+                and str(row.get('chat')).partition('__topic__')[0] == str(peer_id)
+                and mid.isascii() and mid.isdecimal() and len(mid) <= 19 and int(mid) > 0):
+            ts = _epoch(row.get('ts'))
+            if 0 < ts < float('inf'):
+                return int(ts)
+
+    result = []
+    for key, group in groupby(rows, second):
+        batch = list(group)
+        if key is not None and len(batch) > 1:
+            batch.sort(key=lambda row: int(row['source_id']))
+        result.extend(batch)
+    return result
+
+
 def _hot_key(row):
     return hashlib.sha256(json.dumps(
         [row.get("id"), row.get("source_id"), row.get("direction"), row.get("line")],
@@ -115,6 +144,8 @@ def _hot_key(row):
 
 def _hot_key_of_rendered(rendered):
     """`_hot_key` of the life row a tape row was rendered from (`_hot_row`)."""
+    if rendered.get('disputed_hot_key'):
+        return rendered['disputed_hot_key']
     source = rendered.get("source") or {}
     return _hot_key(dict(id=source.get("id"), source_id=source.get("source_id"),
                          direction="out" if rendered.get("self") or rendered.get("other_topic") else "in",
@@ -241,7 +272,13 @@ _RECEIPT_LIMIT = 48 * 1024 * 1024
 
 def _read_for_prepare(chat_id):
     global _RECEIPT_CACHE
-    path = path_for(chat_id)
+    try:
+        path = path_for(chat_id)
+    except OSError:
+        # The namespace itself may be unreadable. A cache miss is safe;
+        # never substitute a legacy path for an inaccessible active one.
+        _RECEIPT_CACHE = None
+        return {}, None
     hit = _RECEIPT_CACHE
     if hit is None or hit[0] != path:
         return load(chat_id) or {}, None
@@ -260,7 +297,7 @@ def _read_for_prepare(chat_id):
     return record, hit
 
 
-def _save_prepared(path, record, hit):
+def _save_prepared(path, record, hit, *, reuse_unchanged=False):
     global _RECEIPT_CACHE
     tape = record["tape"]
     rows = tape["residuals"]
@@ -284,8 +321,14 @@ def _save_prepared(path, record, hit):
     if len(tail) > 2:
         body = body + (b"," if body else b"") + tail[1:-1]
     # Replace exactly one self-generated JSON string, never a user field.
-    marker = uuid.uuid4().hex
+    # Under the same epoch lock, an already verified receipt array plus an
+    # identical envelope is the exact file on disk. Don't join/copy the body
+    # or republish it on a repeated read by the offline owner.
+    compare = reuse_unchanged and hit is not None and len(rows) == len(prefix)
+    marker = hit[5] if compare else uuid.uuid4().hex
     header = encode(dict(record, tape=dict(tape, residuals=marker)))
+    if compare and header == hit[2]:
+        return
     token = encode(marker)
     if header.count(token) != 1:
         _write_atomic(path, encode(record))
@@ -298,7 +341,7 @@ def _save_prepared(path, record, hit):
         # Finish even optional work BEFORE publishing the new cursor.
         try:
             next_hit = (path, hashlib.sha256(payload).digest(), header,
-                        prefix + tuple(json.loads(tail)), body)
+                        prefix + tuple(json.loads(tail)), body, marker)
         except (ValueError, RecursionError, MemoryError):
             pass
     _write_atomic(path, payload)
@@ -311,6 +354,118 @@ def _save_envelope(path, record, hit):
         _save_prepared(path, record, hit)
     else:
         _write_atomic(path, json.dumps(record, ensure_ascii=False, indent=1))
+
+
+def _disputed_events(db, peer):
+    """Only the small pinned set. This does not import any other topic's text."""
+    import forks_archive
+    return {eid: mid for mid, eid in db.execute('''
+        SELECT DISTINCT a.mid,e.id FROM archive_receipt a INDEXED BY archive_disputed
+        CROSS JOIN ev e INDEXED BY ev_winner ON e.peer=a.peer AND e.mid=a.mid
+        WHERE a.peer=? AND a.revision=4 AND e.current=1 AND e.mid IS NOT NULL''', (str(peer),))
+        if forks_archive.disputed(db, peer, mid)}
+
+
+def _disputed_folds(db, peer, *, held=None):
+    """Follow only presentable parents; historical coverage itself never changes."""
+    if held is None:
+        held = _disputed_events(db, peer)
+    result = {}
+    for eid, mid in held.items():
+        for cid, in db.execute('''WITH RECURSIVE up(kind,id) AS (
+                VALUES ('event',?) UNION
+                SELECT 'fold',e.parent FROM up CROSS JOIN fold_edge e INDEXED BY fold_reverse
+                CROSS JOIN fold f ON f.id=e.parent
+                WHERE e.kind=up.kind AND e.source=up.id AND f.presentable=1)
+                SELECT id FROM up WHERE kind='fold' ''', (eid,)):
+            result.setdefault(cid, set()).add(mid)
+    return result
+
+
+def _file_disputed_folds(presentable, held):
+    """The file graph proves strictly increasing depth, even for rolling chains."""
+    result = {}
+    for cid in sorted(presentable, key=lambda key: presentable[key][0]['depth']):
+        meta = presentable[cid][0]
+        mids = {held[eid] for eid in meta['source_event_ids'] if eid in held}
+        for child in meta['source_compact_ids']:
+            mids.update(result.get(child, ()))
+        if mids:
+            result[cid] = mids
+    return result
+
+
+def _mark_summary_block(snapshot, meta, mids):
+    import group_context
+    import memory_life
+    head = memory_life._summary_block(meta, '').rstrip()
+    ids = ', '.join(f'#{m}' for m in sorted(mids))
+    marked = (head.replace('CURRENT RECAP', 'RECAP') + (f' {ids}: ' if ids else ' ')
+              + group_context.DISPUTED.rstrip())
+    snapshot['summary'] = snapshot['summary'].replace('\n\n' + head, '\n\n' + marked)
+
+
+def _mark_disputed_summary(db, peer, snapshot, held, wake):
+    """Mark only headers the scoped summary selected. Do not reselect or edit recaps."""
+    if not held or not snapshot['summary']:
+        return
+    import memory_life
+    for cid, mids in _disputed_folds(db, peer, held=held).items():
+        if f'\n\n[compact {cid} · ' not in snapshot['summary']:
+            continue
+        # Quoting another recap's header in the text of a selected one must
+        # not reveal a native address from a different place or forum topic.
+        body = db.execute('''SELECT b.display,o.place,o.origins FROM fold_origin o
+            JOIN fold_body b ON b.id=o.id WHERE o.id=? AND o.visible=1''', (cid,)).fetchone()
+        if not body:
+            continue
+        display, place, origins = body
+        if place != snapshot.get('shared_room'):
+            _, includes = memory_life._group_scope(wake)
+            if place != snapshot['place'] or not all(includes(c, m) for c, m in json.loads(origins).items()):
+                continue
+        _mark_summary_block(snapshot, json.loads(display), mids)
+
+
+def _file_presentation(snapshot, pins, presentable, *, wake, scope, scoped):
+    """Revoke frozen speech on a *peer-wide* change, not just on the next fold.
+
+    A local election can still show a superseded event when another topic owns
+    the deletion or newer edit. Never import that other topic's winner here.
+    """
+    import archive_repair
+    snapshot['boundary'] = archive_repair.digest([snapshot['boundary'], 'file-pins-v1', [
+        [mid, sorted(state.sources), state.deleted, state.disputed, (state.winner or {}).get('id')]
+        for mid, state in sorted(pins.items())]])
+    affected = {eid: mid for mid, eid, _, _ in snapshot['telegram_rows'] if mid in pins}
+    held = {eid: mid for eid, mid in affected.items() if pins[mid].disputed}
+    if held and snapshot['summary']:
+        # The summary may include a wider historical place. A warning on
+        # its recap must not disclose a neighbour's native message number.
+        def visible(mid):
+            event = pins[mid].winner
+            return event and (not scoped or _hot_place(
+                dict(chat=event['chat_id'], source_id=event['source_id']), chat_id=wake,
+                peer_id=scope['peer_id'], topic_id=scope['topic_id'], members=scope['members']) == 'in')
+
+        for cid, mids in _file_disputed_folds(presentable, held).items():
+            if f'\n\n[compact {cid} · ' in snapshot['summary']:
+                _mark_summary_block(snapshot, presentable[cid][0], {mid for mid in mids if visible(mid)})
+    hot = []
+    for row in snapshot['hot']:
+        mid = affected.get(row['id'])
+        if mid is None and row.get('state_residual') and str(row.get('source')).casefold() == 'telegram':
+            mid = _hot_message_id(row)
+        state = pins.get(mid)
+        if state:
+            if state.disputed and row.get('state_residual'):
+                # State-only rows need not have a unique (or any) event id.
+                row = dict(row, _file_dispute=mid)
+            elif not state.disputed and (row['id'] != state.winner['id'] or row.get('state_residual')):
+                continue
+        hot.append(row)
+    snapshot['hot'] = hot
+    return held
 
 
 def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
@@ -341,30 +496,89 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
     the raw archive, canonical events, coverage and the fold graph are untouched, and
     `selected["hot_scope"]` counts the current hot layer on every pass — rows shown,
     rows shown unproven, rows and chars left out — never their text.
-    A row already frozen into a tape is never removed from it.
+    Legacy v4 keeps frozen rows. With the SQL writer the durable ledger lives
+    in archive_receipt instead: reselect today's current hot layer and pending
+    in-scope receipts, never carry old speech or scope proofs across a cut.
     """
+    import forks_runtime
     import group_context
     import memory_life
+
+    def in_scope(raw):
+        return (whole_room or raw.get("topic_id") == topic_id
+                or members is not None and raw.get("topic_id") in members
+                or topic_id is not None and topic_id in
+                (raw.get("message_id"), raw.get("reply_to_message_id")))
 
     scope = dict(peer_id=str(peer_id), topic_id=topic_id, whole_room=bool(whole_room),
                  members=sorted(members, key=lambda item: (item is not None, item))
                  if members is not None else None,
                  thread_word=thread_word)
     with tape_store_guard(chat_id):
-        bootstrap = group_context.archive_cursor(peer_id)
+        store = forks_runtime.active()
         initial = None
         record, receipt_hit = _read_for_prepare(chat_id)
         old = record.get("tape") or {}
-        if old.get("v") != 4:
-            # Only new producer-stamped live evidence can recover a failed life
-            # write before bootstrap. Legacy/backfill is not inferred live.
-            initial = group_context.archive_occurrences(peer_id)
         joins = []
-        snapshot = memory_life.epoch_snapshot(
-            chat_id, summary_max_chars=summary_max_chars, tape_peer=peer_id, _joins=joins,
-            whole_topic=topic_id if whole_room else None)
+        joined_proofs = {}
+        display_only = set()
+        disputed_events = {}
+        pins = {}
+        scoped = not whole_room and hot_scope_proven(peer_id, topic_id)
+        if store is None:
+            import forks_service
+            bootstrap = group_context.archive_cursor(peer_id)
+            if old.get("v") != 4:
+                initial = group_context.archive_occurrences(peer_id)
+            batch = initial
+            # Read file pins and the scoped snapshot under the same reentrant
+            # room guard. Do not take the archive lock inside the Life guard.
+            legacy = forks_service._mode(memory_life.MEM_DIR) == 'legacy'
+            with (memory_life._state_write_guard(memory_life.place_key(chat_id))
+                  if legacy else contextlib.nullcontext()):
+                if legacy:
+                    import forks_file_view
+                    pins = forks_file_view.for_peer(peer_id)
+                presentable = {}
+                snapshot = memory_life.epoch_snapshot(
+                    chat_id, summary_max_chars=summary_max_chars, tape_peer=peer_id, _joins=joins,
+                    whole_topic=topic_id if whole_room else None,
+                    **({'_presentable': presentable} if any(s.disputed for s in pins.values()) else {}))
+            if pins:
+                disputed_events = _file_presentation(snapshot, pins, presentable, wake=str(chat_id),
+                                                      scope=scope, scoped=scoped)
+        else:
+            import forks_archive
+            with forks_archive.cut_guard(store, peer_id):
+                batch = forks_archive.batch(store, peer_id, topic_id, members, whole_room, in_scope=in_scope)
+                bootstrap = batch['cursor']
+                snapshot, joined = store.snapshot(
+                    chat_id, peer_id=peer_id, topic_id=topic_id, whole_room=whole_room,
+                    members=members, summary_max_chars=summary_max_chars,
+                    occurrences=batch['occurrences'])
+                disputed_events = _disputed_events(store.db, peer_id)
+                _mark_disputed_summary(store.db, peer_id, snapshot, disputed_events, str(chat_id))
+                # An in-scope receipt can display its exact current Life event
+                # even if another place owns it. Keep the fold snapshot intact.
+                compact_snapshot = snapshot
+                local = {r['id'] for r in snapshot['hot']}
+                extra = []
+                for eid, (row, proof) in batch['display'].items():
+                    if eid not in local:
+                        display_only.add(eid)
+                        extra.append(row)
+                    elif not scoped or _hot_place(row, chat_id=chat_id, peer_id=peer_id,
+                                                  topic_id=topic_id, members=members) != 'out':
+                        continue
+                    joined_proofs[_hot_key(row)] = proof
+                if extra:
+                    snapshot = dict(snapshot, hot=sorted(snapshot['hot'] + extra,
+                                    key=lambda r: (memory_life._epoch(r['ts']), r['id'])))
+                cut = forks_archive.store_cut(store, chat_id, peer_id)
+            joins.append(joined)
         import archive_repair
-        archive_compacts = archive_repair.receipts(peer_id, _frame=True)
+        archive_compacts = (archive_repair.receipts(peer_id, _frame=True) if store is None else
+                            archive_repair.selected_receipts(store, peer_id, batch['occurrences']))
         if archive_compacts:
             snapshot["boundary"] = archive_repair.digest([
                 snapshot["boundary"], [[r["selection"], r["body_sha256"]] for r in archive_compacts]])
@@ -373,7 +587,9 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
         same = (old.get("v") == 4 and old.get("boundary") == snapshot["boundary"]
                 and old.get("scope") == scope and old.get("flip_id") == record.get("pending_id")
                 and old.get("summary_policy") == summary_policy)
-        if same:
+        if same and store is not None:
+            tape = dict(old, rows=[], seen_hot=[], residuals=[], gaps=[])
+        elif same:
             # load() returned a fresh JSON tree, private to this locked transaction.
             # Only the returned selection needs detaching from the store.
             tape = old
@@ -410,10 +626,10 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                     lineage.setdefault(mid, []).append(eid)
                     if is_delete:
                         deleted.add(mid)
-        hot = {str(r["id"]): r for r in snapshot["hot"] if not r.get("state_residual")}
+        ordered = _dialogue_order(snapshot['hot'], peer_id)
+        hot = {str(r["id"]): r for r in ordered if not r.get("state_residual")}
         seen = set(tape["seen_hot"])
         # Hot rows follow the wake's scope only where the room is a proven forum.
-        scoped = not whole_room and hot_scope_proven(peer_id, topic_id)
         verdicts = {}
         hot_keys = {}
 
@@ -422,8 +638,7 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
             if key not in hot_keys:
                 hot_keys[key] = _hot_key(row)
             return hot_keys[key]
-        joined_proofs = {}
-        if old.get("scope") == scope:
+        if store is None and old.get("scope") == scope:
             for rendered in old.get("rows", []):
                 proof = rendered.get("scope_join")
                 if proof:
@@ -452,25 +667,42 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
             if scoped and not joined and verdict_of(row, identity) == "out":
                 return  # another place of the room: kept in the canon, only not displayed
             rendered = _hot_row(row)
-            if (snapshot.get("shared_room") and rendered["self"]
+            if ((snapshot.get("shared_room") or row.get('id') in display_only) and rendered["self"]
                     and str(row.get("chat")) != str(chat_id)):
                 # Other threads' sends are evidence, not a turn of this topic.
                 rendered.update(self=False, other_topic=True, role_line=row["line"],
                                 logical_send=None)
             if joined and proof is not None:
                 rendered["scope_join"] = copy.deepcopy(proof)
+            dispute = row.get('_file_dispute', disputed_events.get(row['id']))
+            if dispute is not None:
+                # The conflict concerns what stands, not the authenticity of
+                # the recorded Life row. Equal-second edits need not be ordered.
+                from forks_file_view import LIFE_NOTICE
+                note = ('[Остаток буфера, подтверждение в Life не установлено. Есть неподтверждённая '
+                        'архивная правка. Не считать действующей договорённостью.] '
+                        if row.get('state_residual') else LIFE_NOTICE)
+                line = f"[Life #{dispute}] " + note + row['line']
+                rendered.update(disputed=True, self=False, logical_send=None, line=line, role_line=line)
+                if pins:
+                    rendered['disputed_hot_key'] = identity
             tape["rows"].append(rendered)
             seen.add(identity)
 
         def identities(occurrence):
+            if occurrence.get('archive_only'):
+                return []
             signature = group_context.epoch_life_signature(occurrence["row"])
             if not signature:
                 return []
+            if store is not None:
+                return events.get(signature, ())
             exact_revision = ":edit:" in signature[0] or signature[0].endswith(":delete")
             return events.get(signature) or (revisions.get(signature[:2], [])
                                              if exact_revision else [])
 
-        if same:
+        late_joins = {}
+        if same and store is None:
             # A life write can finish AFTER its archive occurrence was already
             # selected. Keep the frozen archive bytes, but do not append it twice.
             archived_rows = {(r["archive_occurrence"]["offset"], r["archive_occurrence"]["sha256"]): r
@@ -481,18 +713,31 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                         if eid in hot:
                             seen.add(hot_key(hot[eid]))
                             archived = archived_rows.get((occurrence["offset"], occurrence["sha256"]))
+                            # Keep the frozen append prefix intact. A receipt can
+                            # now stand for actual speech only on an exact join,
+                            # never by mid or by the revision-label fallback.
+                            if (archived is not None and eid not in disputed_events
+                                    and occurrence['row']['kind'] == 'message'
+                                    and not (snapshot.get('shared_room') and hot[eid]['direction'] == 'out'
+                                             and str(hot[eid].get('chat')) != str(chat_id))
+                                    and eid in events.get(group_context.epoch_life_signature(occurrence['row']), ())):
+                                late_joins[str(occurrence['offset'])] = _hot_row(hot[eid])
                             if archived is not None and (hot[eid].get("meta") or {}).get("logical_send"):
                                 archived["logical_send"] = copy.deepcopy(
                                     (hot[eid].get("meta") or {}).get("logical_send"))
-        if not same:
-            for row in snapshot["hot"]:
+        if not same or store is not None:
+            for row in ordered:
                 identity = hot_key(row)
                 proof = joined_proofs.get(identity)
                 emit(row, joined=proof is not None, proof=proof)
-        batch = initial if initial is not None else group_context.archive_occurrences(peer_id, cursor=tape["cursor"])
+        frozen_count = len(tape['rows'])
+        if batch is None:
+            batch = group_context.archive_occurrences(peer_id, cursor=tape["cursor"])
         held_before = list(old.get("held") or [])
         tape["held"] = []
-        pending = ([] if same else old.get("residuals", [])) + held_before + batch["occurrences"]
+        pending = batch["occurrences"]
+        if store is None:
+            pending = ([] if same else old.get("residuals", [])) + held_before + pending
         now, grace = time.time(), archive_grace_sec()
         deleted.update(int(o["row"].get("message_id") or 0) for o in pending
                        if "row" in o and o["row"].get("kind") == "deletion"
@@ -508,17 +753,26 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
             raw = occurrence["row"]
             if raw.get("origin") != "live":
                 continue
-            in_scope = (whole_room or raw.get("topic_id") == topic_id
-                        or members is not None and raw.get("topic_id") in members
-                        or topic_id is not None and topic_id in
-                        (raw.get("message_id"), raw.get("reply_to_message_id")))
             if raw["kind"] not in ("message", "deletion"):
                 continue
+            state = pins.get(raw.get('message_id')) if raw['kind'] == 'message' else None
+            if state:
+                if state.deleted:
+                    continue  # including Life-only tombstones and old residuals
+                signature = group_context.epoch_life_signature(raw)
+                if signature and signature[0] in state.sources:
+                    if not state.disputed:
+                        continue
+                    occurrence = dict(occurrence, archive_only=True)
+                elif not state.disputed and not raw.get('edited_at'):
+                    continue  # an original superseded by a confirmed edit
+            # A pinned historical receipt is evidence even when a signature
+            # would otherwise borrow a Life event's coverage or scope.
             ids = identities(occurrence)
             if (initial is not None and occurrence["end"] <= bootstrap["offset"]
                     and ids and all(eid not in current_ids for eid in ids)):
                 continue  # exact superseded historical revision, not coverage
-            if not in_scope:
+            if not in_scope(raw):
                 # The cursor advances across all topics. Retain live receipts
                 # without selecting their text, so a later scope expansion can
                 # recover failed life writes (including exact edit revisions).
@@ -548,7 +802,7 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                 # events (one current and folded, one not current) and stayed raw forever.
                 continue
             own_send = raw["kind"] == "message" and raw.get("outgoing") is True
-            if not ids and initial is None and not own_send:
+            if not ids and initial is None and not own_send and not occurrence.get('archive_only'):
                 age = _occurrence_age(raw, now)
                 if age is not None and -grace < age < grace:
                     # AbstractDL #126472, 15.11.2026: her moderation deletion reached the
@@ -566,14 +820,47 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                          and raw.get("topic_id") != topic_id
                          and not (members is not None and raw.get("topic_id") in members)
                          and topic_id not in (raw.get("message_id"), raw.get("reply_to_message_id")))
+            # A non-joining original of a disputed id is evidence too. Do not
+            # stamp its raw receipt or prevent a subsequent exact Life join.
+            display = (dict(occurrence, archive_only=True)
+                       if state and state.view(raw).get('disputed') else occurrence)
             tape["rows"].append(group_context.epoch_occurrence_row(
-                occurrence, deleted_later=int(raw.get("message_id") or 0) in deleted,
+                display, deleted_later=int(raw.get("message_id") or 0) in deleted,
                 elsewhere=elsewhere))
             tape["residuals"].append(occurrence)
-        for row in snapshot["hot"]:
+        for row in ordered:
             identity = hot_key(row)
             proof = joined_proofs.get(identity)
             emit(row, joined=proof is not None, proof=proof)
+        if same and store is None and str(peer_id).startswith('-100'):
+            # A send may exist in Life without its archive copy. The receipt
+            # pass then appended its replies first. Order only this pass's
+            # confirmed originals; older tape and residual slots stay intact.
+            positions, paired, missing = [], [], []
+            for i in range(frozen_count, len(tape['rows'])):
+                row = tape['rows'][i]
+                eid = (row.get('source') or {}).get('id')
+                original = hot.get(eid) or {}
+                mid = str(original.get('source_id') or '')
+                if (original.get('ts') and original.get('source') == 'telegram'
+                        and mid.isascii() and mid.isdecimal() and len(mid) <= 19
+                        and str(original.get('chat')) == str(chat_id)):
+                    positions.append(i)
+                    (paired if row.get('scope_join') else missing).append(row)
+            if paired and missing:
+                # Preserve the recorded order of every pair even if clocks
+                # straddle a second. Only weave in the unpaired originals.
+                def number(item):
+                    return int(item['source']['source_id'])
+                missing.sort(key=number, reverse=True)
+                additions = []
+                for item in paired:
+                    while missing and number(missing[-1]) < number(item):
+                        additions.append(missing.pop())
+                    additions.append(item)
+                additions.extend(reversed(missing))
+                for i, row in zip(positions, additions, strict=True):
+                    tape['rows'][i] = row
         tape["cursor"], tape["seen_hot"] = batch["cursor"], sorted(seen)
         tape["incomplete_tail_bytes"] = batch.get("incomplete_tail_bytes", 0)
         archive_repair.project(tape, archive_compacts)
@@ -587,7 +874,13 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                          ("whole_room" if whole_room else "unproven_room"),
                          shown_rows=len(snapshot["hot"]), unresolved_rows=0, out_rows=0, out_chars=0)
         if scoped:
-            shown = {_hot_key_of_rendered(row) for row in tape["rows"] if row.get("source")}
+            # A display warning changes the line, not the canonical hot key.
+            shown_rows = tape['rows']
+            if late_joins:
+                from dialogue_projection import presentation_rows
+                shown_rows = presentation_rows(dict(tape, late_joins=late_joins, removed_mids=deleted))
+            shown = seen if store is not None else {
+                _hot_key_of_rendered(row) for row in shown_rows if row.get("source")}
             hot_scope["shown_rows"] = 0
             for row in snapshot["hot"]:
                 identity = hot_key(row)
@@ -599,7 +892,8 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                     hot_scope["out_rows"] += 1
                     hot_scope["out_chars"] += len(str(row.get("line") or "")) + 1
         record["tape"] = tape
-        _save_prepared(path_for(chat_id), record, receipt_hit if same else None)
+        if store is None or tape != old:
+            _save_prepared(path_for(chat_id), record, receipt_hit if same else None)
         chars = max(sum(len(row[k]) + 1 for row in tape["rows"])
                     for k in ("line", "role_line")) + len(tape["summary"])
         cap = max_chars()
@@ -611,14 +905,42 @@ def prepare_tape(chat_id, *, peer_id, topic_id=None, whole_room=False,
                                     ("blocks", "n", "anchor", "frozen_at", "reason", "chars")}
         selected["dossier_accumulator"] = copy.deepcopy(record.get("dossier_accumulator") or {})
         selected["hot_scope"] = hot_scope
+        if late_joins:
+            selected['late_joins'] = late_joins
+            # Archive append position is not the position of a late Life
+            # confirmation. Only expose order for sources already in this view.
+            visible = {r['source']['id'] for r in tape['rows'] if r.get('source')}
+            visible.update(r['source']['id'] for r in late_joins.values())
+            selected['life_order'] = [eid for eid in hot if eid in visible]
+        if store is not None:
+            selected['store_cut'] = cut
         # The append tape also contains superseded revisions and archive-only
         # evidence. Freeze the native addresses of *current* foldable events
         # beside the wake, not in `tape` or the reusable epoch document. Reuse
         # the revision election above; never read the journal again at render.
-        eligible = memory_life.group_compact_rows(chat_id, snapshot, lineage=lineage)
+        eligible = memory_life.group_compact_rows(
+            chat_id, compact_snapshot if store is not None else snapshot, lineage=lineage)
         selected["compact_ids"] = {
             str(mid): row["id"] for mid, row in eligible.items()
-            if not scoped or verdict_of(row, hot_key(row)) == "in"}
+            if row['id'] not in disputed_events and (not scoped or verdict_of(row, hot_key(row)) == "in")}
+        # A deletion may follow its frozen original by several passes, or
+        # still be waiting for its Life counterpart. Never promote that original.
+        if tape['residuals']:
+            deleted = set(deleted)
+            for occurrence in tape['residuals']:
+                raw = occurrence.get('row') or {}
+                if raw.get('kind') == 'deletion' and raw.get('origin') == 'live':
+                    deleted.add(raw['message_id'])
+            if deleted:
+                removed = sorted({o['row']['message_id'] for o in tape['residuals']
+                                  if 'row' in o and o['row']['message_id'] in deleted
+                                  and in_scope(o['row'])})
+                if removed:
+                    selected['removed_mids'] = removed
+                    for mid in removed:
+                        event = hot.get(selected['compact_ids'].get(str(mid)))
+                        if event and not str(event['source_id']).endswith(':delete'):
+                            del selected['compact_ids'][str(mid)]
         if not whole_room:
             log.info("epoch hot scope [%s]: policy=%s shown=%d unresolved=%d out=%d out_chars=%d",
                      chat_id, hot_scope["policy"], hot_scope["shown_rows"],
@@ -750,7 +1072,10 @@ def _safe(chat_id) -> str:
 
 
 def path_for(chat_id) -> Path:
-    return STORE / f"{_safe(chat_id)}.json"
+    import forks_runtime
+    store = forks_runtime.active()
+    root = STORE if store is None else STORE / ('sql-' + store.incarnation)
+    return root / f"{_safe(chat_id)}.json"
 
 
 def load(chat_id) -> dict | None:
@@ -825,6 +1150,8 @@ def _served_envelope(selected, blocks, envelope):
                    boundary=selected["boundary"], cursor=copy.deepcopy(selected["cursor"]),
                    selection=selected["selection"],
                    bootstrap_cursor=copy.deepcopy(selected["bootstrap_cursor"]))
+    if any(row.get('disputed') for row in selected.get('rows', ())):
+        receipt['disputed'] = True
     return frozen, receipt
 
 
@@ -922,10 +1249,13 @@ def live_note(receipt: dict) -> str:
              f"лента с сообщения #{int(receipt.get('anchor') or 0)} · "
              f"причина заморозки: {receipt.get('frozen_reason') or receipt.get('reason') or '?'}"]
     if receipt.get("selection"):
+        evidence = ('Отмеченные спорные версии, включая старые архивные правки, — только '
+                    'свидетельства, не действующие договорённости. ' if receipt.get('disputed') else
+                    'старый raw archive сохранён для адресного чтения, не объявлен покрытым '
+                    'и автоматически не выбран. ')
         lines[0] = (f"эпоха {receipt['n']} · заморожена {receipt['frozen_at']} UTC · "
-                    "полный текущий непокрытый канон жизни (ghosts сохранены), затем "
-                    "архивные occurrences после bootstrap; старый raw archive сохранён "
-                    "для адресного чтения, не объявлен покрытым и автоматически не выбран. "
+                    "полный текущий непокрытый канон жизни (ghosts сохранены); "
+                    f"свидетельства архива отделены от реплик. {evidence}"
                     f"cursor={(receipt.get('cursor') or {}).get('offset', 0)} bytes; "
                     "message anchor — только ориентир, не фильтр.")
     drift = receipt.get("drift") or {}

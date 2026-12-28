@@ -1982,6 +1982,9 @@ class PraxisAppService:
                     raise ValueError("query is too long")
                 limit = max(1, min(int(body.get("limit") or 12), 30))
                 import memory_index
+                coverage = memory_index.search_coverage()
+                if coverage and self.base != memory_index.BASE.resolve():
+                    raise RuntimeError('active search requires the Store root')
                 rows = memory_index.search(
                     query, k=limit, scope="owner", semantic=False,
                 )
@@ -2011,7 +2014,8 @@ class PraxisAppService:
                             for value in list(row.get("provenance") or ())[:24]
                         ],
                     })
-                return {"ok": True, "query": query, "results": results}
+                return {"ok": True, "query": query, "results": results,
+                        **({"coverage": coverage} if coverage else {})}
             if action == "map.read":
                 if not viewer.may("praxis.snapshot"):
                     raise PermissionError("praxis.snapshot is required")

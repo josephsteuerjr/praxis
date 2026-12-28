@@ -261,8 +261,10 @@ def last_decision(row):
                 choice["condition"] = "met"
             else:
                 choice["condition"] = "unknown"
-        elif row["phase"] != "deferred" or row.get("resume_on"):
+        elif row["phase"] != "deferred" or row.get("resume_on") or row.get('resume_barrier'):
             choice["condition"] = "unknown"
+        elif entry.get('automatic_return') is False:
+            choice['condition'] = 'manual'
         return choice
     return None
 
@@ -271,7 +273,7 @@ def view(row, *, base=None):
     choice = last_decision(row)
     condition = barrier.view(row, base)
     extra = {"reporting_choice": row["reporting_choice"]} if "reporting_choice" in row else {}
-    if (choice or {}).get("action") == "block":
+    if (choice or {}).get('action') == 'block' or (choice or {}).get('condition') == 'manual':
         entry = row["history"][choice["revision"] - 1]
         extra.update({k: entry[k] for k in ("blocked_by", "automatic_return", "report_kind", "final_report_due")
                       if k in entry})
@@ -354,7 +356,7 @@ def _choice(raw):
     # Strict providers pad optional object members too. Only the declared optional
     # work fields may be absent. Preserve false, zero, empty arrays and nested evidence.
     allowed = {"action", "bounds", "next_move", "revision", "reason", "resume_on", "resume_barrier", "results",
-               "checks", "requirements", "observation", "report_required", "report_text", "cancel_reason", "blocked_by"}
+               "checks", "requirements", "observation", "report_required", "report_text", "cancel_reason", "blocked_by", "automatic_return"}
     _check(isinstance(raw, dict) and set(raw) <= allowed, "explicit work fields required. Remove unknown keys.")
     return tool_offerings.without_nulls(raw)
 
@@ -592,7 +594,7 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
     choice = _choice(choice)
     action = choice.get("action")
     _check(set(choice) <= {"action", "revision", "reason", "next_move", "results", "checks", "resume_on", "resume_barrier",
-                            "report_text", "report_required", "blocked_by"}
+                            "report_text", "report_required", "blocked_by", "automatic_return"}
            and isinstance(action, str) and action in CHOICES.keys() | {"reconcile"},
            "invalid work decision")
     with work_store._Lock(_location(base, root)):
@@ -614,6 +616,11 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
                    "reconcile does not change the decision")
             note = _text(choice.get("reason"))
             reconcile(row, choice.get("results", []))
+            # A returned promise needs an independently verifiable repair.
+            # Refuse before register saves the release, while it can be retried.
+            repaired = problem.get('reconciled_run') or {}
+            if row.get('report') and repaired.get('proof') and repaired.get('run_unverified'):
+                _check(work_reporting._pause_context(ctx), 'reconcile the interrupted return in a private window')
             return register(base, row, origin, action=action, reason=row["reason"],
                             next_move=row["next_move"], problem=problem, note=note,
                             selected=choice.get("results", []))
@@ -675,6 +682,35 @@ def decide(base, root, execution, ctx, choice, *, resolve_result: Callable,
                    "If the next move is yours, act now or continue and arrange a return; "
                    "use defer for a deliberate pause or a registered condition.")
             proof_fields.update(blocked_by=dependency.strip(), automatic_return=False)
+        import work_exit
+        manual = 'automatic_return' in choice
+        if manual:
+            _check(work_exit.enabled() and action == 'defer' and choice['automatic_return'] is False
+                   and not keys and 'resume_on' not in choice and 'resume_barrier' not in choice,
+                   'manual pause needs defer, automatic_return=false, results=[] and no condition')
+            proof_fields.update(automatic_return=False, return_warning=work_exit.WARNING,
+                                final_report_due=work_reporting.pending(row))
+        if work_exit.enabled():
+            if choice.get('resume_on'):
+                _check(work_exit.viable_wait(base, row['waits'][choice['resume_on']]),
+                       'result will not wake this case; inspect it and choose a different return')
+            if action == 'defer' and not manual:
+                import agent
+                from core import events
+                _check(events.enabled() and agent.linked_report_available(),
+                       'no direct coding_session or remind_self on return or events disabled; inspect the profile')
+            if choice.get('resume_barrier'):
+                condition = barrier.view(row, base)
+                _check(condition and condition['state'] == 'pending' and not condition['held_quiet']
+                       and all(work_exit.viable_wait(base, row['waits'][target])
+                               for target in condition['missing']),
+                       'barrier cannot release this pause; inspect the current results')
+            _check(action != 'block' or proof_fields.get('blocked_by'),
+                   'block requires blocked_by. ' + work_exit.WARNING)
+            _check(action != 'defer' or manual or choice.get('resume_on') or choice.get('resume_barrier'),
+                   'defer needs resume_on, resume_barrier or explicit automatic_return=false. ' + work_exit.WARNING)
+            if action in ('block', 'drop', 'finish'):
+                proof_fields['return_warning'] = work_exit.WARNING
         if action == "finish":
             _check(not row["waits"] and all(not r.get("expected") or r["decision"] or r.get("superseded") or k in keys
                    for k, r in row["results"].items()),

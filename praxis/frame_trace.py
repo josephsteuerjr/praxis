@@ -22,7 +22,9 @@
    (см. BUDGET_EXCLUDES). «Кадр не влез» = «не влезли тиры», и только они.
 4. Один кадр = один полный след + N тонких ссылок ({frame_id, emit, reused}). Число
    расписок НЕ равно числу кадров: вторая и далее итерация тул-цикла шлёт тот же кадр.
-5. Зона `evidence` живёт в `messages[-1]`, а не в системном промпте.
+5. Зона `evidence` живёт в `messages[-1]`, а не в системном промпте. Отдельные конверты
+   досье не входят в её геометрию: `counts.dossier_candidates` — предложения сборщика,
+   `dossier_accumulator` — размер самих конвертов в выбранном входе модели.
 6. Длина секции `state.state_block` скачет от хода к ходу при неизменном коде: внутри
    `build_state_block` семнадцать независимых `try/except: pass`. Дифф длины ≠ правка кода.
 7. Длина `state.owner_place` меняется на десятки символов между тремя ветками — сравнивать
@@ -497,7 +499,8 @@ def note_position(zone: str, value: str) -> None:
 
 
 def note_budget(*, limit: int, used_start: int, used_final: int,
-                offered: int, included: int, dropped: int) -> None:
+                offered: int, included: int, dropped: int, live: int | None = None,
+                dossier_candidates: int = 0, dossier_candidate_chars: int = 0) -> None:
     """Наблюдение без текста. `used_start` обязан быть ТЕМ ЖЕ выражением, что в коде."""
     try:
         trace = _CURRENT.get()
@@ -513,6 +516,9 @@ def note_budget(*, limit: int, used_start: int, used_final: int,
             "tiers_included": int(included),
             "tiers_dropped": int(dropped),
         }
+        if live is not None:
+            trace.counts.update(tiers_live=int(live), dossier_candidates=int(dossier_candidates),
+                                dossier_candidate_chars=int(dossier_candidate_chars))
     except Exception:
         pass
 
