@@ -129,11 +129,11 @@ beyond that frozen desktop code.
 ## Current cloud Praxis mirror
 
 `praxis/` mirrors 1092 selected files from the running server mount at
-`5869a805a8c9017a5debaebe367a7a9983d5524f` on 28 December 2026 UTC.
+`e2acfc6cacd26a2b3e69057eee397f0800673359` on 28 December 2026 UTC.
 [CORE-SOURCE.json](CORE-SOURCE.json) records source and mirror hashes, executable
 modes, line endings, anonymized comments and retained desktop additions.
 The snapshot excludes private state, runtime gitlinks, unpublished proposals
-and the server's Git history. This sync did not change or restart the server.
+and the server's Git history. The frame counter now distinguishes the hot Life selection from grouped history blocks.
 Use `v3.7.2` to reproduce the corresponding desktop packages, not `main`.
 
 ## Historical desk and desktop bindings from 30 November 2026

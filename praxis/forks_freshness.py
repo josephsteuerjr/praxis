@@ -205,6 +205,9 @@ def reselect(chat, summary_max_chars, *, inbound=None):
     if inbound is not None:
         members.difference_update(f'm:{mid}' for mid in inbound.pending_ids())
     rows = [row for key, row in _addressed_rows(tape) if key in members]
+    if len(rows) != len(tape['rows']):
+        # The original scope no longer describes the narrowed wake.
+        tape.pop('hot_scope', None)
     tape['rows'] = rows
     tape['compact_ids'] = {mid: eid for mid, eid in tape['compact_ids'].items() if f'm:{mid}' in members}
     refs = {(ref['offset'], ref['sha256']) for row in rows if (ref := row.get('archive_occurrence'))}

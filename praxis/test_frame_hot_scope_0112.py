@@ -445,12 +445,49 @@ class HotScope(Base):
         self.assertEqual((same['n'], same['scope']), (old['n'], old['scope']))
         self.assertEqual(lines(same['rows']), lines([here, out[0], out[1], here2]))
         self.assertScope(same, policy='place_v1', shown=4, out=[out[2]])
+        import frame_layout
+        note = ' '.join(map(str, frame_layout._dialogue(dict(
+            tape_scope=same['hot_scope'], tape_available=0, tape_delivered=0))))
+        self.assertIn('в отборе: 4', note)
+        self.assertNotIn('по теме', note)
         # ...and the next tape does not carry them back.
         fe.flip(key(TOPIC), 'test')
         fresh = self.prepare()
         self.assertEqual(fresh['n'], old['n'] + 1)
         self.assertEqual(lines(fresh['rows']), lines([here, here2]))
         self.assertScope(fresh, policy='place_v1', shown=2, out=out)
+
+    def test_role_blocks_are_not_hot_records_in_general(self):
+        import agent
+        import mtproto_runner as runner
+        self.forum()
+        for i in range(171):
+            self.life(f'n{i}', 2000+i, 'Other: foreign-mark', topic=NEIGHBOUR)
+        roles = [own for n in range(23) for own in [False]*(4 if n < 17 else 3)+[True]] + [False]
+        for i, own in enumerate(roles):
+            self.life(f'h{i}', 100+i, ('Praxis: ' if own else 'Anna: ') + f'mark-{i:03d}!',
+                      topic=None, own=own)
+        sink = {}
+        _, turns = runner._group_context_frozen(PEER, {'context_hot': 1}, epoch_sink=sink)
+        history, current = runner._group_dialogue(turns, exact=True)
+        self.assertEqual(len(history), 46)
+        captured = {}
+        with mock.patch.object(agent, '_terminal_tool_loop', side_effect=lambda **kw: captured.update(kw) or 'ok'), \
+             mock.patch.object(agent, 'HISTORY_TURNS', 2), fe.bind(PEER, sink['anchor'], tape=sink):
+            agent._voice_impl(current, history, 'Anna', extra_evidence='test context',
+                              ctx=agent.ChannelContext(chat_id=PEER, room_id=PEER, is_dm=False,
+                                                       principal_id=2, owner=False))
+        messages = captured['messages']
+        zone = messages[-1]['content'].split('<CURRENT_SITUATION>')[1].split('</CURRENT_SITUATION>')[0]
+        self.assertNotIn('полный текущий непокрытый', str(messages))
+        self.assertNotIn('foreign-mark', str(messages))
+        for i in range(110):
+            self.assertIn(f'mark-{i:03d}!', str(messages))
+        for fact in ('горячих записей Life: 281', 'в отборе: 110', 'вне отбора: 171',
+                     'ролевых блоков истории: 46 из 46', 'без среза по числу блоков'):
+            self.assertIn(fact, zone)
+        self.assertNotIn('весь сохранённый разговор', zone)
+        self.assertNotIn('предел выборки 0', zone)
 
     def test_runner_freezes_only_the_current_topic_through_read_scope(self):
         import mtproto_runner as runner

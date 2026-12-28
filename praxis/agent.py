@@ -21109,19 +21109,17 @@ def _voice_impl(
         siblings_chars=len(runtime_block),
         separator_chars=(2 if len(evidence_parts) > 1 else 0),
     )
-    # ⚠ ЛЕНТА РАЗГОВОРА — НАБЛЮДЁННЫМИ ЧИСЛАМИ. Её требование: точное число доставленных
-    # сообщений, граница выборки, источник и ЯВНАЯ пометка об обрезке. Считается ровно
-    # здесь, где обе величины ещё видны: `history` — всё, что дал источник, срез — то, что
-    # вправду уедет. Число тиров на этот вопрос не отвечает и отвечать не имеет права.
-    frame_layout.stash(tape_delivered=len(selected_history),
-                       tape_available=len(history), tape_limit=(0 if complete_history else HISTORY_TURNS),
-                       tape_source=("ролевая лента разговора" if history else ""))
-    # Пятая зона кадра. Строится ЗДЕСЬ: только отсюда видно, есть ли у неё дом (конверт
-    # evidence) и предложены ли руки — от второго зависит, вправе ли прибор сказать «последней».
+    # Different units: the Life snapshot at selection time and the role
+    # window at assembly. Neither measures the provider's final payload.
+    selection = frame_epoch.bound_tape(ctx.chat_id) if epoch_history else None
+    ordinary_group = _ordinary_telegram_group(ctx)
+    frame_layout.stash(tape_delivered=len(selected_history), tape_available=len(history),
+                       tape_limit=(0 if complete_history else HISTORY_TURNS),
+                       tape_scope=(selection.get('hot_scope') if selection and ordinary_group
+                                   and ctx.address_kind != 'voice_generation_result' else None))
     situation = frame_layout.situation(ctx, speaker=speaker, home=bool(evidence_parts),
                                        tooled=not (no_tools or tools_override == []))
-    authored_group = _ordinary_telegram_group(ctx) and not no_tools and tools_override is None
-    selection = frame_epoch.bound_tape(ctx.chat_id) if epoch_history else None
+    authored_group = ordinary_group and not no_tools and tools_override is None
     notice = ''
     if authored_group:
         selected_history, user_msg, notice = _group_guide(

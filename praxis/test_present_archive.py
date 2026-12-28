@@ -407,6 +407,12 @@ class ArchiveWake(unittest.TestCase):
                 self.assertIn('LIFE_DIFFERENT', current)
                 self.assertNotIn('ORPHAN_TRIGGER', current)
                 self.assertIn('ORPHAN_TRIGGER', dialogue.archive_text(dialogue.presentation_rows(fresh)))
+                self.assertIn('hot_scope', tape)
+                self.lab.flow._msg(90, 'NEW_UNRELATED')
+                with forks_freshness.bind(ctx, saved=saved):
+                    narrow, _, _ = forks_freshness.reselect(ROOM, 7000)
+                self.assertNotIn('NEW_UNRELATED', str(narrow['rows']))
+                self.assertNotIn('hot_scope', narrow)
 
     def test_flat_rollback_and_old_queued_wake_do_not_repeat_archive_as_current(self):
         self.observe(16, 'ARCH_FLAT', own=True)

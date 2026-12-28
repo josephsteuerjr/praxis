@@ -1940,11 +1940,11 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
     def feed_line(self, history):
         seen = self.turn(ctx=self.group(), history=history, speaker="Пётр")
         zone = zone_of(seen["tail"])
-        return next(line for line in zone.split(chr(10)) if line.startswith("  лента"))
+        return ' '.join(re.search(r'^  лента.*(?:\n {12}.*)*', zone, re.M).group().split())
 
     def test_a_clipped_tape_says_so_out_loud(self):
         line = self.feed_line([{"role": "user", "content": "x%d" % i} for i in range(140)])
-        self.assertIn("разговора доставлено 100", line)
+        self.assertIn("ролевых блоков истории: 100", line)
         self.assertIn("из 140", line)
         self.assertIn("ОБРЕЗАНО", line, "обрезка молчит — это худший из нулей")
         self.assertIn("предел выборки 100", line)
@@ -1952,9 +1952,22 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
     def test_a_whole_tape_does_not_pretend_to_be_clipped(self):
         line = self.feed_line([{"role": "user", "content": "раз"},
                                {"role": "assistant", "content": "два"}])
-        self.assertIn("разговора доставлено 2", line)
-        self.assertIn("это весь сохранённый разговор", line)
+        self.assertIn("ролевых блоков истории: 2 из 2", line)
+        self.assertNotIn("весь сохранённый разговор", line)
         self.assertNotIn("ОБРЕЗАНО", line)
+
+    def test_same_block_count_with_real_cut(self):
+        with mock.patch.object(agent, 'HISTORY_TURNS', 46):
+            line = self.feed_line([dict(role='user', content=str(i)) for i in range(50)])
+        self.assertIn('46 из 50 (ОБРЕЗАНО сверху: 4)', line)
+
+    def test_zero_blocks_with_unresolved_hot_rows(self):
+        scope = dict(policy='place_v1', shown_rows=3, unresolved_rows=1, out_rows=8)
+        facts = dict(tape_scope=scope, tape_delivered=0, tape_available=0, tape_limit=0)
+        line = ' '.join(map(str, frame_layout._dialogue(facts)))
+        for fact in ('Life: 12', 'в отборе: 4', 'без точной привязки: 1', 'истории: 0 из 0'):
+            self.assertIn(fact, line)
+        self.assertFalse(frame_layout._dialogue(dict(facts, tape_scope=None)))
 
     def test_the_tier_count_never_stands_for_the_conversation(self):
         """Число тиров говорит о КАДРЕ. Выдавать его за полноту разговора она запретила."""
@@ -1967,7 +1980,7 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
                          for label in ("лента", "в работе"))
         self.assertIn("тиров", working)
         self.assertNotIn("тиров", feed, "полнота разговора снова меряется тирами")
-        self.assertNotIn("разговора доставлено", working)
+        self.assertNotIn("ролевых блоков истории", working)
 
     def test_the_active_context_is_addressed_or_honestly_empty(self):
         """Её пункт 5: «пустота здесь лучше ассоциации»."""

@@ -1094,37 +1094,34 @@ def _timing(ctx, snap: dict) -> tuple[Own, str]:
 
 
 def _dialogue(snap: dict) -> list[Own]:
-    """Сколько разговора ей ВПРАВДУ доставлено — её пункт 2 от 06.08.
-
-    Её слова: «точное число доставленных сообщений, граница выборки, `reply_to`, явная
-    пометка об обрезке и источник истории», и отдельно — «`тиров 9 из 9` нельзя выдавать
-    за сведения о полноте разговорной истории».
-
-    ⚠ Здесь печатается ЛЕНТА, а не тиры. Число тиров говорило о кадре и молчало о
-    разговоре — то есть отвечало на другой вопрос голосом первого. Обрезка называется
-    ВСЛУХ и только когда она вправду случилась: «доставлено 100 из 137» — это факт, а
-    «доставлено всё» при неизвестном знаменателе было бы обещанием.
-    """
-    delivered, available = snap.get("tape_delivered"), snap.get("tape_available")
+    """Source counts before projection, then the input window, not a delivery receipt."""
+    delivered, available = snap.get('tape_delivered'), snap.get('tape_available')
     if delivered is None:
         return []
-    delivered = int(delivered)
-    if not delivered and not int(available or 0):
-        # ⚠ Разговора нет ВОВСЕ — и «доставлено 0 из 0» было бы отчётом о доставке там,
-        # где доставлять нечего. Это её первый ход в этой комнате, а не обрезка; слот
-        # молчит, а свою пустоту называет сам `_feed` тем зерном, которое у него есть.
+    bits = []
+    scope = snap.get('tape_scope')
+    if isinstance(scope, dict):
+        shown, unknown, outside = (scope.get(k) for k in ('shown_rows', 'unresolved_rows', 'out_rows'))
+        if all(type(n) is int and n >= 0 for n in (shown, unknown, outside)):
+            bits.append(own(f'снимок до сборки, горячих записей Life: {shown + unknown + outside}'))
+            if scope.get('policy') == 'place_v1':
+                bits.append(own(f'фильтр темы, в отборе: {shown + unknown}, из них без точной привязки: {unknown}'))
+                bits.append(own(f'вне отбора: {outside}'))
+            elif scope.get('policy') == 'unproven_room':
+                bits.append(own('без разделения по темам: границы не подтверждены'))
+            else:
+                bits.append(own('без разделения по темам'))
+    if not bits and not delivered and not available:
         return []
-    bits = [own("разговора доставлено " + str(delivered))]
-    if available is not None and int(available) > delivered:
-        bits.append(own("из " + str(int(available)) + " — ОБРЕЗАНО сверху"))
-    elif available is not None:
-        bits.append(own("это весь сохранённый разговор"))
-    limit = snap.get("tape_limit")
+    window = f'на входе сборщика ролевых блоков истории: {int(delivered)}'
+    if available is not None:
+        window += f' из {int(available)}'
+        if available > delivered:
+            window += f' (ОБРЕЗАНО сверху: {available - delivered})'
+    bits.append(own(window + ', текущий ввод отдельно'))
+    limit = snap.get('tape_limit')
     if limit is not None:
-        bits.append(own("предел выборки " + str(int(limit))))
-    source = str(snap.get("tape_source") or "").strip()
-    if source:
-        bits.append(own("источник: " + source))
+        bits.append(own(f'предел выборки {int(limit)} блоков' if limit else 'без среза по числу блоков'))
     return bits
 
 
