@@ -388,9 +388,11 @@ class TestHisDataNeverLeaves(Base):
     def test_looking_at_the_state_still_works(self):
         """А состояние — ровно то, ради чего рука и нужна."""
         self._enter(STRANGER)
-        with mock.patch.object(st, "log"),                 mock.patch("hands.execute_argv") as run,                 mock.patch.object(agent, "_autocommit_self_edit"),                 mock.patch.object(agent, "selfgit"):
+        cwd = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with mock.patch.object(st, "log"), mock.patch("hands.execute_argv") as run, \
+             mock.patch.object(agent, "_autocommit_self_edit"), mock.patch.object(agent, "selfgit"):
             run.return_value = {"ok": True, "out": "hardbot2-bot-1  Up 44 hours", "code": 0, "killed": False}
-            out = agent.tool_shell("docker ps --filter name=hardbot2")
+            out = agent.tool_shell("docker ps --filter name=hardbot2", cwd=str(cwd))
         run.assert_called_once()
         argv = run.call_args.args[0]
         if os.name == "nt":
@@ -398,10 +400,11 @@ class TestHisDataNeverLeaves(Base):
             # task folder as the explicit cd; the command itself goes through unchanged.
             self.assertEqual(pathlib.Path(argv[0]).name.lower(), "bash.exe")
             self.assertNotIn("system32", argv[0].lower())
-            self.assertEqual(argv[1], "-lc")
-            self.assertTrue(argv[2].endswith(" && docker ps --filter name=hardbot2"), argv[2])
         else:
-            self.assertEqual(argv, ["bash", "-lc", "docker ps --filter name=hardbot2"])
+            self.assertEqual(argv[0], "bash")
+        self.assertEqual(run.call_args.args[1], str(cwd))
+        quoted = cwd.as_posix().replace("'", "'\\''")
+        self.assertEqual(argv[1:], ["-lc", f"cd '{quoted}' && docker ps --filter name=hardbot2"])
         self.assertIn("Up 44 hours", out)
 
 

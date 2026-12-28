@@ -28,6 +28,18 @@ class RemoteAdmission(unittest.TestCase):
         self.patch('_remote_client', lambda _: remote)
         return remote
 
+    def test_host_start_preserves_the_inspected_root_for_mutations(self):
+        import serverd_client
+        from pathlib import Path
+        target = str(Path(self.task['root']).resolve())
+        binding = {'namespace': 'host:fixture', 'verified': True, 'root_id': '10:21'}
+        probe = {'ok': True, 'root_binding': binding, 'text': 'fixture'}
+        with (mock.patch.object(serverd_client, 'available', return_value=True),
+              mock.patch.object(serverd_client, 'workspace_inspect_result', return_value=probe),
+              mock.patch.object(forge, '_arm_upstreams'), mock.patch.object(forge, '_upstream_note', return_value='')):
+            reply = forge.start_host('check', target)
+        self.assertEqual(forge.get(reply.task_id)['root_binding'], binding)
+
     def test_real_client_lost_admission_cannot_transfer_command_to_another_task(self):
         import serverd_client
         import forge_remote_run

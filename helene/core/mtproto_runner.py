@@ -4078,10 +4078,11 @@ async def _send_file_idempotent(entity, item: media_core.OutboundMedia, *, reply
         # from extensions unless the recorded photo intent is explicit.
         "as_image": item.kind == "photo",
     }
-    if force_document:
+    if force_document or item.kind == "audio":
         # The spool's collision-proof msg-<hash>-<nonce> prefix is private
         # implementation state.  Set Telegram's visible filename explicitly
-        # so the recipient sees the requested artifact name only.
+        # and pass the recorded audio MIME: Telethon otherwise infers
+        # application/octet-stream for .blob even for a voice note.
         conversion_kwargs["attributes"] = [types.DocumentAttributeFilename(
             file_name=(str(visible_filename).strip() if visible_filename
                        else media_core.delivery_basename(item.path)),
@@ -4170,8 +4171,7 @@ def _direct_outbox_result(entry: dict, *, label: str = "") -> str:
     if entry.get("kind") == "file":
         payload = dict(entry.get("payload") or {})
         filename = str(payload.get("visible_filename") or "file")
-        # Расписка называет ВИД вложения, а не «файл» вообще. 13.08 именно неразличимость
-        # видов дала ход, в котором отправленный текст был прочитан как ушедшая картинка.
+        # The receipt binds the requested kind, not how Telegram presented it.
         kind = str(receipt.get("media_kind")
                    or payload.get("media_kind")
                    or telegram_outbox.LEGACY_MEDIA_KIND)
@@ -5920,7 +5920,7 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
     теперь приходит сразу и отвечается следующим ходом.
 
     -> True/False по исходу, None если замок занят живым ходом (пульс тогда отложится)."""
-    if _ONE_MIND.locked():
+    if not _one_mind_is_free():
         # Она одна: идёт живой ход — окно не открываем поверх него. Часы не блокируем.
         # Формулировка нарочно без числа: у этой функции два вызывающих с разными
         # сроками возврата (пульс — по заявке `_request_pulse_retry`, разовые
@@ -5938,9 +5938,11 @@ async def _task_window(goal: str, *, mailbox_index: str | None = None,
         # остаётся due и вернётся на следующем тике, а не теряется тихо.
         if on_open is not None:
             try:
-                await on_open()
+                if await on_open() is False:
+                    return False
             except Exception:
                 log.exception("mark-on-open таск-окна упал")
+                return False
         ok = False
         if keep_transport:
             # Окно без разрыва связи. Замок _ONE_MIND по-прежнему держит «её одну», но
@@ -6010,7 +6012,7 @@ async def _wake_pass(goal: str, *, on_open=None, on_run=None, source_id=None,
     Дисциплина «не более раза» — та же, что у окна: намерение метится сработавшим при
     РЕАЛЬНОМ подъёме (замок взят), а отложенное (замок занят живым ходом) остаётся due и
     вернётся на следующем тике, а не теряется тихо."""
-    if _ONE_MIND.locked():
+    if not _one_mind_is_free():
         log.info("ПРОБУЖДЕНИЕ отложено: занята живым ходом, вернусь на следующем тике — %s",
                  (goal or "")[:80])
         await _note_one_mind_defer("wake_pass", goal)
@@ -6019,9 +6021,11 @@ async def _wake_pass(goal: str, *, on_open=None, on_run=None, source_id=None,
         log.info("ПРОБУЖДЕНИЕ: %s", (goal or "")[:80])
         if on_open is not None:
             try:
-                await on_open()
+                if await on_open() is False:
+                    return False
             except Exception:
                 log.exception("mark-on-open пробуждения упал")
+                return False
         try:
             await asyncio.to_thread(agent.wake_turn, goal, on_run=on_run,
                                     source_id=source_id,
@@ -7973,11 +7977,11 @@ def _frozen_refusal(peer_id, who: str) -> str | None:
     стороны; осознанно написать туда можно после `freeze_chat(on=false)`.
     """
     try:
-        if not rooms.is_frozen(str(peer_id)):
+        if not rooms.is_frozen(str(peer_id), strict=True):
             return None
     except Exception:
-        log.debug("frozen check failed for %s", peer_id, exc_info=True)
-        return None
+        log.warning("frozen check failed for %s", peer_id, exc_info=True)
+        return frame_language.text('telegram.freeze_check_failed', who=who)
     return (frame_language.text('helper.mtproto_runner._frozen_refusal.7914', p0=f'{who}'))
 
 
@@ -8182,6 +8186,7 @@ def _forum_status(peer_id, chat_obj, *, message_id=None) -> bool | None:
 
 
 
+@frame_language.pinned
 def _sync_reply(chat_id, text, reply_to="") -> str:
     """Её ответ собеседнику живого хода. Та же durable-очередь, что у прямой отправки.
 
@@ -8222,7 +8227,7 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
         return agent.DirectSendRefusal(frame_language.text('helper.mtproto_runner._sync_reply.8147', p0=f'{chat_id}'))
     peer_id = _marked_peer_id(ent)
     if str(peer_id) != str(target_route.peer_id):
-        return agent.DirectSendRefusal("Не отправила. Telegram вернул другой чат для ответа.")
+        return agent.DirectSendRefusal(frame_language.text('reply.wrong_chat'))
     who = _ent_label(ent)
     target_user_id = (getattr(ent, "id", None)
                       if _entity_kind(ent) == "user" else None)
@@ -8237,7 +8242,7 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
             and outbox.get(key, verify_file=False) is None):
         forum = _forum_status(peer_id, ent)
         if target_route.topic_id is not None and forum is False:
-            return agent.DirectSendRefusal("Не отправила. Тема ответа не существует в чате без тем.")
+            return agent.DirectSendRefusal(frame_language.text('reply.no_topics'))
         if explicit and reply_target is not None and forum is not False:
             # Old replies are valid. Only a concrete contradiction in the local
             # archive can veto the address, never a missing turn or archive row.
@@ -8247,12 +8252,12 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
                 log.warning("reply archive unavailable for %s/%s", peer_id, reply_target)
                 row = None
             if row and row.get("kind") == "deletion":
-                return agent.DirectSendRefusal("Не отправила. Сообщение удалено.")
+                return agent.DirectSendRefusal(frame_language.text('reply.deleted'))
             if (row and row.get("kind") == "message"
                     and row.get("topic_id") != target_route.topic_id):
                 archived = telegram_topics.TopicRoute(str(peer_id), row.get("topic_id"))
                 if telegram_routes.place_of(archived.conversation_id) != target_route.conversation_id:
-                    return agent.DirectSendRefusal("Не отправила. По архиву сообщение в другой теме.")
+                    return agent.DirectSendRefusal(frame_language.text('reply.wrong_topic'))
     entry = outbox.prepare_text(
         key,
         peer_id=peer_id,
@@ -8603,8 +8608,8 @@ async def _fire_task(t: dict) -> bool | None:
         # есть когда появился тот, кому владение передают. Между этими двумя мгновениями
         # лежат disconnect, переход в поток и проверка мозга — и если там оборвётся,
         # захват снимет жнец под общим замком, а намерение сработает снова.
-        async def _claim() -> None:
-            await asyncio.to_thread(_tasks.claim_open, t["id"], str(kind or ""))
+        async def _claim() -> bool:
+            return await asyncio.to_thread(_tasks.claim_open, t["id"], str(kind or ""))
 
         def _confirm(run_id: str = "") -> None:
             # Зовётся уже из рабочего потока, изнутри хода, сразу после создания рана.
@@ -8743,10 +8748,7 @@ async def _fire_due_tasks() -> None:
             log.info("часы: намерение #%s дождалось рана %s", held.get("id"), run_id[:12])
     ready = await asyncio.to_thread(_tasks.due)
     for t in ready:
-        durable_telegram = (
-            t.get("kind") in {"note"}
-            or (t.get("kind") == "email" and not _email_autonomous_enabled())
-        )
+        durable_telegram = t.get("kind") == "email" and not _email_autonomous_enabled()
         if durable_telegram:
             # The task advances only after an immutable outbox intent exists.
             # A pending/retry intent is already a durable claim and is replayed
@@ -8771,7 +8773,7 @@ async def _fire_due_tasks() -> None:
         # и due() его больше не вернёт. Открытое окно метится до disconnect, поэтому рестарт
         # посреди окна не даёт повторного срабатывания (граница at-most-once сохранена, сдвинута
         # на момент открытия — руминация-петля 06.07 не возвращается).
-        if t.get("kind") in ("window", "wake", "message"):
+        if t.get("kind") in ("window", "wake", "note", "message"):
             # Оба помечаются сработавшими при РЕАЛЬНОМ подъёме (внутри _task_window /
             # _wake_pass, под _ONE_MIND), а не здесь: отложенное занятым замком намерение
             # обязано остаться due, иначе оно теряется молча.
@@ -10449,6 +10451,7 @@ async def _forge_events_once() -> None:
     _FORGE_EVENTS_TASK = asyncio.create_task(_run_forge_event_pass())
 
 
+@frame_language.pinned
 async def _run_moderation_event_pass() -> None:
     """Deliver privacy-minimal moderation review facts as one live wake."""
     global _MODERATION_PRIORITY_PENDING
@@ -10558,11 +10561,7 @@ async def _run_moderation_event_pass() -> None:
                         "Значит: нет признаков намеренной провокации или осмысленного "
                         "участия — удаляй и баншь сразу, не дожидаясь повтора. Рука без "
                         "твоего вызова не сработает, но умолчание теперь такое.\n"
-                        "Ниже по каждому срабатыванию: текст сообщения, автор, место, "
-                        "сработавшие признаки и ВСЕ меры, уже применённые к этому "
-                        "отправителю. Пустой `prior_measures` значит, что человек здесь "
-                        "впервые; `already_deleted` — что сообщение уже снято и бить по "
-                        "нему второй раз не надо.\n"
+                        + frame_language.text('moderation.review.facts') + "\n"
                         + json.dumps(facts, ensure_ascii=False, separators=(",", ":")))
                 try:
                     await asyncio.to_thread(agent.wake_turn, goal)

@@ -508,7 +508,8 @@ class Coordination(unittest.TestCase):
         script = self.root / "source_update_worker.py"
         script.write_text("# trusted test adapter", encoding="utf-8")
         module.__file__ = str(script)
-        modules = {"source_update_worker": module}
+        # A previously imported submodule survives masking just its package.
+        modules = {"source_update_worker": module, "localharness.source_update_worker": None}
         # No localharness package is imported from the installed app in this fixture.
         with mock.patch.dict(sys.modules, modules), mock.patch.dict(sys.modules, {"localharness": None}):
             other = "code-87654321"

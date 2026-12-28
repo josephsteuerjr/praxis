@@ -30,11 +30,12 @@ import social_pulse
 import frame_trace
 import self_map
 import skill_navigation
+from edition_test_app import app_root
 
 CORE = Path(__file__).resolve().parent
-ROOT = Path(os.environ.get('HELENE_TEST_SOURCE_ROOT', str(CORE.parents[1])))
-RESOURCES = ROOT / 'desk' / 'resources'
-HARNESS = ROOT / 'desk' / 'localharness'
+APP = app_root()
+RESOURCES = APP / 'resources'
+HARNESS = APP / 'localharness'
 HAND = re.compile(r'[a-z][a-z0-9_]*')
 #: Lower-case backticked words of the map that are not hands: config keys, task kinds, modes.
 NOT_HANDS = {'main', 'status', 'explain', 'owner', 'listed', 'any', 'off', 'env', 'prepare', 'fold', 'wake',
@@ -81,11 +82,17 @@ def where(name):
     if name.startswith(DATA_ROOTS):
         return None                                   # lives in the agent's data tree at runtime
     if name.startswith(PROGRAMME) or name == 'resources/HELENE-MAP.md':
-        return ROOT / 'desk' / name
+        return APP / name
     if name.startswith('desk/'):
-        return ROOT / name
+        # Source-only addresses (the installer and desktop tests) are not
+        # runtime app paths. Check them against the checkout when available.
+        if source := os.getenv('HELENE_TEST_SOURCE_ROOT'):
+            return Path(source) / name
+        if APP.name == 'desk':
+            return APP / name.removeprefix('desk/')
+        return None
     if name in ('deskapp.py', 'python_app.py', 'python_tray.py'):
-        return ROOT / 'desk' / name                   # the programme's entry modules
+        return APP / name                            # the programme's entry modules
     if name in ('static/', 'miniapp/', 'mobile/', 'results/'):
         return None                                   # built at packaging, or present at runtime
     if name in ('core/', 'pyhands/'):
@@ -143,8 +150,6 @@ class SelfMap(unittest.TestCase):
             target = where(name)
             if target is None:
                 continue
-            if str(target).startswith(str(ROOT / 'desk')) and not HARNESS.is_dir():
-                continue                               # a composed tree without the programme
             self.assertTrue(target.exists(), f'the map names {name}, but {target} does not exist')
             checked += 1
         self.assertGreater(checked, 60)
@@ -509,7 +514,7 @@ class SelfMap(unittest.TestCase):
         agent_source = Path(agent.__file__).read_text(encoding='utf-8')
         runs_source = Path(runs_prune.__file__).read_text(encoding='utf-8')
         facts = [
-            ('21 product levers', len(knobs) == 21),
+            ('23 product levers', len(knobs) == 23),
             ('80', knobs['PRAXIS_LAST_N'] == '80'),
             ('5500', memory_life.TAPE_CHARS == 5500),
             ('a room tape without a character ceiling', memory_life.GROUP_TAPE_CHARS == 0),
@@ -541,7 +546,7 @@ class SelfMap(unittest.TestCase):
         for language in frame_language.LANGUAGES:
             with frame_language.use(language):
                 whole = self_map.body_map()
-            for number in ('21', '80', '5 500', '6000', '40 000', '64 000', '128 000', '48 000', '96 000', '45', '20'):
+            for number in (str(len(knobs)), '80', '5 500', '6000', '40 000', '64 000', '128 000', '48 000', '96 000', '45', '20'):
                 self.assertIn(number, whole, (language, number))
 
 

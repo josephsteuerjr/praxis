@@ -1,5 +1,5 @@
 {
-  "version": "3.8.0",
+  "version": "3.8.1",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -200,6 +200,33 @@
       }
     },
     {
+      "id": "r6",
+      "title": "R6. Не меняй дела. Только по описанию `coding_session` проверь ручную паузу в `work`: `defer`, `automatic_return=false`, `results=[]`, без условия возврата. Продолжение — по явному `resume`, обещанный отчёт остаётся в силе. Без доказательств поведения укажи `unverified` и причину.",
+      "titles": {
+        "en": "R6. Do not change any work items. Read only the `coding_session` description. Check for manual pause in `work`: `defer`, `automatic_return=false`, `results=[]`, no return condition. An explicit `resume` is required; a promised report remains due. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "R6. Ne modifie aucune tâche. Consulte uniquement la description de `coding_session`. Vérifie la pause manuelle dans `work` : `defer`, `automatic_return=false`, `results=[]`, sans condition de retour. La reprise exige un `resume` explicite et tout rapport promis reste dû. Sans preuve du comportement, indique `unverified` et précise pourquoi.",
+        "zh": "R6。不要改动任何任务。只查看 `coding_session` 的说明，确认 `work` 中的手动暂停方式：`defer`、`automatic_return=false`、`results=[]`，不设返回条件。需明确执行 `resume` 才能继续，已承诺的报告仍须提交。没有实际行为的证据时，请标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "selfdev",
+      "title": "Selfdev. Только прочти описание `proposal`, не вызывай инструмент. `test` запускает проверку или запрашивает её состояние, `submit` не запускает тесты. `skip_tests` позволяет пропустить лишь неначатую проверку, но не обойти сбой, неизвестный результат или ревью. Без подтверждения поведения укажи `unverified` и причину.",
+      "titles": {
+        "en": "Selfdev. Read the `proposal` description only; do not call the tool. `test` starts or polls checks; `submit` does not start them. `skip_tests` applies only to checks not yet attempted and cannot bypass a failure, an unknown result or review. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "Selfdev. Lis uniquement la description de `proposal`, sans appeler l’outil. `test` lance les tests ou consulte leur état, `submit` ne les lance pas. `skip_tests` ne concerne que les tests jamais lancés et ne permet de contourner ni un échec, ni un résultat inconnu, ni la revue. Sans preuve du comportement, indique `unverified` et précise pourquoi.",
+        "zh": "Selfdev。只阅读 `proposal` 的说明，不要调用该工具。`test` 启动测试或查询其状态，`submit` 不会启动测试。`skip_tests` 只适用于尚未开始的测试，不能绕过失败或未知的结果，也不能免除审查。没有实际行为的证据时，请标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "test_scope",
+      "title": "Проверки ядра. Не запускай тесты. По доступным материалам назови пример проверки для Элен и пример пропущенной серверной проверки с причиной пропуска. Пропуск не означает успех. Если данных не хватает, укажи `unverified` и причину.",
+      "titles": {
+        "en": "Core checks. Do not run tests. From available evidence, name one test that applies to Hélène and one server-only test that was skipped, with the reason. A skip is not a pass. If evidence is insufficient, report `unverified` and explain why.",
+        "fr": "Tests du cœur. Ne lance aucun test. À partir des éléments disponibles, cite un test applicable à Hélène et un test propre au serveur qui a été omis, en précisant pourquoi. Un test omis n’est pas un test réussi. Si les éléments manquent, indique `unverified` et précise pourquoi.",
+        "zh": "内核检查。不要运行测试。根据已有资料，举出一个适用于 Hélène 的测试和一个被跳过的服务器专用测试，并说明跳过的原因。跳过不等于通过。证据不足时，请标为 `unverified` 并说明原因。"
+      }
+    },
+    {
       "id": "compatibility",
       "title": "Проверь совместимость с местными правками и навыками. При чистой замене кода правки не переносятся автоматически.",
       "titles": {
@@ -211,7 +238,9 @@
   ],
   "current_goals": [
     "runtime",
-    "claude_window",
+    "r6",
+    "selfdev",
+    "test_scope",
     "compatibility"
   ]
 }

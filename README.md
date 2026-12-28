@@ -27,10 +27,10 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 
 ## Reading the source
 
-This branch combines Hélène 3.8.0 with the Praxis cloud snapshot from
+This branch combines Hélène 3.8.1 with the Praxis cloud snapshot from
 28 December 2026 UTC. For the exact sources of the published packages, use
-[the v3.8.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.8.0) or
-[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.8.0/Helene-3.8.0-source.zip).
+[the v3.8.1 tag](https://github.com/josephsteuerjr/praxis/tree/v3.8.1) or
+[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.8.1/Helene-3.8.1-source.zip).
 
 | Path | Source |
 | --- | --- |
@@ -45,6 +45,15 @@ This branch combines Hélène 3.8.0 with the Praxis cloud snapshot from
 The desktop build starts with `praxis/` and applies `helene/core/` on top.
 The shared files in `main` include later cloud changes. See the
 [source bindings](SOURCE-SNAPSHOTS.md) for the exact versions.
+
+## Included in 3.8.1
+
+Forge now recognizes an unchanged model after a restart. The bundled host
+can time out a slow fallback search. When rebuilding chat history, Hélène
+keeps conflicting authorship records without replaying the message.
+The Linux checks for self-modification now test the desktop core separately
+from server-only features.
+[Release notes, update cautions and downloads](https://github.com/josephsteuerjr/praxis/releases/tag/v3.8.1).
 
 ## Included in 3.8.0
 

@@ -69,11 +69,14 @@ class Preview(unittest.TestCase):
 
     def test_restart_clears_a_retried_attempt_and_throttle_and_tail_hold(self):
         seen = []
-        with model_preview.observe(seen.append, interval=3600):
+        with mock.patch.object(model_preview.time, 'monotonic', return_value=0.0), \
+             model_preview.observe(seen.append, interval=3600):
             model_preview.feed("text", "a")
             model_preview.feed("text", "b")  # throttled
             self.assertEqual(len(seen), 1)
             model_preview.restart()
+            model_preview.feed("text", "retry")
+            self.assertEqual([row['text'] for row in seen], ['a', 'retry'])
         with model_preview.observe(seen.append, interval=0):
             model_preview.feed("text", "x" * (model_preview.LIMIT + 10))
         self.assertEqual(len(seen[-1]["text"]), model_preview.LIMIT)

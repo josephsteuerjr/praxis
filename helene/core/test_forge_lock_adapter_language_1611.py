@@ -82,7 +82,9 @@ class LockAdapterLanguage(unittest.TestCase):
         for name in ('source_update_worker','self_review_worker'):
             module=types.ModuleType(name);script=self.root/(name+'.py');script.write_text('# fixture',encoding='utf8')
             module.__file__=str(script);modules[name]=module
-        with mock.patch.dict(sys.modules,{**modules,'localharness':None}):
+        # A cached child import survives masking just the parent package.
+        hidden = {'localharness.' + key: None for key in modules}
+        with mock.patch.dict(sys.modules,{**modules, **hidden, 'localharness':None}):
             for index,(ui,language) in enumerate((ui,lang) for ui in fl.LANGUAGES for lang in fl.LANGUAGES):
                 with self.subTest(ui=ui,frame=language), mock.patch.object(fl,'settings',return_value={'lang':ui,'agent':{'frame_language':language}}):
                     for offset,kind in enumerate(('source_update','self_review')):

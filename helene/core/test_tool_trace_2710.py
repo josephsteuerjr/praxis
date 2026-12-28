@@ -3,7 +3,7 @@ import contextlib
 import json
 import os
 os.environ['PRAXIS_TEST'] = '1'
-import subprocess
+from types import SimpleNamespace
 import tempfile
 import threading
 import unittest
@@ -39,27 +39,39 @@ class ToolTrace(unittest.TestCase):
         self.assertEqual(self.events('tool_dispatch')[0]['receipt']['status'], 'entered')
 
     def test_shell_receipt_records_actual_wrapped_argv_and_failed_launch_separately(self):
+        import command_execution
+        import hands
+        home = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         for target, name, value in (
             (agent.stewardship, 'check', None), (agent.stewardship, 'touches_path_mentioned', False),
             (agent, '_core_edit_check_on', False), (agent.selfgit, 'safety_point', None),
             (agent, '_pre_shell_dirt', set()), (agent, '_autocommit_self_edit', None),
-            (agent, '_shell_workdir', Path('/fixture-home'))):
+            (agent, '_shell_workdir', home), (hands, 'receipt', None),
+            (command_execution, 'workspace_snapshot', None), (command_execution, 'workspace_changes', 'none')):
             self.stack.enter_context(mock.patch.object(target, name, return_value=value))
-        actual = []
-        def run(argv, **kwargs):
-            actual.append((argv, kwargs['cwd']))
-            return subprocess.CompletedProcess(argv, 7, b'actual output')
-        with mock.patch.object(agent.subprocess, 'run', side_effect=run):
-            self.assertEqual(agent.tool_shell('echo requested'), 'actual output')
+        self.stack.enter_context(mock.patch.object(command_execution, 'home_prepare', None))
+        self.stack.enter_context(mock.patch.object(command_execution, 'home_runner', None))
+        # Observe the real hands.execute_argv path up to process creation.
+        def launch(argv, **kwargs):
+            kwargs['stdout'].write(b'actual output')
+            return SimpleNamespace(args=['wrapper', *argv], pid=123, wait=lambda timeout: 7)
+        with mock.patch.object(command_execution, 'launch', side_effect=launch) as run:
+            out = agent.tool_shell('echo requested')
+        run.assert_called_once()
+        requested = run.call_args.args[0]
+        self.assertTrue(requested[-1].endswith(' && echo requested'))
+        self.assertEqual(out, 'actual output\n[command: failed]\n[changes: none]\n[exit 7]')
         receipt = self.events('tool_execution')[0]['receipt']
-        self.assertEqual(receipt['argv'], actual[0][0])
-        self.assertNotEqual(receipt['argv'][-1], 'echo requested', 'home wrapper is real harness behavior')
+        self.assertEqual(receipt['requested_argv'], requested)
+        self.assertEqual(receipt['argv'], ['wrapper', *requested])
+        self.assertEqual(receipt['cwd'], str(home))
         self.assertEqual(receipt['exit_code'], 7)
         self.assertEqual(receipt['status'], 'returned')
-        with mock.patch.object(agent.subprocess, 'run', side_effect=FileNotFoundError('bash absent')):
+        with mock.patch.object(command_execution, 'launch', side_effect=FileNotFoundError('bash absent')):
             agent.tool_shell('echo requested')
         failed = self.events('tool_execution')[-1]['receipt']
         self.assertEqual(failed['status'], 'launch_failed')
+        self.assertEqual(failed['requested_argv'], requested)
         self.assertNotIn('argv', failed, 'unlaunched process has only requested argv')
 
     def test_trace_failure_cannot_prevent_or_repeat_an_action(self):

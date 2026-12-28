@@ -2541,6 +2541,12 @@ class TheTwoPhaseRollbackIsSurvivable(_GuestBed):
         меняют молча.
         """
         here = Path(agent.__file__).resolve().parent
+        # Desktop packages deliberately omit all .env* files. The writer is
+        # tested above; the Docker wiring can only be checked from sources.
+        if source := os.getenv('HELENE_TEST_SOURCE_ROOT'):
+            here = Path(source) / 'praxis'
+        if not (here / '.env.example').is_file():
+            self.skipTest('Praxis Docker .env.example is excluded from desktop packages')
         example = (here / ".env.example").read_text(encoding="utf-8")
         self.assertIn("PRAXIS_SNAPSHOT_WRITE", example,
                       "рычаг фазы не описан там, где ищут ключи .env")

@@ -158,8 +158,9 @@ class RunnerRollback(unittest.IsolatedAsyncioTestCase):
             patch.object(agent, "_terminal_tool_loop", side_effect=terminal),
             patch.object(agent.frame_shadow, "enabled", return_value=False),
             patch.object(agent.frame_shadow, "_read", return_value="K"),
-            patch.object(agent.frame_measure, "assemble", return_value={
-                "system": "K\n\n---\nK" + agent.frame_shadow._SEP_E + " economical"}),
+            # Keep the actual frozen constitution, including resident skills/library.
+            patch.object(agent.frame_measure, "assemble", side_effect=lambda *, k, **kw: {
+                "system": k + agent.frame_shadow.separator("E") + " economical"}),
             patch.object(agent.run_context, "current_run", return_value=SimpleNamespace(run_id="r")),
             patch.object(agent, "_runs", return_value=store),
             patch.object(agent, "_run_status_gate"),

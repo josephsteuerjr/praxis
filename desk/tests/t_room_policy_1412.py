@@ -82,6 +82,14 @@ class Control(TestCase):
         self.flip()
         with self.assertRaises(DeliveryCancelled):
             bot._guard_room(self.room,stamp)
+    def test_unreadable_freeze_policy_never_dispatches(self):
+        bot=object.__new__(botapi.BotTransport)
+        bot.tree=self.tree
+        bot.client=Mock()
+        with patch.object(freeze,'_read',side_effect=OSError('unreadable policy')):
+            with self.assertRaisesRegex(OSError,'unreadable policy'):
+                bot.post_status(self.room,'fixture')
+        bot.client.call.assert_not_called()
     def test_unrelated_tree(self):
         self.flip("window")
         self.assertFalse(freeze.blocked(self.tree/"other","window"))

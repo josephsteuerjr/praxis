@@ -733,7 +733,9 @@ class TestLimitsHiddenInSignatures(Base):
         """
         import agent
         import forge_verify
-        func = agent.tool_coding_verify
+        # The pinned frame-language wrapper forwards the arguments. Only the
+        # underlying verification tool binds the omitted timeout.
+        func = inspect.unwrap(agent.tool_coding_verify)
         params = [p.name for p in inspect.signature(func).parameters.values()
                   if p.default is not inspect.Parameter.empty]
         idx = params.index("timeout")

@@ -421,7 +421,9 @@ def iter_records(peer_id: str | int, *, max_records: int | None = MAX_READ_RECOR
             row = json.loads(raw)
         except (TypeError, ValueError):
             continue
-        if (wanted is None or row.get("message_id") == wanted) and (kind is None or row.get("kind") == kind):
+        if (isinstance(row, dict) and _valid_record(row, peer)
+                and (wanted is None or row.get("message_id") == wanted)
+                and (kind is None or row.get("kind") == kind)):
             yield row
     if older is not None:
         for raw in older:

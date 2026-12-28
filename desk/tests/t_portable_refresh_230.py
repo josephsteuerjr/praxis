@@ -31,6 +31,33 @@ def put(root, name, data):
     return path
 
 
+class EditionScope(unittest.TestCase):
+    def test_only_exact_upstream_suite_stays_out_of_both_live_trees(self):
+        from localharness import source_verification_bundle as bundle
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            src = root / 'src'
+            for name in ('agent', 'llm', 'turns', 'praxis_test', 'test_shared', 'test_changed', 'test_overlay', 'test_server'):
+                put(src, 'praxis/' + name + '.py', '# server\n')
+            row = dict(reason='Server RPC only', sha256=digest(src / 'praxis/test_server.py'))
+            put(src, 'desk/qa/server-only-tests.json', encoded({
+                n: row for n in ('test_changed.py', 'test_overlay.py', 'test_server.py')}))
+            put(src, 'praxis/test_changed.py', '# new coverage\n')
+            put(src, 'helene/core/test_overlay.py', '# desktop\n')
+            put(src, 'desk/tests/t_edition.py', '# fixture\n')
+            put(src, 'desk/app/test/unit.test.mjs', '// fixture\n')
+            edition, _ = sources.compose_core(src)
+            bundle.build(src, root / 'bundle', '3.8.1', {'linux': {'tools': {}}})
+            repo = root / 'bundle/repository'
+            self.assertTrue((repo / 'praxis/test_server.py').is_file())
+            self.assertNotIn('test_server.py', edition)
+            self.assertEqual(edition['test_overlay.py'].data, b'# desktop\n')
+            self.assertEqual(edition['test_changed.py'].data, b'# new coverage\n')
+            self.assertIn('test_shared.py', edition)
+            self.assertEqual({p.name: p.read_bytes() for p in (repo / 'live').glob('*.py')},
+                             {n: entry.data for n, entry in edition.items()})
+
+
 class Fixture:
     def __init__(self, root, *, legacy=False, hands=False, relay=False):
         self.root, self.source = root, root / 'source'

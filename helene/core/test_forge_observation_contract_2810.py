@@ -111,14 +111,17 @@ class ObservationContract(unittest.TestCase):
         child = self.unit('agent-child', parent=parent.name)
         request = str(child / 'request.json')
         self.put(parent / 'stop.json', {'state': 'unresolved'})
-        self.assertIn('закрыт для новых действий командой Stop', forge._admission_reason(self.task_id, request))
+        self.assertEqual(forge.frame_language.text('forge.workers.13', v1=parent.name),
+                         forge._admission_reason(self.task_id, request))
         (parent / 'stop.json').unlink()
         for action in ('stop', 'pause'):
             self.put(self.folder / 'control.json', {'action': action})
-            self.assertIn('закрыта для новых действий', forge._admission_reason(self.task_id, request))
+            self.assertEqual(forge.frame_language.text('forge.workers.8', v1=action),
+                             forge._admission_reason(self.task_id, request))
         (self.folder / 'control.json').unlink()
         self.put(child / 'handoff.json', {'state': 'waiting', 'child_unit_id': 'agent-grandchild'})
-        self.assertIn('передал владение', forge._admission_reason(self.task_id, request))
+        self.assertEqual(forge.frame_language.text('forge.workers.15', v1=child.name, v3='agent-grandchild'),
+                         forge._admission_reason(self.task_id, request))
 
 
 class WorkerResultContract(unittest.TestCase):

@@ -458,8 +458,8 @@ class TestLegacyGone(unittest.TestCase):
         # A source checkout intentionally omits the owner-authored soul. Inspect
         # its actual shipped starter index instead; an installed, present index
         # still takes precedence, and absence of both remains an error.
-        from test_source_root import source_root
-        factory = source_root(__file__) / "desk" / "resources" / "soul" / "skills" / "INDEX.md"
+        from edition_test_app import app_root
+        factory = app_root() / "resources" / "soul" / "skills" / "INDEX.md"
         source = live if live.is_file() else factory
         self.assertTrue(source.is_file(), "no live or shipped skills index to inspect")
         idx = source.read_text(encoding="utf-8")

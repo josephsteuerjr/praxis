@@ -268,8 +268,14 @@ def build(source, destination, version, locks, *, allowed_skips=None, native=(),
     copy_files(source, selected, repo)
     live = repo / 'live'
     core = {}
+    scope = repo / 'desk/qa/server-only-tests.json'
+    upstream = json.loads(scope.read_bytes()) if scope.is_file() else {}
     for tree in ('praxis', 'helene/core'):
         for name, row in inventory(repo / tree).items():
+            if (tree == 'praxis' and name in upstream and name.startswith('test_')
+                    and name.endswith('.py') and upstream[name]['reason'].strip()
+                    and row['sha256'] == upstream[name]['sha256']):
+                continue
             # Edition overlay wins, matching the product's composition rule.
             core[name] = (repo / tree, row)
     for name, (base, row) in core.items():

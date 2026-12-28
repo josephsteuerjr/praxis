@@ -129,7 +129,25 @@ class RunnerResultLanguage(unittest.TestCase):
             self.choose('fr',frame)
             with patch.object(r.rooms,'is_frozen',return_value=True) as check:
                 answer=r._frozen_refusal('-1001',RAW)
-            check.assert_called_once_with('-1001')
+            check.assert_called_once_with('-1001', strict=True)
             self.assertIn(RAW,answer);self.assertIn('freeze_chat on=false',answer)
             with patch.object(r.rooms,'is_frozen',return_value=False):
                 self.assertIsNone(r._frozen_refusal('-1001',RAW))
+
+    def test_unreadable_freeze_policy_stops_before_outbox(self):
+        policy = self.base / 'frozen_chats.json'
+        policy.write_text('{broken', encoding='utf8')
+        with (patch.object(r.rooms, 'FROZEN', policy),
+              patch.object(r, '_threadsafe_result', return_value=SimpleNamespace(id=42)),
+              patch.object(r, '_direct_tool_execution', return_value={'run_id':'r','call_id':'c','tool':'send_message'}),
+              patch.object(r, '_marked_peer_id', return_value=42),
+              patch.object(r, '_ent_label', return_value=RAW),
+              patch.object(r.telegram_followups.LEDGER, 'recent_same_text', return_value=None),
+              patch.object(r, '_direct_outbox', side_effect=AssertionError('outbox')),
+              self.assertLogs(r.log, level='WARNING')):
+            for frame in LANGS:
+                self.choose('fr', frame)
+                result = r._sync_send_message('42', 'fixture')
+                self.assertIsInstance(result, r.agent.DirectSendRefusal)
+                self.assertEqual(str(result), fl.text('telegram.freeze_check_failed', who=RAW))
+                self.assertIn(RAW, result)

@@ -43,7 +43,8 @@ class CodingReads(unittest.TestCase):
     def test_conflicting_hashes_are_not_silently_selected(self):
         value=json.loads(forge.agent(self.task,'payload',agent_id=self.unit,kind='result',
                                     payload_sha256=self.sha,result_sha256='f'*64))
-        self.assertFalse(value['ok']);self.assertIn('Conflicting',value['error'])
+        self.assertFalse(value['ok']);self.assertNotIn('text',value)
+        self.assertEqual(value['error'],forge.frame_language.text('forge.workers.88'))
 
     def test_wrong_hash_never_returns_content(self):
         value=json.loads(forge.agent(self.task,'payload',agent_id=self.unit,kind='result',payload_sha256='f'*64))
@@ -58,8 +59,10 @@ class CodingReads(unittest.TestCase):
     def test_conflicting_checkpoint_objects_are_refused(self):
         value=forge.swarm(self.task,'checkpoint',plan=json.dumps({'next_action':'one'}),
                           message=json.dumps({'next_action':'two'}))
-        self.assertIn('conflicting',value)
+        self.assertEqual(value,forge.frame_language.text('forge.workers.103',
+                         v1=forge.frame_language.text('forge.workers.100')))
         self.assertFalse((self.directory.parents[1]/'coordinator-checkpoint.json').exists())
+        self.assertFalse((self.directory.parents[1]/'coordinator-checkpoints').exists())
 
     def exercise_loop(self,action):
         manager=RunManager(self.base)

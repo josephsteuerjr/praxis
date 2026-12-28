@@ -8,6 +8,8 @@ from unittest.mock import Mock, patch
 from test_group_wake_snapshot import runner, agent, _wake
 
 
+@unittest.skipUnless(hasattr(runner, "_ActiveAddressedInbox"),
+                     "Server MTProto active inbox; desktop uses localharness.runner")
 class ActiveAddressedFIFO(unittest.TestCase):
     def setUp(self):
         self.chat = '-700__topic__8'

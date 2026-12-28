@@ -9,10 +9,12 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import agent
 import capabilities
+import frame_language
 import llm
 import mailer
 
@@ -130,13 +132,41 @@ class TestSnapshot(Base):
             mailer.configured = orig
 
     def test_cache_by_mtime(self):
+        self.enterContext(mock.patch.object(llm, 'CONFIG_PATH', self.tmp / 'memory' / 'llm.json'))
+        self.enterContext(mock.patch.dict(llm._CACHE, mtime=None, cfg=None))
+        self.assertFalse(llm.CONFIG_PATH.exists())
         s0 = capabilities.snapshot()
+        self.assertTrue(llm.CONFIG_PATH.exists())
         self.assertIs(capabilities.snapshot(), s0, "без изменений — тот же объект (кэш)")
         import time
         time.sleep(0.01)
         capabilities.SKILLS_INDEX.write_text("# My Skills\n", encoding="utf-8")
         s1 = capabilities.snapshot()
         self.assertIsNot(s1, s0, "правка INDEX.md должна сбросить кэш")
+
+    def test_limit_change_during_fingerprint_does_not_stick(self):
+        from types import SimpleNamespace
+        read = llm.limits
+        limit = read().max_tool_iters
+        first = True
+
+        def limits():
+            nonlocal first
+            if first:
+                first = False
+                return SimpleNamespace(max_tool_iters=limit + 1)
+            return read()
+
+        with mock.patch.object(llm, 'limits', limits), mock.patch.object(capabilities, '_fingerprint', return_value='same'):
+            self.assertEqual(capabilities.snapshot()['limits']['max_tool_iters'], limit + 1)
+            self.assertEqual(capabilities.snapshot()['limits']['max_tool_iters'], limit)
+
+    def test_snapshot_rebuilds_localized_fields_when_frame_language_changes(self):
+        for language in frame_language.LANGUAGES:
+            with frame_language.use(language):
+                snap = capabilities.snapshot()
+                self.assertEqual(snap['closed']['group'], frame_language.text('owned.capabilities.10770afa621c'))
+                self.assertIs(capabilities.snapshot(), snap)
 
     def test_cache_after_web_search_creates_llm_json(self):
         orig_path = llm.CONFIG_PATH

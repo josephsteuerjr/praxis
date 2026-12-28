@@ -891,7 +891,11 @@ def append_event(kind: str, *, chat_id: str | int | None = None, actor: str = "P
     # A direct life writer must not fit a revision between the publishing
     # peer's final drift check and its atomic link. record_message is nested.
     if rec['kind'] == 'conversation_message' and chat_id is not None:
-        with _state_write_guard(chat_id):
+        place = place_key(chat_id)
+        with _state_write_guard(place):
+            # A short append, failed lookup or interrupted save leaves the
+            # projection stale. Only a successful _save_state clears this mark.
+            _state_path(place).with_suffix('.dirty').touch()
             _append_record(rec)
     else:
         _append_record(rec)
@@ -1656,6 +1660,13 @@ def _shared_epoch_root(chat_id, place, tape_peer, whole_topic):
     return peer
 
 
+def _same_speech(event: dict | None, item: dict) -> bool:
+    """After event-ID lookup, compare the spoken bytes and their position, not attribution."""
+    return event is not None and all(
+        str(event.get(a) or "") == str(item.get(b) or "")
+        for a, b in (("text", "line"), ("direction", "direction"), ("source_id", "source_id")))
+
+
 def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
                    tape_peer: str | int | None = None, _joins=None,
                    whole_topic=None, botapi_account=None, revisions=None) -> dict:
@@ -1759,10 +1770,7 @@ def epoch_snapshot(chat_id: str | int, *, summary_max_chars: int = 7000,
         if not isinstance(item, dict):
             continue
         event = by_id.get(str(item.get("id")))
-        exact = event is not None and all(
-            str(event.get(a) or "") == str(item.get(b) or "")
-            for a, b in (("text", "line"), ("direction", "direction"),
-                         ("source_id", "source_id")))
+        exact = _same_speech(event, item)
         if exact and str(event.get("id")) not in current_ids:
             continue
         if not (exact and str(event.get("id")) in covered):
@@ -1821,7 +1829,7 @@ def bootstrap_legacy(chat_id: str | int, lines: list[str], *, summary: str = "",
     """One honest migration: summary has limited provenance; persisted lines become raw events."""
     place = adopt_place(chat_id)
     with _state_write_guard(place), _WRITE_LOCK:
-        state = _load_state(place)
+        state = _load_state(place, rebuild=True)
         if state.get("bootstrap_v1"):
             return {"chat_id": str(chat_id), "events": 0, "legacy_compact": False,
                     "already": True, "hot": len(state.get("hot") or [])}
@@ -3373,16 +3381,31 @@ def _rebuild_state_locked(chat_id: str | int, *, persist: bool = True,
     # Exact historical revisions, unlike changed/state-only rows, remain governed
     # by the canonical current/coverage graph and must not be resurrected.
     by_id = view.by_id if view is not None else {str(row.get("id")): row for row in messages}
+    # Conflicting attribution is evidence, not another turn. Retain the full
+    # rows in the same cursor, outside both the dialogue and fold pressure.
+    # Even after a fold/edit, they must not play back as new messages.
+    provenance = previous.get("provenance_residuals") or []
+    residuals = {json.dumps(row, sort_keys=True, ensure_ascii=False) for row in provenance}
     for item in previous_hot:
         if not isinstance(item, dict):
             continue
         event = by_id.get(str(item.get("id")))
-        exact = event is not None and all(
-            str(event.get(a) or "") == str(item.get(b) or "")
-            for a, b in (("text", "line"), ("direction", "direction"),
-                         ("source_id", "source_id")))
+        same_speech = _same_speech(event, item)
+        exact = same_speech and all(
+            key not in item or str(item[key]) == str(event.get(field))
+            for key, field in (("actor", "actor"), ("source", "source"), ("chat", "chat_id")))
         if not exact:
-            state["hot"].append(dict(item, unprovable=True, state_residual=True))
+            # Old cursors can lack provenance columns. A recorded difference,
+            # however, is not proved by matching text. Coalesce only exact
+            # duplicates of the entire quarantined row, never by event ID.
+            residual = dict(item, unprovable=True, state_residual=True)
+            key = json.dumps(residual, sort_keys=True, ensure_ascii=False)
+            if key not in residuals:
+                target = provenance if same_speech else state["hot"]
+                target.append(residual)
+                residuals.add(key)
+    if provenance:
+        state["provenance_residuals"] = provenance
     all_rows = view.by_id.values() if view is not None else messages
     state["empty_delivery_receipts"] = [str(row["id"]) for row in all_rows
                                         if _empty_window_delivery(row)]

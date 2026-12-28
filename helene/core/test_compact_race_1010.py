@@ -439,8 +439,11 @@ class FoldRunReceiptsAndBusy(RaceBase):
 
     def test_claimed_request_file_removed_on_every_outcome(self):
         # Old requests are audit data, not authorization for an automatic fold.
-        from test_source_root import source_root
-        source = (source_root(__file__) / "desk/localharness/runner.py").read_text(encoding="utf-8")
+        app = Path(os.environ.get("HELENE_TEST_APP", Path(__file__).resolve().parent.parent / "app"))
+        if not app.is_dir():
+            from test_source_root import source_root
+            app = source_root(__file__) / "desk"
+        source = (app / "localharness/runner.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         self.assertFalse(any(isinstance(n, ast.FunctionDef) and n.name == "_fold_run" for n in tree.body))
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_fold_tick")

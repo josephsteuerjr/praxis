@@ -165,11 +165,11 @@ class TestMutationLockMeasuresIdlenessNotWork(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.lock = self.tmp / ".mutation.lock"
-        self._patch = mock.patch.object(forge, "_task_dir", lambda t: self.tmp)
-        self._patch.start()
-        self.addCleanup(self._patch.stop)
+        self.enterContext(mock.patch.object(forge, '_task_dir', lambda t: self.tmp))
+        self.enterContext(mock.patch.object(forge, 'STATE_DIR', self.tmp / 'state'))
+        self.enterContext(mock.patch.object(forge, 'TASKS_DIR', self.tmp / 'tasks'))
 
     def _hold(self, age_sec, suffix="держу"):
         """Замок от ЖИВОГО процесса (нас самих), молчащий age_sec секунд."""
@@ -244,53 +244,64 @@ class TestMutationLockMeasuresIdlenessNotWork(unittest.TestCase):
             self.assertEqual(forge._env_sec("PRAXIS_X_SEC", 300.0), 45.0)
             self.assertEqual(forge._env_sec("PRAXIS_X_SEC", 1.0, scale=3600.0), 45 * 3600.0)
 
-    def test_a_live_holder_of_a_declared_long_step_is_not_evicted(self):
-        """P1 ревью: порог бездействия сносил ЖИВОГО держателя посреди работы.
-
-        `coding_checkpoint`/`coding_edit` по host-задаче — ОДИН удалённый вызов, удара
-        внутри него нет; serverd отвечал 14.5 минуты при норме в секунды. Пробой до
-        правки: держатель работал, второй вошёл (ПЕРЕКРЫТИЕ=True) и начал вторую
-        транзакцию по той же задаче."""
-        # Exercise a supported admitted task, not an early missing-task refusal.
+    @contextlib.contextmanager
+    def _active_checkpoint(self):
+        # Admit a real checkpoint and hold it *after* declaration of its lease.
         (self.tmp / 'task.json').write_text(json.dumps({'id': 't1', 'status': 'active',
                                                        'root': str(self.tmp)}), encoding='utf-8')
-        holder_done = threading.Event()
+        entered, release = threading.Event(), threading.Event()
+        results = []
 
         def slow(task_id, message=""):
-            time.sleep(2.5)
-            holder_done.set()
-            return "Checkpoint x"
+            entered.set()
+            return 'Checkpoint x' if release.wait(10) else 'fixture timeout'
 
         with mock.patch.object(forge, "_checkpoint_unlocked", slow), \
              mock.patch.object(forge, "_remote_step_lease", lambda task: 30.0), \
              mock.patch.object(forge, "LOCK_IDLE_ABANDONED_SEC", 1.0):
-            th = threading.Thread(target=lambda: forge.checkpoint("t1", "долгий шаг"))
+            th = threading.Thread(target=lambda: results.append(forge.checkpoint('t1', 'long step')))
             th.start()
-            time.sleep(1.6)                  # молчит уже дольше порога, но лизинг объявлен
+            try:
+                self.assertTrue(entered.wait(5), results)
+                self.assertGreater(self.lock.stat().st_mtime, time.time())
+                yield
+            finally:
+                release.set()
+                th.join(5)
+                self.assertFalse(th.is_alive())
+            self.assertEqual(results, ['Checkpoint x'])
+            with forge._mutation_lock('t1', timeout=1.0):
+                pass  # both locks released
+
+    def test_a_live_holder_of_a_declared_long_step_is_not_evicted(self):
+        """The task lease describes the long step; the outer root also excludes writers."""
+        with self._active_checkpoint():
             with self.assertRaises(TimeoutError) as ctx:
-                with forge._mutation_lock("t1", timeout=0.4):
+                with forge._task_mutation_lock("t1", timeout=0.2):
                     self.fail("вошли под работающим держателем — это last-writer-wins")
-            th.join()
+            with self.assertRaisesRegex(TimeoutError, 'physical-root transaction unavailable'):
+                with forge._mutation_lock('t1', timeout=0.2):
+                    self.fail('physical root admitted an overlapping checkpoint')
         # Правило 3: работающая рука не выдаётся за замолчавшую («молчит -28с»).
         self.assertIn(forge.frame_language.text('forge.lifecycle.60', v1='{lease}').split('{lease}')[0], str(ctx.exception))
         self.assertNotIn("молчит -", str(ctx.exception))
-        self.assertTrue(holder_done.is_set(), "держатель доработал до конца")
 
     def test_but_the_lease_is_not_a_blank_cheque(self):
-        """Граница с другой стороны: объявленный лизинг кончается, и брошенный замок
-        снова снимается — иначе лизинг был бы просто отменой порога."""
-        (self.tmp / 'task.json').write_text(json.dumps({'id': 't1', 'status': 'active',
-                                                       'root': str(self.tmp)}), encoding='utf-8')
-        with mock.patch.object(forge, "_checkpoint_unlocked",
-                               lambda tid, message="": (time.sleep(3), "Checkpoint x")[1]), \
-             mock.patch.object(forge, "_remote_step_lease", lambda task: 0.5), \
-             mock.patch.object(forge, "LOCK_IDLE_ABANDONED_SEC", 0.5):
-            th = threading.Thread(target=lambda: forge.checkpoint("t1", "лизинг истёк"))
-            th.start()
-            time.sleep(1.6)                  # метка была на t+0.5, молчит уже 1.1с > 0.5
-            with forge._mutation_lock("t1", timeout=1.0):
-                pass                         # замок отдан — работы за держателем не видно
-            th.join()
+        """An expired task token is reclaimable, but cannot override a live OS lock."""
+        with self._active_checkpoint():
+            token = self.lock.read_bytes()
+            expired = time.time() - forge.LOCK_IDLE_ABANDONED_SEC - 30
+            os.utime(self.lock, (expired, expired))
+            with self.assertRaisesRegex(TimeoutError, 'physical-root transaction unavailable'):
+                with forge._mutation_lock('t1', timeout=0.2):
+                    self.fail('expired lease let another writer enter a live transaction')
+            self.assertEqual(self.lock.read_bytes(), token)
+        # Simulate the same token left behind without the physical holder.
+        self.lock.write_bytes(token)
+        expired = time.time() - forge.LOCK_IDLE_ABANDONED_SEC - 30
+        os.utime(self.lock, (expired, expired))
+        with forge._mutation_lock('t1', timeout=1.0):
+            self.assertNotEqual(self.lock.read_bytes(), token)
 
     def test_edit_declares_its_lease_too(self):
         """Тот же путь у правки: `workspace.edit` — один вызов, ударить внутри нечем."""

@@ -352,7 +352,7 @@ def _outbound_stop_word() -> str:
 def _fingerprint() -> str:
     """mtime зависимостей + env-гейты: любая правка INDEX/llm.json/policy сбрасывает кэш."""
     web_search = _web_search_on()
-    parts = []
+    parts = [frame_language.language()]
     # panelapp.html здесь потому, что список разделов пульта теперь читается из него:
     # новая плитка у владельца обязана доехать до неё без рестарта, иначе снимок опять начнёт
     # отставать — только уже молча, через кэш.
@@ -598,16 +598,20 @@ def state_snapshot():
             "limits": {"max_tool_iters": llm.limits().max_tool_iters},
             "autonomy": {"merge_mode": selfdev.merge_mode()}}
 
+@frame_language.pinned
 def snapshot() -> dict:
     """Полный снимок возможностей (owner-взгляд). Кэш по отпечатку; модель не зовётся."""
-    # Include the first policy write in the fingerprint, not just later edits.
+    # First reads can create or migrate both files, even with web search off.
+    # Take the fingerprint only after those writes.
     if not selfdev.POLICY_FILE.exists():
         selfdev.policy()
-    fp = _fingerprint()
+    lim = llm.limits()
+    # A config write between limits() and stat() must not pin the old limit
+    # to the new file timestamp.
+    fp = (_fingerprint(), lim.max_tool_iters)
     if _CACHE["fp"] == fp and _CACHE["snap"] is not None:
         return _CACHE["snap"]
     import agent  # лениво: агент импортирует нас
-    lim = llm.limits()
     snap = {
         "tools": _tool_summary(full=True),
         "brain": llm.snapshot(),

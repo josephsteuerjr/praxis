@@ -82,6 +82,38 @@ def fronts(source, donor, work):
     return receipt, hashes
 
 
+def _edition_test_skips(repository, manifest):
+    """Publish reviewed case/reason pairs, never infer permission from a run."""
+    policy = "desk/qa/update-test-skips.json"
+    declarations = json.loads((repository / policy).read_bytes())
+    sources = {name: lane["id"] for lane in manifest["lanes"]
+               if lane["kind"] in ("unittest", "unittest-file") for name in lane["sources"]}
+    additions = {host: {} for host in manifest["executor_locks"]}
+    for name, declaration in declarations.items():
+        # Check the composed live/ file, not its potentially shadowed upstream.
+        if name not in sources or manifest["files"][name]["sha256"] != declaration["sha256"]:
+            raise ValueError("Review changed test declaration: " + name)
+        prefix = sources[name] + "::" + Path(name).stem + "."
+        for group in declaration["skips"]:
+            hosts, reason = set(group["platforms"]), group["reason"]
+            if not hosts or hosts - {"linux", "darwin", "win32"} or not reason.strip():
+                raise ValueError("Invalid test skip declaration: " + name)
+            for case in group["cases"]:
+                if not re.fullmatch(r"\w+\.test\w+", case):
+                    raise ValueError("Expected exact unittest class and method: " + case)
+                key = prefix + case
+                for host in hosts.intersection(additions):
+                    allowed = manifest["allowed_test_skips"].setdefault(host, {})
+                    if key in additions[host] or allowed.setdefault(key, reason) != reason:
+                        raise ValueError("Conflicting test skip declaration: " + key)
+                    additions[host][key] = reason
+    manifest["source_declared_edition_test_skips"] = {
+        "source": policy, "source_sha256": manifest["files"][policy]["sha256"],
+        "source_files": {name: row["sha256"] for name, row in declarations.items()},
+        "allowed_test_skips": additions,
+    }
+
+
 def verification(source, donor, work, version):
     from localharness import source_verification_bundle as suite
     with zipfile.ZipFile(donor) as z:
@@ -112,6 +144,7 @@ def verification(source, donor, work, version):
                 if data["files"].get(name, {}).get("sha256") != expected:
                     raise ValueError("Review changed test declaration: " + name)
             data[key] = value
+    _edition_test_skips(out / "repository", data)
     path.write_text(json.dumps(data, sort_keys=True), encoding="utf8")
     return out, digest(path)
 

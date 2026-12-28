@@ -1,6 +1,5 @@
 """Actual stock indexes feed the actual capability parser without live imports."""
 import ast
-import os
 from pathlib import Path
 import re
 import shutil
@@ -11,9 +10,10 @@ from unittest.mock import patch
 
 import frame_language
 import resident_skills
+from edition_test_app import app_root
 
 CORE=Path(__file__).resolve().parent
-RESOURCES=Path(os.environ.get('HELENE_TEST_SOURCE_ROOT',str(CORE.parents[1])))/'desk/resources'
+RESOURCES=app_root()/'resources'
 
 
 def function(file,name,namespace):

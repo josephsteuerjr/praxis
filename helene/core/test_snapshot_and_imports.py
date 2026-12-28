@@ -65,7 +65,10 @@ class ColdIndex(Repo):
         self.file.write_bytes(b"working")
         (self.root / ".gitignore").write_text("foo.py\n")
         saved = self.cold("full")
-        self.assertEqual(self.git("show", saved + ":foo.py"), b"working")
+        # A full seed starts from HEAD, not the owner's index; Hélène never
+        # copies a newly ignored file's live contents into the backup.
+        self.assertEqual(self.git("show", saved + ":foo.py"), self.git("show", "HEAD:foo.py"))
+        self.assertEqual(self.file.read_bytes(), b"working")
         self.assertEqual(self.git("show", ":foo.py"), b"stage")
 
     def test_flags_never_hide_a_modified_file(self):
@@ -108,7 +111,13 @@ class Snapshots(Repo):
 
     @unittest.skipUnless(os.name == 'posix', 'stat hint is POSIX only')
     def test_rereads_same_size_replacement_and_rejects_bad_hint(self):
-        self.assertIsNone(selfgit.safety_point('prime clean'))
+        self.enterContext(patch.object(selfgit, '_snapshot_hint', None))
+        self.assertIsNone(selfgit.safety_point('clean'))
+        # Only a written tree leaves a hint. Prime this repo, not a preceding test's.
+        extra = self.root / 'prime.txt'
+        extra.write_bytes(b'prime')
+        self.assertTrue(selfgit.safety_point('prime'))
+        extra.unlink()
         self.assertTrue(selfgit._snapshot_hint)
         stamp = self.file.stat()
         replacement = self.root / 'other'

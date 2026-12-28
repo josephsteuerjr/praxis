@@ -194,6 +194,9 @@ def _verification_tools(package, bundle, platform, root=None):
 def _bundle_source_closure(source, bundle, core, core_origins, app, app_origins):
     """A same-version stale suite/source bundle is not the candidate's material."""
     manifest = json.loads(bundle['manifest.json'].data)
+    for path in manifest['files']:
+        if path.startswith('live/test_') and path.endswith('.py') and path[5:] not in core:
+            raise ValueError('Verification includes a non-edition test: ' + path)
     for name, row in manifest['files'].items():
         if name.startswith('live/'):
             continue

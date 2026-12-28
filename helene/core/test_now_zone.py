@@ -119,7 +119,10 @@ PARAGRAPH = ("Он сказал, что архитектура памяти об
 # 04.12 edition: the feed counter is labelled as the occasion of this turn, as the live core
 # does since 15.11 («повод этого хода: », +18 characters) — it was read as the size of the
 # whole current block. Measured again: 721 -> 739 and 1947 -> 1965.
-PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 739, 1190, 1965, 968
+# 28.12 edition: remeasured the delivered zone after the scope of empty addressed
+# threads was narrowed to the sample and Forge work called out separately. The
+# working field now wraps. Evidence, signature and reply costs remain unchanged.
+PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 814, 1190, 2040, 968
 # Третье слагаемое живёт константой рядом с остальными, а не выводится в тесте: если гуттер
 # реплики однажды подорожает, это обязано краснить именно здесь.
 PRICE_REPLY = 2
@@ -1939,10 +1942,14 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
     за сведения о полноте разговорной истории».
     """
 
+    def field(self, seen, label):
+        # A logical field may span several indented, whole-slot continuations.
+        zone = zone_of(seen["tail"]).replace("\n" + " " * 12, " ")
+        return next(line for line in zone.splitlines() if line.startswith("  " + label + " "))
+
     def feed_line(self, history):
         seen = self.turn(ctx=self.group(), history=history, speaker="Пётр")
-        zone = zone_of(seen["tail"])
-        return next(line for line in zone.split(chr(10)) if line.startswith("  лента"))
+        return self.field(seen, "лента")
 
     def test_a_clipped_tape_says_so_out_loud(self):
         line = self.feed_line([{"role": "user", "content": "x%d" % i} for i in range(140)])
@@ -1964,9 +1971,8 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
         seen = self.turn(ctx=self.group(),
                          history=[{"role": "user", "content": "x%d" % i} for i in range(140)],
                          speaker="Пётр")
-        zone = zone_of(seen["tail"])
-        feed = next(l for l in zone.split(chr(10)) if l.startswith("  лента"))
-        working = next(l for l in zone.split(chr(10)) if l.startswith("  в работе"))
+        feed = self.field(seen, "лента")
+        working = self.field(seen, "в работе")
         self.assertIn("тиров", working)
         self.assertNotIn("тиров", feed, "полнота разговора снова меряется тирами")
         self.assertNotIn("разговора доставлено", working)
@@ -1974,9 +1980,8 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
     def test_the_active_context_is_addressed_or_honestly_empty(self):
         """Её пункт 5: «пустота здесь лучше ассоциации»."""
         seen = self.turn(ctx=self.group(), speaker="Пётр")
-        working = next(l for l in zone_of(seen["tail"]).split(chr(10))
-                       if l.startswith("  в работе"))
-        self.assertIn("нет адресной активной нити", working)
+        working = self.field(seen, "в работе")
+        self.assertIn("в выборке нет активных нитей по адресату. Работа Forge проверяется отдельно", working)
 
 
 

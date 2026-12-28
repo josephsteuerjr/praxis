@@ -1,4 +1,4 @@
-"""Local 3.7.2 handoff, durable update event and actual offline provider input."""
+"""Local package handoff, durable update event and actual offline provider input."""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,10 @@ from unittest.mock import patch
 DESK = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(DESK), str(DESK/'localharness')]
 import package_notice as notice
+
+# Independent release expectations: bumping the version alone is not enough.
+RELEASE = '3.8.1'
+CURRENT_GOALS = ['runtime', 'r6', 'selfdev', 'test_scope', 'compatibility']
 
 
 def programme(path, version):
@@ -39,7 +43,7 @@ class Letter(unittest.TestCase):
         self.home = Path(folder.name).resolve()
         self.tree = self.home/'data'; self.tree.mkdir()
         self.old = programme(self.home/'Helene-update-0123', '3.7.2')
-        self.new = programme(self.home/'Helene 3.8.0', '3.8.0')
+        self.new = programme(self.home/f'Helene {RELEASE}', RELEASE)
 
     def test_clean_first_start_and_unrelated_import_are_quiet(self):
         notice.observe(self.tree, self.new, {})
@@ -53,7 +57,7 @@ class Letter(unittest.TestCase):
         for folder in (True, False):
             tree = self.tree/str(folder); tree.mkdir()
             programme(self.old, '3.7.2'); notice.observe(tree, self.old, {})
-            new = self.new if folder else programme(self.old, '3.8.0')
+            new = self.new if folder else programme(self.old, RELEASE)
             for state in ('prepared', 'new_app_started', 'failed_before_retirement', 'completed'):
                 switch(self.old, new, tree, state)
                 path = new/'python-migration.json'
@@ -68,14 +72,26 @@ class Letter(unittest.TestCase):
             row.update(state='retirement_incomplete', startup_proof={'tree': str(tree), 'channel_pid': 123})
             notice.write(path, row); notice.observe(tree, new, {})
             request = notice.pending(tree)
-            self.assertEqual((request['from_version'], request['to_version']), ('3.7.2', '3.8.0'))
+            self.assertEqual((request['from_version'], request['to_version']), ('3.7.2', RELEASE))
             notice.mark(tree, request, done=True)
             notice.observe(tree, new, {})
             self.assertIsNone(notice.pending(tree))
 
     def test_letter_catalogs_cover_shipped_version_and_frame_independently(self):
         version = notice.read(DESK/'app/package.json')['version']
+        self.assertEqual(version, RELEASE, 'Review the inspection goals for this release')
+        inspection = notice.read(DESK/'resources/update-inspection.json')
+        self.assertEqual(inspection['current_goals'], CURRENT_GOALS)
+        definitions = {g['id']: g for g in inspection['goals']}
+        server = {'en': 'server-only', 'ru': 'сервер', 'fr': 'serveur', 'zh': '服务器'}
         for language in ('en','ru','fr','zh'):
+            for goal, markers in [('r6', ('R6', 'coding_session', 'defer', 'automatic_return=false', 'results=[]', 'resume')),
+                                  ('selfdev', ('Selfdev', 'proposal', 'test', 'submit', 'skip_tests')),
+                                  ('test_scope', (server[language],))]:
+                definition = definitions[goal]
+                title = definition['title'] if language == 'ru' else definition['titles'][language]
+                for marker in (*markers, 'unverified'):
+                    self.assertIn(marker, title, (goal, language))
             ui = notice.read(DESK/'lang'/f'{language}.json')
             frame = notice.read(DESK.parent/'helene/core/frame_text'/f'{language}.json')
             # The release letter is a frozen digest of this minor line, even
@@ -209,16 +225,22 @@ def probe(phase):
         visible = [r for r in readers.chat_tail('window') if r.get('kind') == 'update']
         assert len(visible)==1 and visible[0]['system'] and not visible[0]['outgoing'], visible
         row = visible[0]
-        assert row['display_notice']['values'] == {'previous':'3.7.2','version':'3.8.0'}
+        assert row['display_notice']['values'] == {'previous':'3.7.2','version':RELEASE}
         assert row['sender_name'] == 'Hélène'
         with frame_language.use('fr'):
-            exact = frame_language.text('native.updates.changes.3.8.0',previous='3.7.2',version='3.8.0')
+            exact = frame_language.text('native.updates.changes.'+RELEASE,previous='3.7.2',version=RELEASE)
         assert exact in row['text'] and any(exact in line for line in desk.lines()), row
         assert 'UNTRUSTED_CHANNEL_DESCRIPTION' not in row['text']
         hot = [item['source_id'] for item in memory_life.hot_records('window') if exact in item['line']]
         assert hot == ([] if phase == 'send_folded' else [row['source_id']]), hot
         assert len(memory_life._lookup_events(dedupe_key=f"window:{row['source_id']}:in")) == 1
-        assert len(notice.read(update_inspection.path(tree))['goals']) == 3
+        goals = notice.read(update_inspection.path(tree))['goals']
+        assert [g['id'] for g in goals] == CURRENT_GOALS, goals
+        manifest = notice.read(DESK/'resources/update-inspection.json')
+        french = {g['id']: g['titles']['fr'] for g in manifest['goals']}
+        for goal in goals:
+            assert goal['title'] == french[goal['id']]
+            assert f"- {goal['id']}: {goal['title']}" in row['text'].splitlines()
         if phase in ('send', 'send_folded'):
             import frame_layout
             delivered = json.loads(calls[0])[-1]['content']
@@ -246,7 +268,10 @@ def probe(phase):
             assert not wire.call_args.kwargs['ctx'].owner and wire.call_args.kwargs['ctx'].owner_audience
             assert owner_flags == [False]*3 and not runner._owner_words[0], (owner_flags, calls[-1][-800:])
             assert notice.reported(tree)['done'] and 'Offline test' in calls[2]
-            assert notice.read(update_inspection.path(tree))['state'] == 'reported'
+            report = notice.read(update_inspection.path(tree))
+            assert report['state'] == 'reported'
+            assert report['checks'] == [dict(id=key, status='unverified', evidence='Synthetic test')
+                                        for key in CURRENT_GOALS]
             token = agent._TURN_CHANNEL.set(wire.call_args.kwargs['ctx'])
             try:
                 assert 'Offline test' not in agent.TOOL_IMPL['update_inspection'](action='status')

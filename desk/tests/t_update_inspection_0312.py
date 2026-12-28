@@ -99,6 +99,13 @@ class TechnicalMessage(unittest.TestCase):
         self.assertEqual(data['version'], shipped, 'версия поднята, а сообщение агенту о ней не написано')
         goals = data['goals']
         self.assertTrue(goals and update_inspection.valid_goals(goals))
+        # A dangling id silently loses a check; if none match, older manifests
+        # fall back to the entire historical list. Reject either at release time.
+        current = data['current_goals']
+        self.assertIsInstance(current, list)
+        self.assertTrue(current)
+        self.assertEqual(len(current), len(set(current)))
+        self.assertFalse(set(current) - {goal['id'] for goal in goals}, current)
         self.assertIsInstance(data.get('platform_notes', {}), dict)
         for goal in goals:
             self.assertNotIn('\n', goal['title'], goal['id'])
@@ -199,11 +206,18 @@ class TechnicalMessage(unittest.TestCase):
             self.assertEqual(update_inspection.ensure(tmp, {'id': 'older', 'to_version': '3.1.0', 'from_version': '3.0.0'}), older)
 
     def test_the_note_in_the_window_carries_the_goals_in_the_language_of_the_frame(self):
-        goals = manifest()['goals']
+        data = manifest()
+        goals = data['goals']
+        current = [goal for goal in goals if goal['id'] in data['current_goals']]
+        for previous in ('0.0.0', '3.4.0', '3.7.1', '3.8.0'):
+            with self.subTest(previous=previous):
+                self.check_note(previous, data['version'], goals if previous == '0.0.0' else current)
+
+    def check_note(self, previous, version, goals):
         receipt = {'id': 'abcd1234', 'kind': 'package', 'state': 'installed',
-                   'to_version': manifest()['version'], 'from_version': '0.0.0', 'platform': 'windows'}
+                   'to_version': version, 'from_version': previous, 'platform': 'windows'}
         for frame in fl.LANGUAGES:
-            self.choose('ru', frame)
+            self.choose('ru' if frame != 'ru' else 'zh', frame)
             desk, turn, mark = Mock(), Mock(return_value='spoken'), Mock()
             with tempfile.TemporaryDirectory() as tmp:
                 with patch.multiple(runner, _tree=Path(tmp), _desk=desk, _agent=self.agent, _speaker='owner',
@@ -218,8 +232,9 @@ class TechnicalMessage(unittest.TestCase):
             desk.archive.assert_called_once(); desk.life.assert_called_once(); turn.assert_called_once()
             note = desk.archive.call_args.args[0]
             self.assertEqual(turn.call_args.kwargs['origin_text'], note)
+            self.assertEqual([row['id'] for row in saved['goals']], [goal['id'] for goal in goals])
             for goal in goals:
-                self.assertIn(in_frame(goal, frame), note, (frame, goal['id']))
+                self.assertIn(f"- {goal['id']}: {in_frame(goal, frame)}", note.splitlines(), (frame, goal['id']))
             for other in OTHER:
                 if other != frame:
                     self.assertNotIn(goals[1]['titles'][other], note)

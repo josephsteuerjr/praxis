@@ -125,7 +125,7 @@ class Inspection(unittest.TestCase):
                 "tasks_panel", "voice_cards", "stop_receipt",
                 "self_library", "room_orientation", "memory_fold",
                 "frame_scope", "room_tape", "stock_skills", "scroll_physics",
-                "vision_glm54", "provider_credentials", "compatibility",
+                "vision_glm54", "provider_credentials", "r6", "selfdev", "test_scope", "compatibility",
             })
             with self.assertRaises(ValueError): update_inspection.report(tree, "request", "ok", [])
             checks = [{"id": g["id"], "status": "unverified", "evidence": "No physical access to that device"} for g in req["goals"]]

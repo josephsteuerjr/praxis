@@ -3,6 +3,7 @@ import hashlib
 import json
 from unittest import mock
 import agent
+import frame_language
 from test_forge_focus_read_1410 import PagedRead
 
 
@@ -33,8 +34,14 @@ class MainModelPagedRead(PagedRead):
             calls.append(action)
             return "unbounded"
         with mock.patch.object(agent.forge, "inspect", legacy):
-            for kwargs in ({"start_char": 8}, {"expected_sha256": "abc"}):
-                self.assertIn("No read was performed", self.read(**kwargs))
+            for language in frame_language.LANGUAGES:
+                with frame_language.use(language):
+                    for kwargs in ({"start_char": 8}, {"expected_sha256": "abc"}):
+                        reply = self.read(**kwargs)
+                        self.assertEqual(reply.outcome, "refused")
+                        self.assertEqual(reply, frame_language.text('forge.inspect_no_paging'))
+                        if language == 'en':
+                            self.assertIn("No read was performed", reply)
         self.assertEqual(calls, [])
 
     def test_backend_internal_typeerror_is_not_retried(self):

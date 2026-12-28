@@ -136,6 +136,22 @@ class TestConfig(Base):
         self.assertEqual(cfg["frameworks"]["anthropic"]["api_key"], "k1")
         self.assertEqual(llm.limits().max_tool_iters, 7)
 
+    def test_first_worker_route_survives_env_migration_and_cold_read(self):
+        import forge_worker
+        first = forge_worker._route_identity({})
+        self.assertEqual(llm._config(), json.loads(llm.CONFIG_PATH.read_text(encoding='utf-8')))
+        llm._CACHE.update(mtime=None, cfg=None)
+        self.assertEqual(forge_worker._route_identity({}), first)
+        changed = llm._from_env()
+        changed['roles']['voice']['model'] = 'different-route'
+        llm.save_config(changed)
+        self.assertNotEqual(forge_worker._route_identity({}), first)
+
+    def test_bad_config_without_cache_uses_the_same_env_shape_without_rewriting(self):
+        llm.CONFIG_PATH.write_bytes(b'{')
+        self.assertEqual(llm._config(), llm._normalize(llm._from_env()))
+        self.assertEqual(llm.CONFIG_PATH.read_bytes(), b'{')
+
     def test_normalization_removes_legacy_behavior_limits(self):
         cfg = llm._normalize({
             "limits": {
