@@ -1293,12 +1293,12 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     source_id = str(ingress_id or "").strip() or f"{room}-{int(now.timestamp() * 1000)}"
     desk = _room(room)
     enrolled = _dialogue_store() is not None
-    if enrolled and note_path is not None:
+    if note_path is not None and (enrolled or _continuity is not None):
         phase = _note_phase(note_path)
-        if phase == 'started':
+        if phase not in ('', 'life', 'ready'):
             raise RuntimeError('Window turn already admitted')
         if not phase:
-            _note_tries_bump(note_path.parent, note_path.name, 0, stage='life')
+            _note_tries_bump(note_path.parent, note_path.name, 0, stage='life' if enrolled else 'ready')
     display_text = message
     write_start = time.monotonic()
     _archive_inputs(attachments,room,source_id,now)
@@ -1319,14 +1319,28 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     log.info("turn window_ingest_ms=%.2f", (time.monotonic()-write_start)*1000)
     token = _INITIAL_FILES.set({"room": room, "source_id": source_id, "paths": files} if files else None)
     try:
-        with (_continuity.owner_note(room, source_id) if _continuity is not None
-              and source_id.startswith('note:') else contextlib.nullcontext()):
-            if enrolled and note_path is not None:
-                # The model can produce effects beyond this point. Only the
-                # run's own receipts may authorize further execution.
+        with contextlib.ExitStack() as stack:
+            activation = None
+            if _continuity is not None and source_id.startswith('note:'):
+                stack.enter_context(_continuity.owner_note(room, source_id))
+                if note_path is not None:
+                    # The first marker precedes manager.create. The second
+                    # precedes any model call and survives run retention.
+                    tries = _note_tries(note_path.parent, note_path.name)
+                    def bind(context, stage):
+                        if context.kind != 'chat_turn' or context.delivery_chat_id != room:
+                            raise ValueError('Window run target changed')
+                        _note_tries_bump(note_path.parent, note_path.name, tries,
+                                         stage=stage + ':' + context.run_id)
+                    activation = stack.enter_context(_continuity.activation(
+                        lambda run: bind(run, 'creating'), lambda run: bind(run, 'started')))
+            outcome = _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
+                                      media_refs=tuple(refs))
+            if activation is not None:
+                if not activation['run_id'] or _note_phase(note_path) != 'started:' + activation['run_id']:
+                    raise RuntimeError('Window run not opened; retain input')
+            elif enrolled and note_path is not None and outcome != 'failed':
                 _note_tries_bump(note_path.parent, note_path.name, 0, stage='started')
-            _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
-                            media_refs=tuple(refs))
     finally:
         _INITIAL_FILES.reset(token)
 
@@ -2520,8 +2534,9 @@ def _window_once(inbox, processed, *, before_admit=None, nominate=None):
         if path.name.startswith('.tmp-'):
             continue
         try:
-            enrolled = transport.is_room(_inbox_target(path.stem)) and _dialogue_store() is not None
-            if enrolled and (processed / (path.name + '.batch.json')).exists():
+            local = transport.is_room(_inbox_target(path.stem))
+            enrolled = local and _dialogue_store() is not None
+            if local and (processed / (path.name + '.batch.json')).exists():
                 # Crash between binding and rename. Only that run can ACK it.
                 continue
             blob = _note_bytes(path)
@@ -2552,9 +2567,9 @@ def _window_once(inbox, processed, *, before_admit=None, nominate=None):
                 continue
             if before_admit is not None:
                 before_admit()  # the owner could have paused during voice admission
-            if enrolled:
+            if enrolled or (local and _continuity is not None):
                 # Do not let age-based adoption consume a crash after rename.
-                _note_tries_bump(processed, path.name, 0, stage='life')
+                _note_tries_bump(processed, path.name, 0, stage='life' if enrolled else 'ready')
             os.replace(path, processed / path.name)
         except OSError:
             if nominate is not None:
@@ -3866,7 +3881,7 @@ def _adopt_stale_processed(processed: Path, older_than_sec: int = 1800) -> int:
             if Path(str(path)+'.voice-admitted').exists():continue
             if path.stat().st_mtime < cutoff and not (processed / (path.name + ".done")).exists():
                 if _note_phase(path):
-                    continue  # enrolled, not an old unmarked pre-upgrade file
+                    continue  # explicitly claimed, not an old unmarked pre-upgrade file
                 _mark_done(processed, path.name, "adopted")
                 adopted += 1
         except OSError:
@@ -3918,12 +3933,12 @@ def _note_gave_up(path: Path, tries: int) -> None:
 
 
 def _note_phase(path: Path) -> str:
-    """The two legacy counter fields are unchanged. Only SQL claims add a phase."""
+    """The two legacy counter fields are unchanged. Retain the source-to-run claim."""
     try:
         fields = Path(str(path) + '.tries').read_bytes().split()
     except FileNotFoundError:
         return ''
-    return fields[2].decode() if len(fields) == 3 and fields[2] in (b'life', b'started') else ''
+    return fields[2].decode('ascii', 'replace') if len(fields) == 3 else ('unknown' if len(fields) > 3 else '')
 
 
 def _note_tries_bump(processed: Path, name: str, tries: int, at: float | None = None,
@@ -3931,7 +3946,7 @@ def _note_tries_bump(processed: Path, name: str, tries: int, at: float | None = 
     stamp = time.time() if at is None else float(at)
     if stage:
         # One inbox consumer. Never truncate an earlier claim or start a
-        # turn on a failed write; only enrolled cores need this primitive.
+        # turn on a failed write.
         from core.file_state import replace_text
         replace_text(processed / (name + '.tries'), f'{int(tries)} {stamp:.0f} {stage}\n')
         return
@@ -3992,14 +4007,27 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
             continue
         target = _inbox_target(path.stem)
         store = _dialogue_store() if transport.is_room(target) else None
-        if phase == 'started':
+        if phase.startswith('creating:'):
+            # Only a fresh reservation can be released by absence. A partial
+            # run directory, unreadable store or an already opened run cannot.
+            try:
+                if not _agent._runs().creation_absent(phase.partition(':')[2]):
+                    log.warning('Window run creation unresolved: %s', path.name)
+                    continue
+            except (OSError, ValueError, RuntimeError):
+                log.exception('Cannot confirm Window run absence: %s', path.name)
+                continue
+        elif phase == 'started' or phase.startswith('started:'):
             # The turn may already have sent a reply. Close ingress only,
             # never assert a model result and never invoke the model again.
             if store is not None and not store.duplicate(target, f'window:note:{path.stem}:in'):
                 log.error('Admitted Window note lacks its Life record: %s', path.name)
                 continue
-            _mark_done(processed, path.name, 'turn admitted; outcome unknown')
+            _mark_done(processed, path.name, f'turn admitted ({phase}); outcome unknown')
             log.warning('Window turn already admitted, not replayed: %s', path.name)
+            continue
+        elif phase not in ('', 'life', 'ready'):
+            log.error('Unknown Window note claim: %s', path.name)
             continue
         message = _message_text(blob)
         if not message:
@@ -4024,8 +4052,9 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         try:
             # A failed admission costs no model attempt. Retain the capped
             # backoff, even across restarts, until storage accepts the note.
+            stage = 'ready' if transport.is_room(target) and _continuity is not None else ''
             _note_tries_bump(processed, path.name, tries + 1, at=moment,
-                             stage='life' if store is not None else '')
+                             stage='life' if store is not None else stage)
         except OSError:
             log.exception('Window note could not be claimed: %s', path.name)
             continue
@@ -4038,7 +4067,8 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         try:
             if transport.is_room(target):
                 handle_desk(message, room=target, attachments=attached,
-                            ingress_id=f"note:{path.stem}", **({'note_path': path} if store is not None else {}))
+                            ingress_id=f"note:{path.stem}",
+                            **({'note_path': path} if store is not None or _continuity is not None else {}))
             else:
                 handle_owner_note(target, message, attachments=attached,
                                   ingress_id=f"note:{path.stem}")
@@ -4461,7 +4491,8 @@ def main() -> None:
     _desk_control()  # Ensure the shared deskd package is importable before Telegram starts.
     global _status_message
     _status_message = bool(tg.get("status_message", False))
-    if str(tg.get("mode") or "bot") == "account" and tg.get("api_id") and tg.get("api_hash"):
+    from localharness import life_storage
+    if life_storage.uses_mtproto(tg):
         # Свой аккаунт агента по MTProto: сессия после входа в настройках.
         try:
             import mtproto

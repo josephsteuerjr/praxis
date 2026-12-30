@@ -58,8 +58,7 @@ def _loop(sock, base, interval, scanner, budget):
     try:
         while True:
             now = time.monotonic()
-            if walk is None and now >= due:
-                due = now + interval
+            if walk is None and due is not None and now >= due:
                 walk = history.walk()
             if walk is not None:
                 # A single large transaction can outlast the channel timeout.
@@ -79,8 +78,12 @@ def _loop(sock, base, interval, scanner, budget):
                         _send(sock, result)
                 if future.result():
                     walk = None
-                    due = 0 if history.passes < requested else time.monotonic() + interval
-            if not select.select([sock], [], [], 0 if walk else max(0, due-time.monotonic()))[0]:
+                    due = time.monotonic() + interval if interval else None
+                    if history.passes < requested:
+                        due = 0
+            # A completed one-shot scan waits on the channel without polling.
+            timeout = None if due is None else max(0, due - time.monotonic())
+            if not select.select([sock], [], [], 0 if walk else timeout)[0]:
                 continue
             request = _receive(sock)
             if request['action'] == 'refresh':
@@ -110,24 +113,28 @@ def _loop(sock, base, interval, scanner, budget):
 
 
 class Client:
-    def __init__(self, base, *, interval=60, memory_mib=3072):
+    def __init__(self, base, *, interval=60, memory_mib=3072, lazy=False):
         self.lock = threading.Lock()
         self._options = (str(Path(base).resolve()), str(interval), str(memory_mib))
         self._closed = False
-        self._start()
+        self.process = self.socket = None
+        self.periodic = not lazy
+        if not lazy:
+            self._start()
 
     def _start(self):
-        self.socket, child = socket.socketpair()
-        self.socket.settimeout(30)
+        sock, child = socket.socketpair()
         try:
             with child:
+                sock.settimeout(30)
+                base, interval, memory = self._options
                 windows = os.name == 'nt'
                 env = {'LC_ALL': 'C.UTF-8'}
                 if windows:
                     env['SystemRoot'] = os.environ['SystemRoot']
-                self.process = subprocess.Popen(
+                process = subprocess.Popen(
                     [sys.executable, '-I', '-B', '-S', str(Path(__file__).resolve()),
-                     'share' if windows else str(child.fileno()), *self._options],
+                     'share' if windows else str(child.fileno()), base, interval if self.periodic else '0', memory],
                     pass_fds=() if windows else (child.fileno(),),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL, env=env,
@@ -136,36 +143,85 @@ class Client:
                     # The target PID is only known after spawn. Transfer the
                     # socket over a private pipe, never a public listening port.
                     try:
-                        shared = child.share(self.process.pid)
-                        self.process.stdin.write(len(shared).to_bytes(4, 'big') + shared)
-                        self.process.stdin.flush()
+                        shared = child.share(process.pid)
+                        process.stdin.write(len(shared).to_bytes(4, 'big') + shared)
+                        process.stdin.flush()
                     except BaseException:
-                        self._stop()
+                        self._reap(process, sock)
                         raise
         except BaseException:
-            self.socket.close()
+            sock.close()
             raise
+        # A failed launch must leave either the dormant state or the previous
+        # exited worker intact, so an explicit refresh can retry safely.
+        self.process, self.socket = process, sock
+
+    def _interrupt(self):
+        sock = self.socket
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
 
     def ask(self, **request):
-        if not self.lock.acquire(timeout=5):
+        action = request.get('action')
+        if action == 'stop':
+            self._interrupt()  # wake any query first, then join even a racing launch
+        if not self.lock.acquire(timeout=-1 if action == 'stop' else 5):
             return dict(ok=False, reason='activity_busy')
         try:
             if self._closed:
                 return dict(ok=False, reason='activity_stopped')
+            if action == 'stop':
+                if self.process is not None:
+                    self._stop()
+                    self.process = self.socket = None
+                self.periodic = False
+                return dict(ok=True, stopped=True, periodic=False)
+            if self.process is None:
+                if request.get('version'):
+                    return dict(ok=False, reason='history_changed_repeat_query')
+                if action in ('status', 'schema'):
+                    from activity_ram import History
+                    with contextlib.closing(History(self._options[0])) as empty:
+                        result = empty.ask(action)
+                    result.pop('version')
+                    result['coverage']['phase'] = 'dormant'
+                    return dict(result, periodic=False, next='sql or refresh: one full scan; start: periodic scans')
+                if action not in ('sql', 'refresh', 'start'):
+                    return dict(ok=False, reason='unknown_history_action')
+                self.periodic = action == 'start'
+                try:
+                    self._start()
+                except OSError as exc:
+                    self.periodic = False
+                    return dict(ok=False, reason='activity_start_failed', error=type(exc).__name__)
+                if self._closed:
+                    return dict(ok=False, reason='activity_stopped')  # close owns the join
+                result = dict(ok=True, periodic=self.periodic, requested_pass=1,
+                              notice='Full RAM scan started. Check status until coverage.passes >= 1; then issue SQL.')
+                if action == 'sql':
+                    result.update(ok=False, reason='activity_warming')
+                return result
             if self.process.poll() is not None:
                 code = self.process.returncode
-                if request.get('action') != 'refresh':
+                if action != 'refresh':
                     return dict(ok=False, reason='activity_exited', exit_code=code, retry='refresh')
                 self._stop()
                 try:
                     self._start()
                 except OSError as exc:
                     return dict(ok=False, reason='activity_restart_failed', error=type(exc).__name__)
-                return dict(ok=True, restarted=True, previous_exit=code, requested_pass=1,
+                if self._closed:
+                    return dict(ok=False, reason='activity_stopped')
+                return dict(ok=True, periodic=self.periodic, restarted=True, previous_exit=code, requested_pass=1,
                             notice='New RAM index starting. Discard old IDs and pages; check status.')
+            if action == 'start':
+                if not self.periodic:
+                    return dict(ok=False, reason='single_scan_session', next='stop, then start for periodic scans')
+                request = dict(action='status')
             try:
                 _send(self.socket, request)
-                return _receive(self.socket)
+                return dict(_receive(self.socket), periodic=self.periodic)
             except (OSError, EOFError, ValueError, RecursionError):
                 # Never consume a late result as the response to another SQL.
                 self._stop()
@@ -177,27 +233,29 @@ class Client:
         # Refuse further requests immediately. Shutdown also interrupts an
         # active query; wait for any racing explicit restart before returning.
         self._closed = True
-        try:
-            self.socket.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        self._interrupt()
         with self.lock:
-            self._stop()
+            if self.process is not None:
+                self._stop()
 
     def _stop(self):
-        if self.process.stdin is not None:
+        self._reap(self.process, self.socket)
+
+    @staticmethod
+    def _reap(process, sock):
+        if process.stdin is not None:
             with contextlib.suppress(OSError):
-                self.process.stdin.close()
+                process.stdin.close()
         try:
-            self.socket.shutdown(socket.SHUT_RDWR)
+            sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass  # may already have exited; wait for the real process below
-        self.socket.close()
+        sock.close()
         try:
-            self.process.wait(timeout=2)
+            process.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            process.kill()
+            process.wait()
 
 
 _active = None
@@ -211,12 +269,12 @@ def current(base):
 
 
 @contextlib.contextmanager
-def running(base):
+def running(base, *, lazy=False):
     global _active
     if _active is not None:
         raise RuntimeError('one Activity per runner')
     root = Path(base).resolve()
-    client = Client(root, memory_mib=int(os.getenv('PRAXIS_ACTIVITY_RAM_MIB', '3072')))
+    client = Client(root, lazy=lazy, memory_mib=int(os.getenv('PRAXIS_ACTIVITY_RAM_MIB', '3072')))
     try:
         _active = (os.getpid(), root, client)
         yield client
@@ -230,6 +288,9 @@ TOOL = {
     'description': (
         'Explore your whole recorded history across chats and tasks, including prior versions. '
         'schema lists tables and views. sql takes one SQLite read query over the RAM index. '
+        'When dormant, first sql or refresh starts ONE full scan; wait for status coverage.passes >= 1, '
+        'then issue SQL. refresh to update. To choose automatic full scans every 60s use start from dormant. '
+        'stop ends scans and discards this RAM index, not existing chat or tool logs. '
         'Example: SELECT run_id,seq,tool,original(record_id) FROM step ORDER BY at DESC LIMIT 10. '
         'original(id) returns current matching UTF-8 or bytes; original(id,offset,count) reads bytes. '
         'For a tool body use result with run_id and result_id, compare sha256 with the WAL. '
@@ -238,7 +299,7 @@ TOOL = {
         'pass (restarts a lost worker); status reports passes. For stable pages use deterministic ORDER BY, same version, '
         'next_offset and, within a large JSON row, next_row_start. IDs are local to one process.'),
     'input_schema': {'type': 'object', 'properties': {
-        'action': {'type': 'string', 'enum': ['status', 'schema', 'sql', 'refresh', 'result']},
+        'action': {'type': 'string', 'enum': ['status', 'schema', 'sql', 'refresh', 'result', 'start', 'stop']},
         'query': {'type': 'string', 'description': 'SQL for action=sql. Page limits apply to output only.'},
         'offset': {'type': 'integer', 'description': 'SQL: rows. Result: bytes. From zero.'},
         'limit': {'type': 'integer', 'description': 'SQL rows per page, default 100.'},

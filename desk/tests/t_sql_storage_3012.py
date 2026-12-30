@@ -10,6 +10,13 @@ from localharness import life_storage
 from deskd import control, telegram_revisions
 
 
+def test_dormant_bot_token_does_not_claim_a_user_session():
+    tg = dict(mode='account', api_id=7, api_hash='fixture', bot_token='42:fixture')
+    assert life_storage.account_id({'telegram': tg}) == ''
+    assert life_storage.account_id({'telegram': dict(tg, mode='bot')}) == '42'
+    assert life_storage.account_id({'telegram': dict(tg, api_hash='')}) == '42'
+
+
 def test_maintenance_and_actual_runner(tmp_path):
     core = Path(memory_life.__file__).resolve().parent
     # Other Desk tests may put the raw overlay first on sys.path during
@@ -74,6 +81,19 @@ assert forks_runtime.active() is not None
     assert control.fold_state(tree,'window')['hot']==2
     validate = "assert [r['line'] for r in ml.hot_records('window')]==['before','during']"
     run('-c',start+validate)
+    env['PRAXIS_ACTIVITY_RAM'] = 'choice'
+    run('-c', setup + f'''from localharness import runner
+cfg = {cfg!r}
+cfg['telegram'] = dict(mode='account', api_id=7, api_hash='fixture', bot_token='42:fixture')
+agent,ml=runner._load_tree(code,tree,cfg)
+import activity_service, forks_service
+client=activity_service.current(tree)
+assert client.ask(action='status')['coverage']['phase']=='dormant' and client.process is None
+forks_service.bind_account('77')
+assert client.ask(action='start')['periodic']
+assert client.ask(action='stop')['stopped']
+''')
+    env['PRAXIS_ACTIVITY_RAM'] = '1'
     marker = tree/'memory/.state/forks.mode'
     program = tmp_path / 'incoming'
     entry = program / 'app/localharness/life_storage.py'

@@ -165,6 +165,33 @@ class ActivityWork(unittest.TestCase):
             self.assertEqual(self.query(sql), [('unknown', None)])
             self.db.execute('DELETE FROM record WHERE path=? AND line=2', (path,))
 
+    def test_file_ack_replay_preserves_proof_shape(self):
+        box = TelegramOutbox(self.base / OUTBOX)
+        picture = self.base / 'picture.jpg'
+        picture.write_bytes(b'synthetic')
+        entry = box.prepare_file('photo', peer_id=-5, source=picture, visible_filename='photo.jpg',
+            mime='image/jpeg', caption='photo', run_id='r', call_id='a', purpose='tool:send_file',
+            topic_id=7, media_kind='photo')['id']
+        full = box.mark_accepted('photo', message_id=51)['receipt']
+        short = {k: full[k] for k in ('message_id', 'random_id')}
+        self.scan()
+        path = f'{OUTBOX}/entries/{entry}.jsonl'
+        intent = json.loads((self.base / path).read_bytes().splitlines()[0])
+        for first, second in ((short, full), (full, short)):
+            self.db.execute('DELETE FROM record WHERE path=? AND line>=2', (path,))
+            state = box._apply_event(None, intent)
+            for seq in (2, 3):
+                row = box._new_event(entry, 'accepted', first)
+                state = box._apply_event(state, row)
+                self.add(path, row, seq)
+            self.assertEqual(self.query('SELECT state FROM delivery'), [('accepted',)])
+            mismatch = box._new_event(entry, 'accepted', second)
+            with self.assertRaises(ValueError):
+                box._apply_event(state, mismatch)
+            with self.assertRaises(ValueError):
+                self.add(path, mismatch, 4)
+            self.assertEqual(self.query('SELECT state FROM delivery'), [('unknown',)])
+
     def test_linked_history_blocker_not_final(self):
         box = TelegramOutbox(self.base / OUTBOX)
         root = 'code-1234abcd'

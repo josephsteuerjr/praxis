@@ -111,7 +111,7 @@ CREATE INDEX delivery_observed_id ON delivery_observed(chat_id,message_id);
 CREATE TABLE delivery_event(
     record_id INTEGER PRIMARY KEY REFERENCES record(id) ON DELETE CASCADE,
     entry_id TEXT, seq INTEGER, event_id TEXT, at TEXT, kind TEXT, attempts INTEGER,
-    attempt_event_id TEXT, state TEXT, message_id INTEGER, reason TEXT);
+    attempt_event_id TEXT, state TEXT, message_id INTEGER, reason TEXT, file_proof INTEGER);
 CREATE INDEX delivery_seq ON delivery_event(entry_id,seq);
 CREATE INDEX delivery_event_id ON delivery_event(entry_id,event_id);
 
@@ -589,11 +589,11 @@ def _outbox(db, put, name, seq, row):
     else:
         # Indexed prefix, not a mutable cross-file cache. A refresh can append,
         # replace or remove a journal without leaving a stale receipt behind.
-        prev = db.execute('''SELECT state,attempts,attempt_event_id,message_id FROM delivery_event
+        prev = db.execute('''SELECT state,attempts,attempt_event_id,message_id,file_proof FROM delivery_event
                              WHERE entry_id=? AND seq=?''', (entry, seq - 1)).fetchone()
         _require(prev and not db.execute('SELECT 1 FROM delivery_event WHERE entry_id=? AND event_id=?',
                                          (entry, eid)).fetchone(), 'outbox gap or duplicate')
-        state, attempts, attempt, mid = prev
+        state, attempts, attempt, mid, prior_proof = prev
         if kind == 'accepted':
             # Late ACKs can follow a retry or a dead letter. An attempt alone
             # never implies acceptance. Old file ACKs lacked the extended proof.
@@ -603,7 +603,11 @@ def _outbox(db, put, name, seq, row):
             new = _tg(d['message_id'])
             _require(_tg(d['random_id'], False) == random_id and (mid is None or mid == new),
                      'outbox receipt disagrees with intent or prior receipt')
-            if set(d) != {'message_id', 'random_id'}:
+            extended = set(d) != {'message_id', 'random_id'}
+            # Like TelegramOutbox._apply_event, allow a single legacy ACK but
+            # never promote or discard proof by replaying a different receipt.
+            _require(state != 'accepted' or prior_proof == extended, 'conflicting file receipt')
+            if extended:
                 _require(media and d == dict(message_id=new, random_id=random_id, peer_id=peer,
                                              topic_id=topic, media_kind=media, voice_note=bool(voice), sha256=sha),
                          'outbox file proof mismatch')
@@ -635,6 +639,7 @@ def _outbox(db, put, name, seq, row):
         else:
             raise ValueError('unknown outbox transition')
     put('delivery_event', entry_id=entry, seq=seq, event_id=eid, at=at, kind=kind, attempts=attempts,
+        file_proof=extended if kind == 'accepted' else None,
         attempt_event_id=attempt, state=state, message_id=mid, reason=d.get('reason') or d.get('error'))
 
 

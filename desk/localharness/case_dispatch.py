@@ -218,7 +218,11 @@ def render(row) -> str:
         facts['blocker_notice'] = {key: notice[key] for key in ('state', 'notice_revision', 'input_ingress_id')
                                    if key in notice}
     guide = frame_language.text('native.cases.return')
-    guide += '\n' + frame_language.text('work.reply.report' if c['report_required'] else 'work.reply.no_report')
+    # Protocol 1 also covers the preserved 3.8.1 catalog, where the base
+    # guide contains the reporting instructions instead of a separate pair.
+    catalog = frame_language.catalog(frame_language.language())
+    if 'work.reply.report' in catalog or 'work.reply.no_report' in catalog:
+        guide += '\n' + frame_language.text('work.reply.report' if c['report_required'] else 'work.reply.no_report')
     if c['wait_for'] in ('forge', 'all'):
         guide += '\n' + frame_language.text('work.linked.read')
     return guide + '\n' + json.dumps(

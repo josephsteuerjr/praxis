@@ -1,4 +1,4 @@
-"""A whole private hour may read the entire desk; a focused return cannot."""
+"""History stays available on a focused return; its trace remains private."""
 import json
 from dataclasses import replace
 from unittest.mock import patch
@@ -10,7 +10,7 @@ from test_activity_ram import wait_for
 from test_desk_privacy_wave5 import hour
 
 
-def test_analytics_in_free_hour_not_conversation_or_focused_return(hour):
+def test_analytics_in_free_hour_and_focused_return(hour):
     root = hour.manager.base
     channel = agent._TURN_CHANNEL.get()
     run = hour.current
@@ -23,10 +23,38 @@ def test_analytics_in_free_hour_not_conversation_or_focused_return(hour):
         ref = page['result_ref']['result_id']
         assert hour.manager.read_result(run.run_id, ref, include_projection=True)['projection'] == 'desk'
         assert agent._desk_in_trace(hour.tool_trace) and 'desk-observation' not in str(hour.tool_trace)
-        for fields in (dict(origin_chat_id='window'), dict(hourly_pulse_id='', work_id='case-desk-' + 'b'*32)):
-            with run_context.bind_run(replace(run, **fields)):
-                assert not json.loads(agent.tool_activity_sql('sql', 'SELECT 1'))['ok']
-                assert 'activity_sql' not in agent._memory_lookup_tools(channel)
+        # A parent script can echo the entire observation. The private
+        # evidence is available to this turn, not to the next rolling trace.
+        bridge = agent._AgentHandRuntime({'call_id': 'parent'})
+        script = bridge._execute_tool(call_id='nested-sql', name='python', call_input=dict(
+            code='print(h.hand("activity_sql", action="sql", query="SELECT 483719")["content"])',
+            cwd=str(root), timeout=15))
+        assert '483719' in script['content'], script
+        assert '483719' not in str(bridge.tool_trace)
+        assert agent._desk_in_trace(bridge.tool_trace)
+        assert agent._tool_has_side_effect('activity_sql', {'action': 'stop'})
+        assert agent._tool_has_side_effect('activity_sql', {'action': 'start'})
+        assert not agent._tool_has_side_effect('activity_sql', {'action': 'sql'})
+        assert json.loads(agent.tool_activity_sql('stop'))['stopped']
+        dormant = json.loads(agent.tool_activity_sql('status'))
+        assert dormant['coverage']['phase'] == 'dormant'
+        assert dormant['next'] == agent.frame_language.text('activity.dormant.next')
+        with patch('step_control.requested', return_value=True):
+            assert json.loads(agent.tool_activity_sql('start'))['reason'] == 'stopped'
+            assert client.process is None
+        warming = json.loads(agent.tool_activity_sql('sql', 'SELECT 1'))
+        assert warming['reason'] == 'activity_warming'
+        assert warming['notice'] == agent.frame_language.text('activity.warming.notice')
+        assert json.loads(agent.tool_activity_sql('start'))['next'] == agent.frame_language.text('activity.single.next')
+        assert json.loads(agent.tool_activity_sql('stop'))['stopped']
+        assert json.loads(agent.tool_activity_sql('start'))['periodic']
+        wait_for(client)
+        with run_context.bind_run(replace(run, hourly_pulse_id='', work_id='case-desk-' + 'b'*32)):
+            assert 'activity_sql' in agent._memory_lookup_tools(channel)
+            assert json.loads(agent.tool_activity_sql('sql', 'SELECT 1'))['rows'] == [[1]]
+        with run_context.bind_run(replace(run, origin_chat_id='window')):
+            assert not json.loads(agent.tool_activity_sql('sql', 'SELECT 1'))['ok']
+            assert 'activity_sql' not in agent._memory_lookup_tools(channel)
 
 
 def test_background_state_observes_without_signalling():

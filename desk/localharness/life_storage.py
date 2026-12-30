@@ -98,8 +98,16 @@ def check_consolidation(sources, target, program):
             check_transition(source, target, program, Path(program) / 'tree')
 
 
+def uses_mtproto(telegram):
+    return bool(telegram.get('mode') == 'account' and telegram.get('api_id') and telegram.get('api_hash'))
+
+
 def account_id(cfg):
     telegram = cfg.get('telegram') or {}
+    if uses_mtproto(telegram):
+        # A saved bot token may be dormant. Bind the actual account only
+        # when the selected transport has verified get_me().
+        return ''
     prefix, sep, _ = str(telegram.get('bot_token') or '').strip().partition(':')
     return prefix if sep and prefix.isascii() and prefix.isdigit() else ''
 
@@ -127,10 +135,11 @@ def start(code, tree, cfg):
             if exc.code != 78:
                 raise
             raise SystemExit(3) from exc  # permanent configuration refusal on the desktop
-        if os.getenv('PRAXIS_ACTIVITY_RAM', '1') == '1' and (Path(code) / 'activity_service.py').is_file():
+        mode = os.getenv('PRAXIS_ACTIVITY_RAM', '1')
+        if mode in ('1', 'choice') and (Path(code) / 'activity_service.py').is_file():
             activity = _selected(code, 'activity_service')
             try:
-                stack.enter_context(activity.running(tree))
+                stack.enter_context(activity.running(tree, lazy=True) if mode == 'choice' else activity.running(tree))
             except (OSError, ValueError, RuntimeError) as exc:
                 logging.getLogger(__name__).warning('Activity unavailable: %s', type(exc).__name__)
         owned = stack.pop_all()

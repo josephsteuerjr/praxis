@@ -4198,12 +4198,12 @@
   "night.no_details": "6ebec0d8281afeca",
   "night.report": "9771fcfeaa81a916",
   "night.deferred": "6a27304f7929f696",
-  "hands.lookup.activity_sql": "8ff4a8a802e90eb4",
+  "hands.lookup.activity_sql": "b7a7d52629274dd1",
   "hands.lookup.memory_navigate": "14d3a03ffd85a85d",
   "hands.lookup.memory_link": "5da1a6ad9f20d8a9",
   "schema.tool.purpose.activity_sql": "44398ca3af0bdc94",
-  "schema.tool.activity_sql.description": "d32dcdcbc3b7e6be",
-  "schema.tool.activity_sql.action": "1f14db46529a7bf4",
+  "schema.tool.activity_sql.description": "0ca2e7c2b794ae89",
+  "schema.tool.activity_sql.action": "2a3ad83fb81d553c",
   "schema.tool.activity_sql.query": "d21e7ebb26a6a714",
   "schema.tool.activity_sql.offset": "3bc215f043e7f5f3",
   "schema.tool.activity_sql.limit": "bd7634fbc502b6f1",
@@ -4296,5 +4296,9 @@
   "notify.proposal.override": "21d7c7f96ac86c27",
   "notify.proposal.merged": "82a8c0e8ad14186f",
   "notify.proposal.merge": "329f82c81d38c8fd",
-  "notify.proposal.reject": "62270139f7452814"
+  "notify.proposal.reject": "62270139f7452814",
+  "native.updates.changes.3.9.0": "c5ace3e2e42b82a5",
+  "activity.warming.notice": "0c77cefa9bee8cc2",
+  "activity.dormant.next": "9b408280ed1f0d5b",
+  "activity.single.next": "f6fcbaf8bcac6f09"
 }

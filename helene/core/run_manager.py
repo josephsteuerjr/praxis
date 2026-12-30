@@ -2777,6 +2777,12 @@ class RunManager:
             count += 1
             if type(row.get("seq")) is not int or row["seq"] != count:
                 raise RunError(f"event WAL published prefix is not contiguous: {run_id}")
+            # A conversation can consult Activity too. Only subsequent tapes
+            # inherit its audience; independent ordinary receipts stay ordinary.
+            meta = row.get('metadata')
+            if (row.get('projection') == 'desk' or
+                    isinstance(meta, dict) and meta.get('projection') == 'desk'):
+                private_tape = True
             if (selected_call and row.get('kind') == 'tool_model_response'
                     and row.get('call_id') == selected_call and row.get('projection') == 'desk'):
                 desk = True
@@ -2815,7 +2821,6 @@ class RunManager:
                 selected = ref
                 selected_path = path
                 selected_call = row.get('call_id')
-                meta = row.get('metadata')
                 if (isinstance(meta, dict) and meta.get('projection') == 'desk'
                         or private_tape and (row.get('kind') != 'tool_result'
                                              or row.get('name') in ('task_control', 'end_turn'))):

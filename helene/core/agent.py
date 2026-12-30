@@ -1810,13 +1810,15 @@ def _navigation_authority(ctx):
 def tool_activity_sql(action: str, query: str = '', offset: int = 0, limit: int = 100,
                       row_start: int = 0, version: str = '', run_id: str = '', result_id: str = '') -> str:
     import activity_service
+    import step_control
     _mark_memory_projection()
     client = activity_service.current(BASE)
     current = run_context.current_run()
-    if (client is None or not work_desk.private(current) or current.work_id
-            or not _private_memory_window(_TURN_CHANNEL.get(), dispatch=True)
+    if (client is None or not _activity_turn(_TURN_CHANNEL.get())
             or 'activity_sql' not in _catalog_for_turn()):
         response = dict(ok=False, reason='activity_unavailable')
+    elif action in ('sql', 'refresh', 'start', 'result') and step_control.requested(current.run_id, BASE):
+        response = dict(ok=False, reason='stopped')
     elif action == 'result':
         if (not isinstance(run_id, str) or not isinstance(result_id, str)
                 or not re.fullmatch(r'result-[0-9]{1,12}', result_id)
@@ -1829,14 +1831,21 @@ def tool_activity_sql(action: str, query: str = '', offset: int = 0, limit: int 
                 response = dict(ok=True, notice=frame_language.text('activity.result.notice'), **page)
             except (OSError, ValueError, RuntimeError, LookupError) as exc:
                 response = dict(ok=False, reason='result_unavailable', error=type(exc).__name__)
-    elif action not in ('status', 'schema', 'sql', 'refresh') or not isinstance(version, str):
+            if step_control.requested(current.run_id, BASE):
+                response = dict(ok=False, reason='stopped')
+    elif action not in ('status', 'schema', 'sql', 'refresh', 'start', 'stop') or not isinstance(version, str):
         response = dict(ok=False, reason='check_activity_arguments')
     else:
         response = client.ask(action=action, query=query, offset=offset, limit=limit, row_start=row_start,
                               version=version, current_run=current.run_id if current else '')
     if 'notice' in response and action != 'result':
-        response['notice'] = frame_language.text('activity.restart.notice' if response.get('restarted')
-                                                  else 'activity.sql.notice')
+        key = ('activity.restart.notice' if response.get('restarted') else
+               'activity.warming.notice' if response.get('requested_pass') == 1 else 'activity.sql.notice')
+        response['notice'] = frame_language.text(key)
+    if response.get('reason') == 'single_scan_session':
+        response['next'] = frame_language.text('activity.single.next')
+    elif (response.get('coverage') or {}).get('phase') == 'dormant':
+        response['next'] = frame_language.text('activity.dormant.next')
     tool_report.note(outcome='ok' if response['ok'] else 'refused')
     return json.dumps(response, ensure_ascii=False, separators=(',', ':'))
 
@@ -10255,6 +10264,23 @@ def _hand_signature(tool: dict, *, limit: int | None = 6) -> str:
 _LOOKUP_NAMES = frozenset({'activity_sql', 'memory_navigate', 'memory_link'})
 
 
+def _activity_turn(ctx) -> bool:
+    """Reading history belongs to the agent, not the current audience.
+
+    A saved catalog alone is not a turn. Keep the current channel binding and
+    the separate unattended-mail contract; do not grant any output capability.
+    """
+    if ctx is None or ctx is not _TURN_CHANNEL.get() or getattr(ctx, 'unattended_mail', False):
+        return False
+    if ctx.chat_id is None:
+        return _private_memory_window(ctx)
+    current = run_context.current_run()
+    return (current is not None and current.scope == ctx.scope
+            and current.principal_id == _run_principal(ctx)
+            and current.origin_chat_id == str(ctx.chat_id)
+            and current.delivery_chat_id == str(ctx.chat_id))
+
+
 def _memory_lookup_tools(ctx) -> dict:
     """One offer for model schemas, prompt hints and restored/deferred catalogs."""
     if ctx is None or getattr(ctx, 'unattended_mail', False):
@@ -10265,10 +10291,7 @@ def _memory_lookup_tools(ctx) -> dict:
     import activity_service
     import forks_runtime
     tools = {}
-    current = run_context.current_run()
-    # A focused return can read only its own desk receipts. Full historical
-    # analysis belongs to the free hour, which can read the entire desk.
-    if private and work_desk.private(current) and not current.work_id and activity_service.current(BASE) is not None:
+    if activity_service.current(BASE) is not None and _activity_turn(ctx):
         tools['activity_sql'] = activity_service.TOOL
     if forks_runtime.active() is not None:
         import forks_navigation
@@ -13607,6 +13630,8 @@ def _tool_has_side_effect(name: str, call_input: dict) -> bool:
         return owner_telegram_rpc.mutates(name, call_input)
     if name == 'work':
         return call_input.get('action') != 'show'
+    if name == 'activity_sql' and call_input.get('action') in ('start', 'stop'):
+        return True
     if name == "tool_profile":
         return call_input.get("action", "show") != "show"
     if name == "coding_review":
@@ -14796,8 +14821,7 @@ def _run_origin_message_ids(ctx: "ChannelContext") -> tuple[int, ...]:
 def _run_context_markdown(*, ctx: "ChannelContext", kind: str, goal: str,
                           conversation: str, history: list[dict] | None = None,
                           extra: str = "") -> str:
-    principal = (PRAXIS_SELF_PRINCIPAL if ctx.praxis_self
-                 else _stable_numeric_principal(ctx.principal_id) or "unknown")
+    principal = _run_principal(ctx)
     authority = {
         "schema": "praxis.run.authority.v2",
         "kind": kind,
@@ -14836,13 +14860,17 @@ def _run_context_markdown(*, ctx: "ChannelContext", kind: str, goal: str,
         history=history, extra=extra, log=log, v2=(lever == "v2"))
 
 
+def _run_principal(ctx: "ChannelContext") -> str:
+    return (PRAXIS_SELF_PRINCIPAL if ctx.praxis_self
+            else _stable_numeric_principal(ctx.principal_id) or 'unknown')
+
+
 def _create_durable_run(*, ctx: "ChannelContext", kind: str, goal: str,
                         conversation: str, history: list[dict] | None = None,
                         extra: str = "", run_id: str = "",
                         hourly_pulse_id: str = "", work_id: str = "",
                         work_alarm_id: str = "") -> run_context.RunContext:
-    principal = (PRAXIS_SELF_PRINCIPAL if ctx.praxis_self
-                 else _stable_numeric_principal(ctx.principal_id) or "unknown")
+    principal = _run_principal(ctx)
     try:
         created = run_context.RunContext.create(
             kind=kind,
@@ -17602,6 +17630,9 @@ class _AgentResumeRuntime:
                 started = starts.get(call_id) or {}
                 ref = dict(row.get("result") or {})
                 name = row.get('name') or started.get('tool')
+                if _desk_event(row) or ref.get('projection') == 'desk':
+                    traces.append(f'{name}(@desk )')
+                    continue
                 if (name in ('activity_sql', 'memory_navigate', 'memory_link') or ref.get('projection') == 'memory_navigate'
                         or (row.get('metadata') or {}).get('projection') == 'memory_navigate'):
                     traces.append(frame_language.text('memory.sql.lookup_trace', name=name))
@@ -19820,6 +19851,8 @@ class _AgentHandRuntime(_AgentResumeRuntime):
         if metadata.get('projection') == 'desk':
             # An IPC caller may print or transform any part of this result.
             self.outer['projection'] = 'desk'
+            if name == 'activity_sql':
+                self.outer['_memory_projection'] = True
         elif metadata.get('projection') == 'memory_navigate':
             self.outer['_memory_projection'] = True
         images = []

@@ -1,4 +1,5 @@
-"""Synthetic profile, Linux runner and real local agent dispatch. No provider or Telegram."""
+"""Synthetic profile and local runner subprocess. No provider or Telegram."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import socket
@@ -264,6 +265,81 @@ runpy.run_path(sys.argv[0],run_name='__main__')
             self.assertEqual(next_client.ask(action='sql', query='SELECT count(*) FROM life')['rows'], [[2]])
         self.assertFalse(list(self.tmp.rglob('*.sqlite*')))
 
+    def test_choose_full_scan_and_drop_ram(self):
+        self._msg(1, 'lighthouse')
+        with activity_service.running(self.tmp, lazy=True) as c:
+            self.assertIs(activity_service.current(self.tmp), c)
+            self.assertTrue(c.ask(action='schema')['tables']['life'])
+            status = c.ask(action='status')
+            self.assertEqual(status['coverage']['phase'], 'dormant')
+            self.assertNotIn('version', status)
+            self.assertIsNone(c.process)
+            sql = dict(action='sql', query='SELECT count(*) FROM life')
+            self.assertEqual(c.ask(**sql)['reason'], 'activity_warming')
+            wait_for(c)
+            self.assertEqual(c.ask(**sql)['rows'], [[1]])
+            self.assertFalse(c.ask(action='status')['periodic'])
+            self.assertEqual(c.ask(action='start')['reason'], 'single_scan_session')
+            self._msg(2, 'two')
+            wait_for(c, c.ask(action='refresh')['requested_pass'])
+            page = c.ask(**sql)
+            self.assertEqual(page['rows'], [[2]])
+            proc = c.process
+            self.assertTrue(c.ask(action='stop')['stopped'])
+            self.assertIsNotNone(proc.poll())
+            self.assertTrue(c.ask(action='stop')['stopped'])
+            self.assertEqual(c.ask(**sql, version=page['version'])['reason'], 'history_changed_repeat_query')
+            self.assertIsNone(c.process)
+            self.assertTrue(c.ask(action='start')['periodic'])
+            wait_for(c)
+            proc = c.process
+            self.assertTrue(c.ask(action='start')['periodic'])
+            self.assertIs(c.process, proc)
+            self.assertEqual(c.ask(**sql)['rows'], [[2]])
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(c.ask(action='start')['ok'])
+        with activity_service.running(self.tmp, lazy=True) as next_client:
+            self.assertIsNone(next_client.process)
+
+    def test_failed_launch_and_refresh_preserve_single_scan(self):
+        with activity_service.running(self.tmp, lazy=True) as c:
+            with patch('subprocess.Popen', side_effect=OSError):
+                self.assertEqual(c.ask(action='start')['reason'], 'activity_start_failed')
+            self.assertIsNone(c.process)
+            self.assertEqual(c.ask(action='refresh')['requested_pass'], 1)
+            wait_for(c)
+            c.process.kill()
+            c.process.wait(timeout=5)
+            with patch('subprocess.Popen', side_effect=OSError):
+                self.assertEqual(c.ask(action='refresh')['reason'], 'activity_restart_failed')
+            self.assertEqual(c.ask(action='sql', query='SELECT 1')['reason'], 'activity_exited')
+            restarted = c.ask(action='refresh')
+            self.assertTrue(restarted['restarted'])
+            self.assertFalse(restarted['periodic'])
+            wait_for(c)
+
+    def test_close_reaps_a_racing_restart(self):
+        with activity_service.running(self.tmp) as c, ThreadPoolExecutor(max_workers=2) as pool:
+            wait_for(c)
+            c.process.kill()
+            c.process.wait(timeout=5)
+            launching, closing = threading.Event(), threading.Event()
+            launch, interrupt = c._start, c._interrupt
+            def paused_launch():
+                launching.set()
+                self.assertTrue(closing.wait(5))
+                launch()
+            def closing_now():
+                interrupt()
+                closing.set()
+            with patch.object(c, '_start', paused_launch), patch.object(c, '_interrupt', closing_now):
+                restart = pool.submit(c.ask, action='refresh')
+                self.assertTrue(launching.wait(5))
+                pool.submit(c.close).result(timeout=10)
+                self.assertEqual(restart.result()['reason'], 'activity_stopped')
+            self.assertIsNotNone(c.process.poll())
+            self.assertEqual(c.ask(action='start')['reason'], 'activity_stopped')
+
     def test_explicit_recovery_after_worker_loss_does_not_repeat_query(self):
         self._msg(1, 'kept')
         with activity_service.running(self.tmp) as client:
@@ -274,7 +350,6 @@ runpy.run_path(sys.argv[0],run_name='__main__')
             child.wait(timeout=5)
             self.assertEqual(client.ask(action='sql', query='SELECT 1')['reason'], 'activity_exited')
             self.assertIs(client.process, child)
-            from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=1) as pool:
                 self.assertTrue(pool.submit(client.ask, action='refresh').result()['restarted'])
             wait_for(client)

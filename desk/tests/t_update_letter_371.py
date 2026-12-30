@@ -13,10 +13,12 @@ from unittest.mock import patch
 DESK = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(DESK), str(DESK/'localharness')]
 import package_notice as notice
+import update_inspection
 
 # Independent release expectations: bumping the version alone is not enough.
-RELEASE = '3.8.1'
-CURRENT_GOALS = ['runtime', 'r6', 'selfdev', 'test_scope', 'compatibility']
+RELEASE = '3.9.0'
+CURRENT_GOALS = ['runtime', 'life_search', 'activity_sql', 'archive_search',
+                 'window_return', 'forge_return', 'compatibility']
 
 
 def programme(path, version):
@@ -77,11 +79,38 @@ class Letter(unittest.TestCase):
             notice.observe(tree, new, {})
             self.assertIsNone(notice.pending(tree))
 
+    def test_fresh_upgrade_assigns_this_releases_checks_in_each_frame_language(self):
+        # A previous valid request would be reused even if this manifest were stale.
+        receipt = dict(id='upgrade', from_version='3.8.1', to_version=RELEASE, platform='windows-x86_64')
+        groups = {'en': 'groups', 'ru': 'групп', 'fr': 'groupes', 'zh': '群聊'}
+        for language in groups:
+            with self.subTest(language=language):
+                tree = self.tree/language
+                config = tree/'helene.json'
+                notice.write(config, {'lang': 'zh' if language == 'ru' else 'ru', 'agent': {'frame_language': language}})
+                with patch.dict(os.environ, HELENE_CONFIG=str(config)), \
+                        patch.object(sys, 'path', [*sys.path, str(DESK.parent/'helene/core')]):
+                    request = update_inspection.ensure(tree, receipt)
+                self.assertEqual(notice.read(update_inspection.path(tree)), request)
+                self.assertEqual([g['id'] for g in request['goals']], CURRENT_GOALS)
+                titles = {g['id']: g['title'] for g in request['goals']}
+                for goal, markers in [
+                    ('life_search', ('Life', 'memory_navigate', 'history', 'address', 'version', 'memory_link')),
+                    ('activity_sql', ('Activity 5', 'activity_sql', 'SQL', groups[language])),
+                    ('archive_search', ('model_input', 'run_file', 'original(', 'coverage')),
+                    ('window_return', ('reply', 'commitment', 'report_required', 'report_text')),
+                    ('forge_return', ('Forge', 'linked_task_id', 'linked_window')),
+                ]:
+                    for marker in (*markers, 'unverified'):
+                        self.assertIn(marker, titles[goal], (goal, language))
+
     def test_letter_catalogs_cover_shipped_version_and_frame_independently(self):
         version = notice.read(DESK/'app/package.json')['version']
         self.assertEqual(version, RELEASE, 'Review the inspection goals for this release')
         inspection = notice.read(DESK/'resources/update-inspection.json')
+        self.assertEqual(inspection['version'], RELEASE)
         self.assertEqual(inspection['current_goals'], CURRENT_GOALS)
+        # Direct upgrades from before 3.4 still receive the historical goals.
         definitions = {g['id']: g for g in inspection['goals']}
         server = {'en': 'server-only', 'ru': 'сервер', 'fr': 'serveur', 'zh': '服务器'}
         for language in ('en','ru','fr','zh'):
@@ -101,7 +130,10 @@ class Letter(unittest.TestCase):
             for text in (ui['update.changes.'+version], frame['native.updates.changes.'+version]):
                 self.assertEqual([line.split(' · ')[0]+' · ' for line in text.splitlines()
                                   if ' · ' in line and line[0].isdigit()], labels)
-            self.assertIn('{version}', frame['native.updates.changes.'+version])
+                for marker in ('Life', 'Activity 5', 'SQL', 'Forge'):
+                    self.assertIn(marker, text, language)
+            for marker in ('{previous}', '{version}', 'activity_sql'):
+                self.assertIn(marker, frame['native.updates.changes.'+version], language)
 
     def test_paused_after_restart_then_real_model_request(self):
         self.run_phases('lost', 'paused', 'send')

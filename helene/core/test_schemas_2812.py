@@ -154,7 +154,7 @@ class LookupOffers(unittest.TestCase):
     def test_self_requires_an_actual_private_window_and_services_are_independent(self):
         for kind in ('wake', 'task_window', 'coding_window'):
             with self.subTest(kind=kind), self.turn(self.desk, kind):
-                self.assert_offers(self.desk, {'memory_navigate'})
+                self.assert_offers(self.desk, {'activity_sql', 'memory_navigate'})
         with self.turn(self.desk, 'task_window', hourly_pulse_id='pulse_123456789abc'):
             self.assert_offers(self.desk, {'activity_sql', 'memory_navigate'})
             self.life.return_value = None
@@ -164,11 +164,14 @@ class LookupOffers(unittest.TestCase):
                         {'scope': 'group'}):
             with self.subTest(changes=changes), self.turn(self.desk, 'wake', **changes):
                 self.assert_offers(self.desk, set())
-        with self.turn(self.group):
-            self.assert_offers(self.group, {'memory_navigate', 'memory_link'})
+        for ctx in (self.group, replace(self.group, owner=False), replace(self.telegram, owner=False)):
+            with self.turn(ctx) as current:
+                self.assert_offers(ctx, {'activity_sql', 'memory_navigate', 'memory_link'})
+                with agent._bind_tool_catalog(ctx), run_context.bind_run(replace(current, principal_id='99')):
+                    self.assertFalse(json.loads(agent.tool_activity_sql('status'))['ok'])
         with self.turn(self.window):
             self.life.return_value = None
-            self.assert_offers(self.window, set())
+            self.assert_offers(self.window, {'activity_sql'})
             self.service.return_value = None
             self.assert_offers(self.window, set())
             self.life.return_value = object()
@@ -184,8 +187,7 @@ class LookupOffers(unittest.TestCase):
                     catalog = agent._catalog_for_turn()
                     with patch.object(agent.capabilities, 'describe', return_value='fixture'):
                         snapshot = agent.tool_my_capabilities()
-                    self.assertNotIn('activity_sql', catalog)  # unrestricted history includes personal desk records
-                    for name in ('memory_navigate', 'memory_link'):
+                    for name in ('activity_sql', 'memory_navigate', 'memory_link'):
                         tool = json.loads(agent.tool_describe(name))
                         self.assertEqual(tool, catalog[name])
                         self.assertEqual(tool['description'], frame_language.catalog(language)[f'schema.tool.{name}.description'])
@@ -194,7 +196,12 @@ class LookupOffers(unittest.TestCase):
                         self.assertIn(agent._hand_purpose(tool), agent.hands_pointer_text([tool], frozenset()))
                     self.assertIn('#index', catalog['mail_read']['description'])
                     self.assertIn('#index', catalog['mail_read']['input_schema']['properties']['hash']['description'])
-                    self.assertFalse(json.loads(agent.tool_activity_sql('sql', literal))['ok'])
+                    self.client.ask.reset_mock()
+                    self.client.ask.return_value = dict(ok=True, rows=[[literal]])
+                    self.assertEqual(json.loads(agent.tool_activity_sql('sql', literal))['rows'], [[literal]])
+                    with run_context.bind_run(replace(run, delivery_chat_id='other')):
+                        self.assertFalse(json.loads(agent.tool_activity_sql('sql', literal))['ok'])
+                    self.client.ask.assert_called_once()
         ctx = self.desk
         for language in ('ru', 'en', 'fr', 'zh'):
             with self.turn(ctx, 'task_window', hourly_pulse_id='pulse_123456789abc') as run, \
