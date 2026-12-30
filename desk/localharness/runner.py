@@ -1335,7 +1335,8 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
                     activation = stack.enter_context(_continuity.activation(
                         lambda run: bind(run, 'creating'), lambda run: bind(run, 'started')))
             outcome = _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
-                                      media_refs=tuple(refs))
+                                      media_refs=tuple(refs),
+                                      **({'inbox_attempt': tries} if activation is not None else {}))
             if activation is not None:
                 if not activation['run_id'] or _note_phase(note_path) != 'started:' + activation['run_id']:
                     raise RuntimeError('Window run not opened; retain input')
@@ -1404,7 +1405,8 @@ def stopped_notice(envelope) -> str:
 
 def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
                     room: str = STREAM, origin_text: str = "",
-                    media_refs: tuple = (), trigger_kind: str = "", package_update: str = '') -> str:
+                    media_refs: tuple = (), trigger_kind: str = "", package_update: str = '',
+                    inbox_attempt: int | None = None) -> str:
     """Ход в комнате окна по уже записанному в память входящему.
 
     `origin_text` — точный текст повода (записка владельца, текст будильника):
@@ -1453,8 +1455,11 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
                                     room, source_id)
         except (OSError, ValueError):
             log.exception("повод пробуждения не записался [%s]", source_id)
-    if envelope is None:
-        product_notices.deliver(desk, 'turn_incomplete' ,source_id=source_id)
+    # With no configured model an empty envelope can precede run creation.
+    # Do not consult a previous turn's words or post a new notice on each retry.
+    if envelope is None or (inbox_attempt is not None and not getattr(envelope, 'run_id', '')):
+        if not inbox_attempt:
+            product_notices.deliver(desk, 'turn_incomplete', source_id=source_id)
         return "failed"
     import control_watch
     with control_watch.delivery(lambda: _agent._runs(), str(getattr(envelope, "run_id", "") or "")) as permitted:
