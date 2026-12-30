@@ -4,7 +4,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import agent
 import archive_repair
@@ -153,10 +153,22 @@ class Search(Base):
                 with self.assertRaises(RuntimeError):
                     maintenance()
             with ExitStack() as stack:
+                # The shared worker can have a live cancellation monitor. Do
+                # not intercept its control queue while trapping archive scans.
+                real_glob = Path.glob
+                legacy_glob = Mock(side_effect=AssertionError('glob'))
+                def check_glob(directory, pattern, *args, **kwargs):
+                    if directory.parts[-3:] == ('memory', '.control', 'run-cancel') and pattern == 'run-*.json':
+                        return real_glob(directory, pattern, *args, **kwargs)
+                    return legacy_glob(directory, pattern, *args, **kwargs)
+                stack.enter_context(patch.object(Path, 'glob', check_glob))
                 guards = [stack.enter_context(patch.object(obj, name, side_effect=AssertionError(name)))
-                    for obj, name in [(Path, 'rglob'), (Path, 'glob'), (fts, 'iter_sources'),
+                    for obj, name in [(Path, 'rglob'), (fts, 'iter_sources'),
                         (fts, 'request_refresh'), (fts, 'rebuild'), (index, '_all_chunks'),
                         (index, '_vector_candidates'), (agent._threading, 'Timer')]]
+                guards.append(legacy_glob)
+                control = life.MEM_DIR / '.control/run-cancel'
+                self.assertEqual(list(control.glob('run-*.json')), list(real_glob(control, 'run-*.json')))
                 stack.enter_context(patch.object(index, '_semantic_rerank', return_value=[]))
                 hit, = index.search('apricot')
                 self.assertIn(hit['version'], hit['provenance'][0])

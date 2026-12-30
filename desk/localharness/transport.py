@@ -138,12 +138,13 @@ def _append_jsonl(path: Path, row: dict, *, incoming_source_id: str = "") -> boo
     terminated = True
     with _path_lock(path):
         # Recovery may perceive the same inbox note again before its turn is
-        # checkpointed/ACKed. Only incoming stable identities are idempotent;
-        # outgoing rows belong to delivery receipts, not ingress deduplication.
+        # checkpointed/ACKed. An incomplete-turn banner for that input has
+        # its own key; actual outbound messages still use delivery receipts.
         # Check AND append share the writer's lock. Quiet retry polls reuse a
         # positive finding only while the exact file generation is unchanged.
-        if incoming_source_id:
-            key = (str(path), incoming_source_id)
+        notice_id = row.get('incomplete_note_id')
+        if incoming_source_id or notice_id:
+            key = (str(path), incoming_source_id, notice_id)
             generation = _archive_generation(path)
             with _INCOMING_SEEN_GUARD:
                 known = _INCOMING_SEEN.get(key)
@@ -157,8 +158,12 @@ def _append_jsonl(path: Path, row: dict, *, incoming_source_id: str = "") -> boo
                             saved = json.loads(existing)
                         except ValueError:
                             continue  # retain legacy/malformed rows unchanged
-                        if (isinstance(saved, dict) and not saved.get("outgoing")
-                                and saved.get("source_id") == incoming_source_id):
+                        if not isinstance(saved, dict):
+                            continue
+                        if ((incoming_source_id and not saved.get('outgoing')
+                             and saved.get('source_id') == incoming_source_id)
+                                or (notice_id and saved.get('system') and saved.get('outgoing')
+                                    and saved.get('incomplete_note_id') == notice_id)):
                             _remember_incoming(key, generation)
                             return False
             except FileNotFoundError:
@@ -170,7 +175,7 @@ def _append_jsonl(path: Path, row: dict, *, incoming_source_id: str = "") -> boo
             sink.flush()
             if row.get('kind') == 'update' and incoming_source_id:
                 os.fsync(sink.fileno())
-        if incoming_source_id:
+        if incoming_source_id or notice_id:
             _remember_incoming(key, _archive_generation(path))
     return True
 
@@ -334,6 +339,8 @@ class Desk:
             row["system"] = True
             if display_notice is not None:
                 row['display_notice']=display_notice
+                if display_notice['kind'] == 'turn_incomplete' and str(source_id).startswith('note:'):
+                    row['incomplete_note_id'] = row.pop('source_id')
             if kind:
                 row["kind"] = str(kind)
         archive = self.tree / "memory" / "groups" / (self.stream + ".jsonl")
@@ -620,6 +627,8 @@ class Desk:
             self.sent.append(body)
             return f'Отправлено → {label or self.title} (окно Frame, id {message_id})'
         self.archive(body, outgoing=True, now=now, system=system, kind=kind,
+                     source_id=(source_id if system and str(source_id).startswith('note:')
+                                and (display_notice or {}).get('kind') == 'turn_incomplete' else ''),
                      media_path=media_path, media_kind=media_kind,display_notice=display_notice)
         if system:
             return f"Показано в окне → {label or self.title} (плашка продукта)"

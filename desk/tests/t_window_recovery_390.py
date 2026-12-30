@@ -78,11 +78,15 @@ def exercise(base, mode, phase):
         # A prior turn's word cannot be delivered on an unconfigured turn.
         # A second admission attempt should not repeat the product notice.
         with patch.object(agent.llm, 'configured', return_value=False), \
-                patch.object(runner, '_turn_record', side_effect=AssertionError('stale turn')), \
-                patch.object(runner.product_notices, 'deliver') as notify:
-            for attempt in (0, 1):
-                assert runner._turn_in_window('note:offline', speaker='Alex', inbox_attempt=attempt) == 'failed'
-            assert notify.call_count == 1 and notify.call_args.args[1] == 'turn_incomplete'
+                patch.object(runner, '_turn_record', side_effect=AssertionError('stale turn')):
+            source = 'note:offline'
+            runner._desk.archive('offline', outgoing=False, source_id=source)
+            for attempt in range(2):
+                with runner.transport._INCOMING_SEEN_GUARD:
+                    runner.transport._INCOMING_SEEN.clear()
+                assert runner._turn_in_window(source, speaker='Alex', inbox_turn=True) == 'failed'
+                notice, = [r for r in runner._desk.rows() if r.get('incomplete_note_id') == source]
+                assert notice['system'] and notice['display_notice']['kind'] == 'turn_incomplete'
         for note in notes:
             assert sum(r.get('source_id') == 'note:' + note.stem and not r.get('outgoing')
                        for r in runner._desk.rows()) == 1
