@@ -117,6 +117,80 @@ class Export(unittest.TestCase):
         self.assertTrue((self.src/'data/soul/SOUL.md').is_file())
         self.assertFalse(list(self.src.glob('data.before-*')))
 
+    def test_enrolled_life_never_enters_a_portable_archive(self):
+        state = self.src / 'data/memory/.state'
+        archive = self.base / 'saved.zip'
+        archive.write_bytes(b'previous')
+        for name, value in [('forks.mode', b'active\n'), ('forks.mode', b'rollback\n'),
+                            ('forks.mode', b'legacy\n'), ('forks.service', b'enrolled\n'),
+                            ('forks.epoch', b'')]:
+            marker = state / name
+            marker.write_bytes(value)
+            with self.subTest(name=name, value=value), patch.object(carry, '_scan', wraps=carry._scan) as scan:
+                with self.assertRaises(RuntimeError):
+                    carry.export(self.src / 'helene.json', archive)
+                scan.assert_not_called()
+                self.assertEqual(archive.read_bytes(), b'previous')
+                self.assertFalse(archive.with_suffix('.zip.part').exists())
+            marker.unlink()
+
+    def test_enrollment_during_export_does_not_replace_a_previous_archive(self):
+        archive = self.base / 'saved.zip'
+        archive.write_bytes(b'previous')
+        scan = carry._scan
+        def enrolling(data, projects):
+            result = scan(data, projects)
+            (data / 'memory/.state/forks.mode').write_bytes(b'active\n')
+            return result
+        with patch.object(carry, '_scan', enrolling), self.assertRaises(RuntimeError):
+            carry.export(self.src / 'helene.json', archive)
+        self.assertEqual(archive.read_bytes(), b'previous')
+        self.assertFalse(archive.with_suffix('.zip.part').exists())
+
+    def test_archive_cannot_rebind_life(self):
+        from localharness import carry_inventory
+        config = self.src / 'helene.json'
+        before = config.read_bytes()
+        archive = self.base / 'older.zip'
+        for member, value in [('data/memory/.state/forks.mode', b'active\n'),
+                              ('data/Memory/.State/FORKS.MODE', b'active\n'),
+                              ('data/memory/.state/forks.service', b'enrolled\n'),
+                              ('data/memory/.state/forks.archive-only.json', b'{}'),
+                              (carry.LINKS, json.dumps({'links': [{'path': 'memory/.state',
+                                  'target': 'other', 'directory': True}]}))]:
+            for sealed in (False, True):
+                with zipfile.ZipFile(archive, 'w') as zf:
+                    zf.writestr(carry.PASSPORT, json.dumps({'schema': carry.SCHEMA}))
+                    zf.writestr(carry.CONFIG_NAME, '{"agent":{"name":"other"}}')
+                    zf.writestr('data/other/forks.mode', b'active\n')
+                    zf.writestr(member, value)
+                    if sealed:
+                        carry_inventory.seal(zf)
+                with self.subTest(member=member, sealed=sealed):
+                    with self.assertRaises(RuntimeError):
+                        carry.import_(config, archive)
+                    self.assertFalse(list(self.src.glob('data.before-*')))
+                    self.assertEqual(config.read_bytes(), before)
+                    self.assertTrue((self.src / 'data/soul/SOUL.md').is_file())
+
+    def test_empty_lease_is_portable_but_active_destination_is_not_displaced(self):
+        (self.src / 'data/memory/.state/forks.service').touch()
+        archive = Path(carry.export(self.src / 'helene.json')['archive'])
+        dst = _home(self.base, 'other', agent='Other')
+        marker = dst / 'data/memory/.state/forks.mode'
+        marker.write_bytes(b'active\n')
+        config = dst / 'helene.json'
+        before = config.read_bytes()
+        with self.assertRaises(RuntimeError):
+            carry.import_(config, archive, keep_config=True)
+        self.assertEqual(marker.read_bytes(), b'active\n')
+        self.assertEqual(config.read_bytes(), before)
+        self.assertFalse(list(dst.glob('data.before-*')))
+        marker.unlink()
+        receipt = carry.import_(config, archive)
+        self.assertTrue(receipt['integrity']['verified'])
+        self.assertEqual((marker.parent / 'forks.service').read_bytes(), b'')
+
     @unittest.skipUnless(os.name == "nt", "стыки — только Windows")
     def test_junction_in_mnt_is_not_followed(self):
         outside = self.base / "Документы"
@@ -124,7 +198,7 @@ class Export(unittest.TestCase):
         (outside / "секрет.txt").write_text("чужое", encoding="utf-8")
         link = self.src / "data" / "workspace" / "mnt" / "docs"
         done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
-                              capture_output=True, text=True)
+                              capture_output=True)  # cmd output uses the console OEM page, not UTF-8
         if done.returncode != 0:
             self.skipTest(f"mklink не удался: {done.stderr or done.stdout}")
         passport = carry.export(self.src / "helene.json")

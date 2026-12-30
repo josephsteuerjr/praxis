@@ -1303,11 +1303,22 @@ def release_tree() -> None:
 
 
 @contextmanager
-def birth_custody(tree: Path):
+def birth_custody(tree: Path, *, maintenance=False):
     """First Create must own a real tree lock; legacy fail-open is insufficient."""
     with _BIRTH_CUSTODY:
         if _LOCK['path'] is not None:
             raise NativeLayoutError('layout_custody_held', 'Этот процесс уже владеет деревом; новое рождение не начато')
+        if maintenance and os.path.lexists(tree_lock_path(tree)):
+            # A hard stop can leave the heartbeat. No TTL or cross-host
+            # inference here: only reclaim a known dead local process.
+            import psutil
+            path = tree_lock_path(tree)
+            holder = _read_lock(path)
+            pid = holder.get('pid')
+            if (holder.get('host') == platform.node() and holder.get('token')
+                    and type(pid) is int and 0 < pid < 2**31 and not psutil.pid_exists(pid)
+                    and _read_lock(path) == holder):
+                path.unlink()
         if os.path.lexists(tree_lock_path(tree)):
             raise NativeLayoutError('layout_custody_previous', 'Есть прежняя запись владения данными; первое создание не удаляет чужие или неопределённые замки')
         busy=claim_tree(tree,role='explicit first-create',reclaim_stale=False)

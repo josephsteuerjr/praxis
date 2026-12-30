@@ -61,6 +61,7 @@ import computer_memory
 import context_envelope
 import desires
 import frame_epoch
+import forks_freshness
 import group_compaction
 import frame_language
 import reply_routes
@@ -358,6 +359,7 @@ _TURN_CHANNEL: ContextVar["ChannelContext | None"] = ContextVar("praxis_turn_cha
 _OWNER_REPLY_ROUTE: ContextVar[dict | None] = ContextVar("helene_owner_reply_route", default=None)
 _KEAT_ORIGINAL_INGRESS: ContextVar[bool] = ContextVar("praxis_keat_original_ingress", default=False)
 _KEAT_PROJECTION: ContextVar[dict | None] = ContextVar("praxis_keat_projection", default=None)
+_FIRST_ROOM_PROFILE: ContextVar = ContextVar("praxis_first_room_profile", default=None)
 _KEAT_HISTORY_SINK: ContextVar[dict | None] = ContextVar("praxis_keat_history_sink", default=None)
 _TURN_HISTORY: ContextVar[list | None] = ContextVar("praxis_turn_history", default=None)
 # Может ли мутация `_TURN_HISTORY` изменить источник следующего хода. В живом Telegram
@@ -937,29 +939,23 @@ def build_state_block(*, hide_identity_load: bool = False,
     split = counters_split_enabled() if split_counters is None else bool(split_counters)
     tail = tail_split_enabled() if split_tail is None else bool(split_tail)
     rows: list[str] = []
-    mins = 10 ** 6
     try:
-        mins = max(0, int((_dt.datetime.now() - _BOOT_TS).total_seconds() // 60))
+        boot = praxis_time.local_from(_BOOT_TS.timestamp())
+        started = boot.isoformat(timespec="seconds")
         if split:
             # `started_at` неподвижен по определению и остаётся в голове; счётчик минут
             # уезжает в живой evidence-блок вместе с остальными шестью.
-            rows.append(_state_record(
-                "process", started_at=_BOOT_TS.replace(microsecond=0).isoformat()))
+            rows.append(_state_record("process", started_at=started))
         else:
             rows.append(_state_record(
-                "process", uptime_minutes=mins,
-                started_at=_BOOT_TS.replace(microsecond=0).isoformat(),
+                "process", uptime_minutes=max(0, int((time.time() - boot.timestamp()) // 60)),
+                started_at=started,
             ))
     except Exception:
         pass
-    try:
-        reason_present = bool(_read(STATE_DIR / "restart_reason.txt").strip())
-        rows.append(_state_record(
-            "restart", reason_recorded=reason_present,
-            recent_without_reason=bool(mins < 15 and not reason_present),
-        ))
-    except Exception:
-        pass
+    # restart_self records intent before exit. No launch receipt binds even a
+    # very recent request to this process (or to the trigger of this turn).
+    rows.append(_state_record("restart", current_process_cause="unknown"))
     try:
         with pre_model_timing.span("state.llm"):
             snap = llm.snapshot()
@@ -1449,7 +1445,7 @@ def _install_notice_hooks() -> None:
     core_notices.pending_alarm_ids = _pending_alarm_ids
 
 
-def _notices_block(*, mid_turn: bool = False) -> str:
+def _notices_block(*, mid_turn: bool = False, defer_marks: list | None = None) -> str:
     """Блок уведомлений для этого ввода модели (core/notices) или ''.
 
     Без живого run блок не строится — аудитория неизвестна (fail-closed). Владельческая
@@ -1458,6 +1454,11 @@ def _notices_block(*, mid_turn: bool = False) -> str:
     """
     from core import notices as core_notices
     if not core_notices.enabled() or focus_interrupt.active():
+        return ""
+    # A closing hand stores its checkpoint but constructs no next model input.
+    # taken() records an accepted closing action, including a linked legacy
+    # window whose general work-loop switch can be off.
+    if mid_turn and defer_marks is None and (work_loop.finished() or work_loop.taken()):
         return ""
     try:
         current = run_context.current_run()
@@ -1477,7 +1478,7 @@ def _notices_block(*, mid_turn: bool = False) -> str:
     return core_notices.block_for_input(
         run_id=current.run_id, run_kind=current.kind, chat_id=_active_chat(),
         owner_context=owner_context, busy_label=_busy_label(current, ctx), mid_turn=mid_turn,
-        window=window)
+        window=window, defer_marks=defer_marks)
 
 
 def _fold_offer_places(offers: dict) -> list[dict]:
@@ -1507,9 +1508,65 @@ def _fold_offer_places(offers: dict) -> list[dict]:
     return rows
 
 
+def _restart_request_history() -> dict | None:
+    """The file outlives arbitrary launches. Its mtime is not a boot receipt."""
+    path = STATE_DIR / "restart_reason.txt"
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            modified = os.fstat(stream.fileno()).st_mtime
+            record = stream.read().strip()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"source": "memory/.state/restart_reason.txt", "read": "unavailable"}
+    if not record:
+        return None
+    history = {
+        "source": "memory/.state/restart_reason.txt",
+        "file_modified_at": praxis_time.local_from(modified).isoformat(timespec="seconds"),
+        "process_started_at": praxis_time.local_from(_BOOT_TS.timestamp()).isoformat(timespec="seconds"),
+        "note": frame_language.text('present.restart.history'),
+    }
+    # Older writers combined Praxis's day and the host's clock. Quote the
+    # original date as a label only, never reconstruct an instant from it.
+    stamp = record.partition(" — ")[0]
+    if re.fullmatch(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d[+-]\d\d:\d\d)?", stamp):
+        history["record_label"] = stamp
+        if (stamp[:10] == praxis_time.day_key(praxis_time.local_from(modified))
+                and 0 <= time.time() - modified < _RESTART_FUSE_SECONDS):
+            history["request"] = record
+    return history
+
+
+def _artifact_observations() -> dict | None:
+    """Scope the automatic view only. Body status is not delivery evidence."""
+    rows = computer_memory.recent_artifact_evidence()
+    if not rows:
+        return None
+    now = praxis_time.utc_now()
+    run_id = getattr(run_context.current_run(), "run_id", None)
+    current, history = [], []
+    for row in rows:
+        try:
+            stamp = _dt.datetime.fromisoformat(str(row.get("at") or "").replace("Z", "+00:00"))
+            recent = _dt.timedelta(0) <= now - stamp < _dt.timedelta(days=1)
+        except (TypeError, ValueError, OverflowError):
+            recent = False
+        if recent or (run_id and row.get("task_id") == run_id):
+            current.append(row)
+        else:
+            history.append({key: row.get(key) for key in ("at", "receipt", "status")})
+    return {"note": frame_language.text('present.artifacts.history'),
+            "last_24h_or_this_run": current, "older_or_unverified": history}
+
+
 @frame_language.pinned
 def build_state_evidence_block(*, hide_identity_load: bool = False, prior_hour_id: str = "",
                                self_only: bool = False,
+                               turn_tape: dict | None = None,
+                               channel: ChannelContext | None = None,
+                               notice_marks: list | None = None,
+                               include_fold_offers: bool = True,
                                include_deployment_notice: bool = False) -> str:
     """Mutable state continuity at lower prompt priority, never SYSTEM authority.
 
@@ -1544,7 +1601,7 @@ def build_state_evidence_block(*, hide_identity_load: bool = False, prior_hour_i
     # едут в любую комнату; приватность личек блок режет сам по аудитории.
     try:
         with pre_model_timing.span("state_evidence.notices"):
-            add("notices_while_busy", _notices_block(mid_turn=False))
+            add("notices_while_busy", _notices_block(defer_marks=notice_marks if notice_marks is not None else []))
     except Exception:
         pass
     try:
@@ -1553,12 +1610,8 @@ def build_state_evidence_block(*, hide_identity_load: bool = False, prior_hour_i
     except Exception:
         pass
     try:
-        add("restart_reason", _read(STATE_DIR / "restart_reason.txt"))
-    except Exception:
-        pass
-    try:
         # 25.09, слово владельца: свёртка на мягком пороге предлагается, а не делается сама.
-        offers = memory_life.fold_offers() if hasattr(memory_life, "fold_offers") else {}
+        offers = memory_life.fold_offers() if include_fold_offers and hasattr(memory_life, "fold_offers") else {}
         if offers:
             add("fold_offers", {
                 "note": (frame_language.text('owned.agent.f2a5f19663d5')),
@@ -1593,7 +1646,9 @@ def build_state_evidence_block(*, hide_identity_load: bool = False, prior_hour_i
                 add("appetite_interpretation", _appetite_interpretation_view(interpretation))
     except Exception:
         pass
+    channel = channel or _TURN_CHANNEL.get()
     continuity_readers = [
+        ("restart_request_history", _restart_request_history),
         ("brain_configuration", llm.state_line),
         ("appetite_contract_state", appetite.state_line),
         ("capability_description", capabilities.state_line),
@@ -1601,8 +1656,10 @@ def build_state_evidence_block(*, hide_identity_load: bool = False, prior_hour_i
         ("identity_continuity", lambda: identity.state_line(
             include_load=not hide_identity_load,
         )),
-        ("recent_durable_artifact_evidence", computer_memory.recent_artifact_evidence),
-        ("latest_lived_turn", lambda: turns.state_line(boot_ts=_BOOT_TS.timestamp(), prior_hour_id=prior_hour_id)),
+        ("recent_durable_artifact_evidence", _artifact_observations),
+        ("latest_lived_turn", lambda: turns.state_line(
+            boot_ts=_BOOT_TS.timestamp(), prior_hour_id=prior_hour_id, tape=turn_tape,
+            conversation=(channel.chat_id, channel.scope) if channel is not None else None)),
         # Файл, который маршрут отверг навсегда. Висит в кадре, пока она сама не решит,
         # что с ним делать: у неё есть руки переслать его иначе или сказать вслух.
         ("undelivered_media", undelivered_media_state_line),
@@ -1677,7 +1734,8 @@ def _reindex(path: Path) -> None:
     """Пересчитать векторы файла после записи, склеивая частые правки одного файла."""
     key = str(path)
     now = time.time()
-    if _REINDEX_DEBOUNCE_SEC <= 0:
+    import forks_runtime
+    if forks_runtime.active() is not None or _REINDEX_DEBOUNCE_SEC <= 0:
         _reindex_now(path)
         return
     with _REINDEX_LOCK:
@@ -1716,6 +1774,115 @@ def _seed_experiment_report() -> str:
             "История — в git (f6d16ebc, 6b9622f0); свежих следов после 03.08 нет.")
 
 
+def _navigation_authority(ctx):
+    """The installed private window is not a numeric Telegram principal.
+
+    Revalidate the actual turn, not an offered schema, a room name, or the
+    process's last audience. The installed harness never sets PRAXIS_OWNER_ID.
+    """
+    continuity = globals().get('_helene_continuity')
+    if continuity is None:
+        return _stable_numeric_principal(social.owner_id()), False, ''
+    private = _private_memory_window(ctx, dispatch=True)
+    if not private and not (ctx and ctx.is_dm and not ctx.owner and str(ctx.chat_id).isdecimal()):
+        return '', False, ''
+    try:
+        cfg = json.loads(continuity.config_path.read_text(encoding='utf-8-sig'))
+        tg = cfg.get('telegram') or {}
+        owner = _stable_numeric_principal(tg.get('owner_id')) or ''
+        # Account is a live Rooms binding, never a tool argument. No bot is
+        # required for the native window's own (non-Telegram) history.
+        bot = continuity.telegram() if continuity.telegram else None
+        account = ''
+        if bot and (bot.me or {}).get('id') and bot.media_account == bot.media_identity(tg):
+            ident = str(bot.me['id'])
+            if (re.fullmatch(r'[1-9][0-9]{0,19}', ident) and ident == bot.rooms.account
+                    and str(bot.owner_id) == owner and (private or (
+                        str(ctx.chat_id) == str(ctx.principal_id) and bot.is_allowed(ctx.principal_id)
+                        and bot.is_allowed(ctx.principal_id, policy=tg)))):
+                account = ident
+    except (OSError, ValueError, AttributeError):
+        return '', False, ''
+    return owner if private else '', private, account
+
+
+@frame_language.pinned
+def tool_activity_sql(action: str, query: str = '', offset: int = 0, limit: int = 100,
+                      row_start: int = 0, version: str = '', run_id: str = '', result_id: str = '') -> str:
+    import activity_service
+    _mark_memory_projection()
+    client = activity_service.current(BASE)
+    current = run_context.current_run()
+    if (client is None or not work_desk.private(current) or current.work_id
+            or not _private_memory_window(_TURN_CHANNEL.get(), dispatch=True)
+            or 'activity_sql' not in _catalog_for_turn()):
+        response = dict(ok=False, reason='activity_unavailable')
+    elif action == 'result':
+        if (not isinstance(run_id, str) or not isinstance(result_id, str)
+                or not re.fullmatch(r'result-[0-9]{1,12}', result_id)
+                or type(offset) is not int or offset < 0):
+            response = dict(ok=False, reason='check_result_arguments')
+        else:
+            try:
+                page = _runs().read_result(run_id, result_id, byte_offset=offset, byte_limit=12000,
+                                            deadline_monotonic=time.monotonic()+15)
+                response = dict(ok=True, notice=frame_language.text('activity.result.notice'), **page)
+            except (OSError, ValueError, RuntimeError, LookupError) as exc:
+                response = dict(ok=False, reason='result_unavailable', error=type(exc).__name__)
+    elif action not in ('status', 'schema', 'sql', 'refresh') or not isinstance(version, str):
+        response = dict(ok=False, reason='check_activity_arguments')
+    else:
+        response = client.ask(action=action, query=query, offset=offset, limit=limit, row_start=row_start,
+                              version=version, current_run=current.run_id if current else '')
+    if 'notice' in response and action != 'result':
+        response['notice'] = frame_language.text('activity.restart.notice' if response.get('restarted')
+                                                  else 'activity.sql.notice')
+    tool_report.note(outcome='ok' if response['ok'] else 'refused')
+    return json.dumps(response, ensure_ascii=False, separators=(',', ':'))
+
+
+@frame_language.pinned
+def tool_memory_navigate(action: str, corpus: str = 'room', query: str = '', address: str = '',
+                         version: str = '', mode: str = 'hybrid', limit: int = 5, offset: int = 0,
+                         link_version: str = '') -> str:
+    import forks_navigation
+    _mark_memory_projection()
+    ctx, current = _TURN_CHANNEL.get(), run_context.current_run()
+    owner, edition_private, account = _navigation_authority(ctx)
+    response = forks_navigation.navigate(
+        ctx, current, ordinary_group=_ordinary_telegram_group(ctx),
+        owner=owner, edition_private=edition_private, edition_botapi_account=account,
+        action=action, corpus=corpus, query=query, address=address, version=version,
+        mode=mode, limit=limit, offset=offset, link_version=link_version)
+    return _noted('ok' if response['ok'] else 'refused',
+                  json.dumps(response, ensure_ascii=False, separators=(',', ':')))
+
+
+@frame_language.pinned
+def tool_memory_link(action: str, address: str, version: str, relation: str,
+                     target: str, target_version: str) -> str:
+    import forks_navigation
+    _mark_memory_projection()
+    ctx, current = _TURN_CHANNEL.get(), run_context.current_run()
+    _, edition_private, account = _navigation_authority(ctx)
+    response = forks_navigation.link(
+        ctx, current, ordinary_group=_ordinary_telegram_group(ctx), edition_private=edition_private,
+        edition_botapi_account=account,
+        action=action, address=address, version=version, relation=relation,
+        target=target, target_version=target_version)
+    outcome = ('ok' if response['ok'] else 'in_doubt'
+               if response.get('reason') == 'link_unconfirmed_check_follow_before_retry' else 'refused')
+    return _noted(outcome, json.dumps(response, ensure_ascii=False, separators=(',', ':')))
+
+
+def _mark_memory_projection():
+    # The active execution is shared with the ceiling thread. Never re-index
+    # this view (or a script's copy of it) as independent episodic evidence.
+    execution = _TOOL_EXECUTION.get()
+    if execution is not None:
+        execution['_memory_projection'] = True
+
+
 @frame_language.pinned
 def tool_recall(query: str = "") -> str:
     """Hybrid internal recall: full memory regardless of the current audience.
@@ -1733,6 +1900,9 @@ def tool_recall(query: str = "") -> str:
             hits = memory_index.search(query, k=12, scope="owner")
     except Exception:
         log.warning("recall: поиск упал", exc_info=True)
+        coverage = memory_index.search_coverage()
+        if coverage:
+            return _noted('failed', frame_language.text('memory.sql.recall_failed', coverage=coverage))
         hits = []
     # Raw group archives have their own root-bound group_context tool.  Feeding one
     # room through generic recall could silently carry a topic (or another group) into
@@ -1768,6 +1938,9 @@ def tool_recall(query: str = "") -> str:
     hidden_note = (frame_language.text('memory.result.hidden', count=hidden) if hidden else "")
     if foreign:
         hidden_note += (frame_language.text('memory.result.foreign', count=foreign))
+    coverage = memory_index.search_coverage()
+    if coverage:
+        hidden_note += f"\n[{coverage}]"
     if not hits:
         return frame_language.text('memory.result.no_recall') + hidden_note
     rows = []
@@ -1877,7 +2050,8 @@ def tool_remember(person: str, fact: str, visibility: str = "public",
             slug, person, fact, vis, _salience(salience),
             source_ref=_active_memory_source_ref(),
         )
-    if fresh:
+    import forks_runtime
+    if fresh and forks_runtime.active() is None:
         try:
             memory_index.ensure_index_line(slug, hook=person)
         except Exception:
@@ -2017,6 +2191,20 @@ def _memory_health_turn(ctx, *, dispatch=False) -> bool:
     return str(ctx.chat_id) == _active_principal_id()
 
 
+def _private_memory_window(ctx, *, dispatch=False) -> bool:
+    """Private search is also available on the personal desk, unlike journal repair."""
+    if ctx is None or ctx is not _TURN_CHANNEL.get() or getattr(ctx, 'unattended_mail', False):
+        return False
+    if not ctx.praxis_self:
+        return _memory_health_turn(ctx, dispatch=dispatch)
+    current = run_context.current_run()
+    return (ctx.owner_audience and ctx.chat_id is None and ctx.room_id is None
+            and not ctx.telegram_group_source and not ctx.telegram_root_group
+            and current is not None and current.principal_id == PRAXIS_SELF_PRINCIPAL
+            and current.scope == 'owner' and current.kind in ('wake', 'task_window', 'coding_window')
+            and current.origin_chat_id is None and current.delivery_chat_id is None)
+
+
 def _memory_health_refusal() -> str:
     return _noted('refused', json.dumps(dict(ok=False, status='refused',
         reason='private_owner_turn_required', hint=frame_language.text('memory.health.private')),
@@ -2043,6 +2231,16 @@ def tool_memory_repair(day: str, action: str = 'preview', token: str = '') -> st
     outcome = {'preview': 'ok', 'applied': 'confirmed', 'undone': 'confirmed',
                'unverified': 'in_doubt', 'refused': 'refused'}.get(result['status'], 'unknown')
     return _noted(outcome, json.dumps(result, ensure_ascii=False), result.get('day', ''))
+
+
+def _compact_archive_mark(meta: dict) -> str:
+    if meta.get('presentable') is not False:
+        return ''
+    if meta.get('legacy'):
+        return frame_language.text('memory.sql.archive_legacy')
+    if meta.get('archive_only'):
+        return frame_language.text('memory.sql.archive_unverified')
+    return frame_language.text('memory.sql.archive_old')
 
 
 @frame_language.pinned
@@ -2094,6 +2292,7 @@ def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text
         lines = [frame_language.text('memory.result.compact_title', place=where, count=len(rows))]
         for r in rows:
             mark = frame_language.text('memory.result.degraded') if r.get("degraded") else ""
+            mark += _compact_archive_mark(r)
             lines.append(frame_language.text('memory.result.compact_row', id=r['id'], tier=r['tier'], first=r['first_ts'][:16], last=r['last_ts'][:16], events=r['events'], chars=r['chars'], mark=mark, head=r['head']))
         lines.append(frame_language.text('memory.result.compact_help'))
         return "\n".join(lines)
@@ -2123,6 +2322,8 @@ def tool_memory_compact(action: str, place: str = "", compact_id: str = "", text
             return json.dumps({"ok": False, "reason": "start_char_out_of_range",
                                "total_chars": total})
         header = (frame_language.text('memory.result.compact_header', id=m['id'], tier=m['tier'], first=m['first_ts'], last=m['last_ts'], events=m['events']))
+        if mark := _compact_archive_mark(m):
+            header = header.rstrip('\n') + mark + '\n'
         end = min(total, start_char + _MEMORY_COMPACT_READ_INLINE_CHARS)
         while True:
             page = {"ok": True, "compact_id": m["id"], "sha256": digest,
@@ -3817,6 +4018,12 @@ def tool_check_email(limit: int = 5, unseen_only: bool = False) -> str:
 @frame_language.pinned
 def tool_mail_read(hash: str) -> str:
     """Read the stored message by its literal mailbox hash."""
+    if hash == '#index':
+        if getattr(_TURN_CHANNEL.get(), 'unattended_mail', False):
+            return _noted('refused', frame_language.text('mail.index.unattended'))
+        index = mailroom.index_block()
+        return (frame_language.text('mail.index.local', limit=mailroom.INDEX_LIMIT, entries=index)
+                if index else frame_language.text('mail.index.empty'))
     e = mailroom.get(hash)
     if not e:
         return frame_language.text('mail.result.missing', hash=hash)
@@ -3866,6 +4073,9 @@ def tool_my_capabilities() -> str:
         description = capabilities.describe(_active_scope(), offered=offered)
         if _MEMORY_HEALTH_NAMES.issubset(offered or ()) and _memory_health_turn(ctx):
             description += '\n' + frame_language.text('memory.health.private')
+        # The private capabilities snapshot otherwise lists static families only.
+        if ctx is not None and ctx.owner_audience and offered:
+            description += _lookup_guidance(ctx, offered)
         return description
     except Exception as e:
         log.warning("my_capabilities упал", exc_info=True)
@@ -4501,7 +4711,7 @@ def _reply_parent(ctx: "ChannelContext", raw: str) -> str | None:
 
 @frame_language.pinned
 def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None = None,
-               reply_route: str = "") -> str:
+               reply_route: str = "", commitment: dict | None = None, linked_task_id: str | None = None) -> str:
     """Ответить собеседнику ЭТОГО хода. Моя реплика уходит только так.
 
     ⚑ ЭТА РУКА — И ЕСТЬ МОЯ РЕЧЬ В РАЗГОВОРЕ, а не дополнение к ней.
@@ -4560,6 +4770,31 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
     fn = _TELETHON.get("reply")
     if not fn:
         return _noted("failed", frame_language.text('outbound.result.bridge'))
+    bound = None
+    if commitment is not None or linked_task_id is not None:
+        run = run_context.current_run()
+        execution = current_tool_execution() or {}
+        bind = _TELETHON.get('window_work_reply')
+        args = execution.get('args') or {}
+        if (direct is not None or parent or not callable(bind) or not run or execution.get('run_id') != run.run_id
+                or execution.get('tool') != 'reply' or not execution.get('call_id') or not execution.get('idempotency_key')
+                or run.origin_chat_id != ctx.chat_id or run.scope != ctx.scope or not ctx.owner or not ctx.is_dm
+                or args.get('text') != text or args.get('commitment') != commitment
+                or args.get('linked_task_id') != linked_task_id):
+            return _noted('refused', work_hand.reply_refusal('unavailable'))
+        try:
+            bound = bind(run, execution)
+            # A receipt is not a new send. Recover its exact post-guard payload
+            # before applying today's spelling or language-dependent cleanup.
+            if execution.get('replay') and (confirmed := bound.recover()):
+                body, receipt = confirmed
+                return _reply_result(ctx, receipt, body, bound.registration, '')
+        except (OSError, RuntimeError, TypeError, KeyError, ValueError):
+            if execution.get('replay'):
+                return _noted('in_doubt', frame_language.text('work.reply.unknown'))
+            return _noted('refused', work_hand.reply_refusal('unavailable'))
+        if not work_exit.reply_available(run, ctx):
+            return _noted('refused', work_hand.reply_refusal('unavailable'))
     review, spelling_note = outgoing_spelling.preflight(str(text or ""), spelling_confirm_text)
     if review:
         return _noted("refused", review)
@@ -4599,33 +4834,46 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
         tool_report.note(outcome="refused")
         return (frame_language.text('outbound.result.reply_duplicate'))
     try:
-        out = fn(str(ctx.chat_id), guarded, parent)
+        out = bound.send(guarded) if bound else fn(str(ctx.chat_id), guarded, parent)
     except DurableSideEffectPending:
         raise
     except Exception as e:
-        out = _direct_send_outcome(frame_language.text('outbound.result.label_reply'), e)
-        receipt = str(out)
-    else:
-        # ⚠ ОТКАЗ ТРАНСПОРТА ПРИЕЗЖАЕТ СТРОКОЙ, А НЕ ИСКЛЮЧЕНИЕМ, И Я НА ЭТОМ ПОПАЛСЯ.
-        # `DirectSendRefusal` — подкласс `str` (кред-пол, ненайденный адресат, вечный
-        # отказ Telegram). Первая редакция засчитывала его как отправку: счётчик рос,
-        # запись хода говорила «сказала», а наружу не уходило ничего.
+        if bound is None:
+            out = _direct_send_outcome(frame_language.text('outbound.result.label_reply'), e)
+        elif bound.admitted:
+            # A missing ACK after an archive append is not a refusal. Confirm
+            # the exact existing row once, never ask the writer for a new one.
+            try:
+                confirmed = bound.recover()
+            except (OSError, RuntimeError, TypeError, KeyError, ValueError):
+                confirmed = None
+            if confirmed:
+                body, receipt = confirmed
+                return _reply_result(ctx, receipt, body, bound.registration, spelling_note)
+            out = _noted('in_doubt', frame_language.text('work.reply.unknown'))
+        elif isinstance(e, ValueError):
+            out = _noted('refused', DirectSendRefusal(work_hand.reply_refusal(e)))
+        else:
+            out = _noted('failed', frame_language.text('work.reply.failed'))
+        guarded = None
+    return _reply_result(ctx if direct is None else None, out, guarded, bound.registration if bound else '', spelling_note)
+
+
+def _reply_result(ctx, out, guarded, registration, spelling_note):
+    # Keep model-only guidance and work metadata out of the diary and the wire.
+    receipt = str(out)
+    if guarded is not None:
         tool_report.note(outcome=_sent_outcome(out))
         if not isinstance(out, DirectSendRefusal):
             work_loop.note_sent(guarded)
-            # Расписка снимается ДО подсказки: дневник пишется с неё (порт прод-правки
-            # 9bef743, 16.09 — «она перестала читать о себе неправду»: в дневник ехал хвост
-            # «Если это всё — зови end_turn…», обращённый к модели).
-            receipt = str(out)
-            # Её условие к v3, дословно: возврат руки обязан не только подсказать конец,
-            # но и назвать границу — пустота ничего не переотправит и не отменит.
-            out = (frame_language.text('outbound.result.reply_after', out=str(out)))
-        else:
-            receipt = str(out)
+            hint = work_exit.after_reply(run_context.current_run(), ctx)
+            out = frame_language.text('outbound.result.reply_after', out=receipt + ('\n\n' + hint if hint else ''))
     try:
         tool_journal(frame_language.text('outbound.result.journal_reply', result=_clip_reason(receipt,300)), salience=2)
     except Exception:
         log.debug("журнал ответа не записался", exc_info=True)
+    if registration:
+        out = type(out)(registration + '\n' + str(out))
     return outgoing_spelling.receipt(out, spelling_note)
 
 
@@ -6898,7 +7146,8 @@ def tool_read_run_result(result: str, run_id: str = "", byte_offset: int = 0,
         if line_start:
             kwargs = {"line_start": line_start, "line_count": line_count}
         page = _runs().read_result(target, result, include_projection=True, **kwargs)
-        if page.pop('projection', None) == 'desk':
+        projection = page.pop('projection', None)
+        if projection == 'desk':
             # A focused return can only reopen its own receipts. A full
             # personal hour may revisit another hour's desk observations.
             if not work_desk.private(current) or (current.work_id and target != current.run_id):
@@ -6907,6 +7156,11 @@ def tool_read_run_result(result: str, run_id: str = "", byte_offset: int = 0,
             execution = _TOOL_EXECUTION.get()
             if execution is not None:
                 execution['projection'] = 'desk'
+        elif projection == 'memory_navigate' or not re.fullmatch(
+                r'result-\d{1,12}|(?:results/)?[0-9]{4,12}-[A-Za-z0-9_.-]+\.(?:log|bin)',
+                str(result).strip().replace('\\', '/')):
+            # Old noncanonical paths don't always have an attributable WAL ref.
+            _mark_memory_projection()
         return json.dumps(page, ensure_ascii=False, indent=2)
     except Exception as exc:
         return f"read_run_result: {type(exc).__name__}: {exc}"
@@ -7457,6 +7711,9 @@ TOOL_IMPL = {
     'browser': tool_browser,
     'generate_image': tool_generate_image,
     'recall': tool_recall,
+    'activity_sql': tool_activity_sql,
+    'memory_navigate': tool_memory_navigate,
+    'memory_link': tool_memory_link,
     'remember': tool_remember,
     'journal': tool_journal,
     'manage_notes': tool_manage_notes,
@@ -8237,17 +8494,16 @@ CHECK_EMAIL_TOOL = {
     },
 }
 
-# Тонкие mailroom-тулы: она видит ящик через всегда-свежий индекс «# Почтовый ящик» (ноль токенов
-# на «проверить»), а тулами только ДЕЙСТВУЕТ. Отправка — человеко-подтверждённая (mailroom по approve).
+# An automatic event carries its own hash. Ordinary turns can ask for the local index.
 MAIL_READ_TOOL = {
     "name": "mail_read",
     "description": (
-        "Read one incoming letter by its short hash from the '# Почтовый ящик' index. You only see "
-        "what's in the box; you can't poll — the index is your knowledge of it. Returns the body."
+        "Read one stored letter by its short hash. Outside automatic mail events, "
+        f"hash='#index' lists up to {mailroom.INDEX_LIMIT} open letters without bodies. No IMAP poll."
     ),
     "input_schema": {
         "type": "object",
-        "properties": {"hash": {"type": "string", "description": "short hash from the mailbox index"}},
+        "properties": {"hash": {"type": "string", "description": "letter hash or '#index' outside mail events"}},
         "required": ["hash"],
     },
 }
@@ -9859,6 +10115,9 @@ HAND_PURPOSE = {'browser': 'открыть и проверить страниц�
  'send_file': 'отправить файл в текущий чат или адресату',
  'update_profile': 'обновить имя, «о себе» и аватар в Telegram',
  'recall': 'поиск по своей памяти: люди, дневник, размышления, навыки',
+ 'activity_sql': 'изучить историю чатов и дел в ОЗУ: schema, sql, result',
+ 'memory_navigate': 'найти и открыть источники по адресу и версии, включая свёрнутые сообщения',
+ 'memory_link': 'связать две версии сообщений этого разговора или снять связь',
  'remember': 'записать факт о человеке в его досье',
  'journal': 'запись в дневник: что было, что почувствовала',
  'manage_identity': 'слои и версии души, status / revise SOUL, VOICE, CURRENT; observe — наблюдение о '
@@ -9912,7 +10171,7 @@ HAND_PURPOSE = {'browser': 'открыть и проверить страниц�
  'web_read': 'открыть веб-страницу: главный текст и ссылки',
  'web_find': 'поиск в вебе без ключа: DuckDuckGo, Bing',
  'send_email': 'отправить письмо от моего имени',
- 'mail_read': 'прочитать письмо из ящика по его хэшу',
+ 'mail_read': 'прочитать письмо по хешу; вне почтового события #index — список открытых писем',
  'mail_draft_reply': 'черновик ответа на письмо; отправляет владелец',
  'switch_brain': 'мой мозг: модели по ролям и переключение',
  'manage_perception': 'рычаги восприятия: дебаунс, кулдауны, порог шума',
@@ -9993,6 +10252,37 @@ def _hand_signature(tool: dict, *, limit: int | None = 6) -> str:
     return f"{name}({', '.join(parts)})"
 
 
+_LOOKUP_NAMES = frozenset({'activity_sql', 'memory_navigate', 'memory_link'})
+
+
+def _memory_lookup_tools(ctx) -> dict:
+    """One offer for model schemas, prompt hints and restored/deferred catalogs."""
+    if ctx is None or getattr(ctx, 'unattended_mail', False):
+        return {}
+    private = _private_memory_window(ctx)
+    if ctx.chat_id is None and not private:
+        return {}
+    import activity_service
+    import forks_runtime
+    tools = {}
+    current = run_context.current_run()
+    # A focused return can read only its own desk receipts. Full historical
+    # analysis belongs to the free hour, which can read the entire desk.
+    if private and work_desk.private(current) and not current.work_id and activity_service.current(BASE) is not None:
+        tools['activity_sql'] = activity_service.TOOL
+    if forks_runtime.active() is not None:
+        import forks_navigation
+        tools['memory_navigate'] = forks_navigation.TOOL
+        if ctx.chat_id is not None and (ctx.is_dm or _ordinary_telegram_group(ctx)):
+            tools['memory_link'] = forks_navigation.LINK
+    return tools
+
+
+def _lookup_guidance(ctx, offered=None) -> str:
+    return ''.join('\n' + frame_language.text('hands.lookup.' + name)
+                   for name in _memory_lookup_tools(ctx) if offered is None or name in offered)
+
+
 @frame_language.pinned
 def _hands_contract_text(ctx: 'ChannelContext | None' = None) -> str:
     # владелец 10.11: все руки родные и все права везде; h.hand — инструмент скриптов, не экономия.
@@ -10003,6 +10293,7 @@ def _hands_contract_text(ctx: 'ChannelContext | None' = None) -> str:
                          for label, names in HAND_GROUPS)
     if _memory_health_turn(ctx):
         families += '\n' + frame_language.text('memory.health.private')
+    families += _lookup_guidance(ctx)
     if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2" and not work_desk.is_desk(
             getattr(run_context.current_run(), 'work_id', None)):
         families += "\n" + frame_language.text("work.schema") + " " + frame_language.text("work.wait")
@@ -10066,6 +10357,8 @@ def _bind_tool_catalog(ctx: "ChannelContext", override: list | None = None, *,
     unavailable = {'memory_compact'} if _ordinary_telegram_group(ctx) else _GROUP_COMPACT_NAMES
     if not _memory_health_turn(ctx):
         unavailable = unavailable | _MEMORY_HEALTH_NAMES
+    if plan is not None or override is not None:
+        unavailable = unavailable | (_LOOKUP_NAMES - _memory_lookup_tools(ctx).keys())
     catalog = {t["name"]: t for t in tools if isinstance(t, dict) and t.get("name")
                and "type" not in t and t['name'] not in unavailable}
     token = _TOOL_CATALOG.set(catalog)
@@ -10675,6 +10968,34 @@ def _group_compact_origin(ctx: ChannelContext) -> dict:
     return {} if source == 'telegram' else {'botapi_account': source.removeprefix('botapi:')}
 
 
+def _group_source_frame(ctx, *, saved=None):
+    """An owner note in a Telegram room uses the same mutable Desk tape.
+
+    Bind its proof without inventing a Telegram sender/message or granting
+    native group compaction. Recovery takes the account from that saved cut,
+    then revalidates it against the active Rooms guard as for any other turn.
+    """
+    if _ordinary_telegram_group(ctx):
+        return forks_freshness.bind(ctx, saved=saved)
+    if ctx is not None and ctx.is_dm and str(ctx.chat_id).isdecimal():
+        tape = (getattr(_TURN_ADDRESSED_INBOUND.get(), 'dm_frame', None) if saved is None
+                else saved.get('forks_frame'))
+        if tape:
+            if (tape.get('chat') != str(ctx.chat_id) or not tape.get('botapi_account')
+                    or not tape.get('botapi_store_cut') or (saved is None and not tape.get('desk'))):
+                raise DurableExecutionError('invalid private Telegram source cut')
+            return forks_freshness.bind(ctx, saved=saved, desk_account=tape['botapi_account'],
+                                        dm_cut=tape['botapi_store_cut'] if saved is None else '')
+    if (ctx is not None and not ctx.is_dm and ctx.scope == 'group'
+            and str(ctx.chat_id).startswith('-') and not ctx.telegram_group_source):
+        tape = (frame_epoch.bound_tape(ctx.chat_id) if saved is None else saved.get('forks_frame')) or {}
+        account = tape.get('botapi_account')
+        if (account and tape.get('botapi_store_cut') and (saved is not None or tape.get('desk'))
+                and tape.get('chat') == str(ctx.chat_id)):
+            return forks_freshness.bind(ctx, saved=saved, desk_account=account)
+    return contextlib.nullcontext()
+
+
 def _scope_of(is_dm: bool, owner: bool, known: bool) -> str:
     """Тонкая обёртка над ChannelContext.scope (единая деривация). Оставлена для прямых вызовов/тестов."""
     return ChannelContext(is_dm=is_dm, owner=owner, known=known).scope
@@ -10788,12 +11109,34 @@ def _room_window(room) -> list[dict]:
     Читается сам архив, а не отрендеренная лента: в ленте нет `sender_id`, а без него
     присутствие пришлось бы угадывать по имени — ровно то, что запрещено контрактом.
     """
+    selected = frame_epoch.bound_tape(room)
+    if selected and selected.get('desk'):
+        # The desktop has a mutable, account- and topic-qualified mirror,
+        # not a standalone peer archive. Reuse this wake's exact election.
+        from dialogue_projection import active_rows
+        return [{'sender_id': row.get('sender_id'), 'text': row['line']}
+                for row in active_rows(selected['rows'])[-MENTION_WINDOW_MESSAGES:]]
     try:
         import group_context
         path = group_context.archive_path(room)
         if not path.exists():
             return []
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # A long-lived peer archive may span months. Decode just its tail,
+        # starting at a complete record even when a chunk splits a UTF-8 word.
+        with path.open('rb') as stream:
+            cursor = stream.seek(0, 2)
+            chunks, newlines = [], 0
+            while cursor and newlines <= MENTION_WINDOW_MESSAGES:
+                size = min(cursor, 65536)
+                cursor -= size
+                stream.seek(cursor)
+                chunk = stream.read(size)
+                chunks.append(chunk)
+                newlines += chunk.count(b'\n')
+            raw = b''.join(reversed(chunks))
+            if cursor:
+                raw = raw.partition(b'\n')[2]
+            lines = raw.decode('utf-8', errors='replace').splitlines()
     except Exception:
         return []
     out: list[dict] = []
@@ -10810,6 +11153,7 @@ def _room_window(room) -> list[dict]:
 def _mentioned_slugs(ctx: "ChannelContext", exclude: set[str]) -> list[str]:
     """Досье, ОДНОЗНАЧНО названные в окне. Только для указателя — тело не едет.
 
+    exclude — уже отобранные файлы (slug), не отображаемые имена или tg-id.
     Неоднозначность не порождает ничего: если строка окна разрешается в двоих, ни одно
     досье не предлагается. Её четвёртый пункт.
     """
@@ -10820,24 +11164,26 @@ def _mentioned_slugs(ctx: "ChannelContext", exclude: set[str]) -> list[str]:
     if not text.strip():
         return []
     hay = text.casefold()
-    hits: list[str] = []
+    by_key = {}
     directory = getattr(people, "PEOPLE_DIR", None)
     if directory is None or not directory.exists():
         return []
     for path in sorted(directory.glob("*.md")):
         slug = path.stem
-        if slug.startswith("_") or people.telegram_id(slug) in exclude:
+        if slug.startswith("_"):
             continue
-        names = [str(people.read(slug)[0] or "")] + list(people.aliases(slug) or [])
-        matched = [n for n in names if len(n.strip()) >= 4 and n.strip().casefold() in hay]
-        if matched:
-            hits.append(slug)
+        title, fields = people.read(slug)
+        names = [title, *re.split(r"[,;]", fields.get(people.ALIASES_KEY, ""))]
+        for name in names:
+            name = name.strip()
+            if len(name) >= 4 and name.casefold() in hay:
+                key = people.identity_key(name) or name.casefold()
+                by_key.setdefault(key, set()).add(slug)
     # ⚠ Совпадение обычного слова — не упоминание. Порог длины выше плюс требование, что
     # разрешение однозначно: два досье на одно написание не дают ни одного указателя.
-    by_key = {}
-    for slug in hits:
-        by_key.setdefault(people.identity_key(str(people.read(slug)[0] or slug)), []).append(slug)
-    return sorted(s[0] for s in by_key.values() if len(s) == 1)
+    # Уже загруженный тёзка тоже делает это написание неоднозначным.
+    return sorted({slug for matches in by_key.values() if len(matches) == 1
+                   for slug in matches} - exclude)
 
 
 _PARTICIPANT_NEW_BLOCK = re.compile(
@@ -11070,7 +11416,7 @@ def _participant_memory_block(speaker: str | None, ctx: "ChannelContext") -> str
         getattr(ctx, "scheduled_target_id", None))
         if ctx.praxis_self and owner_audience else None)
     dossier_principal = scheduled_target or principal_now
-    chosen: list[str] = []
+    chosen: set[str] = set()
     pointers: list[str] = []
     # Под эпохой состав ТЕЛА не зависит от говорящего: тот, кого транспорт присутствующим не
     # называл (заговорил после заморозки), рендерится, но едет только живым хвостом.
@@ -11086,18 +11432,18 @@ def _participant_memory_block(speaker: str | None, ctx: "ChannelContext") -> str
                 continue
             tg = str(people.telegram_id(path.stem) or "")
             if tg and tg in here:
-                chosen.append(path.stem)
+                chosen.add(path.stem)
                 if epoch and not principal_present and tg == str(dossier_principal):
                     live_only.add(path.stem)
         # Указатель — НЕ тело. Её третий пункт: «давать мне однозначный указатель, и я
         # открываю цельный документ рукой».
-        pointers = [s for s in _mentioned_slugs(ctx, here) if s not in chosen]
+        pointers = _mentioned_slugs(ctx, chosen)
         # ⚑ Шестой пункт: в автономном окне (комнаты нет вовсе) не едет ничего, кроме
         # причинно привязанного человека. Это либо транспортный принципал хода, либо
         # отдельная аутентифицированная адресная привязка scheduled-намерения. Последняя
         # не превращает адресата в говорящего/актора и не даёт аудитории новых прав.
         if ctx.chat_id is None and ctx.room_id is None and not dossier_principal:
-            chosen, pointers = [], []
+            chosen, pointers = set(), []
 
     rows: list[str] = []
     cards: dict[str, str] = {}
@@ -11122,25 +11468,36 @@ def _participant_memory_block(speaker: str | None, ctx: "ChannelContext") -> str
             lifted += 1
             continue
         try:
-            body = visible(people.read_text(path.stem), f"{path.stem} · memory/people/{path.name}").strip()
+            raw = people.read_text(path.stem)
         except OSError:
             log.debug("досье не прочиталось [%s]", path.stem, exc_info=True)
             continue
+        body = visible(raw, f"{path.stem} · memory/people/{path.name}").strip()
+        managed = frame_dossiers.managed(body)
+        if epoch and managed:
+            # A claim can retire independently of the frozen room boundary.
+            live_only.add(path.stem)
         if not body:
             # Названная пустота вместо молчаливого пропуска: пустое досье — это факт о
             # человеке (я его завела и ничего не записала), а не отсутствие человека.
             rows.append(frame_language.text('helper.agent._participant_memory_block.10120', p0=f'{path.stem}', p1=f'{path.name}'))
             continue
+        is_speaker = bool(bound) and path.stem == bound and not epoch
+        limit = cap if (is_speaker or epoch) else max(1, cap // 2)
+        preview_cut = managed and cap > 0 and len(body) > limit
+        if managed:
+            wanted = None
+            if preview_cut:
+                preview, _ = people.frame_view(body, limit=limit, speaker=is_speaker)
+                wanted = set(people.CLAIM_ADDRESS.findall(preview))
+            body = people.prompt_dossier(path.stem, body, wanted=wanted).strip()
         if cap > 0:
-            # Под эпохой потолок один для всех: тело в замороженном документе не может
-            # зависеть от того, кто заговорил.
-            is_speaker = bool(bound) and path.stem == bound and not epoch
-            body, info = people.frame_view(
-                body, limit=cap if (is_speaker or epoch) else max(1, cap // 2),
-                speaker=is_speaker, path_name=path.name)
-            if info.get("cut"):
+            body, info = people.frame_view(body, limit=limit, speaker=is_speaker, path_name=path.name)
+            if preview_cut and not info.get("cut"):
+                body += '\n\n' + frame_language.text('present.dossier.preview', path=path.name)
+            if preview_cut or info.get("cut"):
                 capped += 1
-        title = str(people.read(path.stem)[0] or path.stem).strip()
+        title = str(people.parse(raw)[0] or path.stem).strip()
         card = f"— {title} · memory/people/{path.name} —\n{body}"
         cards[path.stem] = card
         if path.stem in live_only:
@@ -11176,8 +11533,8 @@ def _participant_memory_block(speaker: str | None, ctx: "ChannelContext") -> str
     # строка, которая связывает досье с человеком перед ней, стоит здесь и берётся из
     # привязки, а не из имени. Сегодня привязок ноль, и кадр говорит об этом прямо, а не
     # оставляет её догадываться, к кому из тридцати пяти относится разговор.
-    principal_id = dossier_principal
-    bound = people.slug_for_principal(principal_id) if principal_id else ""
+    # A nonempty tier may contain only an absence notice or someone else's files.
+    frame_layout.stash(dossier=bool(bound and principal_now and not scheduled_target))
     if scheduled_target and bound:
         who = (frame_language.text('helper.agent._participant_memory_block.10170', p0=f'{bound}', p1=f'{principal_id}'))
     elif scheduled_target and principal_id:
@@ -11252,6 +11609,7 @@ def _index_body_on() -> bool:
         not in {"off", "0", "false", ""}
 
 
+@frame_language.pinned
 def _memory_navigation_hint() -> str:
     """Ярус «Карта памяти»: тело индекса, а не записка о том, что индекс где-то есть.
 
@@ -11281,7 +11639,10 @@ def _memory_navigation_hint() -> str:
         "COMPUTERS.md. These are locators only: inspect the canonical source or an "
         "evidence receipt before relying on a remembered statement."
     )
-    if not _index_body_on():
+    import forks_runtime
+    warning = frame_language.text('present.index.warning') + '\n' if forks_runtime.active() is not None else ''
+    locator = warning + locator
+    if warning or not _index_body_on():
         return locator
     body = _read(INDEX_MD).strip()
     if not body:
@@ -11456,7 +11817,7 @@ def _mailbox_frame_block() -> str:
     idx = _mailbox_index()
     if not idx:
         return ""
-    return frame_language.text('mailbox.mechanics')
+    return frame_language.text('present.mail.mechanics')
 
 
 def _mailbox_evidence() -> str:
@@ -11517,7 +11878,7 @@ def _frame_absent_branch(*names: str) -> None:
         frame_trace.absent(name, "dynamic", "text", "branch")
 
 
-def _epoch_serve(chat_id, anchor, blocks, chosen, ctx=None) -> None:
+def _epoch_serve(chat_id, anchor, blocks, chosen, ctx=None, *, live_tier=None, dossiers_dropped=False) -> None:
     """Поднять или заморозить эпоху комнаты, разметить её, живую справку — в конверт.
 
     Стабильные ярусы этого хода едут в frame_epoch.serve как «то, что собралось бы сейчас»;
@@ -11532,6 +11893,13 @@ def _epoch_serve(chat_id, anchor, blocks, chosen, ctx=None) -> None:
                         'frame_language': frame_language.fingerprint(),
                         'private_in_rooms': dossier_private_in_rooms(),
                         'scope': ctx.scope} if ctx is not None else None))
+    # Never replay a claim without a current proof, or a stale room profile.
+    frozen = [row for row in frozen if not (
+        row[0].startswith('Мои досье на людей') and frame_dossiers.managed(row[2]))
+        and not (live_tier and frame_layout.split_title(row[0])[0] == live_tier)]
+    receipt = dict(receipt, chars=sum(len(row[2]) for row in frozen),
+                   drift={k: v for k, v in receipt['drift'].items()
+                          if not live_tier or frame_layout.split_title(k)[0] != live_tier})
     causes = {title: (cause, sign) for title, _kind, _block, cause, sign in blocks}
     head = frame_trace.mark("epoch.head", "epoch", "text", frame_epoch.head(receipt),
                             first=True, cause="эпоха")
@@ -11559,23 +11927,35 @@ def _epoch_serve(chat_id, anchor, blocks, chosen, ctx=None) -> None:
     # строка; говорящий, чьего досье в эпохе нет (пришёл после заморозки), едет целиком.
     snap = frame_layout.snapshot()
     who = str(snap.get("epoch_dossier_who") or "")
+    if dossiers_dropped:
+        who += ' ' + frame_language.text('present.dossier.omitted')
     if who:
         who_block, who_cause, who_sign = frame_layout.section(_EPOCH_WHO_TIER, who, kind="json")
         chosen.append(frame_trace.mark("evidence.tier", "evidence", "json", who_block,
                                        label=_EPOCH_WHO_TIER, cause=who_cause,
                                        provenance_chars=who_sign))
-    cards = snap.get("epoch_dossier_cards") or {}
+    cards = {} if dossiers_dropped else snap.get("epoch_dossier_cards") or {}
     stem = str(snap.get("epoch_dossier_speaker") or "")
-    card = cards.get(stem) if isinstance(cards, dict) and stem else None
-    if card:
-        frozen_dossier = "".join(block for title, _kind, block in frozen
-                                 if title.startswith("Мои досье на людей"))
-        if f"memory/people/{stem}.md —" not in frozen_dossier:
-            card_block, card_cause, card_sign = frame_layout.section(
-                _EPOCH_SPEAKER_TIER, card, kind="json")
-            chosen.append(frame_trace.mark("evidence.tier", "evidence", "json", card_block,
-                                           label=_EPOCH_SPEAKER_TIER, cause=card_cause,
-                                           provenance_chars=card_sign))
+    frozen_dossier = "".join(block for title, _kind, block in frozen
+                             if title.startswith("Мои досье на людей"))
+    accumulate = (frame_epoch.bound_tape(chat_id) is not None
+                  and os.getenv('PRAXIS_KEAT_CAPTURE') != 'on')
+    additions = []
+    for selected_stem, card in sorted(cards.items()):
+        if not card or (f"memory/people/{selected_stem}.md —" in frozen_dossier
+                        and not frame_dossiers.managed(card)):
+            continue
+        label = ('Досье — снимок в накопителе' if accumulate else _EPOCH_SPEAKER_TIER
+                 if selected_stem == stem else 'Досье присутствующего — не в эпохе')
+        block, cause, sign = frame_layout.section(label, card, kind='json')
+        if accumulate:
+            additions.append(dict(source=f'memory/people/{selected_stem}.md',
+                                  body_sha256=hashlib.sha256(card.encode()).hexdigest(),
+                                  message={'role': 'user', 'content': frame_dossiers.OPEN + block + frame_dossiers.CLOSE}))
+        else:
+            chosen.append(frame_trace.mark('evidence.tier', 'evidence', 'json', block,
+                                           label=label, cause=cause, provenance_chars=sign))
+    frame_layout.stash(epoch_dossier_additions=additions)
 
 
 @frame_language.pinned
@@ -11590,14 +11970,14 @@ def _build_prompt_parts(
     scope: str | None = None,
     ctx: "ChannelContext | None" = None,
     include_deployment_notice: bool = False,
+    bind_room_profile: bool = False,
 ) -> tuple[str, str, str]:
     """Return cacheable persona, typed system context and full lower-role evidence.
 
     Приоритет динамики под бюджет PRAXIS_CONTEXT_BUDGET:
       карта → портрет собеседника → нити → комната → top-k recall → дневник.
     Scope describes the audience. Praxis keeps her private memory and participant cards in
-    every pass; raw neighbouring chats remain opt-in tools, and one outbound advisor prevents
-    personal/cross-chat disclosure to the wrong audience.
+    every pass; the agent decides what to disclose to this audience.
     ctx (ChannelContext) — единый источник правды; старые скаляры оставлены для совместимости.
     """
     if ctx is None:
@@ -11798,10 +12178,24 @@ def _build_prompt_parts(
     # Telegram display names and room titles never grant tools, but they remain useful
     # social context rather than being hidden from Praxis.
     room_profile_id = ctx.room_chat_id if not ctx.is_dm else chat_id
+    profile_doc = live_tier = None
+    if _ordinary_telegram_group(ctx) or (desk_tape and forks_freshness.desk_bound()):
+        import forks_runtime
+        store = forks_runtime.active()
+        if store is not None:
+            import forks_documents
+            profile_doc = forks_documents.snapshot(store, ctx.chat_id)
+            if bind_room_profile:
+                forks_freshness.rendered(selected_epoch, profile_doc)
+                if not forks_freshness.continuing():
+                    _FIRST_ROOM_PROFILE.set(functools.partial(
+                        forks_documents.require_version, store.root, profile_doc.peer, profile_doc.version))
+            room_profile_id = profile_doc.peer
+            live_tier = forks_documents.TIER
     room_profile = None
     if room_profile_id is not None:
         try:
-            candidate = rooms.parse_profile(_read(ROOMS_DIR / f"{room_profile_id}.md"))
+            candidate = rooms.parse_profile(profile_doc.raw if profile_doc else _read(ROOMS_DIR / f"{room_profile_id}.md"))
             room_profile = candidate if candidate.get("structured") else None
         except Exception:
             room_profile = None
@@ -11872,9 +12266,12 @@ def _build_prompt_parts(
                       desire_context))
     # Знание о себе — в любой комнате; о ДРУГИХ людях молчит (см. NOT_HERS_LABELS).
     with pre_model_timing.span("old_context.state_evidence"):
+        notice_marks = []
         state_evidence = build_state_evidence_block(
-            prior_hour_id=ctx.prior_hour_id, hide_identity_load=ctx.hide_identity_load,
             self_only=not owner_context,
+            turn_tape=_turn_tape(ctx), channel=ctx, notice_marks=notice_marks,
+            include_fold_offers=not _ordinary_telegram_group(ctx),
+            prior_hour_id=ctx.prior_hour_id, hide_identity_load=ctx.hide_identity_load,
             include_deployment_notice=include_deployment_notice,
         )
     if state_evidence:
@@ -11962,21 +12359,13 @@ def _build_prompt_parts(
         mbox = (_mailbox_index() if ctx.mailbox_index_override is None
                 else ctx.mailbox_index_override)
     if mbox:
-        # ⚑ ЕЁ ЧЕТВЁРТЫЙ ПУНКТ 09.08: «почтовый индекс убрать из постоянного кадра.
-        # Подгружать при почтовом событии, адресном намерении или моём явном обращении
-        # к ящику». Признак — слово о почте во входящем сообщении либо почтовое
-        # пробуждение. Во всех прочих ходах едет ЛОКАТОР: сколько писем и чем открыть.
-        # Рука `mail_read` цела в любом случае — меняется только вес в кадре.
-        asked = bool(re.search(r"(?i)почт|письм|mail|инбокс|ящик",
-                               str(getattr(ctx, "origin_text", "") or "")))
-        mail_event = str(getattr(ctx, "kind", "") or "").startswith("mail")
-        if asked or mail_event or not dossier_contract_enabled():
-            tiers.append(("Почтовый ящик (свежий; действуй тулами mail_read / mail_draft_reply / "
-                          "send_email, поллить не можешь)", mbox))
+        # A word in a conversation is never an instruction to fetch mailbox data.
+        # A pulse delta also signals availability, not a request for contents.
+        if not dossier_contract_enabled():
+            tiers.append(('Почтовый ящик (локальный срез открытых писем)', mbox))
         else:
-            letters = sum(1 for line in mbox.splitlines() if line.strip().startswith("-"))
-            tiers.append(("Почтовый ящик — ЛОКАТОР, не индекс",
-                          frame_language.text('owned.agent.387e038ab831', v0=letters)))
+            tiers.append(('Почтовый ящик — ЛОКАТОР, не индекс',
+                          frame_language.text('present.mail.locator', limit=mailroom.INDEX_LIMIT)))
     # А вот дайджест ДРУГИХ КОМНАТ остаётся под owner-условием: это не почта, и
     # разговора о нём не было. Раскрывать содержимое одних комнат в других — отдельное
     # решение с другой ценой. Одно такое решение владелец принял 03.12.2026 — для МЕСТ
@@ -12014,17 +12403,19 @@ def _build_prompt_parts(
         # room policy/identity always comes from its root Telegram peer.
         # ⚠ «профиль есть» — утверждение о ДИСКЕ, а тир добавляется по одному
         # room_profile_id: спрашиваем диск, а не догадываемся.
-        room = rooms.context_from_text(_read(room_md := ROOMS_DIR / f"{room_profile_id}.md")).strip()
-        tiers.append(("Эта комната", room or frame_layout.void(
+        room_md = ROOMS_DIR / f"{room_profile_id}.md"
+        room = profile_doc.text if profile_doc else rooms.context_from_text(_read(room_md)).strip()
+        exists = bool(profile_doc.version) if profile_doc else room_md.exists()
+        tiers.append((profile_doc.title if profile_doc else "Эта комната", room or frame_layout.void(
             frame_language.text('owned.agent.bfc80e1121f9', v0=room_profile_id)
-            if room_md.exists() else frame_language.text('owned.agent.b561ea0a15cb', v0=room_profile_id))))
+            if exists else frame_language.text('owned.agent.b561ea0a15cb', v0=room_profile_id))))
     if scope == "group":
         # 10.6: визитка — честная самопрезентация в группе (публичные чертежи, закрытое живое)
         card = _read(SOUL_DIR / "visit_card.md").strip()
         if card:
             if room_profile_id is not None:
                 try:
-                    prof = rooms.parse_profile(_read(ROOMS_DIR / f"{room_profile_id}.md"))
+                    prof = rooms.parse_profile(profile_doc.raw if profile_doc else _read(ROOMS_DIR / f"{room_profile_id}.md"))
                     if prof["disclosure"] == "open":
                         extra = _disclosure_open_extras()
                         if extra:
@@ -12118,7 +12509,7 @@ def _build_prompt_parts(
             i += 1
             continue
         keat_economy.section(body, block)
-        if room_epoch and frame_epoch.stable_title(title):
+        if room_epoch and frame_epoch.stable_title(title) and not (profile_doc and title == profile_doc.title):
             epoch_blocks.append((title, tier_kind, block, cause, sign_chars))
         else:
             chosen.append(frame_trace.mark("evidence.tier", "evidence", tier_kind, block,
@@ -12129,21 +12520,27 @@ def _build_prompt_parts(
     # used_start — ТО ЖЕ выражение, которым считает код выше: прибор и код обязаны мерить
     # одной линейкой, иначе спор о числах не закроется, а сместится.
     pre_model_timing.add("old_context.tiers", (time.monotonic() - _tiers_started) * 1000)
+    dossiers_dropped = any(t.startswith('Мои досье на людей') for t in dropped)
+    if dossiers_dropped:
+        frame_layout.stash(dossier_additions=[])
     if room_epoch:
         with pre_model_timing.span("old_context.epoch"):
-            _epoch_serve(chat_id, epoch_anchor, epoch_blocks, chosen, ctx=ctx)
+            _epoch_serve(chat_id, epoch_anchor, epoch_blocks, chosen, ctx=ctx,
+                         live_tier=live_tier, dossiers_dropped=dossiers_dropped)
+    included = len(tiers) - len(dropped)
+    additions = (frame_layout.snapshot().get('epoch_dossier_additions') or
+                 frame_layout.snapshot().get('dossier_additions') or [])
     frame_trace.note_budget(limit=budget, used_start=len(persona) + len(tail_text),
-                            used_final=used, offered=len(tiers), included=len(chosen),
-                            dropped=len(dropped))
-    # Адресный рефлекс (desire-a03780224e): транспорт назвал людей — их открытые
-    # нити поднимаются в кадр с источником. Пусто = названная пустота, не подстановка.
+                            used_final=used, offered=len(tiers), included=included,
+                            dropped=len(dropped), live=len(chosen), dossier_candidates=len(additions),
+                            dossier_candidate_chars=sum(len(a['message']['content']) for a in additions))
     try:
         import addressed_threads
         _threads = addressed_threads.collect(ctx)
     except Exception:
         _threads = ()
-    frame_layout.stash(tiers_offered=len(tiers), tiers_included=len(chosen), writing=bool(writing),
-                       tiers_dropped=len(dropped), dossier=bool(participant_cards),
+    frame_layout.stash(tiers_offered=len(tiers), tiers_included=included, writing=bool(writing),
+                       tiers_dropped=len(dropped),
                        addressed_threads=_threads)
     if dropped:
         # P1: не режем молча — называем, что не влезло (можно достать через recall)
@@ -12175,6 +12572,13 @@ def _build_prompt_parts(
             + legend_marked
             + "".join(chosen)
         )
+    # A preview never acknowledges an observation. Neither does a dropped tier.
+    if include_deployment_notice and state_evidence and 'Mutable operational continuity' not in dropped:
+        for mark in notice_marks:
+            try:
+                mark()
+            except (OSError, ValueError):
+                log.warning('Could not mark selected notices', exc_info=True)
     return persona, tail_text, evidence
 
 
@@ -12875,9 +13279,10 @@ def _apply_mode_directive(text: str, ctx: "ChannelContext | None") -> str:
 
 
 @frame_language.pinned
-def _presence_frame(ctx: "ChannelContext") -> str:
+def _presence_frame(ctx: "ChannelContext", *, by_hand=None) -> str:
     """Code-owned presence mechanics; mutable continuity is in `_presence_evidence`."""
-    by_hand = work_loop.reply_hand_enabled()
+    if by_hand is None:
+        by_hand = work_loop.reply_hand_enabled()
     if ctx.is_dm:
         who = (frame_language.text('owned.agent.3e547b1843df') if ctx.owner_audience
                else frame_language.text('prompt.one_on_one'))
@@ -12917,17 +13322,17 @@ def _presence_frame(ctx: "ChannelContext") -> str:
     missed_hours = _bounded_state_float(ctx.missed_hours, high=10 ** 6)
     if missed_hours is not None:
         n = f"{missed_hours:.0f}" if missed_hours >= 1 else frame_language.text('prompt.less_than_one')
-        frame += (frame_language.text('owned.agent.9c52c0087b70', v0=n))
+        frame += (frame_language.text('present.presence.missed', v0=n))
     # PASS 15: адресные ответы — она видит, НА ЧТО можно ответить, и умеет ответить реплаем.
     if ctx.reply_targets:
-        if work_loop.reply_hand_enabled():
+        if by_hand:
             # Директива внутри текста больше не работает и работать не может: под новым
             # контрактом мой текст — заметка, наружу уходит аргумент руки. Адрес реплая
             # переехал туда же, и угадывать парсеру больше нечего.
             frame += (frame_language.text('owned.agent.6227fc683d05'))
         else:
             frame += (frame_language.text('owned.agent.15408d0e9349'))
-    if work_loop.reply_hand_enabled():
+    if by_hand:
         if ctx.is_dm and ctx.owner and ctx.owner_audience and ctx.chat_id is not None:
             frame += "\n" + frame_language.text("work.unspoken") + "\n"
         if _telegram_reply_refs(ctx):
@@ -12935,12 +13340,29 @@ def _presence_frame(ctx: "ChannelContext") -> str:
     return frame
 
 
+def _turn_tape(ctx: "ChannelContext") -> dict | None:
+    """None preserves legacy presentation. {} means no verified prefix."""
+    import forks_runtime
+    if (ctx.is_dm and str(ctx.chat_id).isdecimal()
+            and memory_life.botapi_archive_guard is not None and forks_runtime.active() is not None):
+        # A numeric dialog can outlive a bot switch. Unlike Life events, old
+        # turn notes cannot attest the account even after SQL admission.
+        return {}
+    if ctx.is_dm or not str(ctx.chat_id).startswith('-') or forks_runtime.active() is None:
+        return None
+    tape = frame_epoch.bound_tape(ctx.chat_id)
+    return (forks_freshness.turn_tape(forks_runtime.active(), ctx.chat_id, tape)
+            if tape and (tape.get('store_cut') or tape.get('botapi_store_cut')) else {})
+
+
+@frame_language.pinned
 def _presence_evidence(ctx: "ChannelContext") -> str:
     """Mutable chat continuity included in Praxis's runtime context."""
     records: list[dict] = []
+    tape = _turn_tape(ctx)
     if ctx.missed_hours is not None:
         try:
-            last = turns.chat_catchup_line(ctx.chat_id, boot_ts=_BOOT_TS.timestamp())
+            last = turns.chat_catchup_line(ctx.chat_id, boot_ts=_BOOT_TS.timestamp(), tape=tape)
         except Exception:
             last = ""
         if last:
@@ -12950,17 +13372,28 @@ def _presence_evidence(ctx: "ChannelContext") -> str:
         if refs:
             records.append({"label": "telegram_reply_refs", "content": refs})
     if ctx.reply_targets:
+        targets = [list(row) for row in list(ctx.reply_targets)[-8:]]
+        if tape is not None:
+            # The runner's reply ring is an address book, not a second text
+            # authority. Take excerpts only from the elected visible revision.
+            by_id = {row['source']['id']: row['line'] for row in tape.get('rows', ())
+                     if (row.get('source') or {}).get('id')}
+            elected = tape.get('compact_ids', {})
+            targets = [[mid, author, by_id.get(elected.get(str(mid)), '')[:60]]
+                       for mid, author, _ in targets]
         records.append({
             "label": "telegram_reply_targets",
-            "content": [list(row) for row in list(ctx.reply_targets)[-8:]],
+            "content": targets,
         })
-    recent = turns.recent_work_note(ctx.chat_id, ctx.scope, budget=6000)
+    recent = turns.recent_work_note(ctx.chat_id, ctx.scope, budget=6000, tape=tape)
     if recent:
         if not (work_loop.reply_hand_enabled() and ctx.is_dm and ctx.owner and ctx.owner_audience):
             recent = {k: v for k, v in recent.items() if k != "reply_status"}
         records.append({'label': 'recent_work_note', 'content': recent})
     note = notes.read(ctx.chat_id) if ctx.chat_id is not None else ""
     if note:
+        if tape is not None:
+            note = frame_language.text('present.scratch.history', path=notes.path_for(ctx.chat_id).name)
         records.append({"label": "running_chat_note", "content": note})
     return "".join(
         json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -13068,6 +13501,8 @@ def _desk_closing(current):
 
 
 def _desk_request(name, args):
+    if name == 'activity_sql':
+        return True
     if name in ('task_control', 'end_turn', 'python', 'shell', 'run_command', 'coding_run'):
         # A later script may echo a previous observation, including an IPC
         # result from task_control. Inherit the audience before dispatch.
@@ -13089,6 +13524,10 @@ def _desk_in_trace(trace):
 def _tool_trace_line(name: str, call_input: dict, out, *, execution=None) -> str:
     """Строка сводки одного тул-колла ТЕКУЩЕГО хода — что голос реально вызвала и увидела.
     Она нужна для точной причинности и outbound data-authority; основной контекст хода не режет."""
+    if name == 'activity_sql' or (execution or {}).get('projection') == 'desk' and (execution or {}).get('_memory_projection'):
+        return f'{name}(@desk )'
+    if name in ('memory_navigate', 'memory_link') or (execution or {}).get('_memory_projection'):
+        return frame_language.text('memory.sql.lookup_trace', name=name)
     if name in _GROUP_COMPACT_NAMES or name in _MEMORY_HEALTH_NAMES:
         # This trace re-enters the next turn; never replay the private draft,
         # source text or snapshot as standing context.
@@ -13142,6 +13581,8 @@ _READ_ONLY_TOOLS = frozenset(['code_outline',
  'list_active_runs',
  'mail_read',
  'memory_check',
+ 'activity_sql',
+ 'memory_navigate',
  'my_agenda',
  'my_capabilities',
  'read_log',
@@ -13308,7 +13749,7 @@ def _tool_inline_chars(name: str = '', text: str = '') -> int:
     # An ellipsis inside either JSON object is unusable by a deferred caller.
     if name == 'describe':
         return 12000
-    return len(text) if name in _GROUP_COMPACT_NAMES else 4000
+    return len(text) if name in _GROUP_COMPACT_NAMES or name in ('memory_navigate', 'activity_sql') else 4000
 
 
 def _result_for_model(ref: dict) -> str:
@@ -13771,7 +14212,12 @@ def _model_wake_evidence(manager, run_id, *, dispatched_only=False):
     if dispatched_only:
         import work_return
         started = work_return._effective_started(manager.iter_events(run_id, strict=True))
+    withheld = set()
     for row in manager.iter_events(run_id, reverse=True):
+        if row.get('kind') == 'model_failed' and row.get('group_not_dispatched'):
+            withheld.add(row['call_id'])
+        if row.get('call_id') in withheld:
+            continue
         if row.get("kind") != "model_input" and not (
                 row.get("kind") == "run_checkpoint" and row.get("call_id") == "checkpoint-initial"):
             continue
@@ -14041,6 +14487,15 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
         if keat_receipt.get("served") and keat_live.economy_measurement() is not None:
             frame_meta["keat_economy"] = keat_live.economy_measurement()
     pre_model_timing.mark(phase_timer, "canary")
+    # The accumulator may restore previously admitted cards even when this
+    # frame offered none. Count only physical provider messages at this cut.
+    if frame_meta and frame_meta.get('schema') == frame_trace.SCHEMA:
+        try:
+            sizes = frame_dossiers.accumulator_sizes(provider_messages)
+            if sizes['messages'] or frame_meta.get('counts', {}).get('dossier_candidates'):
+                frame_meta['dossier_accumulator'] = sizes
+        except Exception:
+            log.debug('dossier envelope measurement unavailable', exc_info=False)
     rollback_input = ({"frame_v6_live_system": _scrub_critical_value(live_system, prior_secrets)}
                       if served is not None and served["status"] == "served" else {})
     if current is not None:
@@ -14075,7 +14530,7 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 # приезжала к ней дампом объекта. Заодно ломались кэш-маркеры: блоки
                 # переставали быть блоками, а repr выбирает кавычки по содержимому, поэтому
                 # один и тот же текст давал разные байты и убивал префиксный кэш.
-                json.dumps({**rollback_input, **pointer_evidence,
+                json.dumps({**rollback_input, **pointer_evidence, **forks_freshness.evidence(),
                             **({"keat": keat_receipt} if keat_receipt is not None else {}),
                             "system": _scrub_critical_value(system, prior_secrets),
                             "messages": safe_provider_messages,
@@ -14121,6 +14576,8 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
     except Exception:
         pass
     linked_not_dispatched = False
+    group_not_dispatched = False
+    continuing_group = forks_freshness.continuing()
     try:
         # Final KEAT authority linearization: no await or application I/O occurs
         # between this revalidation and entering llm.chat below. Policy mutation,
@@ -14145,6 +14602,7 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                         current.run_id,
                         json.dumps({
                             **pointer_evidence,
+                            **forks_freshness.evidence(),
                             "system": _scrub_critical_value(system, prior_secrets),
                             "messages": safe_legacy_messages,
                             "signed_thinking_omitted": legacy_omitted,
@@ -14171,9 +14629,6 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
         # канала: без этого пустота уходила в ретраи и фолбэк, и свежая модель слала
         # ту же реплику заново — четыре копии за две минуты. Под опущенным рычагом
         # spoken() пуст всегда, и поведение байт-в-байт прежнее.
-        frame_continuation.dispatch(system=system, messages=provider_messages,
-                                    tools=tools, critical=bool(prior_secrets))
-        addressed_replies.safe_dispatch(current.run_id if current is not None else '', provider_messages)
         import model_progress, model_preview
         preview = _model_preview_sink(current, call_id, prior_secrets)
         try:
@@ -14189,8 +14644,28 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                         raise
                 elif _ordinary_forge_run(current):
                     _admit_ordinary_forge(_runs(), current, call_id)
-                response = _chat_cancellable(
-                    "voice", end_after_spoken=bool(work_loop.spoken()), **kwargs)
+                # The edition has a first-request guard, not an in-turn FIFO.
+                # Do not record a dispatch before the exact selected revisions
+                # and the room profile have passed their final check.
+                end_after_spoken = bool(work_loop.spoken())
+                check_profile = _FIRST_ROOM_PROFILE.get()
+                inbound = _TURN_ADDRESSED_INBOUND.get()
+                group_not_dispatched = (continuing_group or bool(forks_freshness.evidence())
+                                        or check_profile is not None or inbound is not None)
+                if check_profile is not None and inbound is not None:
+                    inbound.profile_retry = True
+                forks_freshness.admit()
+                if inbound is not None:
+                    inbound.presented(current.run_id if current is not None else '', check_profile=check_profile)
+                elif check_profile is not None:
+                    check_profile()
+                if check_profile is not None:
+                    _FIRST_ROOM_PROFILE.set(None)
+                frame_continuation.dispatch(system=system, messages=provider_messages,
+                                            tools=tools, critical=bool(prior_secrets))
+                addressed_replies.safe_dispatch(current.run_id if current is not None else '', provider_messages)
+                group_not_dispatched = False
+                response = _chat_cancellable("voice", end_after_spoken=end_after_spoken, **kwargs)
         finally:
             _clear_model_preview(current)
         frame_continuation.observe(system=system, messages=provider_messages,
@@ -14207,6 +14682,7 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 _run_event_strict(
                     "model_failed", call_id=call_id, role="voice",
                     **({"linked_not_dispatched": True} if linked_not_dispatched else {}),
+                    **({'group_not_dispatched': True} if group_not_dispatched else {}),
                     duration_ms=round((time.monotonic() - started) * 1000),
                     # Provider errors may echo the request body, including an
                     # account-critical tool argument. Only protocol facts go to this receipt.
@@ -14214,6 +14690,10 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
                 )
             except Exception:
                 log.exception("model failure receipt did not persist [%s]", current.run_id)
+            if group_not_dispatched and (continuing_group or forks_freshness.desk_bound()):
+                # The inbox may already have ACKed the exact checkpoint. A
+                # first-request refusal must not terminalize that input.
+                _pause_group_refresh(exc, first_desk=True)
             _run_status_gate(phase='after interrupted model')
         raise
     finally:
@@ -14277,7 +14757,9 @@ def _model_call_impl(system: str, messages: list[dict], tools: list | None = Non
             )
             # A bound desktop wake is presented only after there is a durable
             # model response, before its tools can schedule another return.
-            if getattr(current, 'work_alarm_id', ''):
+            if (getattr(current, 'work_alarm_id', '') or
+                    (getattr(current, 'kind', '') == 'task_window' and
+                     (getattr(current, 'goal', '') or '').startswith('linked-window:'))):
                 presented = getattr(_runs(), 'focus_presented', None)
                 if presented is not None:
                     presented(current)
@@ -14822,13 +15304,80 @@ def _normalize_delivery_text_plan(run_id: str, plan: dict | None, *,
     }
 
 
+@contextlib.contextmanager
+def _first_group_text_intent(run_id, context, args):
+    """Recheck the author's exact frame, not a resume plan's old checkpoint.
+
+    After the first durable intent transport owns its retry. Never hold the
+    source gate across transport or a model call, only through start_tool.
+    """
+    group = context.get('scope') == 'group' and args['chat_id'].startswith('-')
+    desk_dm = args['chat_id'].isdecimal() and globals().get('_helene_continuity') is not None
+    if not args['text_chars'] or context.get('kind') != 'chat_turn' or not (group or desk_dm):
+        yield
+        return
+    import forks_runtime
+    manager = _runs()
+
+    def input_ref():
+        for row in manager.iter_events(run_id, reverse=True, strict=True):
+            if (row['kind'] == 'tool_started' and row.get('tool') == 'telegram.deliver'
+                    and row.get('call_id') == f'delivery:{run_id}'):
+                return None  # start_tool still enforces the exact intent
+            if row['kind'] in ('model_input', 'model_input_fallback'):
+                return row['result']
+        return {}
+
+    ref = input_ref()
+    if ref is None:
+        yield
+        return
+    store = forks_runtime.active()
+    with contextlib.ExitStack() as stack:
+        try:
+            saved = run_resume.read_full_json_result(manager, run_id, ref) if ref else {}
+            stamp = saved.get('forks_frame') or {}
+            account = stamp.get('botapi_account')
+            if desk_dm and store is not None and not account:
+                raise DurableExecutionError('missing private Telegram source cut')
+            ctx = ChannelContext(chat_id=args['chat_id'], is_dm=desk_dm,
+                                 telegram_group_source='botapi:' + account if account else 'telegram')
+            revisions = None
+            if account:
+                # Rooms owns a separate, mutable mirror. Its lock comes before
+                # Life state and Store locks, also on the recovered path.
+                if memory_life.botapi_archive_guard is None:
+                    raise RuntimeError('Bot API archive guard unavailable')
+                revisions = stack.enter_context(memory_life.botapi_archive_guard(account, ctx.chat_id))
+            if store is not None:
+                stack.enter_context(store.lock)
+            latest = input_ref() if store is not None else ref
+            retired = False
+            if latest is not None:
+                if latest != ref:
+                    raise DurableExecutionError('authoring input changed during delivery handoff')
+                with forks_freshness.bind(ctx, saved=saved):
+                    retired = forks_freshness.stale(revisions=revisions)
+        except Exception as exc:
+            manager.transition(run_id, 'paused', expected='running',
+                               reason='group delivery frame unavailable: ' + type(exc).__name__,
+                               details={work_loop.PAUSE_KIND_KEY: work_loop.PAUSE_PROCESS_RECOVERY})
+            raise DurableExecutionError('cannot verify group delivery frame') from exc
+        if retired:
+            reason = 'group frame retired before first Telegram text delivery intent'
+            run_delivery_blocked(run_id, reason=reason)
+            raise DurableExecutionError(reason)
+        yield
+
+
 def run_delivery_started(run_id: str, *, chat_id: str | int | None,
                          text_chars: int, media_count: int,
                          text_plan: dict | None = None,
                          media_queue_ids: list[str] | tuple[str, ...] | None = None) -> dict | None:
     if not run_id:
         return
-    if str(_runs().manifest(run_id).get("status") or "") in run_manager.TERMINAL_STATUSES:
+    manifest = _runs().manifest(run_id)
+    if str(manifest.get("status") or "") in run_manager.TERMINAL_STATUSES:
         return None
     args = {"chat_id": str(chat_id), "text_chars": int(text_chars),
             "media_count": int(media_count)}
@@ -14846,12 +15395,13 @@ def run_delivery_started(run_id: str, *, chat_id: str | int | None,
         if normalized_plan["conversation_id"] != str(chat_id):
             raise ValueError("Telegram text plan conversation differs from delivery chat")
         args["text_plan"] = normalized_plan
-    return _runs().start_tool(
-        run_id, f"delivery:{run_id}", "telegram.deliver",
-        args,
-        side_effect=True,
-        idempotency_key=f"telegram-delivery:{run_id}",
-    )
+    with _first_group_text_intent(run_id, manifest.get('context') or {}, args):
+        return _runs().start_tool(
+            run_id, f"delivery:{run_id}", "telegram.deliver",
+            args,
+            side_effect=True,
+            idempotency_key=f"telegram-delivery:{run_id}",
+        )
 
 
 # Продукт с собственной границей доставки (Hélène: `agent.deliver_unspoken`) поднимает
@@ -16338,6 +16888,8 @@ def _tool_result_metadata(before: tuple[dict, ...], execution: dict | None = Non
         metadata['nested_images'] = copy.deepcopy(execution['nested_images'])
     if (execution or {}).get('projection') == 'desk':
         metadata['projection'] = 'desk'
+    elif (execution or {}).get('_memory_projection'):
+        metadata['projection'] = 'memory_navigate'
     return metadata
 
 
@@ -16499,6 +17051,10 @@ class _AgentResumeRuntime:
         )
         state = (plan.checkpoint if plan.kind in {"continue_checkpoint", "checkpoint_control"}
                  else plan.model_input) or {}
+        self.saved_frame = state
+        self.silence = (self._silence_from_wal() if plan.kind in run_executor.EXECUTABLE_KINDS
+                        and plan.context.kind == 'chat_turn' and _ordinary_telegram_group(self.channel)
+                        else None)
         self.reply_routes = reply_routes.collect(
             state.get("keat_economy_legacy_messages", state.get("messages", [])))
         self.offering_plan = (tool_offerings.OfferingPlan.from_evidence(state)
@@ -16624,10 +17180,13 @@ class _AgentResumeRuntime:
         catalog_token = _TOOL_CATALOG.set(self.pointer_catalog)
         offering_token = _TOOL_OFFERING.set(self.offering_plan)
         continuation_token = _CONTINUING_RUN.set(current.run_id)
+        silence_token = _TURN_SILENCE.set(self.silence) if self.silence is not None else None
         try:
-            with run_context.bind_run(current):
+            with run_context.bind_run(current), _group_source_frame(self.channel, saved=self.saved_frame):
                 yield current
         finally:
+            if silence_token is not None:
+                _TURN_SILENCE.reset(silence_token)
             _CONTINUING_RUN.reset(continuation_token)
             _TOOL_OFFERING.reset(offering_token)
             _TOOL_CATALOG.reset(catalog_token)
@@ -16742,6 +17301,13 @@ class _AgentResumeRuntime:
             outstanding = self.manager.outstanding_tools(current.run_id)
             prior = outstanding.get(call_id)
             durable_input = _durable_tool_input(name, call_input)
+            # A script may outlive the room version it started on. The bridge
+            # copies the bound frame; a nested effect has its own new intent.
+            if side_effect or prior and prior.get('side_effect'):
+                refusal = forks_freshness.refuse_pending(
+                    self.manager, current.run_id, call_id, name, durable_input, prior)
+                if refusal is not None:
+                    return {'result_ref': refusal, 'content': _result_for_model(refusal)}
             if replay_basis:
                 if (prior is None or prior.get("tool") != name
                         or prior.get("args") != durable_input):
@@ -17035,6 +17601,11 @@ class _AgentResumeRuntime:
                 call_id = str(row.get("call_id") or "")
                 started = starts.get(call_id) or {}
                 ref = dict(row.get("result") or {})
+                name = row.get('name') or started.get('tool')
+                if (name in ('activity_sql', 'memory_navigate', 'memory_link') or ref.get('projection') == 'memory_navigate'
+                        or (row.get('metadata') or {}).get('projection') == 'memory_navigate'):
+                    traces.append(frame_language.text('memory.sql.lookup_trace', name=name))
+                    continue
                 inline = dict(ref.get("inline") or {})
                 excerpt = (str(inline.get("head") or "")
                            or f"ResultRef {ref.get('result_id')}")
@@ -17057,27 +17628,29 @@ class _AgentResumeRuntime:
         до исполнения тула, вместе с аргументами. `cancel=true` тем же путём означает,
         что она передумала, и последнее слово хода — за ним.
         """
-        chosen: bool | None = None
-        why = ""
+        refused = set()
         try:
-            for row in self.manager.iter_events(self.plan.run_id, strict=True):
+            for row in self.manager.iter_events(self.plan.run_id, strict=True, reverse=True):
+                cid = row.get('call_id')
+                if (row.get('kind') == 'tool_result' and row.get('name') == 'stay_silent'
+                        and (row.get('metadata') or {}).get('outcome') == 'refused'):
+                    refused.add(cid)
                 if row.get("kind") != "tool_started":
                     continue
                 if str(row.get("tool") or row.get("name") or "") != "stay_silent":
                     continue
+                # Inert starts must stay inert after a crash before the refusal receipt.
+                if cid in refused or (row.get('side_effect') is False and
+                        row.get('idempotency_key') == f'forks-retired:{self.plan.run_id}:{cid}'):
+                    continue
                 args = row.get("args") if isinstance(row.get("args"), dict) else {}
                 if args.get("cancel"):
-                    chosen, why = False, ""
-                else:
-                    chosen, why = True, str(args.get("reason") or "")
+                    return {"restored": "wal", "cancelled": "1"}
+                why = str(args.get("reason") or "")
+                return {"chosen": "1", "why": why[:SILENCE_REASON_MAX], "restored": "wal"}
         except Exception:
             log.debug("решение молчать из WAL не прочиталось", exc_info=True)
-            return {}
-        if chosen is None:
-            return {}
-        if not chosen:
-            return {"restored": "wal", "cancelled": "1"}
-        return {"chosen": "1", "why": why[:SILENCE_REASON_MAX], "restored": "wal"}
+        return {}
 
     def _prepare_authored_delivery(self, draft: str, *, offered: list | None = None) -> dict:
         if work_exit.enabled() and work_exit.pending(BASE, getattr(self.plan, 'context', None), self.manager):
@@ -18177,21 +18750,19 @@ def run_direct_outbox_accepted(entry: dict) -> bool:
         text = payload.get("text")
         if not isinstance(text, str) or not text:
             raise DurableExecutionError("accepted Telegram message has no text")
-        # 05.10: гард чистит текст ДО леджера (tool_send_message/_guard_outbound), а
-        # started_args хранит сырой аргумент модели — зеркальная калитка тех же
-        # кандидатов, что в prepared-ветке и caption-ветке; иначе принятая Telegram-
-        # доставка с артефактом в аргументе падает в dead_letter ПОСЛЕ доставки
-        # (класс 17.08/14.09/26.09; гном-ревью 01b2f873 предсказало его для caption,
-        # caption закрыт 03.10 — эта ветка осталась).
+        # A late ACK can arrive without the language context used by the guard.
+        # The exact pre-network intent, not another cleanup, proves the payload.
         raw_text = str(started_args.get("text") or "")
-        convo_hint = str(_TURN_CONVO.get() or "")
-        if text not in (
-                raw_text,
-                _strip_generation_artifacts(raw_text)[0],
-                _strip_generation_artifacts(raw_text, convo_hint)[0]):
-            raise DurableExecutionError(
-                "accepted Telegram message differs from the durable tool arguments"
-            )
+        if text != raw_text:
+            proof = _direct_outbox_intent(run_id, call_id)
+            if proof is not None:
+                matches = (isinstance(proof, dict) and proof.get('schema') == _DIRECT_OUTBOX_INTENT_SCHEMA
+                           and proof.get('entry') == _direct_outbox_identity(entry, verify_file=False))
+            else:
+                # Preserve the mismatch diagnostic. Projection still requires the proof.
+                matches = text == _strip_generation_artifacts(raw_text, str(_TURN_CONVO.get() or ''))[0]
+            if not matches:
+                raise DurableExecutionError("accepted Telegram message differs from the durable tool arguments")
         result = (
             f"Telegram accepted message -> {selector} "
             f"(chat_id={selector}, message_id={receipt['message_id']}): {text[:60]}"
@@ -19135,6 +19706,8 @@ def _tool_trace_event(kind: str, *, context=None, manager=None, **data) -> None:
         return
     if execution.get('projection') == 'desk':
         data['projection'] = 'desk'
+    elif execution.get('_memory_projection'):
+        data['projection'] = 'memory_navigate'
     # Do not attribute the harness's own journal/board projection to the
     # hand it is about to invoke. The body of the hand remains fully audited.
     trace_token = tool_report.attach(tool_report.new())
@@ -19247,6 +19820,8 @@ class _AgentHandRuntime(_AgentResumeRuntime):
         if metadata.get('projection') == 'desk':
             # An IPC caller may print or transform any part of this result.
             self.outer['projection'] = 'desk'
+        elif metadata.get('projection') == 'memory_navigate':
+            self.outer['_memory_projection'] = True
         images = []
         for index, image in enumerate(result.get('images') or ()):
             path = Path(image['path'])
@@ -19743,6 +20318,7 @@ def _persist_tool_loop_checkpoint(*, current: run_context.RunContext | None,
     offering_evidence = _pointer_catalog_evidence(tools, secrets)
     checkpoint = {
         **offering_evidence,
+        **forks_freshness.evidence(),
         "schema": (run_resume.CHECKPOINT_SCHEMA_V2 if "tool_profile" in offering_evidence
                    else run_resume.CHECKPOINT_SCHEMA),
         "iteration": int(iteration),
@@ -19925,6 +20501,7 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     # это правило ДАВНО устарело» — пара удалена, набор один и тот же в любом ходе. Защита живёт на исходящей границе (оценщик,
     # маскировка кредов), а не на раздаче рук.
     tools = list(BASE_TOOLS) + list(SHARED_CONTEXT_TOOLS) + list(OWNER_TOOLS)
+    tools.extend(_memory_lookup_tools(ctx).values())
     if _ordinary_telegram_group(ctx):
         tools = [t for t in tools if t.get('name') != 'memory_compact']
         tools.extend(_GROUP_COMPACT_TOOLS)
@@ -20022,7 +20599,7 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     translated = [copy.deepcopy(t) if t.get("name") in variants else t for t in translated]
     by_name = {t["name"]: t for t in translated if t.get("name")}
     if case_access or work_hand.private_agenda(run_context.current_run()):
-        work_hand.extend_offer(by_name)
+        work_hand.extend_offer(by_name, channel=ctx)
     if "reply" in by_name:
         reply = by_name["reply"]
         guide = frame_language.text("work.refs")
@@ -20248,6 +20825,38 @@ def _work_loop_continue(reply: str, resp, messages: list[dict],
     return True
 
 
+class _GroupRefreshPaused(RunStopped):
+    """The current checkpoint still owns its staged outbound descriptors."""
+
+
+def _pause_group_refresh(error, *, first_desk=False):
+    current = run_context.current_run()
+    if current is None or not (first_desk or forks_freshness.continuing()) or isinstance(error, RunStopped):
+        raise error
+    reason = 'group frame refresh unavailable: ' + type(error).__name__
+    _run_status_gate(phase=reason)
+    _runs().transition(current.run_id, 'paused', expected='running', reason=reason,
+                       details={work_loop.PAUSE_KIND_KEY: work_loop.PAUSE_PROCESS_RECOVERY})
+    raise _GroupRefreshPaused(current.run_id, 'paused', reason) from error
+
+
+def _refresh_group_input(ctx, tools):
+    """Refresh only eligible evidence. Keep this loop, authority and offered hands."""
+    current = run_context.current_run(required=True)
+    chat = str(ctx.chat_id)
+    tape, history, text = forks_freshness.reselect(chat, _summary_context_budget(chat))
+    mid = ctx.origin_message_id or ctx.address_message_id
+    fresh = replace(ctx, origin_text='', address_age_sec=None, missed_hours=None,
+                    reply_targets=tuple((n, who, '') for n, who, _ in ctx.reply_targets))
+    # A previous response, a tool or a media caption may cite a retired row.
+    # Carry receipt identities, not the old request or any of its echoes.
+    with frame_epoch.bind(chat, tape['anchor'], tape=tape):
+        extra = _presence_evidence(fresh) + forks_freshness.continuity(_runs(), current.run_id, mid)
+        by_hand = run_resume.text_is_a_note(current, tools)
+        return _voice_impl(text, history, None, ctx=fresh, extra_system=_presence_frame(fresh, by_hand=by_hand),
+                           extra_evidence=extra, refresh_only=True, by_hand=by_hand)
+
+
 @frame_language.pinned
 def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                         max_iters: int | None = None,
@@ -20279,6 +20888,17 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
         if focus_interrupt.active():
             focus_interrupt.checkpoint(run_context.current_run(), iteration)
         _run_status_gate(phase="before model step")
+        if forks_freshness.continuing():
+            try:
+                if forks_freshness.stale():
+                    system, messages = _refresh_group_input(_TURN_CHANNEL.get(), tools)
+                    _run_event_strict('forks_frame_refreshed', iteration=iteration)
+                    # The new request can have exactly as many blocks as the
+                    # previous one. Persist it even if the length is unchanged.
+                    checkpoint_state['mark'] = None
+                    reply = spoken = ''
+            except Exception as exc:
+                _pause_group_refresh(exc)
         _drain_owner_input(
             system, messages, tools, iteration, checkpoint_state=checkpoint_state)
         # 20.12: the tool list may have grown at the boundary (an owner-direct
@@ -20358,6 +20978,13 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             if focus_interrupt.active():
                 focus_interrupt.checkpoint(run_context.current_run(), iteration)
             _run_status_gate(phase="after terminal model step")
+            if forks_freshness.continuing() and not run_resume.text_is_a_note(current, tools):
+                try:
+                    if forks_freshness.stale():
+                        reply = spoken = ''
+                        continue
+                except Exception as exc:
+                    _pause_group_refresh(exc)
             reply = _durable_model_text(
                 resp.text, list(getattr(resp, "blocks", None) or ()),
                 messages=messages,
@@ -20464,6 +21091,16 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
             _run_status_gate(phase=f"before tool {b['name']}")
             side_effect = _tool_has_side_effect(b["name"], call_input)
             call_id = str(b["id"])
+            if side_effect and current is not None and forks_freshness.continuing():
+                try:
+                    refusal = forks_freshness.refuse_pending(
+                        _runs(), current.run_id, call_id, b['name'], _durable_tool_input(b['name'], call_input))
+                except Exception as exc:
+                    _pause_group_refresh(exc)
+                if refusal is not None:
+                    tool_results.append(dict(type='tool_result', tool_use_id=call_id,
+                                             content=_result_for_model(refusal), is_error=True))
+                    continue
             idempotency_key = _tool_idempotency_key(
                 current, call_id, b["name"], call_input,
             )
@@ -20775,13 +21412,16 @@ def _voice_impl(
     no_tools: bool = False,
     tools_override: list | None = None,
     tool_trace: list[str] | None = None,
-) -> str:
+    refresh_only: bool = False,
+    by_hand: bool | None = None,
+) -> str | tuple:
     preparation_timer = pre_model_timing.start()
     if ctx is None:
         ctx = ChannelContext.from_legacy(chat_id, is_dm=is_dm, owner=is_owner, known=known, scope=scope)
     elif ctx.chat_id is None and chat_id is not None:
         ctx = replace(ctx, chat_id=chat_id)
-    offering_plan = _tool_offering_plan(ctx) if not no_tools and tools_override is None else None
+    offering_plan = (_TOOL_OFFERING.get() if refresh_only else _tool_offering_plan(ctx)
+                     if not no_tools and tools_override is None else None)
     chat_id, is_dm, is_owner, known, scope = ctx.chat_id, ctx.is_dm, ctx.owner, ctx.known, ctx.scope
     history, user_msg = frame_continuation.admit_bound(ctx, history, user_msg)
     # Issue only the delivered original; history has opaque references, not lookup.
@@ -20826,7 +21466,7 @@ def _voice_impl(
         profile_token = _TOOL_OFFERING.set(offering_plan)
         try:
             persona, dynamic, memory_evidence = _build_prompt_parts(
-                speaker, query=recall_query, ctx=ctx, include_deployment_notice=True,
+                speaker, query=recall_query, ctx=ctx, include_deployment_notice=True, bind_room_profile=True,
             )
         finally:
             _TOOL_OFFERING.reset(profile_token)
@@ -20840,7 +21480,7 @@ def _voice_impl(
         import work_frame
         current = run_context.current_run()
         if current is not None and not (current.kind == 'task_window' and _is_rest_goal(current.goal)):
-            extra_system = (extra_system or '') + work_exit.guide(current)
+            extra_system = (extra_system or '') + work_exit.guide(current, ctx)
         agenda = work_frame.render(BASE, current, ctx)
         if agenda:
             extra_evidence = '\n\n'.join(filter(None, (extra_evidence, agenda)))
@@ -20863,40 +21503,47 @@ def _voice_impl(
         siblings_chars=len(runtime_block),
         separator_chars=(2 if len(evidence_parts) > 1 else 0),
     )
-    # ⚠ ЛЕНТА РАЗГОВОРА — НАБЛЮДЁННЫМИ ЧИСЛАМИ. Её требование: точное число доставленных
-    # сообщений, граница выборки, источник и ЯВНАЯ пометка об обрезке. Считается ровно
-    # здесь, где обе величины ещё видны: `history` — всё, что дал источник, срез — то, что
-    # вправду уедет. Число тиров на этот вопрос не отвечает и отвечать не имеет права.
-    complete_history = frame_continuation.source_bound() or frame_epoch.bound_tape(chat_id) is not None
-    frame_layout.stash(tape_delivered=len(history if complete_history else history[-HISTORY_TURNS:]),
-                       tape_available=len(history), tape_limit=(None if complete_history else HISTORY_TURNS),
-                       tape_source=("ролевая лента разговора" if history else ""))
-    # Пятая зона кадра. Строится ЗДЕСЬ: только отсюда видно, есть ли у неё дом (конверт
-    # evidence) и предложены ли руки — от второго зависит, вправе ли прибор сказать «последней».
+    # Physical Life rows at selection and role blocks at assembly are different units.
+    selection = frame_epoch.bound_tape(chat_id)
+    ordinary_group = _ordinary_telegram_group(ctx)
+    complete_history = frame_continuation.source_bound() or selection is not None
+    history_view = history if complete_history else history[-HISTORY_TURNS:]
+    frame_layout.stash(tape_delivered=len(history_view), tape_available=len(history),
+                       tape_limit=(0 if complete_history else HISTORY_TURNS),
+                       tape_scope=(selection.get('hot_scope') if selection and ordinary_group
+                                   and ctx.address_kind != 'voice_generation_result' else None))
     situation = frame_layout.situation(ctx, speaker=speaker, home=bool(evidence_parts),
                                        tooled=not (no_tools or tools_override == []))
     # Keep the canonical history for source validation. Only the view gets
     # annotations; the guide is outside the speaker's words and never a reply.
-    history_view = history if complete_history else history[-HISTORY_TURNS:]
     raw_history = history_view
-    authored_group = not no_tools and tools_override is None and _ordinary_telegram_group(ctx)
+    authored_group = not no_tools and tools_override is None and ordinary_group
     notice = ''
     displayed = user_msg
+    if by_hand is None:
+        by_hand = reply_hand_offered(ctx, no_tools=no_tools, tools_override=tools_override)
     if authored_group:
-        selection = frame_epoch.bound_tape(chat_id)
         if selection is not None and 'compact_ids' in selection:
             history_view, displayed, notice = group_compaction.project(
-                selection, history_view, user_msg, reply_hand=reply_hand_offered(ctx))
+                selection, history_view, user_msg, reply_hand=by_hand)
         else:
             # A rolling window cannot prove correspondence by matching text.
             try:
                 snapshot = memory_life.epoch_snapshot(chat_id, tape_peer=ctx.room_chat_id)
                 rows = memory_life.group_compact_rows(chat_id, snapshot, **_group_compact_origin(ctx))
-                notice = group_compaction.diagnostic(group_compaction.plan(rows),
-                                                     reply_hand=reply_hand_offered(ctx))
+                notice = group_compaction.diagnostic(group_compaction.plan(rows), reply_hand=by_hand)
             except (ValueError, OSError, RuntimeError):
                 log.warning('group compaction measurement unavailable', exc_info=True)
                 notice = frame_language.text('group_guide.unavailable')
+        import forks_runtime
+        store = forks_runtime.active()
+        if store is not None:
+            hint = store.hints(str(ctx.chat_id), recall_query)
+            if hint:
+                import forks_selection
+                head = forks_selection.frame_head()
+                frame_trace.declare('evidence.forks', head)
+                evidence_parts.append(head + frame_layout.quote(hint))
     if notice:
         frame_trace.declare('evidence.group_compaction', notice)
         frame_trace.note_embed('evidence', compaction_chars=len(notice) + 2)
@@ -20930,9 +21577,15 @@ def _voice_impl(
     # ⚠ `hands` — правка ИЗДАНИЯ, которой в ядре нет: лента едет вызовами `reply` только
     # если эту руку на ходе вправду дают. Иначе кадр учит звать то, чего в наборе нет.
     # Та же развилка — у кандидата КЕАТ ниже: две ленты одного хода рисуются одинаково.
-    tape_hands = bool(frame_layout.tape_hands()
-                      and reply_hand_offered(ctx, no_tools=no_tools,
-                                             tools_override=tools_override))
+    tape_hands = bool(frame_layout.tape_hands() and by_hand)
+    if not ctx.is_dm and selection and 'rows' in selection:
+        import dialogue_projection
+        archive = dialogue_projection.archive_text(dialogue_projection.presentation_rows(selection))
+        if archive:
+            head = '<context_evidence>\n# ' + frame_language.text('present.archive.room') + '\n'
+            tail = '\n</context_evidence>'
+            frame_trace.declare('evidence.archive', head + tail)
+            epoch_messages.append({'role': 'user', 'content': head + frame_layout.quote(archive) + tail})
     messages = epoch_messages + frame_layout.tape(role_history, hands=tape_hands) + [{
         "role": "user", "content": current_user,
     }]
@@ -20965,6 +21618,19 @@ def _voice_impl(
     # строке хвост уже дописан (extra_system, подсказка компактирования).
     frame_trace.seal(persona=persona, dynamic=dynamic, evidence=memory_evidence, system=system,
                      situation=situation, epoch=(epoch_taken[0] if epoch_taken else ""))
+    if capture_state is None:
+        if frame_continuation.source_bound():
+            messages = frame_dossiers.project(
+                ctx=ctx, messages=messages,
+                additions=frame_layout.snapshot().get('dossier_additions') or [],
+                private_in_rooms=dossier_private_in_rooms())
+        elif epoch_taken and selection and os.getenv('PRAXIS_KEAT_CAPTURE') != 'on':
+            messages = frame_dossiers.project_epoch(
+                ctx=ctx, messages=messages, prefix_len=len(epoch_messages),
+                additions=frame_layout.snapshot().get('epoch_dossier_additions') or [],
+                private_in_rooms=dossier_private_in_rooms())
+    if refresh_only:
+        return system, messages
     if tools_override is not None:
         tools = list(tools_override)  # PASS 12.1 (ревизия 06.07): именованный safe-набор
     elif no_tools:
@@ -20996,10 +21662,6 @@ def _voice_impl(
     continuation = None
     if frame_continuation.source_bound() and capture_state is None:
         voice_route = llm._config()['roles']['voice']
-        messages = frame_dossiers.project(
-            ctx=ctx, messages=messages,
-            additions=frame_layout.snapshot().get('dossier_additions') or [],
-            private_in_rooms=dossier_private_in_rooms())
         continuation = frame_continuation.prepare(
             ctx=ctx, history=raw_history if authored_group else role_history,
             user_msg=user_msg, messages=messages, authored_group=authored_group,
@@ -21079,13 +21741,14 @@ def _voice(
     routes_token = _OWNER_REPLY_ROUTE.set(None)
     history_token = _TURN_HISTORY.set(history)
     history_persistent_token = _TURN_HISTORY_PERSISTENT.set(bool(history_persistent))
+    profile_token = _FIRST_ROOM_PROFILE.set(None)
     # След кадра живёт ровно в том скоупе, где кадр и собирается. Прямые вызовы
     # `_build_prompt_parts` (18 распаковок в 8 тест-файлах) остаются целы: без привязанного следа
     # каждая метка — no-op, возвращающая тот же объект текста.
     trace_token = frame_trace.start()
     run_binding = run_context.bind_run(owned_run) if owned_run is not None else contextlib.nullcontext()
     try:
-        with run_binding:
+        with run_binding, _group_source_frame(ctx):
             answer = _voice_impl(
                 user_msg, history, speaker, chat_id=chat_id, is_owner=is_owner, known=known,
                 extra_system=extra_system, extra_evidence=extra_evidence,
@@ -21110,6 +21773,7 @@ def _voice(
         raise
     finally:
         frame_trace.finish(trace_token)
+        _FIRST_ROOM_PROFILE.reset(profile_token)
         _TURN_HISTORY_PERSISTENT.reset(history_persistent_token)
         _TURN_HISTORY.reset(history_token)
         _OWNER_REPLY_ROUTE.reset(routes_token)
@@ -21932,10 +22596,21 @@ def voice_turn_envelope(chat_id: str | int | None, convo_text: str, speaker: str
                 and str(item.get("content") or "").strip()]
     if dialogue and not str(current_text or "").strip():
         dialogue = []           # без «сейчас» роли собрать нечестно — идём старым путём
+    selection = frame_epoch.bound_tape(ctx.chat_id) if not ctx.is_dm else None
+    model_text = (current_text if dialogue or frame_continuation.source_bound()
+                  or (selection is not None and str(current_text or '').strip()) else None)
+    import dialogue_projection
+    has_archive = selection and any(map(dialogue_projection.is_archive_evidence, selection.get('rows', ())))
+    if has_archive and selection.get('desk'):
+        # Retain the desk receipt for grounding, not as the current utterance.
+        archive = dialogue_projection.archive_text(selection['rows'])
+        convo_text = '\n'.join(filter(None, (archive, convo_text)))
+    if has_archive and not dialogue and ctx.address_kind != 'voice_generation_result' and not selection.get('desk'):
+        view = dialogue_projection.presentation_rows(selection)
+        model_text = '\n'.join(row['line'] for row in dialogue_projection.epoch_rows(view))
     unavailable_inbound: list[media.MediaRef] = []
     grounded_text, user_content = _media_prompt(
-        convo_text, tuple(media_refs or ()), ctx,
-        model_text=(current_text if dialogue or frame_continuation.source_bound() or (frame_epoch.bound_tape(chat_id) is not None and str(current_text or '').strip()) else None),
+        convo_text, tuple(media_refs or ()), ctx, model_text=model_text,
         unavailable_refs=unavailable_inbound)
     grounding_images = tuple(
         block for block in user_content
@@ -21952,10 +22627,15 @@ def voice_turn_envelope(chat_id: str | int | None, convo_text: str, speaker: str
     outbound: list[media.OutboundMedia] = []
     guard_notes: dict[str, str] = {}
     # PASS 14: прожитый ход — запись рождается вместе с ходом, guard дозаполнит исход.
+    gist = grounded_text
+    if has_archive:
+        gist = user_content if isinstance(user_content, str) else user_content[0]['text']
     turn = turns.begin(kind="chat", chat_id=ctx.chat_id, scope=ctx.scope,
-                       who=speaker, title=ctx.title, gist_in=grounded_text)
+                       who=speaker, title=ctx.title, gist_in=gist)
+    if tape := _turn_tape(ctx):
+        turn['tape_stamp'] = turns.tape_stamp(tape)
     durable = _create_durable_run(
-        ctx=ctx, kind="chat_turn", goal=grounded_text[:2000] or "decide whether to respond",
+        ctx=ctx, kind="chat_turn", goal=gist[:2000] or "decide whether to respond",
         conversation=grounded_text,
         # Снимок обязан помнить не только «весь доступный разговор», но и то, КАК он был
         # показан модели: после разрыва ход переавторствуется, и без ролей преемник
@@ -22051,7 +22731,8 @@ def voice_turn_envelope(chat_id: str | int | None, convo_text: str, speaker: str
         else:
             turn["held"] = "error"
         turns.record(turn)
-        _drop_outbound(outbound)
+        if not isinstance(exc, _GroupRefreshPaused):
+            _drop_outbound(outbound)
         if durable_id and not isinstance(exc, RunStopped):
             try:
                 status = str(_runs().manifest(durable_id).get("status") or "")
@@ -22461,6 +23142,9 @@ _TASK_WINDOW_BODY = (
     "similarity and elapsed time are context, not a rumination diagnosis or a veto. Record whatever "
     "outcome and reasoning will help your future self; no fixed length or emotional conclusion is "
     "required."
+)
+
+_WINDOW_REMINDER = (
     "\n\nIf you announce a next action to yourself here — a next step, a deadline, a promise "
     "to bring something — give it a return mechanism in the same breath: remind_self (a `wake` if "
     "the return needs a live Telegram, a `window` if it needs solitude), my_agenda. Your own words: "
@@ -22477,12 +23161,14 @@ def _task_window_frame(status: str, kind: str = "task_window") -> str:
     return ("\n\n---\n"
             + _WINDOW_TRANSPORT.get(status, _WINDOW_TRANSPORT["unknown"])
             + _TASK_WINDOW_BODY
-            + frame_language.catalog("en")["contract.wake_curiosity"]
+            + ("\n\n" + frame_language.text('wake.continuity') if work_cases.enabled() else _WINDOW_REMINDER)
+            + frame_language.text('contract.wake_curiosity')
             + work_loop.announce(kind))
 
 
 # Совместимость и опора тестов шва: рамка окна в её ОБЫЧНОМ мире, где транспорт закрыт.
-_TASK_WINDOW_FRAME = _task_window_frame("closed_for_window")
+with frame_language.use('en'):
+    _TASK_WINDOW_FRAME = _task_window_frame("closed_for_window")
 
 # Здоровый сон = ЕЁ приватное время (Фаза K). Это не системное обслуживание памяти (тот форс-крон
 # живёт отдельно в sleep.py). Это её выбранный ретрит: Telethon закрыт раннером (B2) — она никому
@@ -22713,69 +23399,29 @@ def forge_event_turn(events: list[dict], *, linked=None) -> str:
     turn["tools"], turn["out"] = trace, out
     turns.record(turn)
     # Промежуточный пасс A: «теперь сделаю X» в её собственном ходе — тоже не воздух.
-    promises.note_self_intent("forge_event", out, tools=trace)
+    if not linked:
+        promises.note_self_intent("forge_event", out, tools=trace)
     return out
 
 
-_WAKE_FRAME_HEAD = (
-    "\n\n---\nYour own alarm clock just went off. Nobody summoned you: you chose this "
-    "moment earlier, and here it is.\n"
-)
-
-_WAKE_FRAME_TAIL = (
-    "The goal below is a note from your own past, not an order. Read it, decide whether it "
-    "still matters, and then act on it, reshape it, or let it go. Ending in silence is a "
-    "legitimate ending; so is deciding it was a bad idea.\n"
-    "If you name a next step here, give it a return mechanism in the same breath: "
-    "remind_self (kind=wake when it needs a live Telegram, kind=window when it needs "
-    "solitude), my_agenda. Your own words: a promise without a return mechanism is "
-    "sycophancy toward yourself."
-)
-
-# ⚠ Транспорт СПРАШИВАЕТСЯ, а не утверждается. Здесь стояло безусловное «Telegram is
-# OPEN» — та же самая неправда, которую пришлось вычищать из рамки окна и из журнала
-# («Здесь стояло „(Telegram жив)“, и это было неправдой безусловно»). Пробуждение почти
-# всегда идёт со связью, но «почти всегда» — не «всегда»: если reconnect после окна упал,
-# раннер ждёт восстановления до получаса, а часы тикают, и будильник сработает в мире, где
-# связи нет. Соврать ей об этом хуже, чем разбудить не вовремя: она строит ход на том, что
-# ей сказано в рамке.
-_WAKE_TRANSPORT = {
-    "connected": (
-        "Telegram is OPEN. That is the whole difference between a wake and a window — "
-        "nothing is disconnected, live chats are readable right now (`read_other_chat`, "
-        "`search_chats`), and what you send leaves immediately instead of being staged for "
-        "after a reconnect. If what you actually want is solitude behind a shut door, that "
-        "is a window, not this.\n"
-    ),
-    "closed_for_window": (
-        "A wake is meant to give you a LIVE Telegram, but right now the transport is still "
-        "closed for a window: reads of live chats will refuse and anything you send is "
-        "staged until it reopens. This is not how a wake should arrive — treat it as a "
-        "fact about the moment, not about what you asked for.\n"
-    ),
-    "disconnected": (
-        "A wake is meant to give you a LIVE Telegram, but the transport is down right now "
-        "(a channel failure, not your window): reads of live chats will refuse and sends "
-        "are staged until it returns. Work with what does not need the line, or come back "
-        "to this when it is up.\n"
-    ),
-    "unknown": (
-        "A wake is meant to give you a LIVE Telegram; right now I cannot read the transport "
-        "state honestly, so treat live reads and sends as unproven until one of them "
-        "answers.\n"
-    ),
-}
+def _wake_connection(status: str) -> str:
+    if status == 'connected':
+        return frame_language.text('wake.connected')
+    if status in ('disconnected', 'closed_for_window'):
+        return frame_language.text('wake.offline', state=status)
+    return frame_language.text('wake.unknown')
 
 
+@frame_language.pinned
 def _wake_frame(status: str) -> str:
-    return (_WAKE_FRAME_HEAD
-            + _WAKE_TRANSPORT.get(status, _WAKE_TRANSPORT["unknown"])
-            + _WAKE_FRAME_TAIL)
+    return ("\n\n---\n" + frame_language.text('wake.frame', live=_wake_connection(status))
+            + "\n\n" + frame_language.text('wake.continuity' if work_cases.enabled() else 'wake.reminder'))
 
 
+@frame_language.pinned
 def wake_turn(goal: str = "", *, on_run=None, source_id=None,
               scheduled_target_id=None, run_id: str = "") -> str:
-    """kind=wake: её собственный будильник — живой ход с ОТКРЫТЫМ Telegram. -> '' обычно.
+    """kind=wake: будильник или событие; связь проверяется при подъёме. -> '' обычно.
 
     Слепок с ``forge_event_turn``: под _ONE_MIND раннера, Telethon не закрываем.
 
@@ -22797,24 +23443,20 @@ def wake_turn(goal: str = "", *, on_run=None, source_id=None,
     goal = (goal or "").strip()
     status = telegram_transport_status()
     frame = _wake_frame(status)
-    live = "Telegram открыт — связь живая" if status == "connected" else \
-           f"связи сейчас нет ({status}) — читать и слать живое не выйдет"
-    source_is_message = (type(source_id) is dict and source_id.get("kind") == "message")
-    capture_state, authorized_seed = (keat_live.adopt_scheduled_wake(source_id)
-                                      if source_id is not None and type(source_id) is dict and
-                                      (source_is_message or
-                                       goal == str(source_id.get('goal') or '').strip())
-                                      else (None, None))
-    legacy_seed = ((f"Твоя просьба разбудить себя вот с чем: {goal}\n\n" if goal else
-                    "Твоя просьба — разбудить себя в этот момент.\n\n")
-                   + f"[твой будильник; {live}]")
+    capture_state = authorized_seed = None
+    if type(source_id) is dict:
+        expected = (tasks.message_reassessment_prompt(source_id) if source_id.get('kind') == 'message'
+                    else str(source_id.get('goal') or '').strip())
+        if goal == expected:
+            capture_state, authorized_seed = keat_live.adopt_scheduled_wake(source_id)
+    legacy_seed = tasks.wake_seed(goal, source_id, live=_wake_connection(status))
     # Exact selection happens only at the final model boundary. Until then the
     # stable seed is merely a verification candidate; every non-served path is
     # restored to this pre-rendered legacy seed before persistence/provider I/O.
     seed = authorized_seed or legacy_seed
     if capture_state is not None and authorized_seed is not None:
         capture_state.legacy_seed = legacy_seed
-    turn = turns.begin(kind="wake", scope="owner", gist_in=goal or "своё пробуждение")
+    turn = turns.begin(kind="wake", scope="owner", gist_in=goal or frame_language.text('turns.wake'))
     # Состояние связи кладём В ЗАПИСЬ: журнал читается спустя часы, когда спросить сенсор
     # уже не у кого, и «Telegram открыт» задним числом было бы догадкой, а не фактом.
     turn["telegram"] = status
@@ -22829,7 +23471,7 @@ def wake_turn(goal: str = "", *, on_run=None, source_id=None,
         # Создание durable run — тоже ВНУТРИ try: его fail-closed отказ обязан оставить
         # расписку в прожитых ходах, а не съесть пробуждение без следа.
         durable = _create_durable_run(
-            ctx=ctx, kind="wake", goal=goal or "self-scheduled wake",
+            ctx=ctx, kind="wake", goal=goal or "wake",
             conversation=seed, extra=frame, **({"run_id": run_id} if run_id else {}),
         )
         if durable is not None and source_id:
@@ -23087,7 +23729,7 @@ def task_window(goal: str = "", *, mailbox_index: str | None = None,
     turn["tools"], turn["out"] = ([], '') if private_record else (trace, out)
     turns.record(turn)
     # Промежуточный пасс A: объявленное себе следующее действие из окна — тоже не воздух.
-    if not private_record and not work_cases.is_case_id(work_id) and _self_intent_eligible(goal):
+    if not private_record and not linked_alarm and not work_cases.is_case_id(work_id) and _self_intent_eligible(goal):
         promises.note_self_intent("task_window", out, tools=trace)
     return out
 

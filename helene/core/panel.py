@@ -1852,7 +1852,10 @@ def brain_catalog() -> dict:
     cat = brain.catalog()
     try:
         import memory_life as life
-        evs = [e for e in life.iter_events(kinds={"brain_switch"}) if e.get("chat_id") is None]
+        import forks_runtime
+        store = forks_runtime.active()
+        evs = (store.recent_shifts(5, lane='brain') if store is not None else
+               [e for e in life.iter_events(kinds={"brain_switch"}) if e.get("chat_id") is None])
         cat["switches"] = list(reversed(evs[-5:]))
     except Exception:
         cat["switches"] = []

@@ -50,6 +50,18 @@ def complete(tree,account,room,mid,revision):
         db.execute('UPDATE changes SET pending=0 WHERE account=? AND room=? AND mid=? AND revision=?',
                    (account,room,str(mid),revision))
 
+def require_settled(tree):
+    """An offline storage transition must not outlive an in-flight edit."""
+    p = path(tree)
+    try:
+        p.stat()
+    except FileNotFoundError:
+        return
+    with closing(sqlite3.connect(p.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        if db.execute('SELECT 1 FROM changes WHERE pending IS NOT 0 LIMIT 1').fetchone():
+            raise RuntimeError('Finish pending Telegram revisions before switching Life storage')
+
+
 def pending(tree,account):
     if not path(tree).is_file():
         return []

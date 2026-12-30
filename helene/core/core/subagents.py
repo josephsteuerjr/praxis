@@ -214,12 +214,22 @@ def _mark(payload: dict) -> str:
     return "⚡" if payload.get("priority") == "urgent" else "•"
 
 
+@frame_language.pinned
+def review_line(payload: dict) -> str:
+    if not (payload.get("schema") == "praxis.forge-review-result.v1" or
+            payload.get("schema") == "praxis.linked-result.v1" and payload.get("role") == "review"):
+        return ""
+    hint = (" " + frame_language.text("subagents.review_leads")
+            if payload.get("verdict") == "insufficient" else "")
+    return (f"{_mark(payload)} " + frame_language.text("subagents.review")
+            + f" · {payload.get('verdict')} · SHA-256 {payload.get('subject_sha256')}\n"
+            + f"coding_review(action='status', task_id='{payload.get('task_id')}', "
+              f"review_id='{payload.get('review_id')}')" + hint)
+
+
 def _unit_line(payload: dict) -> str:
-    if payload.get("schema") == "praxis.forge-review-result.v1":
-        return (f"{_mark(payload)} " + frame_language.text("subagents.review")
-                + f" · {payload.get('verdict')} · SHA-256 {payload.get('subject_sha256')}\n"
-                + f"coding_review(action='status', task_id='{payload.get('task_id')}', "
-                  f"review_id='{payload.get('review_id')}')")
+    if review := review_line(payload):
+        return review
     status = str(payload.get("status") or "")
     role = str(payload.get("role") or "")
     # `lost` у юнита — супервизор умер, не оставив result.json. Контракт кладёт это в

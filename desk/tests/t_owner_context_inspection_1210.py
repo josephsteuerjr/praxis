@@ -22,7 +22,9 @@ def function(name, globals):
     node = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == name)
     globals.setdefault('_agent', None)
     globals.setdefault('contextlib', __import__('contextlib'))
-    for helper in ('_frame_word', '_frame_pinned'):
+    globals.setdefault('re', __import__('re'))
+    globals.setdefault('_bot', None)
+    for helper in ('_frame_word', '_frame_pinned', '_dialogue_store'):
         if helper not in globals:
             definition = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == helper)
             exec(compile(ast.Module(body=[definition], type_ignores=[]), 'runner-language-boundary', 'exec'), globals)

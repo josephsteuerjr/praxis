@@ -278,8 +278,6 @@ def prepare(old_root: Path, new_root: Path, data_home: Path, *, old_service_stop
         raise FileExistsError("New owner directory already contains configuration")
     operation = uuid.uuid4().hex
     data_home.mkdir(parents=True, exist_ok=True)
-    backup = snapshot(old_root, data_home / "migration-backups", "before-python-migration",
-                      resolved_trees={r['relative']:Path(r['tree']) for r in found['agents']})
     staged = new_root.parent / (".helene-migrate-" + operation)
     staged.mkdir()
     copied = []
@@ -314,6 +312,18 @@ def prepare(old_root: Path, new_root: Path, data_home: Path, *, old_service_stop
             for parent,destination in relocated.items():
                 if source.is_relative_to(parent):return destination/source.relative_to(parent)
             return source
+        # Admission precedes even the backup copy. Validate each configured
+        # tree, not only the outer roots carrying nested agents. A preserved
+        # core is checked at its source until its independent copy exists.
+        from .life_storage import check_transition, require_unenrolled
+        for row in found['agents']:
+            tree=Path(row['tree']);destination=selected(tree)
+            code=new_root/'tree' if source_policy=='clean' else row['code']
+            check_transition(tree,destination,new_root,code)
+            if destination!=tree and destination.exists():
+                require_unenrolled(destination)  # Never refresh over a live enrollment.
+        backup = snapshot(old_root, data_home / "migration-backups", "before-python-migration",
+                          resolved_trees={r['relative']:Path(r['tree']) for r in found['agents']})
         # Name every in-progress copy BEFORE its first data byte, so a killed
         # process can resume the same partial directories rather than orphan GBs.
         pending={'format':'helene-python-migration.v1','id':operation,'state':'preserving','source_policy':source_policy,
@@ -346,6 +356,8 @@ def prepare(old_root: Path, new_root: Path, data_home: Path, *, old_service_stop
         for row in found["agents"]:
             source = Path(row["tree"])
             destination = selected(source)
+            code=new_root/'tree' if source_policy=='clean' else selected(row['code'])
+            check_transition(destination,destination,new_root,code)
             value = dict(row["value"])
             value["tree"] = str(destination)
             voice=value.get('voice')

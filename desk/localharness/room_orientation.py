@@ -68,6 +68,7 @@ class Topic:
         self.text = ""
         self.mine = False
         self.error = ""
+        self.receipt = None
 
 
 def enabled() -> bool:
@@ -157,9 +158,12 @@ def _topics(tree: Path, peer: str) -> tuple[list[Topic], str]:
                                                                 rows[value].thread or 0))], root_title
 
 
-def _last_message(tree: Path, topic: Topic) -> None:
+def _last_message(tree: Path, topic: Topic, *, account='', owner_id='') -> None:
     """Fill in the last live message of a topic from the end of its archive."""
     archive = tree / "memory" / "groups" / f"{topic.key}.jsonl"
+    if archive.is_symlink():
+        topic.error = 'ValueError'
+        return
     try:
         raw = tail_lines(archive, _TAIL_ROWS)
     except (OSError, ValueError, TypeError) as exc:
@@ -175,18 +179,27 @@ def _last_message(tree: Path, topic: Topic) -> None:
             continue
         if not isinstance(row, dict) or row.get("system") or row.get("deleted"):
             continue
+        if row.get('telegram_account', '') != account:
+            continue
+        if account:
+            tag = row.get('source_audience') or {}
+            if (not isinstance(tag, dict) or tag.get('chat') != topic.key
+                    or tag.get('is_dm') is not False or tag.get('owner') is not False
+                    or tag.get('owner_id') != owner_id or not row.get('source_message_id')):
+                continue
         # Read the durable intent before exposing an old body from disk.
         # Do not mark an event consumed or skipped simply by looking at it.
         try:
             from deskd import freeze, telegram_revisions
-            account = str(row.get("telegram_account") or "")
             mid = str(row.get("source_message_id") or "")
-            if freeze.blocked(tree, topic.key, account=account):
+            generation = freeze.generation(tree, topic.key, account)
+            if freeze.blocked(tree, topic.key, account=account, generation=generation):
                 return
             if mid:
                 state = telegram_revisions.status(tree, account, topic.key, mid)
                 if state and (state[1] or state[0] < 0 or state[0] != int(row.get("revision") or 0)):
                     continue
+                topic.receipt = (topic.key, mid, state, generation)
         except Exception as exc:
             topic.error = type(exc).__name__
             return
@@ -213,7 +226,7 @@ def _name(topic: Topic) -> str:
 
 
 @frame_language.pinned
-def bundle(tree, conversation, *, limit_topics: int = PREVIEW_TOPICS,
+def bundle(tree, conversation, *, account='', owner_id='', previews=None, limit_topics: int = PREVIEW_TOPICS,
            text_chars: int = PREVIEW_TEXT_CHARS, budget: int = BUDGET_CHARS) -> str:
     """The orientation for a turn woken in `conversation`; '' when there is nothing to orient.
 
@@ -245,7 +258,7 @@ def bundle(tree, conversation, *, limit_topics: int = PREVIEW_TOPICS,
             frame_language.text('room.orientation.head_no_count', room=room, topics=len(topics),
                                 current=_name(current)))
     for topic in others:
-        _last_message(tree, topic)
+        _last_message(tree, topic, account=account, owner_id=owner_id)
     live = sorted((topic for topic in others if topic.text), key=lambda topic: topic.order,
                   reverse=True)
     broken = [topic for topic in others if topic.error]
@@ -265,6 +278,8 @@ def bundle(tree, conversation, *, limit_topics: int = PREVIEW_TOPICS,
             if shown >= max(1, int(limit_topics)) or used + len(line) > budget:
                 break                 # rows travel whole; none fits — none is added
             parts.append(line)
+            if previews is not None and topic.receipt is not None:
+                previews.append(topic.receipt)
             shown += 1
             used += len(line)
         if shown < len(live):

@@ -328,6 +328,7 @@ class DirectOutboxReplayTests(unittest.IsolatedAsyncioTestCase):
             kwargs["on_run"]("run-message-reassessment")
 
         with (
+            agent.frame_language.use('en'),
             patch.object(runner, "_send_message_idempotent", send),
             patch.object(runner, "_claim_scheduled_text",
                          AsyncMock(side_effect=AssertionError("old intent entered outbox"))),

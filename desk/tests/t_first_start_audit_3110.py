@@ -67,6 +67,59 @@ class FirstStartAudit(unittest.TestCase):
         return {path.relative_to(directory).as_posix(): path.read_bytes()
                 for path in directory.rglob('*') if path.is_file()}
 
+    def _canonical_life(self, mode, *, moved=False):
+        import sqlite3
+        from contextlib import closing
+        data = self.fx.places.data
+        self._write(self.fx.root/'app/localharness/life_storage.py', b'# fixture')
+        self._write(self.fx.root/'tree/forks_service.py', b'# fixture')
+        self._write(self.fx.root/'tree/forks_runtime.py', b'VERSION = 11\n')
+        self._write(data/'memory/groups/window.jsonl', b'private history\n')
+        self._write(data/'memory/.state/forks.mode', mode)
+        self._write(data/'memory/.control/desk_inbox/live.md', b'pending owner turn')
+        self._write(data/'memory/.state/notification-queue.json', b'[1]')
+        if mode == b'active\n':
+            with closing(sqlite3.connect(data/'memory/.state/forks2.sqlite3')) as db:
+                db.execute('PRAGMA user_version=11')
+                db.execute('CREATE TABLE control(id INTEGER PRIMARY KEY, root TEXT)')
+                root = (self.fx.base/'former' if moved else data)/'memory'
+                db.execute('INSERT INTO control VALUES(1,?)', (str(root.resolve()),))
+                db.commit()
+        return data
+
+    def _assert_canonical_queues(self, mode):
+        data = self._canonical_life(mode)
+        before = self._snapshot(data)
+        self.assertTrue(self.fx.prepare()['agent'])
+        self.assertTrue(start.ready(self.fx.root, self.fx.places))
+        for path, content in before.items():
+            self.assertEqual((data/path).read_bytes(), content, path)
+
+    def test_active_canonical_profile_without_old_program_keeps_queues(self):
+        self._assert_canonical_queues(b'active\n')
+
+    def test_rolled_back_canonical_profile_without_old_program_keeps_queues(self):
+        self._assert_canonical_queues(b'legacy\n')
+
+    def test_matching_version_with_wrong_sql_root_refused_before_stop(self):
+        data = self._canonical_life(b'active\n', moved=True)
+        before = self._snapshot(data)
+        with self.assertRaises(RuntimeError):self.fx.prepare()
+        self.assertEqual(self.fx.backend.actions, [])
+        self.assertEqual(self._snapshot(data), before)
+        self.assertFalse(start.receipt(self.fx.root).exists())
+
+    def test_nested_configured_life_profile_blocks_outer_legacy_move(self):
+        old, data = self.fx.old()
+        nested = data/'child'
+        self._write(old/'agents/child/helene.json', json.dumps({'tree':str(nested)}).encode())
+        self._write(nested/'memory/.state/forks.mode', b'active\n')
+        before = self._snapshot(old)
+        with self.assertRaises(RuntimeError):self.fx.prepare()
+        self.assertEqual(self.fx.backend.actions, [])
+        self.assertEqual(self._snapshot(old), before)
+        self.assertFalse(self.fx.places.data.exists())
+
     def _late_unknown_memory(self,*,sweep):
         if sweep:
             self.fx.old();self.fx.prepare()
@@ -132,11 +185,11 @@ class FirstStartAudit(unittest.TestCase):
 
     def test_known_pf_data_waits_for_its_scoped_access_grant_before_listing(self):
         old,data=self.fx.old(base=self.fx.pf);granted=[]
-        original=Path.iterdir
+        original=start.Path.iterdir
         def listing(path):
             if path==data and not granted:raise PermissionError('private SYSTEM-created data listing')
             return original(path)
-        with patch.object(Path,'iterdir',listing),patch.object(self.fx.backend,'data_access',
+        with patch.object(start.Path,'iterdir',listing),patch.object(self.fx.backend,'data_access',
                 side_effect=lambda path:granted.append(path),create=True):
             self.fx.prepare()
         self.assertEqual(granted,[data])
@@ -148,11 +201,11 @@ class FirstStartAudit(unittest.TestCase):
         self._write(old/'helene.exe',b'MZ identified private obsolete programme')
         self._write(old/'app/deskapp.py',b'private old programme marker')
         data=old/'data';self._write(data/'memory/groups/history.jsonl',b'private unknown history')
-        original=Path.iterdir
+        original=start.Path.iterdir
         def listing(path):
             if path==data:raise PermissionError('unknown data must remain unreadable')
             return original(path)
-        with patch.object(Path,'iterdir',listing):
+        with patch.object(start.Path,'iterdir',listing):
             with self.assertRaises(PermissionError):self.fx.prepare()
         self.assertEqual(self.fx.backend.actions,[])
         self.assertEqual((data/'memory/groups/history.jsonl').read_bytes(),b'private unknown history')
@@ -269,6 +322,16 @@ class FirstStartAudit(unittest.TestCase):
         self.assertEqual(self._snapshot(unrelated), before)
         self.assertTrue(start.ready(self.fx.root, self.fx.places))
 
+    def _assert_local_leftover(self, old, before):
+        result = self.fx.prepare()
+        self.assertIn(str(old), result['cleanup_errors'])
+        self.assertEqual(self._snapshot(old), before)
+        self.assertTrue(start.ready(self.fx.root, self.fx.places))
+        for action, paths in self.fx.backend.actions:
+            for path in paths if isinstance(paths, list) else [paths]:
+                if path is not None:
+                    self.assertFalse(path.is_relative_to(old) or old.is_relative_to(path), (action, path))
+
     def _assert_unknown_direct_memory_is_preserved(self, base):
         old = base/'Vendor/Helene direct-memory'
         self._write(old/'helene.exe', b'MZ identified synthetic legacy programme\n')
@@ -277,6 +340,8 @@ class FirstStartAudit(unittest.TestCase):
         self._write(old/'app/old.py', b'unknown old app fixture\n')
         self._write(old/'agent.py', b'unknown old agent fixture\n')
         before = self._snapshot(old)
+        if base == self.fx.local:
+            return self._assert_local_leftover(old, before)
 
         with self.assertRaises(ValueError):self.fx.prepare()
 
@@ -286,7 +351,7 @@ class FirstStartAudit(unittest.TestCase):
         self.assertFalse(start.receipt(self.fx.root).exists())
         self.assertFalse(self.fx.places.data.exists())
 
-    def test_unconfigured_direct_memory_in_local_appdata_fails_without_touching_files(self):
+    def test_unconfigured_direct_memory_in_local_appdata_is_reported_without_touching_files(self):
         self._assert_unknown_direct_memory_is_preserved(self.fx.local)
 
     def test_unconfigured_direct_memory_in_roaming_appdata_fails_without_touching_files(self):
@@ -301,14 +366,7 @@ class FirstStartAudit(unittest.TestCase):
         self._write(old/relative, payload)
         before = self._snapshot(old)
         self.assertEqual(set(before), {relative, 'helene.exe'})
-
-        with self.assertRaises(ValueError):self.fx.prepare()
-
-        self.assertEqual(self.fx.backend.actions, [])
-        self.assertEqual(self._snapshot(old), before)
-        self.assertFalse((self.fx.root/'helene.json').exists())
-        self.assertFalse(start.receipt(self.fx.root).exists())
-        self.assertFalse(self.fx.places.data.exists())
+        self._assert_local_leftover(old, before)
 
     def test_unconfigured_saved_profile_without_history_is_owner_data(self):
         self._assert_minimal_profile_memory_is_preserved('memory/.state/helene-profile.json',
@@ -392,7 +450,7 @@ class FirstStartAudit(unittest.TestCase):
         before = self._snapshot(old)
         scandir=start.os.scandir
         def unreadable_directory(top,*args,**kwargs):
-            if not isinstance(top,int) and Path(top).resolve()==old.resolve():
+            if not isinstance(top,int) and start.normalized(top)==start.normalized(old):
                 raise PermissionError('synthetic selected candidate unreadable')
             return scandir(top,*args,**kwargs)
 

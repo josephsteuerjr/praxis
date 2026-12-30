@@ -74,9 +74,18 @@ def exercise(tree):
     rooms.delete(PEER, [26])
     assert read()[1] == ['Alice: edited', 'Alice: later']
     with patch.object(life, 'record_message', side_effect=OSError('interrupted')):
-        post(33, 'orphan')
+        post(33, 'orphan', sender_id='12')
     keys, lines, _, _ = read()
     assert 'Alice: orphan' in lines and '33' not in keys
+    for who, admitted in (('13', False), ('12', True)):
+        tape, observed, media = runner._group_source(HERE, True)
+        assert tape['hot_scope'] == dict(policy='desk_selection_v1', selected_rows=2, archive_rows=1)
+        ctx = agent.ChannelContext(chat_id=HERE, is_dm=False, principal_id=who,
+                                   telegram_group_source='botapi:99', origin_message_id=33)
+        active = group_tape.speech(tape, observed, ctx)
+        assert ('Alice: orphan' in [r['line'] for r in active['rows']]) == admitted
+        assert ('33' in [r['source_message_id'] for r in runner._selected_media(HERE, active['rows'], media)]) == admitted
+        assert '33' not in tape['compact_ids']
     rooms.recover_revisions()
     assert read()[0] == ['23', '29', '33']
     # Same ID, different accounts. Old archive survives but is never re-admitted.
@@ -133,6 +142,18 @@ def exercise(tree):
         assert 'Alice: changed' in read()[1]
         bot._ingest({'channel_post': dict(msg, message_id=41, chat={'id':int(PEER), 'type':'channel'})})
         assert not bot.inputs.get(HERE + ':41')['telegram_group']
+
+    # A legacy mirror can contain the same native id under another account.
+    # Both original role assembly and the archive recovery path must agree.
+    post(91, 'my original', room='11')
+    rooms.account = '98'
+    freeze.bind(tree, 98)
+    post(91, 'foreign input', room='11')
+    post(92, 'foreign reply', room='11', out=True)
+    bot.refresh_identity()
+    proof = {}
+    assert runner._dialogue('11', continuation=proof) == ([], 'my original')
+    assert proof['generation']['account'] == '99'
 
 
 class DesktopTape(unittest.TestCase):

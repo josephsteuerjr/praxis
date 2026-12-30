@@ -69,13 +69,19 @@ def enabled() -> bool:
 
 # ─────────────────────────────────────────────── хранилище
 
-def _load() -> list[dict]:
-    """Список записей; любое повреждение — пустой накопитель (теряем показ, не ход)."""
+def _load(*, strict=False) -> list[dict]:
+    """Never overwrite unreadable state while committing a deferred selection."""
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
     except Exception:
+        if strict:
+            raise
         return []
     items = data.get("items") if isinstance(data, dict) else None
+    if strict and (not isinstance(items, list) or not all(isinstance(row, dict) for row in items)):
+        raise ValueError('unreadable notice state during selection')
     return [row for row in (items or []) if isinstance(row, dict)]
 
 
@@ -372,6 +378,8 @@ def _line(row: dict, *, owner_context: bool, fresh: bool, chat_id: str = "",
         node = project_node(row, owner=owner_context, chat_id=chat_id, audience=audience)
         if node.get("redacted"):
             return frame_language.text('owned.notices.74750e2dcd7a', v0=mark, v1=when)
+        if not fresh:
+            mark = frame_language.text('notices.details')
         lines = [f"• {mark}  {_node_gist(row)}, {when}"]
         if node.get("authored_note"):
             lines.append(node["authored_note"])
@@ -396,11 +404,24 @@ def _line(row: dict, *, owner_context: bool, fresh: bool, chat_id: str = "",
     return f"• {mark}  {place} · {who} — {what}, {when}: «{gist}»"
 
 
+def _mark_shown(items, ids, run_id, details, now):
+    for row in items:
+        if row.get('id') not in ids:
+            continue
+        runs = row.setdefault('shown_runs', {})
+        runs[run_id] = int(runs.get(run_id) or 0) + 1
+        if row.get('shown_first_at') is None:
+            row['shown_first_at'] = now
+        if row['id'] in details and row.get('shown_detail_at') is None:
+            row['shown_detail_at'] = now
+    _save(items)
+
+
 @frame_language.pinned
 def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
                     busy_label: str = "", mid_turn: bool = False,
                     now: float | None = None, window: bool | None = None,
-                    audience: str = "") -> str:
+                    audience: str = "", defer_marks: list | None = None) -> str:
     """Текст блока для ЭТОГО ввода модели или '' — и пометка «показано» в накопителе.
 
     run_id/run_kind — живой run (без него не зовут: fail-closed на аудиторию);
@@ -408,6 +429,7 @@ def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
     owner_context — владельческая аудитория (содержимое личек видно);
     mid_turn — итерация тул-цикла: только то, чего этот run ещё не видел;
     window — это её собственный ход (окно, пробуждение, пульс); None = по виду run.
+    defer_marks — для необязательного яруса: подтвердить только после отбора.
     """
     if not enabled() or not run_id:
         return ""
@@ -418,12 +440,14 @@ def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
     with _locked():
         items = _prune(_load(), now)
         rows: list[tuple[dict, bool]] = []
+        read_nodes = []
+        details = set()
         for row in items:
             kind = row.get("kind")
             shown_runs = row.get("shown_runs") if isinstance(row.get("shown_runs"), dict) else {}
             seen_here = int(shown_runs.get(run_id) or 0)
             if kind in OWNER_KINDS:
-                if not window:
+                if not window or (kind == 'owner_decision' and not owner_context):
                     continue
                 if kind == "owner_line":
                     if seen_here:
@@ -438,23 +462,52 @@ def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
                 if window and kind == "dm" and row.get("owner"):
                     continue          # реплика владельца в ЛС окну уже пришла строкой владельца (F7)
                 fresh = row.get("shown_first_at") is None   # НОВОЕ — по записи, не по run (F6)
+                if kind == 'node':
+                    import authored_notes
+                    # Seeing an abbreviated public line is not seeing the private
+                    # completion. Check the same effective audience as project_node.
+                    visible = authored_notes.visible(row, owner=owner_context, chat_id=chat,
+                                                     audience=audience)
+                    if not fresh and (not visible or row.get('shown_detail_at') is not None):
+                        if not mid_turn:
+                            read_nodes.append(row)
+                        continue
+                    if visible:
+                        details.add(row['id'])
             else:
                 continue
-            if mid_turn and seen_here:
+            if mid_turn and seen_here and kind != 'node':
                 continue              # посреди хода — только новое для этого run
             rows.append((row, bool(fresh)))
-        if not rows:
+        if not rows and not read_nodes:
             return ""
-        # Непоказанные вперёд, внутри — новые первыми; прочитанные — после (F3): свежая
-        # реплика владельца не хоронится за шестью старыми пометками.
-        rows.sort(key=lambda pair: (0 if pair[1] else 1, -float(pair[0].get("ts") or 0)))
+        # Fresh events first, unseen completion details before repeated room lines.
+        rows.sort(key=lambda pair: (0 if pair[1] else 1 if pair[0]['kind'] == 'node' else 2,
+                                    -float(pair[0].get('ts') or 0)))
         shown, rest = rows[:ROWS], rows[ROWS:]
-        for row, _fresh in shown:
-            row.setdefault("shown_runs", {})
-            row["shown_runs"][run_id] = int(row["shown_runs"].get(run_id) or 0) + 1
-            if row.get("shown_first_at") is None:
-                row["shown_first_at"] = now
-        _save(items)
+        if shown:
+            ids = {row['id'] for row, _ in shown}
+            if defer_marks is None:
+                _mark_shown(items, ids, run_id, details, now)
+            else:
+                def selected():
+                    # A second reader may have cleared a chat or added new
+                    # events after preview. Never save the old snapshot.
+                    with _locked():
+                        _mark_shown(_prune(_load(strict=True), now), ids, run_id, details, now)
+                defer_marks.append(selected)
+    history = ''
+    if read_nodes:
+        if (not owner_context and len(read_nodes) == 1 and not shown
+                and not authored_notes.visible(read_nodes[0], owner=False, chat_id=chat,
+                                               audience=audience)):
+            history = _line(read_nodes[0], owner_context=False, fresh=False,
+                            chat_id=chat, audience=audience)
+        else:
+            history = frame_language.text('notices.history.owner' if owner_context else 'notices.history',
+                                          count=len(read_nodes))
+    if not shown:
+        return history
     head = frame_language.text('owned.notices.41170ef68ba9') + (f" ({busy_label})" if busy_label else "") + ":"
     if mid_turn:
         head = frame_language.text('owned.notices.8bc61b1a4ec2')
@@ -469,7 +522,9 @@ def block_for_input(*, run_id: str, run_kind: str, chat_id, owner_context: bool,
             by_place[place] = by_place.get(place, 0) + 1
         spread = ", ".join(frame_language.text('owned.notices.8ac4e8f58f68', v0=n, v1=place) for place, n in by_place.items())
         lines.append(frame_language.text('owned.notices.451129d85b88', v0=len(rest), v1=spread))
-    lines.append(frame_language.text('owned.notices.c898187fd332'))
+    lines.append(frame_language.text('notices.not_trigger'))
+    if history:
+        lines.append(history)
     return "\n".join(lines)
 
 

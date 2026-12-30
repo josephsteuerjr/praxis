@@ -185,6 +185,8 @@ def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,ref
             else:tree=_outside(home/'remote-cache'/str(len(rows)),old,new)
             data_paths.append(str(tree));empty_data.append(str(tree));value['tree']=str(tree)
         if not remote:
+            from .life_storage import check_transition
+            check_transition(previous_tree, tree, new, new / 'tree')
             source_paths.append({'old':str(row['code']),'selected':str(new/'tree')})
         value['code']=str(new/'tree')
         value.update(python=str(new/('runtime/python.exe' if os.name=='nt' else 'runtime/bin/python3')),
@@ -363,6 +365,8 @@ def relocate(old,new,value):
         path=plain(data)
         update=next((row for row in value.get('data_pin_updates',[]) if plain(row['path'])==path/PINS),None)
         source=path if path.exists() else data_source(value,path)
+        from .life_storage import check_transition
+        check_transition(source, path, new, Path(new) / 'tree')
         pins[str(path)]=copy.deepcopy(update['after']) if update else _pins(source)
     intent={'format':FIRST_FORMAT,'state':'handoff','data':value['note']['data_paths'][0],
             'clean_version':read(new/'python-app.json').get('version'),

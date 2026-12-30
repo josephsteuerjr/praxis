@@ -1,14 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Адресный рефлекс памяти: collect() поднимает нити названных людей с источником.
+"""В текущих делах видны ожидающие ответа реплики, а не строки досье."""
 
-desire-a03780224e. Проверяется сборщик, не рендер (рендер уже протестирован
-своей пустотой и не менялся по сути — только комментарий).
-"""
-
-import json
 import time
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import addressed_threads
@@ -48,16 +42,12 @@ class CollectTests(unittest.TestCase):
         with mock.patch("agent._room_window", return_value=[], create=True):
             self.assertEqual(addressed_threads.collect(ctx), ())
 
-    def test_loops_of_present_person(self):
+    def test_dossier_is_not_pending_even_for_current_speaker(self):
         rows = [{"sender_id": int(self._tg)}, {"sender_id": 42}]
-        ctx = _Ctx(chat_id=-100123)
-        with mock.patch("agent._room_window", return_value=rows, create=True):
-            out = addressed_threads.collect(ctx)
-        self.assertEqual(len(out), 2, out)
-        self.assertIn("(досье)", out[0])
-        self.assertIn("вернуть книгу", out[0])
-        self.assertIn("негэнтропии", out[1])
-        self.assertNotIn("закрытая нить", " ".join(out))
+        with mock.patch("agent._room_window", return_value=rows), \
+             mock.patch("telegram_followups._load", return_value={}):
+            for speaker in (42, self._tg, None):
+                self.assertEqual(addressed_threads.collect(_Ctx(-100123, principal_id=speaker)), ())
 
     def test_pending_followup_of_present_person(self):
         ledger = {
@@ -93,8 +83,6 @@ class CollectTests(unittest.TestCase):
             ],
             "pending_revisions": [],
         }
-        self._dossier.write_text("# Кто\nТестовый человек\n", encoding="utf-8")
-        people.set_telegram_id("test-addr-reflex-person", "Тестовый человек", self._tg)
         ctx = _Ctx(chat_id=-100123)
         with mock.patch("agent._room_window",
                         return_value=[{"sender_id": int(self._tg)}], create=True), \
@@ -117,9 +105,14 @@ class CollectTests(unittest.TestCase):
         )
         people.set_telegram_id("test-addr-reflex-person", "Тестовый человек", self._tg)
         ctx = _Ctx(chat_id=-100123, principal_id=int(self._tg))
-        with mock.patch("agent._room_window", return_value=[], create=True):
+        items = [dict(status="pending", target_user_id=self._tg, expires_at=time.time() + 3600,
+                      sent_excerpt=f"pending-{i}") for i in range(10)]
+        with mock.patch("agent._room_window", return_value=[]), \
+             mock.patch("telegram_followups._load", return_value={"items": items}):
             out = addressed_threads.collect(ctx)
-        self.assertLessEqual(len(out), addressed_threads.MAX_ITEMS)
+        self.assertEqual(len(out), addressed_threads.MAX_ITEMS)
+        for i, line in enumerate(out):
+            self.assertIn(f"pending-{i}", line)
 
 
 if __name__ == "__main__":

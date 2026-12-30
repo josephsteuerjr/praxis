@@ -23,6 +23,10 @@ helene.json --archive путь.zip`: прежняя `data/` (если была) 
 `data.before-<штамп>/` и не удаляется, конфиг сливается по правилу ниже.
 Обратный перенос сервер → ПК — тем же архивом.
 
+Формат v1 не проверяет совместимость будущего читателя Life и не меняет
+привязку SQL к корню. Зарегистрированный профиль (даже после возврата к
+файлам) нельзя ни отправить этим способом, ни заменить при импорте.
+
 ⚠ Секреты в архиве. Ключ модели, токен бота, вход ChatGPT и сессия Telegram
 едут внутри — иначе агент на новом месте нем. Паспорт перечисляет их
 поимённо, а экспорт печатает об этом прямо. Архив — не для пересылки
@@ -481,6 +485,25 @@ def _portable_git(scan, config_path, cfg, temporary):
     return standalone(code, temporary / 'code' / '.git', git=git)
 
 
+def _check_life_members(zf: zipfile.ZipFile, links: dict) -> None:
+    """Older exporters have no Life flag. Check the actual portable names."""
+    from localharness.life_storage import ENROLLMENT_MARKERS
+    state = 'memory/.state/'
+    markers = {state + leaf for leaf in ENROLLMENT_MARKERS}
+    for info in zf.infolist():
+        if not info.filename.startswith('data/'):
+            continue
+        name = info.filename[len('data/'):].casefold().rstrip('/')
+        if name in markers and (name != state + 'forks.service' or info.file_size or info.is_dir()):
+            raise RuntimeError('carry_v1_enrolled_life')
+    # Links are created separately, after extraction. A redirected marker or
+    # its parent would make the member list insufficient to establish absence.
+    for row in links.get('links') or []:
+        path = Path(str(row.get('path') or '').replace('\\', '/')).as_posix().casefold()
+        if path in markers or path in ('memory', 'memory/.state'):
+            raise RuntimeError('carry_v1_linked_life_state')
+
+
 def export(config_path: Path, out: Path | None = None, *, preserve_phone_lease: bool = False,
            projects=(), program: Path | None = None) -> dict:
     """Собрать архив переноса. -> паспорт (он же лежит в архиве).
@@ -493,6 +516,8 @@ def export(config_path: Path, out: Path | None = None, *, preserve_phone_lease: 
     data = tree_of(config_path, cfg)
     if not data.is_dir():
         raise SystemExit(f"папки данных нет: {data}")
+    from localharness.life_storage import require_unenrolled
+    require_unenrolled(data)
     agent = str((cfg.get("agent") or {}).get("name") or "agent").strip() or "agent"
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in agent).strip("-") or "agent"
     if out is None:
@@ -584,7 +609,9 @@ def export(config_path: Path, out: Path | None = None, *, preserve_phone_lease: 
         # retains an OS-spelled orig_filename until the archive is reopened.
         from localharness.carry_inventory import seal
         with zipfile.ZipFile(tmp, 'a', compression=zipfile.ZIP_DEFLATED) as zf:
+            _check_life_members(zf, scan)
             passport['integrity'] = seal(zf)
+        require_unenrolled(data)  # Enrollment could have started during the scan.
         os.replace(tmp, out)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -684,35 +711,27 @@ def import_(config_path: Path, archive: Path, *, keep_config: bool = False) -> d
             raise ValueError('Архив переноса содержит повторяющиеся или недопустимые пути.')
         bad = zf.testzip()
         if bad: raise ValueError(f'Архив переноса повреждён: {bad}. Скачай или собери его заново.')
-        carried = json.loads(zf.read(CONFIG_NAME).decode('utf-8'))
-        if not isinstance(carried, dict): raise ValueError('В архиве нет корректных настроек агента.')
-    if config_path.is_file():
-        local = _read_config(config_path)
-    else:
-        local = {"mode": "local", "tree": "data", "code": "tree", "port": 8094}
-    data = tree_of(config_path, local)
-    receipt = {"passport": passport, "data": str(data), "backup": "", "config": str(config_path), "integrity": integrity}
-    if data.exists() and any(data.iterdir()):
-        backup = data.with_name(f"{data.name}.before-{_stamp()}")
-        os.rename(data, backup)
-        receipt["backup"] = str(backup)
-    data.mkdir(parents=True, exist_ok=True)
-    carried_cfg: dict = {}
-    written = 0
-    links_doc: dict = {}
-    with zipfile.ZipFile(archive) as zf:
+        carried_cfg = json.loads(zf.read(CONFIG_NAME).decode('utf-8'))
+        if not isinstance(carried_cfg, dict): raise ValueError('В архиве нет корректных настроек агента.')
+        links_doc = json.loads(zf.read(LINKS).decode('utf-8')) if LINKS in names else {}
+        _check_life_members(zf, links_doc)
+        if config_path.is_file():
+            local = _read_config(config_path)
+        else:
+            local = {"mode": "local", "tree": "data", "code": "tree", "port": 8094}
+        data = tree_of(config_path, local)
+        from localharness.life_storage import require_unenrolled
+        require_unenrolled(data)
+        receipt = {"passport": passport, "data": str(data), "backup": "", "config": str(config_path), "integrity": integrity}
+        if data.exists() and any(data.iterdir()):
+            backup = data.with_name(f"{data.name}.before-{_stamp()}")
+            os.rename(data, backup)
+            receipt["backup"] = str(backup)
+        data.mkdir(parents=True, exist_ok=True)
+        written = 0
+        # Extract from the verified handle, not a second open of the path.
         for info in zf.infolist():
             name = info.filename
-            if not _safe_member(name):
-                raise SystemExit(f"подозрительный путь в архиве: {name!r}")
-            if name == CONFIG_NAME:
-                carried_cfg = json.loads(zf.read(info).decode("utf-8"))
-                continue
-            if name == LINKS:
-                links_doc = json.loads(zf.read(info).decode("utf-8"))
-                continue
-            if name == PASSPORT:
-                continue
             if info.is_dir():
                 if name.startswith("data/") and name != "data/":
                     (data / name[len("data/"):]).mkdir(parents=True, exist_ok=True)

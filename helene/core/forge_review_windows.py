@@ -21,8 +21,10 @@ LEGACY = "forge-review-windows-v1"
 PROTOCOL = "forge-review-windows-v2"
 PACKED_V3 = "forge-review-windows-v3"
 PACKED = "forge-review-windows-v4"
-CURRENT = "forge-review-windows-v5"
-PACKED_PROTOCOLS = (PACKED_V3, PACKED, CURRENT)
+V5 = "forge-review-windows-v5"
+CURRENT = "forge-review-windows-v6"
+DIFF_PROTOCOLS = (V5, CURRENT)
+PACKED_PROTOCOLS = (PACKED_V3, PACKED, *DIFF_PROTOCOLS)
 INDEX = "snapshot_index"
 MAX_PAGE = 8000
 # Keep 3.3M characters (over 410 pages) within the default 32 calls when
@@ -120,9 +122,16 @@ _CURRENT_TOOLS[1]["input_schema"]["properties"]["answers"]["items"]["properties"
     "citations"]["items"]["properties"]["offset"] = {"type": "integer"}
 
 
+_VIEW_TOOLS = deepcopy(_CURRENT_TOOLS)
+_VIEW_TOOLS[1]["input_schema"]["properties"]["keep_last_pages"] = {
+    "type": "integer", "minimum": 0, "description": "forge.review.v6.keep"}
+
+
 def tools_for(protocol):
     require(protocol in (LEGACY, PROTOCOL, *PACKED_PROTOCOLS), "unknown review protocol")
     if protocol == CURRENT:
+        return _VIEW_TOOLS
+    if protocol == V5:
         return _CURRENT_TOOLS
     if protocol == PACKED:
         return _NAV_TOOLS
@@ -135,7 +144,7 @@ def system(request, subject, protocol=PROTOCOL):
                   "verification": (subject.get("verification") or {}).get("state", "not_run"),
                   "assignment": request.get("brief", ""), "previous_review": subject.get("previous_review")})
     if protocol in PACKED_PROTOCOLS:
-        key = {CURRENT: "forge.review.v5.system", PACKED: "forge.review.v4.system",
+        key = {CURRENT: "forge.review.v6.system", V5: "forge.review.v5.system", PACKED: "forge.review.v4.system",
                PACKED_V3: "forge.review.v3.system"}[protocol]
         prompt = frame_language.text(key, subject=request['self_review']['subject_sha256'])
         return f"audience_key=forge_reviewer\ncache_scope={scope}\n{prompt}\n{facts}"
@@ -209,15 +218,27 @@ def _first_gap(book, subject):
     return None
 
 
+def at_stall_verdict(book):
+    return (book['protocol'] == CURRENT and book.get('verdict_due') is True
+            and book['no_progress'] == NO_PROGRESS)
+
+
+@frame_language.pinned
 def offered(messages):
-    """After a complete, sealed batch only the independent verdict remains."""
+    """V6 permits further inspection right up to the independent answer."""
     book = critic_object(messages[0]["content"])
-    if book.get("verdict_due") is True:
+    if book.get("verdict_due") is True and (book['protocol'] != CURRENT or at_stall_verdict(book)):
         return []
     tools = tools_for(book["protocol"])
-    if book["protocol"] == CURRENT:
+    if book["protocol"] in DIFF_PROTOCOLS:
         with frame_language.use(book["frame_language"]):
-            return [dict(tool, description=frame_language.text(tool["description"])) for tool in tools]
+            # Never render into the frozen raw schema kept by the journal.
+            tools = deepcopy(tools)
+            for tool in tools:
+                tool["description"] = frame_language.text(tool["description"])
+            if book["protocol"] == CURRENT:
+                keep = tools[1]["input_schema"]["properties"]["keep_last_pages"]
+                keep["description"] = frame_language.text(keep["description"])
     return tools
 
 
@@ -243,7 +264,7 @@ def initial(request, subject, policy, protocol=PROTOCOL, *, language=None):
                 reads={}, memo="", findings=[], questions=[], answers=[], index_ranges=[],
                 awaiting_note=False, no_progress=0)
     if subject.get("scope") == "proposal diff":
-        require(protocol == CURRENT, "proposal diff requires current review protocol")
+        require(protocol in DIFF_PROTOCOLS, "proposal diff requires current review protocol")
         from forge_review import required_files
         book["mandatory"] = sorted(required_files(subject))
         require("diff/changes.patch" in book["mandatory"], "missing mandatory diff")
@@ -262,7 +283,7 @@ def interrupted(state):
     # Even a final model answer may have been interrupted before publication.
     # Keep only notes, never that answer, read credit or a chain certificate.
     book = state.get("review_book") or {}
-    if not isinstance(book, dict) or book.get("protocol") != CURRENT:
+    if not isinstance(book, dict) or book.get("protocol") not in DIFF_PROTOCOLS:
         return {}
     return {"partial_review": {k: book[k] for k in (
         "subject_sha256", "memo", "findings", "questions", "answers", "first_gap",
@@ -295,7 +316,7 @@ class Source:
     def page(self, args, cap, *, protocol=PROTOCOL):
         self.control()
         fields = {"action", "side", "path", "offset", "limit"}
-        if protocol in (PACKED, CURRENT):
+        if protocol in (PACKED, *DIFF_PROTOCOLS):
             fields.add("find")
         _expect(type(args) is dict and not set(args) - fields,
                 "unsupported review source arguments")
@@ -559,7 +580,7 @@ def _answer(book, answer, pages, inventory, source=None):
     else:
         _expect(_nonempty(answer["reason"]), "explain the cited source evidence")
         citations = answer["citations"]
-        if book["protocol"] == CURRENT:
+        if book["protocol"] in DIFF_PROTOCOLS:
             refs = _cited_evidence(book, question["paths"], citations, pages, source)
         else:
             refs = _source_evidence(question["paths"], citations, pages)
@@ -644,7 +665,7 @@ def _assess(book, note, window, subject, source=None):
                 or any(q not in book["questions"] for q in unresolved))
     if book["protocol"] == PACKED and book["first_gap"] is None and unresolved:
         advanced |= _recheck(book, unresolved, pages)
-    if book["protocol"] == CURRENT:
+    if book["protocol"] in DIFF_PROTOCOLS:
         # Distinct excerpts inside an already-covered interval are not a loop.
         # Bound by the review's own iteration budget. A rolling history
         # credits a cycle of NO_PROGRESS+1 identical batches indefinitely.
@@ -703,7 +724,7 @@ def _retry(book, window, answer, attempted, error, fit, cap, compact):
     return retry, messages, cap
 
 
-def transition(subject, book, window, answer, source, *, fit=None, cap=None, compact=False):
+def transition(subject, book, window, answer, source, *, fit=None, cap=None, compact=False, view=None):
     """Pure next view, deterministic at the recorded cap. All tools are read-only.
 
     A crash before commit can rerun construction from model_received, never the
@@ -719,20 +740,101 @@ def transition(subject, book, window, answer, source, *, fit=None, cap=None, com
                 "invalid final reviewer answer")
         require(cap is None or type(cap) is int and cap == 0, "invalid final window cap")
         return book, window, 0
-    require(not book.get("verdict_due"), "review source batch already sealed")
+    current = book["protocol"] == CURRENT
+    require(not at_stall_verdict(book) and (current or not book.get("verdict_due")),
+            "review source batch already sealed")
     require(answer["stop_reason"] == "tool_use", "review answer was not complete")
     calls = _calls(answer)
     maximum = MAX_BATCH if book["protocol"] in PACKED_PROTOCOLS and calls[0]["name"] == "review_note" else MAX_PAGE
     require((cap is None and fit is not None) or type(cap) is int and 1 <= cap <= maximum,
             "missing window cap")
     chosen = maximum if cap is None else cap
-    updated = deepcopy(book)
+    original = dict(book)
+    history = original.pop("assessed_pages", [])
+    if current:
+        original.pop("verdict_due", None)
+        # A compact correction describes one refusal, not all later retries.
+        original.pop('compact_retry', None)
+        # Size the next intact batch before spending the remainder on old pages.
+        # JSON false costs a byte more than true; a duplicate can leave no
+        # prior pages to fold. Reserve that byte before choosing the cap.
+        original.update(assessed_pages=[], folded=book.get('folded', False), view=[0, 0])
+    updated = deepcopy(original)
     updated.pop("protocol_error", None)
     updated.pop("compact_retry", None)
     try:
-        return _apply(subject, updated, window, answer, source, calls, fit, chosen)
+        result = _apply(subject, updated, window, answer, source, calls, fit, chosen)
     except _Correction as error:
-        return _retry(book, window, answer, updated, error, fit, chosen, compact)
+        result = _retry(original, window, answer, updated, error, fit, chosen, compact)
+    if not current:
+        return result
+    revised, messages, chosen = result
+    if book['awaiting_note'] and 'protocol_error' not in revised:
+        # Projection only. _credit still consumes exactly the pending tool batch.
+        history = _recent_pages(history, _results(book, window))
+        keep = calls[0]['input'].get('keep_last_pages')
+        if keep is not None and keep < len(history):
+            history = history[len(history)-keep:]
+            book = dict(book, folded=True)
+    if revised['awaiting_note']:
+        # A re-opened page is already present in the pinned, uncredited batch.
+        pending = {(p['side'] + '/' + p['path'], p['offset'], p['text'])
+                   for p in _results(revised, messages) if p.get('text')}
+        history = [p for p in history if (p['path'], p['offset'], p['text']) not in pending]
+    _restore_pages(revised, messages, history, book.get('folded', False), fit, view)
+    return revised, messages, chosen
+
+
+def _recent_pages(history, results):
+    pages = {(p['path'], p['offset'], p['text']): p for p in history}
+    for row in results:
+        if row.get('text'):
+            key = row['side'] + '/' + row['path'], row['offset'], row['text']
+            pages.pop(key, None)
+            pages[key] = dict(path=key[0], offset=key[1], text=key[2])
+    return list(pages.values())
+
+
+def _restore_pages(book, messages, pages, folded, fit, view):
+    """Keep the longest fitting suffix of whole pages. Replay uses only the
+    recorded selection and actual prior pages, never today's route or a memo.
+    If even one page doesn't fit, keep an addressed excerpt when possible.
+    """
+    def select(n, tail=0):
+        kept = pages[len(pages)-n:]
+        if tail:
+            last = pages[-1]
+            kept = [dict(last, offset=last['offset'] + len(last['text']) - tail,
+                         text=last['text'][-tail:], excerpt=True)]
+        book.update(assessed_pages=kept, folded=folded or n < len(pages), view=[n, tail])
+        messages[0] = _user(book)
+        return fit is None or fit(messages)
+
+    if view is not None:
+        n, tail = view
+        require(type(n) is int and 0 <= n <= len(pages) and type(tail) is int and
+                (tail == 0 or n == 0 and pages and 0 < tail < len(pages[-1]['text'])),
+                'invalid review view')
+        select(n, tail)
+        return
+    if select(len(pages)):
+        return
+    low, high = 0, len(pages)
+    while high - low > 1:
+        mid = (low + high) // 2
+        if select(mid):
+            low = mid
+        else:
+            high = mid
+    if low == 0 and pages:
+        tail = len(pages[-1]['text']) // 2
+        while tail:
+            if select(0, tail):
+                return
+            tail //= 2
+    if not select(low):
+        with frame_language.use(book['frame_language']):
+            raise forge_wire.BudgetError(frame_language.text('forge.review.v6.budget'))
 
 
 def _question_hint(book, pages):
@@ -753,6 +855,10 @@ def _packed_receipt(book, subject, source, pages, cap):
         receipt = {"note_saved": True}
         if book["awaiting_note"]:
             receipt.update(mandatory_pages=extra, next=frame_language.text("forge.review.v3.assess"))
+        elif at_stall_verdict(book):
+            receipt["next"] = frame_language.text("forge.review.v6.stall")
+        elif book["protocol"] == CURRENT and book.get("verdict_due"):
+            receipt["next"] = frame_language.text("forge.review.v6.reopen")
         elif book.get("verdict_due"):
             receipt["next"] = frame_language.text("forge.review.v3.final")
         else:
@@ -760,7 +866,7 @@ def _packed_receipt(book, subject, source, pages, cap):
         if "missing_for_first_question" in book:
             key = "missing" if book["missing_for_first_question"] else "answer"
             receipt["next"] = frame_language.text("forge.review.v4." + key)
-        if book["protocol"] == CURRENT and book["questions"] and not book["first_gap"]:
+        if book["protocol"] in DIFF_PROTOCOLS and book["questions"] and not book["first_gap"]:
             receipt["next"] = frame_language.text("forge.review.v5.recheck")
         if book.get("opaque") and ("mandatory" not in book or set(book["opaque"]).intersection(book["mandatory"])):
             receipt["coverage_gap"] = frame_language.text("forge.review.v3.opaque")
@@ -773,7 +879,14 @@ def _apply(subject, updated, window, answer, source, calls, fit, chosen):
             and all(c["name"] == "review_source" for c in calls[int(first):]),
             "assess the preceding batch exactly once, before any more reads")
     if first:
-        _assess(updated, calls[0]["input"], window, subject, source)
+        note = dict(calls[0]["input"])
+        keep = note.pop('keep_last_pages', None) if updated['protocol'] == CURRENT else None
+        _assess(updated, note, window, subject, source)
+        # Validate after collecting grounded findings so even a rejected fold
+        # carries them forward into retry_findings.
+        if keep is not None and (type(keep) is not int or keep < 0):
+            with frame_language.use(updated['frame_language']):
+                raise _Correction(frame_language.text('forge.review.v6.invalid_keep'))
         if updated["protocol"] in PACKED_PROTOCOLS:
             _progress(updated)
     updated["first_gap"] = _first_gap(updated, subject)
@@ -781,7 +894,7 @@ def _apply(subject, updated, window, answer, source, calls, fit, chosen):
     if (first and len(calls) == 1 and updated["first_gap"] is None
             and not updated["questions"]):
         updated["verdict_due"] = True
-        if updated["protocol"] in (PACKED, CURRENT):
+        if updated["protocol"] in (PACKED, V5):
             # Sealing is irreversible. Don't lose the only verdict turn when
             # the last note itself assessed a repeated range at the boundary.
             updated["no_progress"] = 0
@@ -860,7 +973,8 @@ def run(journal, request_path, request, worker, subject):
         boundary = state["next_boundary"]
         if boundary == "model_ready":
             if (state["iteration"] >= state["max_iters"]
-                    or state["review_book"]["no_progress"] >= NO_PROGRESS):
+                    or (state["review_book"]["no_progress"] >= NO_PROGRESS
+                        and not at_stall_verdict(state['review_book']))):
                 reason = "review_no_progress" if state["iteration"] < state["max_iters"] else "review_iteration_limit"
                 journal.save("finalize", "finishing", reply="", stopped_himself=False, model_stop_reason=reason)
                 break
@@ -882,6 +996,8 @@ def run(journal, request_path, request, worker, subject):
         step = dict(input=state["review_input_ref"], output=received["output_ref"], cap=cap)
         trace = list(state["trace"])
         if cap:
+            if book['protocol'] == CURRENT:
+                step['view'] = book['view']
             if book.get("compact_retry"):
                 step["compact_retry"] = True
             for call, args, output in trace_pairs(messages, rejected=answer if book.get("compact_retry") else None):

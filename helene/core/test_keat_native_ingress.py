@@ -231,7 +231,7 @@ class LogicalSendRegressionTests(Base):
                 return False
             value = node.value.value if isinstance(node.value, ast.Await) else node.value
             return (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
-                    and value.func.id == '_persist_sent_reply')
+                    and value.func.id == '_persist_sent_reply_admitted')
         stop = next(i for i, node in enumerate(last.body) if persistence_call(node))
         last.body = last.body[:stop + 1]
         wrapper = ast.AsyncFunctionDef(name='send_block', args=ast.arguments(
@@ -361,6 +361,6 @@ class LogicalSendRegressionTests(Base):
                          [[0, 1, 2], [3]])
 
     def test_failure_before_first_acceptance_persists_nothing(self):
-        with patch.object(runner, '_persist_sent_reply') as persist:
+        with patch.object(runner, '_persist_sent_reply_admitted') as persist:
             self.send(['not accepted'], [], fail_at=0)
         persist.assert_not_called()

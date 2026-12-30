@@ -122,7 +122,9 @@ PARAGRAPH = ("Он сказал, что архитектура памяти об
 # 28.12 edition: remeasured the delivered zone after the scope of empty addressed
 # threads was narrowed to the sample and Forge work called out separately. The
 # working field now wraps. Evidence, signature and reply costs remain unchanged.
-PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 814, 1190, 2040, 968
+# 30.12 edition: the measured reply-address map replaces the occasion / speaker
+# count estimate (−14). Evidence, signature and reply costs remain unchanged.
+PRICE_ZONE, PRICE_PROVENANCE, PRICE_TAIL, PRICE_SIGNATURES = 800, 1190, 2026, 968
 # Третье слагаемое живёт константой рядом с остальными, а не выводится в тесте: если гуттер
 # реплики однажды подорожает, это обязано краснить именно здесь.
 PRICE_REPLY = 2
@@ -388,7 +390,7 @@ class SixLinesAlwaysAndThreeDifferentZeros(ZoneBase):
         self.assertIn("AbstractDL Chat", zone)
         self.assertIn("Пётр", zone)
         self.assertIn("обращение 182 с назад", zone)
-        self.assertIn(frame_layout.frame_language.text('layout.feed_counts', messages=3, authors=3), zone)
+        self.assertIn(frame_layout.frame_language.text('present.feed.map', count=3), zone)
         for line in zone.split("\n"):
             if line.startswith("  ") and line[2:3] != " ":
                 self.assertNotEqual(line[12:13], frame_layout.DASH,
@@ -774,20 +776,18 @@ class InAGroupThePeopleStayApart(ZoneBase):
         full = group_context._format_message(row)
         self.assertIn("message #553", full, "архивная строка потеряла адрес")
 
-    def test_the_feed_line_counts_the_same_people_the_turn_carries(self):
+    def test_the_feed_line_counts_addresses_not_speakers(self):
         ctx = self.group()
         zone = zone_of(self.turn(ctx=ctx)["tail"])
         feed = next(ln for ln in zone.split("\n") if ln.startswith("  лента"))
-        authors = {row[1] for row in ctx.reply_targets}
-        self.assertIn(frame_layout.frame_language.text('layout.feed_counts',
-                      messages=len(ctx.reply_targets), authors=len(authors)), feed)
-        self.assertIn("рядом идут чужие ветки", feed)
+        self.assertIn(frame_layout.frame_language.text('present.feed.map', count=len(ctx.reply_targets)), feed)
+        self.assertNotIn('рядом идут чужие ветки', feed)
 
     def test_a_single_voice_room_does_not_claim_foreign_threads(self):
         ctx = self.group(reply_targets=((553, "Пётр", "а что"),))
         zone = zone_of(self.turn(ctx=ctx)["tail"])
         feed = next(ln for ln in zone.split("\n") if ln.startswith("  лента"))
-        self.assertIn(frame_layout.frame_language.text('layout.feed_counts', messages=1, authors=1), feed)
+        self.assertIn(frame_layout.frame_language.text('present.feed.map', count=1), feed)
         self.assertNotIn("чужие ветки", feed)
 
 
@@ -1953,7 +1953,7 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
 
     def test_a_clipped_tape_says_so_out_loud(self):
         line = self.feed_line([{"role": "user", "content": "x%d" % i} for i in range(140)])
-        self.assertIn("разговора доставлено 100", line)
+        self.assertIn("ролевых блоков истории: 100", line)
         self.assertIn("из 140", line)
         self.assertIn("ОБРЕЗАНО", line, "обрезка молчит — это худший из нулей")
         self.assertIn("предел выборки 100", line)
@@ -1961,7 +1961,7 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
     def test_a_whole_tape_does_not_pretend_to_be_clipped(self):
         line = self.feed_line([{"role": "user", "content": "раз"},
                                {"role": "assistant", "content": "два"}])
-        self.assertIn("разговора доставлено 2", line)
+        self.assertIn("ролевых блоков истории: 2 из 2", line)
         self.assertIn("полнота архива не установлена", line)
         self.assertNotIn("это весь сохранённый разговор", line)
         self.assertNotIn("ОБРЕЗАНО", line)
@@ -1975,7 +1975,7 @@ class TheTapeSaysHowMuchOfTheConversationArrived(ZoneBase):
         working = self.field(seen, "в работе")
         self.assertIn("тиров", working)
         self.assertNotIn("тиров", feed, "полнота разговора снова меряется тирами")
-        self.assertNotIn("разговора доставлено", working)
+        self.assertNotIn("ролевых блоков истории", working)
 
     def test_the_active_context_is_addressed_or_honestly_empty(self):
         """Её пункт 5: «пустота здесь лучше ассоциации»."""

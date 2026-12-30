@@ -859,7 +859,7 @@ def _block_mail() -> str | None:
     except Exception:
         log.debug("frame_shadow: mailbox.json не разобрался", exc_info=True)
         letters = frame_language.text('owned.frame_shadow.5cd329c0bb3a')
-    return (frame_language.text('owned.frame_shadow.eb0f084cbe98', v0=letters))
+    return frame_language.text('present.mail.snapshot', count=letters)
 
 
 def _block_voice_frame(payload: dict | None) -> str | None:
@@ -1206,6 +1206,12 @@ def _lifted_source(ctx, audience: str = "other") -> tuple[str, dict | None]:
     private_hidden = 0
     if audience != "owner":
         body, private_hidden = strip_private_blocks(body)
+    import people
+    projected = people.prompt_dossier(path.stem, body)
+    claims_projected = projected != body
+    if claims_projected:
+        header = frame_language.text('present.shadow.header')
+        body = projected
     try:
         import rooms as rooms_mod
         her = rooms_mod.transfer_of(chat_id)
@@ -1214,7 +1220,7 @@ def _lifted_source(ctx, audience: str = "other") -> tuple[str, dict | None]:
     except Exception:
         transfer = frame_language.text('frame.transfer_dm')
     return header, {"path": path, "raw": raw, "sha": sha, "foot": foot,
-                    "body": body, "transfer": transfer,
+                    "body": body, "transfer": transfer, "claims_projected": claims_projected,
                     "private_hidden": private_hidden}
 
 
@@ -1254,7 +1260,7 @@ def _render_lifted(header: str, src: dict | None,
                     if cut else "")
         if private_hidden:
             cut_note += (frame_language.text('owned.frame_shadow.719286505796', v0=private_hidden))
-        return (header + frame_language.text('owned.frame_shadow.3d90d135e62a', v0=path.name, v1=len(raw), v2=sha[:12], v3=fresh_mark, v4=src['transfer'], v5=path.name, v6=shown, v7=cut_note, v8=path.name, v9=sha[:12])
+        return (header + frame_language.text('present.shadow.card' if src.get('claims_projected') else 'owned.frame_shadow.3d90d135e62a', v0=path.name, v1=len(raw), v2=sha[:12], v3=fresh_mark, v4=src['transfer'], v5=path.name, v6=shown, v7=cut_note, v8=path.name, v9=sha[:12])
                 + src["foot"])
 
     block, shown = _fit_body(assemble, body, limit)

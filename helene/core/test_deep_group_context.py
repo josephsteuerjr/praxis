@@ -617,7 +617,7 @@ class TestEditedIncoming(TempGroupMemory, unittest.IsolatedAsyncioTestCase):
         refresh.assert_called_with(
             "-1001__topic__77", message_id=41,
             query="[Изображение] corrected caption", author="Alice",
-            media_snapshot=(),
+            source_id=source_id, revision_order=rows[0]['revision_order'], media_snapshot=(),
         )
         self.assertEqual(wakes, {})
 

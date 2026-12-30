@@ -1,4 +1,4 @@
-"""Stop between a v5 note and publication. Offline SDK; no OS signals."""
+"""Stop between a review note and publication. Offline SDK; no OS signals."""
 import hashlib
 import os
 from types import SimpleNamespace
@@ -75,6 +75,9 @@ class ReviewStop(unittest.TestCase):
         self.assertEqual((row['execution'], row['stop_reason']), (execution, reason))
         self.assertNotIn('report', row)
         self.assertNotIn('reads', row['unverified_notes'])
+        self.assertNotIn('assessed_pages', row['unverified_notes'])
+        self.assertNotIn('review_leads', current)
+        self.assertTrue(state['review_book']['assessed_pages'])
         self.assertTrue(state['review_book']['memo'])
         self.assertEqual(row['unverified_notes']['memo'], state['review_book']['memo'])
         _, record = review._record(self.worker.tid, self.worker.rid)

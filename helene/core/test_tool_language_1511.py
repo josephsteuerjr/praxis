@@ -21,19 +21,22 @@ def structural(value):
     return value
 
 
+def stock():
+    import activity_service
+    import forks_navigation
+    tools = [*agent.BASE_TOOLS, *agent.SHARED_CONTEXT_TOOLS, *agent.OWNER_TOOLS,
+             agent.WEB_READ_TOOL, agent.WEB_FIND_TOOL, agent.SEND_EMAIL_TOOL, agent.CHECK_EMAIL_TOOL,
+             agent.MAIL_READ_TOOL, agent.MAIL_DRAFT_TOOL, agent.TASK_CONTROL_TOOL, agent.DESCRIBE_TOOL,
+             agent.CALL_TOOL, *agent._GROUP_COMPACT_TOOLS, *agent._MEMORY_HEALTH_TOOLS,
+             activity_service.TOOL, forks_navigation.TOOL, forks_navigation.LINK]
+    return {tool['name']: tool for tool in tools if tool.get('input_schema')}
+
+
 class ToolLanguages(unittest.TestCase):
     def test_pending_stock_english_fallback_stays_exact(self):
-        names=('BASE_TOOLS','SHARED_CONTEXT_TOOLS','OWNER_TOOLS','WEB_READ_TOOL','WEB_FIND_TOOL',
-               'SEND_EMAIL_TOOL','CHECK_EMAIL_TOOL','MAIL_READ_TOOL','MAIL_DRAFT_TOOL',
-               'TASK_CONTROL_TOOL','DESCRIBE_TOOL','CALL_TOOL','COMPACT_PREPARE_TOOL','COMPACT_WRITE_TOOL',
-               'MEMORY_CHECK_TOOL','MEMORY_REPAIR_TOOL')
-        stock={}
-        for name in names:
-            value=getattr(agent,name)
-            for tool in value if isinstance(value,list) else [value]:
-                if tool.get('input_schema'):stock[tool['name']]=tool
-        self.assertEqual(set(stock),set(tool_language.sources()))
-        pending=[tool for name,tool in stock.items() if name not in tool_language.registry()]
+        tools = stock()
+        self.assertEqual(set(tools),set(tool_language.sources()))
+        pending=[tool for name,tool in tools.items() if name not in tool_language.registry()]
         before=copy.deepcopy(pending)
         with frame_language.use('en'):
             self.assertEqual(tool_language.apply(pending,fallback=tool_text_en.apply),

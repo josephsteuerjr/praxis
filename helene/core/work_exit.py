@@ -28,13 +28,33 @@ def warning():
     return text('exit.warning')
 
 
+def reply_available(ctx, channel):
+    """Only a verified local inbox turn; an owner-direct route never grants this."""
+    import agent
+    import work_frame
+    import work_loop
+    return (enabled() and work_loop.reply_hand_enabled() and work_frame._audience(ctx, channel) == 'window'
+            and callable(agent._TELETHON.get('window_work_reply')) and cases.available(ctx))
+
+
 @frame_language.pinned
-def guide(ctx):
+def after_reply(ctx, channel):
+    if not reply_available(ctx, channel):
+        return ''
+    return text('work.reply.after')
+
+
+@frame_language.pinned
+def guide(ctx, channel=None):
     if not enabled() or ctx is None or work_desk.private(ctx):
         return ''
     parts = []
     if cases.available(ctx):
         if not ctx.work_id:
+            if reply_available(ctx, channel):
+                parts.append(text('work.reply.before'))
+                if work.enabled():
+                    parts.append(text('work.reply.forge'))
             parts.append(text('exit.accept'))
         parts.append(text('exit.case'))
     if work.enabled() and not ctx.work_id and ctx.kind in ('chat_turn', 'task_window', 'wake', 'coding_window'):
@@ -97,14 +117,19 @@ def viable_wait(base, wait, *, pause=True):
             and (outcome.can_release_pause if pause else outcome.can_finish_wait))
 
 
-def _route(base, row):
+def _route(base, row, *, strict_schedule=False, recheck=False):
     import agent
     import tasks
     import work_return
     control = base / 'memory/.forge/tasks' / row['root_id'] / 'control.json'
     if (not work_return._switches_open(base, control) or row.get('reconciliation')
-            or work._verified(work.task(base, row['root_id']))['seal'] != row['start_seal']
             or row['author_phase'] != 'active' or not agent.linked_report_available()):
+        return False
+    proof = work._verified(work.task(base, row['root_id']))
+    if proof['seal'] != row['start_seal']:
+        return False
+    if strict_schedule and (proof.get('promise') != row['report']['promise']
+                            or proof['address'] != row['address'] or proof.get('reporting_choice') is not True):
         return False
     reserved = set(work.claim_keys(row.get('claim')))
     if any(w.get('verified') and w.get('root') == row['root_id'] and not w.get('barrier_id')
@@ -118,11 +143,23 @@ def _route(base, row):
     if work.barrier.page(row, [k for k, item in row['results'].items() if k not in reserved
                               and work.eligible(item) and not item.get('polls')]):
         return True
-    return any(t.get('kind') == 'linked_window' and t.get('target') == row['root_id']
-               and not t.get('claim') and t.get('author') == 'praxis' and not t.get('recur')
-               and t.get('linked', {}).get('seal') == row['start_seal']
-               and t['goal'].startswith('linked-window:' + row['root_id'] + ' ')
-               for t in tasks.list_open())
+    for t in tasks.list_open(strict=strict_schedule, missing_ok=not recheck):
+        if (t.get('kind') != 'linked_window' or t.get('target') != row['root_id']
+                or t.get('claim') or t.get('author') != 'praxis' or t.get('recur')
+                or t.get('linked', {}).get('seal') != row['start_seal']
+                or not t['goal'].startswith('linked-window:' + row['root_id'] + ' ')):
+            continue
+        if strict_schedule:
+            # AlarmClock.fire_linked will not adopt a bare or foreign alarm.
+            # A promised return must belong to this exact inbox turn.
+            source = row['report']['promise']['source']
+            issued = t['linked'].get('origin') or {}
+            if (t.get('helene_origin') != dict(room=source['chat_id'], owner_stamp=source['owner_stamp'])
+                    or issued.get('run_id') != source['run_id'] or issued.get('tool') != 'remind_self'
+                    or any(t.get(k) for k in ('work_id', 'after_run', 'after_forge')) or tasks.when_trouble(t)):
+                continue
+        return True
+    return False
 
 
 def _linked(base, ctx, root, *, source=False, poll=0, notes=None):
@@ -206,7 +243,7 @@ def pending(base, ctx, manager, *, deciding=False, except_id=None, notes=None):
         if kind == 'event':
             # Local cases are keyed by the verified desk ingress, not by a
             # Telegram message number or an arbitrary window's current run ID.
-            wid = cases._address(cases._source(ctx), root)
+            wid = cases.case_id(ctx, root)
             if wid != except_id:
                 problems.append(_case(base, ctx, wid, slot=root, notes=notes))
         else:

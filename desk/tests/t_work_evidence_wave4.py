@@ -53,6 +53,29 @@ def test_linked_receipt_private_stale_and_moved(ui, notice):
     assert ui.view('?section=cards')['cards']['issues'] == {'linked': 1}
 
 
+def test_linked_ready_source_hold_follows_wal_without_replay(ui):
+    path, _ = linked_case(ui.tree, ui.config, fixture.ROOM, text=fixture.SECRET)
+    row = work_status._header(work_status._Scan(ui.tree), path.relative_to(ui.tree))
+    # A known non-send restored ready after the decision. The newest event
+    # has no author: use decision_revision, not the last history entry.
+    row['report'] = row['history'][-1]['report_snapshot'] = row['history'][1]['report_snapshot']
+    del row['state_sha256']
+    row['state_sha256'] = work_status._hash(row)
+    ui.task('linked/' + row['root_id'], row)
+    rid = row['source_run']
+    event = dict(schema='praxis.run.event.v1', run_id=rid, seq=1, kind='status_changed',
+                 from_status='running', to_status='cancelled', reason=fixture.SECRET, at=fixture.NOW)
+    for status, tail, held in [('running', b'', False), ('done', b'', False), ('failed', b'', True),
+                               ('running', json.dumps(event).encode() + b'\n', True)]:
+        ui.run_record(rid, status, tail, origin_chat_id=fixture.ROOM)
+        before = ui.state()
+        page = ui.view('?section=cards')['cards']
+        assert not page['incomplete'] and before == ui.state()
+        card, = page['items']
+        assert card['attention'] is held and card['report'] == 'ready' and card['status'] == 'reporting'
+        assert 'revision' not in card
+
+
 @pytest.mark.parametrize('encoding', ['utf-16-le', 'utf-16-be', 'utf-8'])
 def test_owner_bom_preserves_binding_but_duplicate_owner_does_not(ui, encoding):
     ui.case()

@@ -20,6 +20,7 @@ import os
 import re
 
 import agent
+import frame_language
 import graph
 import identity
 import llm
@@ -489,6 +490,7 @@ def _maybe_distill_self() -> bool:
 #  Главный прогон
 # --------------------------------------------------------------------------- #
 
+@frame_language.pinned
 def run(days: list[str] | None = None, force: bool = False) -> str:
     """Maintain derived navigation without promoting the raw diary.
 
@@ -500,6 +502,10 @@ def run(days: list[str] | None = None, force: bool = False) -> str:
     mutation.  Legacy explicit migration helpers remain callable, but durable
     scheduled formation belongs to :mod:`formation`.
     """
+    import forks_runtime
+    if forks_runtime.active() is not None:
+        # Do not consume legacy markers. Rollback can still rebuild the file index.
+        return frame_language.text('night.incremental')
     marks = _load_marks()
     if days is None:
         days = [d for d in _journal_days() if force or d not in marks]

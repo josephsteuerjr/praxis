@@ -1168,6 +1168,11 @@ def _with_interrupted_inbox(checkpoint: dict, model_input: dict) -> dict:
     if any(row.get("signed_thinking_omitted") is True for row in (checkpoint, model_input)):
         raise _inbox_error("signed_thinking_omitted")
     tape = model_input.get("keat_economy_legacy_messages", model_input["messages"])
+    if 'forks_members' in model_input:
+        checkpoint = dict(checkpoint, forks_members=model_input['forks_members'])
+    if isinstance(tape, list) and model_input.get('forks_frame') != checkpoint.get('forks_frame'):
+        # A refreshed group cut cannot be spliced onto yesterday's prefix.
+        return checkpoint
     original = checkpoint["messages"]
     if not isinstance(tape, list) or tape[:len(original)] != original:
         raise _inbox_error("history_prefix")
@@ -2259,6 +2264,15 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 raise ResumeEvidenceError("checkpoint ordering crosses an unfinished model request")
             if outstanding:
                 raise ResumeEvidenceError("unfinished model request coexists with outstanding tools")
+            if consumed_wait_row is None and context.kind in work_loop.WORK_KINDS:
+                control = _checkpoint_control(checkpoint)
+                if control and control['action'] == 'wait':
+                    landed = _landed_wait(events, latest_checkpoint['seq'])
+                    if (landed and landed['seq'] < newest_model_event['seq']
+                            and landed.get('from_status') == 'running'
+                            and landed['details'].get('task_control') == control):
+                        checkpoint = _checkpoint_after_her_word(
+                            checkpoint, _her_word_wait(landed), landed['at'])
             # A refused exit checkpoints the inert call/result pair even without
             # a profile ledger. Keep later owner input on the same exact prefix.
             refused_chat = context.kind == 'chat_turn' and any(
@@ -2276,7 +2290,9 @@ def plan_resume(manager: RunManagerReader, run_id: str, *,
                 if (latest_input["kind"] == "model_input_fallback"
                         and interrupted_input.get("reason") != "keat_final_revocation"):
                     raise _inbox_error("fallback_reason")
-                if context.kind == "chat_turn":
+                if context.kind == "chat_turn" and not any(
+                        row['kind'] == 'model_failed' and row.get('group_not_dispatched')
+                        and row.get('call_id') == latest_input['call_id'] for row in events):
                     if (latest_input["seq"] <= latest_checkpoint["seq"] or any(
                             row["kind"] in _INBOX_EFFECT_EVENTS
                             for row in events[latest_checkpoint["seq"]:])):

@@ -355,14 +355,21 @@ class Desk:
             return
         if direction == "out" and text == "":
             return
+        # A committed Window delivery already has its own receipt. A failure
+        # to mirror it must not turn it back into an unsent message. Incoming
+        # notes have no such receipt: a SQL writer must confirm admission.
+        runtime = getattr(self._life, 'forks_runtime', None)
+        enrolled = direction == 'in' and runtime is not None and runtime.active() is not None
         moment = now or dt.datetime.now(dt.timezone.utc)
         try:
-            self._life.record_message(
+            record = self._life.record_message(
                 self.stream, text, actor=actor, direction=direction, source="window",
                 source_id=source_id, is_dm=True, ts=moment.timestamp(),
                 dedupe_key=f"window:{source_id}:{direction}")
+            if enrolled and not record:
+                raise RuntimeError('Missing Window Life receipt')
         except Exception:
-            if required:
+            if required or enrolled:
                 raise
             log.exception("событие жизни не записалось (ход продолжается)")
 
@@ -741,6 +748,102 @@ def _honest_group_context(agent_mod, tree: Path) -> None:
     impl["group_context"] = _group_context
 
 
+class _WindowWorkReply:
+    """A durable reply to one verified owner input, not a second network outbox.
+
+    The private case is saved first. The same run's WAL binds the guarded message
+    and archive generation before append. A restart can confirm that exact receipt
+    even after a withdrawal; a fresh append always needs fresh admission.
+    """
+    def __init__(self, agent, desks, ctx, execution):
+        self.agent, self.ctx = agent, ctx
+        self.manager = agent._runs()
+        self.call = execution['call_id']
+        self.key = execution['idempotency_key']
+        self.args = execution['args']
+        self.room = ctx.origin_chat_id
+        self.adapter = getattr(agent, '_helene_continuity', None)
+        if (self.adapter is None or self.adapter.desks is not desks or desks.tree.resolve() != agent.BASE.resolve()
+                or not is_room(self.room) or self.room != ctx.delivery_chat_id):
+            raise ValueError('unavailable')
+        self.desk = desks.get(self.room)
+        self.archive = rooms.archive_path(desks.tree, self.room)
+        self.prior = None
+        self.registration = ''
+        self.admitted = False
+        self._bound()
+
+    def _bound(self):
+        started = self.manager.outstanding_tools(self.ctx.run_id).get(self.call) or {}
+        if (not self.call or self.key != f'telegram-outbox:{self.ctx.run_id}:tool:{self.call}'
+                or started.get('tool') != 'reply' or started.get('args') != self.args
+                or started.get('idempotency_key') != self.key or started.get('side_effect') is not True
+                or started.get('idempotent') is not True):
+            raise ValueError('unavailable')
+
+    def _admit(self):
+        from localharness import case_dispatch
+        from work_delivery import admit_author
+        if (self.agent._helene_continuity is not self.adapter or self.agent._runs() is not self.manager
+                or not case_dispatch.returns_enabled(self.adapter, self.room)):
+            raise ValueError('reply_paused')
+        self._bound()
+        admit_author(self.manager, self.ctx.run_id, ('running',))
+
+    def _receipt(self, body, mid):
+        import frame_language
+        self.desk.sent.append(body)
+        self.agent.addressed_replies.safe_accepted(self.desk.tree, self.ctx.run_id, self.room, mid,
+                                                   delivery_key=self.key)
+        return frame_language.text('work.reply.receipt', room=self.room, mid=mid)
+
+    def recover(self):
+        """Only a matching archive receipt can close the original intent. Never append."""
+        import frame_language
+        import work_origin
+        rid = self.ctx.run_id
+        entries = [e for e in self.manager.iter_events(rid, strict=True)
+                   if e['kind'] == 'window_reply_intent' and e.get('call_id') == self.call]
+        if not entries:
+            return None
+        entry, = entries
+        proof = self.agent._run_result_json(rid, entry)
+        wid = self.agent.work_hand.reply_id(self.ctx, self.args)
+        if (entry.get('name') != 'window-work-reply' or proof['key'] != self.key or proof['room'] != self.room
+                or proof['source'] != work_origin.source(self.ctx) or proof['work_id'] != wid):
+            raise ValueError('reply_changed')
+        self.prior = proof
+        self.registration = frame_language.text('work.reply.original', wid=wid)
+        with _path_lock(self.archive):
+            if list(_report_generation(self.archive)) == proof['archive_before']:
+                return None  # Known absent; even this replay must pass the guard and final check.
+        text = proof['text']
+        mid = self.desk.deliver_once(text, key=self.key, strict_archive=True, reconcile_only=True)
+        return text, self._receipt(text, mid)
+
+    def send(self, body):
+        import work_origin
+        check = self.agent.work_hand.check_reply
+        self._admit()
+        self.registration = check(self.agent.BASE, self.ctx, self.call, self.args, register=self.prior is None)
+
+        def authorize():
+            # Under the archive writer lock. An earlier interrupted write binds
+            # both the exact guarded text and this generation through store_result.
+            proof = dict(key=self.key, room=self.room, text=body, source=work_origin.source(self.ctx),
+                         work_id=self.agent.work_hand.reply_id(self.ctx, self.args),
+                         archive_before=list(_report_generation(self.archive)))
+            self.manager.store_result(self.ctx.run_id, json.dumps(proof, ensure_ascii=False, sort_keys=True),
+                                      call_id=self.call, name='window-work-reply', event_kind='window_reply_intent',
+                                      media_type='application/json; charset=utf-8', idempotent=True)
+            check(self.agent.BASE, self.ctx, self.call, self.args)
+            self._admit()
+            self.admitted = True
+
+        mid = self.desk.deliver_once(body, key=self.key, strict_archive=True, authorize=authorize)
+        return self._receipt(body, mid)
+
+
 def install(agent_mod, desks: Desks) -> None:
     """Положить окно в `agent._TELETHON`. Вызывается один раз на старте раннера.
 
@@ -881,6 +984,8 @@ def install(agent_mod, desks: Desks) -> None:
     _honest_group_context(agent_mod, desks.tree)
 
     hooks["reply"] = _reply
+    # Never let a missing local destination fall through to a network bridge.
+    hooks['window_work_reply'] = lambda ctx, execution: _WindowWorkReply(agent_mod, desks, ctx, execution)
     hooks["send_message"] = _send_message
     hooks["send_file"] = _send_file
     hooks["fetch_context"] = _fetch_context

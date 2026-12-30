@@ -150,7 +150,7 @@
     ]
   },
   "live/test_forge_critic_crash.py": {
-    "sha256": "f94758e6586f6763c28c68458b8bf2150814c76bf474803ad29ed3b9abbff72a",
+    "sha256": "f9b943d6c37669c397bc9505cc680233130e1a91308f100c25a43eb5682d187f",
     "skips": [
       {
         "platforms": ["darwin", "win32"],

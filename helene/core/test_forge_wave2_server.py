@@ -191,7 +191,8 @@ class ServerWave2(unittest.TestCase):
                 calls.append(ns(id=f'c{n}', index=0, type='function',
                                 function=ns(name=name, arguments=json.dumps(args))))
             else:
-                self.assertNotIn('tools', kwargs)
+                self.assertIn('review_source', [t['function']['name'] for t in kwargs['tools']])
+                self.assertTrue(json.loads(kwargs['messages'][1]['content'])['verdict_due'])
                 text = json.dumps(dict(subject_sha256=record['subject_sha256'], verdict='clear',
                                        summary='exact read', findings=[], coverage=['candidate/code.py']))
             return ns(choices=[ns(message=ns(content=text, tool_calls=calls),

@@ -73,12 +73,13 @@ def collect(runner, current, messages, *, source_room=None, owner_direct=False, 
         if Path(str(target) + '.done').exists():
             continue
         binding = Path(str(target) + '.batch.json')
-        if (bound_only or path.parent == processed) and not binding.exists():
+        replay = binding.exists()
+        if (bound_only or path.parent == processed) and not replay:
             continue  # preserve pre-upgrade bindings, never take a new note on a scoped run
         from deskd import freeze
-        if not binding.exists() and freeze.blocked(runner._tree,room,when=path.stat().st_mtime):
+        if not replay and freeze.blocked(runner._tree,room,when=path.stat().st_mtime):
             continue
-        if binding.exists():
+        if replay:
             record = json.loads(binding.read_text(encoding='utf-8'))
             if record['run_id'] != current.run_id:
                 continue
@@ -87,7 +88,7 @@ def collect(runner, current, messages, *, source_room=None, owner_direct=False, 
             if valid is not True:
                 continue
             text = runner._message_text(blob)
-            try:message, _archive = _message(
+            try:message, archive = _message(
                 runner, path.name, text, messages, replay=True, current=current, source_room=room)
             except VoicePending:continue
             if path.parent == inbox: os.replace(path, target)
@@ -106,9 +107,27 @@ def collect(runner, current, messages, *, source_room=None, owner_direct=False, 
             temp.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
             os.replace(temp, binding)
             os.replace(path, target)
-            desk = runner._room(room)
-            desk.archive(archive, outgoing=False, now=runner._now(), source_id='note:' + path.stem)
-            desk.life(archive, direction='in', actor=runner._speaker, source_id='note:' + path.stem, now=runner._now())
+        # A binding proves ownership, not that either write finished. Replay
+        # both by source ID even when a checkpoint already contains the input.
+        desk = runner._room(room)
+        runtime = getattr(getattr(runner, '_life', None) or getattr(desk, '_life', None), 'forks_runtime', None)
+        enrolled = runtime is not None and runtime.active() is not None
+        if not replay or enrolled:
+            if replay and not runner._split_attachments(text)[1]:
+                archive = text  # exclude the checkpoint's owner_direct routing note
+            now = runner._now()
+            source_id = 'note:' + path.stem
+            try:
+                desk.archive(archive, outgoing=False, now=now, source_id=source_id)
+                desk.life(archive, direction='in', actor=runner._speaker, source_id=source_id,
+                          now=now, required=enrolled)
+            except Exception as exc:
+                # Like a failed checkpoint: retain the binding for this run's
+                # resume. A terminal failure would strand all its pending notes.
+                stop = getattr(getattr(runner, '_agent', None), '_stop_for_durability', None)
+                if enrolled and stop is not None:
+                    stop(current.run_id, phase='window_life_admission', uncertain_effect=False, error=exc)
+                raise
         observe = getattr(runner, '_observe_case_input', None)
         if observe is not None:
             body, attached = runner._split_attachments(text)

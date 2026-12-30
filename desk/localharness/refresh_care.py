@@ -104,6 +104,14 @@ class RefreshCare:
                     epoch_repair.check_archive(hint)
             except Exception:
                 log.exception("deferred epoch check failed")
+        runtime = getattr(self.life, 'forks_runtime', None)
+        store = runtime.active() if runtime is not None else None
+        if store is not None:
+            with self._condition:
+                if self._stopping:
+                    return
+            self.life.offer_refresh_if_due(store, place)
+            return
         debt = self.life.refresh_debt(place)
         with self._condition:
             if self._stopping:

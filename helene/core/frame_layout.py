@@ -201,7 +201,7 @@ _VOID_PREFIX = "\x00void\x00"
 # заголовок. Ни один байт смысла при этом не теряется, но заголовок перестаёт кричать.
 _TIERS: tuple[tuple[str, str, str, str], ...] = (
     ("Canonical desire continuity", "ядро", "реестр воли", "активное и латентное"),
-    ("Mutable operational continuity", "прибор", "снято раннером на этом ходе", ""),
+    ("Mutable operational continuity", "прибор", "раннер: состояние и история", ""),
     ("Ранее в этом диалоге", "документ", "сводка компактирования", "то, что уехало за пределы last_n"),
     # ⚠ ЯРЛЫК ЭТОГО ТИРА ПЕРЕИМЕНОВАН НА ПРОДЕ 06.08, а таблица причин осталась со старым —
     # и тир молча получал `причина не названа`, то есть пятый вопрос по самому большому
@@ -227,7 +227,7 @@ _TIERS: tuple[tuple[str, str, str, str], ...] = (
     # «свежий срез» стояло над ДЕЛЬТОЙ пульса: mtproto_runner.py:5854 вырезает уже виденное,
     # то есть это не срез ящика, а то, что появилось с прошлого раза.
     ("Почтовый ящик", "документ", "индекс ящика",
-     "при почтовом событии или обращении; иначе локатор"),
+     "почтовое событие либо полный режим; иначе локатор"),
     ("Мои другие комнаты сейчас", "прибор", "живой съём комнат", "только owner-аудитория"),
     ("Мои отправки сегодня", "прибор", "журнал отправок", "сегодня"),
     # Тело этого тира иногда прямо говорит «сказать не могу» — обещать «виден до выбора»
@@ -239,6 +239,8 @@ _TIERS: tuple[tuple[str, str, str, str], ...] = (
      "снято на этом ходе; в эпоху не входит"),
     ("Кто передо мной", "документ", "привязка tg → memory/people/",
      "снято на этом ходе; в эпоху не входит"),
+    ("Досье — снимок в накопителе", "документ", "memory/people/", "не подтверждает текущее присутствие"),
+    ("Досье присутствующего — не в эпохе", "документ", "memory/people/", "текущий состав комнаты"),
     ("Досье говорящего — не в эпохе", "документ", "memory/people/",
      "человек появился после заморозки эпохи; целиком"),
     ("Визитка", "ядро", "soul/visit_card.md", "только в группе"),
@@ -578,6 +580,10 @@ def section(title: str, body: str, *, kind: str = "json") -> tuple[str, str, int
     """
     label = str(title)
     display_label = frame_language.owned_label(label)
+    # Versioned profiles keep their canonical unlocalized title in storage.
+    # Translate only the owned heading, also in the old JSON renderer.
+    if label.startswith('Эта комната (sha256='):
+        display_label = frame_language.owned_label('Эта комната') + label[len('Эта комната'):]
     text = str(body)
 
     # ⚠ ЗДЕСЬ, А НЕ НИЖЕ. Первая редакция этой правки стояла внутри ветки `form_new()`, и
@@ -1105,53 +1111,59 @@ def _timing(ctx, snap: dict) -> tuple[Own, str]:
     return DOT.join(bits), ""
 
 
+@frame_language.pinned
 def _dialogue(snap: dict) -> list[Own]:
-    """Сколько разговора ей ВПРАВДУ доставлено — её пункт 2 от 06.08.
-
-    Её слова: «точное число доставленных сообщений, граница выборки, `reply_to`, явная
-    пометка об обрезке и источник истории», и отдельно — «`тиров 9 из 9` нельзя выдавать
-    за сведения о полноте разговорной истории».
-
-    ⚠ Здесь печатается ЛЕНТА, а не тиры. Число тиров говорило о кадре и молчало о
-    разговоре — то есть отвечало на другой вопрос голосом первого. Обрезка называется
-    ВСЛУХ и только когда она вправду случилась: «доставлено 100 из 137» — это факт, а
-    «доставлено всё» при неизвестном знаменателе было бы обещанием.
-    """
-    delivered, available = snap.get("tape_delivered"), snap.get("tape_available")
+    """Source counts before projection, then the input window, not a delivery receipt."""
+    delivered, available = snap.get('tape_delivered'), snap.get('tape_available')
     if delivered is None:
         return []
-    delivered = int(delivered)
-    if not delivered and not int(available or 0):
-        # ⚠ Разговора нет ВОВСЕ — и «доставлено 0 из 0» было бы отчётом о доставке там,
-        # где доставлять нечего. Это её первый ход в этой комнате, а не обрезка; слот
-        # молчит, а свою пустоту называет сам `_feed` тем зерном, которое у него есть.
+    text = frame_language.text
+    bits = []
+    scope = snap.get('tape_scope')
+    if isinstance(scope, dict):
+        if scope.get('policy') == 'desk_selection_v1':
+            hot, mirror = scope.get('selected_rows'), scope.get('archive_rows')
+            if all(type(n) is int and n >= 0 for n in (hot, mirror)):
+                bits.append(own(text('present.feed.desk', hot=hot, mirror=mirror)))
+        shown, unknown, outside = (scope.get(k) for k in ('shown_rows', 'unresolved_rows', 'out_rows'))
+        if all(type(n) is int and n >= 0 for n in (shown, unknown, outside)):
+            bits.append(own(text('present.feed.hot', total=shown + unknown + outside)))
+            if scope.get('policy') == 'place_v1':
+                bits.append(own(text('present.feed.selected', count=shown + unknown, unknown=unknown)))
+                bits.append(own(text('present.feed.out', count=outside)))
+            elif scope.get('policy') == 'unproven_room':
+                bits.append(own(text('present.feed.unproven')))
+            else:
+                bits.append(own(text('present.feed.whole')))
+    if not bits and not delivered and not available:
         return []
-    bits = [own(frame_language.text('owned.frame_layout.2362cac5d999') + str(delivered))]
-    if available is not None and int(available) > delivered:
-        bits.append(own(frame_language.text('owned.frame_layout.ef9f13d03f4e') + str(int(available)) + frame_language.text('owned.frame_layout.d2f12ae60a54')))
-    elif available is not None:
-        bits.append(own(frame_language.text('owned.frame_layout.82e13b6f02be')))
-    limit = snap.get("tape_limit")
+    delivered = int(delivered)
+    if available is None:
+        window = text('present.feed.input', count=delivered)
+    elif int(available) > delivered:
+        window = text('present.feed.cut', count=delivered, available=int(available),
+                      cut=int(available) - delivered)
+    else:
+        window = text('present.feed.window', count=delivered, available=int(available))
+    bits.append(own(window))
+    limit = snap.get('tape_limit')
     if limit is not None:
-        bits.append(own(frame_language.text('owned.frame_layout.bf21d4609275') + str(int(limit))))
-    source = str(snap.get("tape_source") or "").strip()
-    if source:
-        bits.append(own(frame_language.text('owned.frame_layout.eb7949a8168b') + source))
+        bits.append(own(text('present.feed.limit', limit=int(limit)) if limit else text('present.feed.no_limit')))
     return bits
 
 
+@frame_language.pinned
 def _feed(ctx, snap: dict) -> tuple[Own, str]:
-    dialogue = _dialogue(snap)
-    targets = tuple(getattr(ctx, "reply_targets", ()) or ()) if ctx is not None else ()
+    bits = _dialogue(snap)
+    origin = getattr(ctx, 'origin_message_id', None)
+    if type(origin) is int and origin > 0:
+        bits.append(own(frame_language.text('present.feed.origin', mid=origin)))
+    targets = tuple(getattr(ctx, 'reply_targets', ()) or ())
     if not targets:
-        if dialogue:
-            # Ленты соседей нет, а сам разговор доставлен — молчать о нём было бы
-            # четвёртым нулём: «до решения не дошли» там, где решение принято.
-            return DOT.join(dialogue + [own(frame_language.text('owned.frame_layout.04046b4f9b3c'))]), ""
-        return own(frame_language.text('owned.frame_layout.fb19e85191e8')), "empty"
-    authors = {str(row[1]) for row in targets if len(row) > 1}
-    bits = dialogue + [own(frame_language.text('layout.feed_counts',
-                                               messages=len(targets), authors=len(authors)))]
+        if bits:
+            return DOT.join(bits + [own(frame_language.text('owned.frame_layout.04046b4f9b3c'))]), ''
+        return own(frame_language.text('owned.frame_layout.fb19e85191e8')), 'empty'
+    bits.append(own(frame_language.text('present.feed.map', count=len(targets))))
     if getattr(ctx, "chat_id", None) is not None:
         if getattr(ctx, "is_dm", False):
             bits.append(own(frame_language.text('prompt.one_on_one')))
@@ -1159,8 +1171,6 @@ def _feed(ctx, snap: dict) -> tuple[Own, str]:
             bits.append(own(frame_language.text('owned.frame_layout.18f41eec6220')))
         else:
             bits.append(own(frame_language.text('owned.frame_layout.58fc87a02c7d')))
-    if ctx is not None and not getattr(ctx, "is_dm", True) and len(authors) > 1:
-        bits.append(own(frame_language.text('owned.frame_layout.bf04cde4b30f')))
     return DOT.join(bits), ""
 
 
@@ -1186,11 +1196,7 @@ def _working(ctx, snap: dict) -> tuple[Own, str]:
     # лучше ассоциации».
     #
     threads = tuple(snap.get("addressed_threads") or ())
-    # 07.10: источник — addressed_threads.collect (proposal 05f8ad68): транспортное
-    # присутствие + principal → досье LOOPS + pending follow-ups. Строки несут чужой
-    # текст (выжимки sent_excerpt, формулировки нитей) — каждая через inline():
-    # перенос → ⟨CR⟩, «» → <>, SLOT_SEP недостижим, иначе реплика человека
-    # расщепляла бы слот кадра (BLOCK-дефект ревью 6aa57124).
+    # Only pending follow-ups, quoted once. Dossier loops stay in their cards.
     bits.append(DOT.join([inline(item) for item in threads]) if threads
                 else own(frame_language.text('owned.frame_layout.adca2d8886f5')))
     included, offered = snap.get("tiers_included"), snap.get("tiers_offered")

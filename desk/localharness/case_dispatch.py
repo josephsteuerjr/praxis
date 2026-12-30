@@ -218,16 +218,22 @@ def render(row) -> str:
         facts['blocker_notice'] = {key: notice[key] for key in ('state', 'notice_revision', 'input_ingress_id')
                                    if key in notice}
     guide = frame_language.text('native.cases.return')
+    guide += '\n' + frame_language.text('work.reply.report' if c['report_required'] else 'work.reply.no_report')
     if c['wait_for'] in ('forge', 'all'):
         guide += '\n' + frame_language.text('work.linked.read')
     return guide + '\n' + json.dumps(
         facts, ensure_ascii=False, separators=(',', ':'))
 
 
+def returns_enabled(continuity, room):
+    """The active owner note itself is still pending when reply takes a commitment."""
+    return cases.enabled() and not owner_stop.paused() and _room_open(continuity, room)
+
+
 def _open(continuity, c):
     room = c['source']['chat_id']
-    return (cases.enabled() and not owner_stop.paused() and _room_open(continuity, room)
-            and work_origin.verify(c['source']) and not continuity.pending_input(room))
+    return (returns_enabled(continuity, room) and work_origin.verify(c['source'])
+            and not continuity.pending_input(room))
 
 
 def _due(row, now):

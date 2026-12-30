@@ -376,7 +376,7 @@ def poll(base, execution, ctx, tid, uid, render, *, tool="coding_agent"):
             view = json.loads(out)
             critics = view.get('critics') or []
             if (any('report' in part or 'unverified_notes' in part for part in critics)
-                    or view.get('unverified_checkpoint_notes')) and work.task(base, tid).get('linked_work'):
+                    or view.get('unverified_checkpoint_notes') or view.get('review_leads')) and work.task(base, tid).get('linked_work'):
                 return _json(dict(task_id=tid, id=uid, result_pending=True,
                                   executions=[part.get('execution') for part in critics],
                                   reason=fact.get('reason'),

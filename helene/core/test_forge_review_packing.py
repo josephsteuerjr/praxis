@@ -36,7 +36,7 @@ class CriticSDK:
         book = json.loads(kw['messages'][1]['content'])
         calls, text = [], None
         if book.get('verdict_due'):
-            assert 'tools' not in kw
+            assert ('tools' in kw) == (book['protocol'] == w.CURRENT)
             # Deliberately overclaim every opaque path too: only the host's
             # replayed text ranges, not the model's coverage, can prove CLEAR.
             coverage = sorted(set(book['reads']).union(book.get('opaque', {})))
@@ -86,6 +86,21 @@ class Packing(unittest.TestCase):
         self.assertEqual(code, 0, (rt._read(self.directory / 'result.json', {}) or {}).get('error'))
         self.assertEqual({kw['model'] for kw in self.sdk.requests}, {self.policy['model']})
         return rt._read(self.directory / 'checkpoint.json')
+
+    def test_only_new_review_work_revives_lost_parent(self):
+        def lose():
+            forge._save_task(dict(forge.get(self.tid), status='lost', lost_count=1))
+        lose()
+        rid = review.prepare(self.tid)['id']
+        self.assertEqual(forge.get(self.tid)['status'], 'active')
+        lose()
+        review.status(self.tid, rid)
+        self.assertEqual(forge.get(self.tid)['status'], 'lost')
+        review.start(self.tid, rid)
+        self.assertEqual(forge.get(self.tid)['status'], 'active')
+        lose()
+        review.start(self.tid, rid)
+        self.assertEqual(forge.get(self.tid)['status'], 'lost')
 
     def test_one_initial_read_covers_large_manifest_at_physical_sdk(self):
         expected = {}
@@ -203,6 +218,11 @@ class Packing(unittest.TestCase):
             self.assertIn('Examine indépendamment', self.sdk.requests[0]['messages'][0]['content'])
             actual = [t['function']['description'] for t in self.sdk.requests[0]['tools']]
             self.assertEqual(actual, [frame_language.text('forge.review.v5.' + key) for key in ('source', 'note')])
+            schema = self.sdk.requests[0]['tools'][1]['function']['parameters']
+            self.assertIn('keep_last_pages', schema['required'])
+            self.assertEqual(schema['properties']['keep_last_pages']['anyOf'], [
+                {'type': 'integer', 'minimum': 0, 'description': frame_language.text('forge.review.v6.keep')},
+                {'type': 'null'}])
             self.assertTrue(any(w.MAX_PAGE <= s['cap'] < w.MAX_BATCH for s in state['review_steps'][1:-2]))
             receipt = json.loads(self.sdk.requests[2]['messages'][-1]['content'])
             self.assertEqual(receipt['next'], frame_language.text('forge.review.v3.assess'))

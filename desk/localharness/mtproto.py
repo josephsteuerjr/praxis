@@ -117,10 +117,10 @@ class MtprotoClient:
         if not await self.client.is_user_authorized():
             raise botapi.BotApiError("connect", 401,
                                      "аккаунт не вошёл в Telegram — сделай вход в настройках")
-        self._me = await self.client.get_me()
-        from deskd import freeze
+        profile = await self.client.get_me()
         if getattr(self,"_tree",None):
-            freeze.bind(self._tree,self._me.id)
+            botapi.bind_profile(self._tree, profile.id)
+        self._me = profile
         await self.client.catch_up()
 
     # ------------------------------------------------------------- приём
@@ -302,13 +302,18 @@ class MtprotoClient:
         configured recent-history window; historical reads never run the model.
         """
         boundaries = {}
+        account = str(getattr(getattr(self, '_me', None), 'id', '') or '')
         for path in (tree / 'memory' / 'groups').glob('*.jsonl'):
             peer = botapi.peer_thread(path.stem)[0]
             if not peer.lstrip('-').isdigit():
                 continue
             for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
                 try:
-                    mid = int(json.loads(line).get('source_message_id') or 0)
+                    row = json.loads(line)
+                    if (row.get('telegram_account', '') != account
+                            or row.get('source', 'botapi') != 'botapi'):
+                        continue
+                    mid = int(row.get('source_message_id') or 0)
                 except (ValueError, TypeError, AttributeError):
                     continue
                 boundaries[peer] = max(boundaries.get(peer, 0), mid)

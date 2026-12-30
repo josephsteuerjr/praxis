@@ -62,7 +62,7 @@ def _prepare(task_id,review_id):
     record['verification']={'schema':1,'task_id':tid,'root':str(export),'candidate_sha256':source_sha,
         'manifest':manifest,'expected_commands':expected,'expected_checks':plan['checks'],'plan':plan,'state':'planned',
         'execution_contract':frame_language.text('forge.battery.contract')}
-    runtime.atomic_json(directory/'record.json',record)
+    review._publish_work(directory, record)
     return status(task_id,review_id)
 
 
@@ -164,7 +164,9 @@ def _bind(task_id,review_id,verification_id,expected_candidate_sha256):
         else:
             with saved.open('xb') as stream:stream.write(raw)
     if review.inventory(export)!=expected['manifest']:raise ValueError('candidate moved during verification binding')
-    if previous is None:runtime.atomic_json(path,report)
+    if previous is None:
+        review._resume_work(task_id)
+        runtime.atomic_json(path,report)
     runtime.atomic_json(review.inside(evidence,'report.json'),report)
     return status(task_id,review_id)
 

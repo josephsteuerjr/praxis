@@ -25,6 +25,7 @@ import uuid
 import context_policy
 import dialogue_projection
 import frame_layout
+import frame_language
 
 _SOURCE = ContextVar('helene_dialogue_source', default=None)
 _PLAN = ContextVar('helene_first_input', default=None)
@@ -222,12 +223,17 @@ def prepare(*, ctx, history, user_msg, messages, system, tools, model_key,
         exact = source.get('exact_dialogue', False)
         if str(ctx.chat_id) != source['chat'] or dialogue(source['rows'], exact=exact) != (history, user_msg):
             return None
-        canonical = not ctx.is_dm and (authored_group or context_policy.read()['continuation_mode'] == 'canonical')
+        import forks_runtime
+        # SQL can retire a proof without a conversation edit. Never append a
+        # prior request containing its stale dossier or old activity instead.
+        canonical = (forks_runtime.active() is not None or not ctx.is_dm and (
+            authored_group or source.get('desk_group') or context_policy.read()['continuation_mode'] == 'canonical'))
         schema = CANONICAL_SCHEMA if canonical else SCHEMA
         hashes = _hashes(source)
         binding = {key: _sha(value) for key, value in dict(
             system=system, tools=tools, model=model_key, epoch=prefix_messages,
             audience=audience_key(ctx), admission=source.get('admission'), hands=hands,
+            frame_language=frame_language.fingerprint(),
             dossier_revocations=frame_layout.snapshot().get('dossier_revocations') or [],
             render={k:v for k,v in os.environ.items()
                     if k.startswith('PRAXIS_FRAME_') or k in

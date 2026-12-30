@@ -198,16 +198,15 @@ class Reflection:
             context = '\n\n'.join(x for x in (social_pulse.observability(pulse_id), context,
                                               telegram_followups.LEDGER.context()) if x)
             seen = social_pulse.mailbox_seen()
-            mailbox_hashes = [str(entry['hash']) for entry in mailroom.list_open()
-                              if entry.get('hash') and entry['hash'] not in seen][:12]
-            mailbox_index = mailroom.index_block(12, exclude_hashes=seen)
+            mailbox_index = mailroom.index_block(exclude_hashes=seen)
             with social_pulse.active(pulse_id):
                 result = invoke(pulse_id, social_pulse.goal(context), mailbox_index=mailbox_index)
             if result == 'deferred':
                 social_pulse.defer(pulse_id, detail='another authored turn is active')
             else:
-                social_pulse.finish(pulse_id, ok=result in ('silent', 'done'), detail='own hour returned: ' + str(result),
-                                    mailbox_hashes=mailbox_hashes)
+                # The frame may contain only a locator. A completed hour does
+                # not establish which letters the agent actually opened.
+                social_pulse.finish(pulse_id, ok=result in ('silent', 'done'), detail='own hour returned: ' + str(result))
         except Exception:
             social_pulse.finish(pulse_id, ok=False, detail='own hour failed; see runner log')
             raise

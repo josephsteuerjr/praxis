@@ -34,6 +34,7 @@ import logging
 import re
 import mimetypes
 import os
+import sys
 import threading
 
 import boot
@@ -53,6 +54,17 @@ from transport import _append_jsonl, _registry, _write_json, is_room
 from deskd import telegram_revisions as revisions
 
 log = logging.getLogger("frame.botapi")
+
+
+def bind_profile(tree, account):
+    """Use the profile the transport actually confirmed, before recovery or catch-up."""
+    from deskd import freeze
+    # life_storage.start loads the selected core before starting either receiver.
+    # A preserved pre-SQL tree has no forks_service module.
+    service = sys.modules.get('forks_service')
+    if service is not None:
+        service.bind_account(str(account))
+    freeze.bind(tree, account)
 
 
 def _replace_archive(path: Path, rows) -> None:
@@ -354,7 +366,7 @@ class Rooms:
         if source_id:
             row["source_message_id"] = str(source_id)
             row["source"] = source
-            if self.account and source == "botapi":
+            if self.account:
                 row["telegram_account"] = self.account
         archive = self.tree / "memory" / "groups" / (str(chat_id) + ".jsonl")
         with self._record_lock:
@@ -390,6 +402,7 @@ class Rooms:
                 return
             if existing is None and source_id:
                 matches = [r for r in rows if not r.get("source_message_id") and
+                           r.get('telegram_account', '') == row.get('telegram_account', '') and
                            all(r.get(k) == row[k] for k in ("timestamp", "outgoing", "text", "sender_name"))]
                 existing = matches[0] if len(matches) == 1 else None
             if existing is not None:
@@ -469,12 +482,12 @@ class Rooms:
                 actor=actor,
                 direction=("out" if outgoing else "in"), source=source,
                 source_id=source_id or None,
-                **({"telegram_account": self.account} if self.account and source == "botapi" else {}),
+                **({'telegram_account': row['telegram_account']} if row.get('telegram_account') else {}),
                 is_dm=is_dm,
                 ts=moment.timestamp(),
                 dedupe_key=(f"{source}:{chat_id}:{source_id}:"
                             f"{'out' if outgoing else 'in'}"
-                            + (":" + self.account if self.account and source == "botapi" else "")
+                            + (':' + row['telegram_account'] if row.get('telegram_account') else '')
                             if source_id else ""),
                 **({"keat_occurrence": occurrence} if occurrence else {}))
             if pending:
@@ -488,9 +501,11 @@ class Rooms:
         with self._record_lock:
             if not archive.is_file(): return False
             rows=[json.loads(line) for line in archive.read_text(encoding='utf-8').splitlines() if line.strip()]
-            row=next((r for r in rows if str(r.get('source_message_id') or '')==source_id),None)
+            row=next((r for r in rows if str(r.get('source_message_id') or '')==source_id
+                      and r.get('telegram_account', '') == self.account and not r.get('deleted')),None)
             if row is None or row.get('media_source')!=expected: return False
-            published = (self.pending_inputs.media_update(chat_id, source_id, expected, media)
+            published = (self.pending_inputs.media_update(chat_id, source_id, expected, media,
+                                                         account=self.account)
                          if self.pending_inputs is not None else None)
             row.pop('media_error',None);row.update(media)
             _replace_archive(archive, rows)
@@ -498,7 +513,10 @@ class Rooms:
                 published()
         return True
 
-    def lines(self, chat_id: str, limit: int = 200) -> list[str]:
+    def archive_rows(self, chat_id: str, limit: int | None = 200) -> list[dict]:
+        """Account-local tail for dialogue reconciliation, including tombstones."""
+        from deskd import freeze
+        chat_id = str(chat_id)
         archive = self.tree / "memory" / "groups" / (str(chat_id) + ".jsonl")
         # errors="replace": один битый байт архива (жёсткое убийство руннера
         # посреди записи, кончившийся диск) роняет ход UnicodeDecodeError —
@@ -508,14 +526,31 @@ class Rooms:
             from .jsonl_tail import tail_lines
         except ImportError:
             from jsonl_tail import tail_lines
-        raw = tail_lines(archive, limit)
-        out = []
-        for line in raw:
+        def accepted(line):
             try:
                 row = json.loads(line)
             except ValueError:
-                continue
-            if not isinstance(row, dict) or row.get("system") or row.get("deleted"):
+                return False
+            if (not isinstance(row, dict) or row.get('system')
+                    or row.get('telegram_account', '') != account):
+                return False
+            audience = row.get('source_audience') or {}
+            if audience.get('owner_id') and audience['owner_id'] != self.owner_id:
+                return False
+            state = changes.get(str(row.get('source_message_id') or ''))
+            return (row.get('deleted') or not state or state == (0, 1)
+                    or state == (row.get('revision', 0), 0) and state[0] >= 0)
+        with self._record_lock:
+            account = self.account
+            if account and freeze.blocked(self.tree, chat_id, account=account):
+                return []
+            changes = revisions.peer_status(self.tree, account, chat_id)
+            return [json.loads(line) for line in tail_lines(archive, limit, accept=accepted)]
+
+    def lines(self, chat_id: str, limit: int = 200) -> list[str]:
+        out = []
+        for row in self.archive_rows(chat_id, limit):
+            if row.get('deleted'):
                 continue
             text = str(row.get("text") or "").strip()
             if not text:
@@ -795,9 +830,9 @@ class BotTransport:
         self._wake_priority_rows: dict[str, list[dict]] = {}
         self._stop = threading.Event()
         self.sent_now: list[tuple[str, str]] = []   # (chat_id, text) этого хода
-        self.inputs = telegram_inputs.PendingInputs(tree)
+        # A profile-less constructor may only load receipts, not replay them.
+        self.inputs = telegram_inputs.PendingInputs(tree, rooms=self.rooms)
         self.rooms.pending_inputs = self.inputs
-        self.inputs.recover_archive(self.rooms)
         if not self.owner_id and self.allow_from != "any":
             log.warning("telegram.owner_id не задан: владельца в Telegram нет, и ход "
                         "по входящему не пойдёт ни от кого. Впиши свой id в "
@@ -821,11 +856,11 @@ class BotTransport:
         profile = self.client.call("getMe")
         if not isinstance(profile, dict) or not profile.get("id"):
             raise RuntimeError("Telegram did not confirm its own profile")
-        self.me = dict(profile)
-        from deskd import freeze
         with self.rooms._record_lock:
-            freeze.bind(self.tree, profile["id"])
+            bind_profile(self.tree, profile['id'])
+            self.me = dict(profile)
             self.rooms.account = str(profile["id"])
+            self.inputs.recover_archive(self.rooms)
             self.rooms.recover_revisions()
         self.username = str(profile.get("username") or "")
         self._last_profile_ok = time.monotonic()
@@ -1019,13 +1054,15 @@ class BotTransport:
     # ------------------------------------------------------------- приём
     def _load_offset(self) -> int:
         try:
-            return int(json.loads(self._offset_path.read_text(encoding="utf-8"))
-                       .get("offset") or 0)
+            saved = json.loads(self._offset_path.read_text(encoding='utf-8'))
+            if saved.get('account') and saved['account'] != self.rooms.account:
+                return 0
+            return int(saved.get('offset') or 0)
         except (OSError, ValueError):
             return 0
 
     def _save_offset(self, offset: int) -> None:
-        _write_json(self._offset_path, {"offset": int(offset)})
+        _write_json(self._offset_path, {'offset': int(offset), 'account': self.rooms.account})
 
     def _record_connection(self, state, *, error='', retry_after=0):
         from deskd.telegram_http import connection_identity
@@ -1059,7 +1096,7 @@ class BotTransport:
         return freeze.pending(getattr(self, "tree", None), account)
 
     def _poll_forever(self) -> None:
-        offset = self._load_offset()
+        offset_account = None
         wake_not_before = int(time.time()) - _RECONNECT_WAKE_GRACE
         connected_once = self._ready
         while not self._stop.is_set():
@@ -1076,6 +1113,9 @@ class BotTransport:
                     self.refresh_identity()
                 request_method = 'getUpdates'
                 account = str((getattr(self, "me", None) or {}).get("id") or "")
+                if account != offset_account:
+                    offset = self._load_offset()
+                    offset_account = account
                 thaw = self._thaw_snapshot(account)
                 updates = self.client.call(
                     "getUpdates", _http_timeout=_POLL_TIMEOUT + 10,
@@ -1340,7 +1380,8 @@ class BotTransport:
                 self._wake_priority[conversation] = True
                 self._wake_priority_gist[conversation] = str(gist)[:600]
                 rows = self._wake_priority_rows.setdefault(conversation, [])
-                source_id = f"{conversation}:{message.get('message_id') or message.get('date') or ''}"
+                source_id = self.inputs.key(conversation, message.get('message_id') or message.get('date') or '',
+                                            self.rooms.account)
                 if not any(row['id'] == source_id for row in rows):
                     rows.append({'id': source_id, 'sender': sender_name, 'sender_id': sender_id, 'gist': gist})
         self._enqueue(conversation, urgent=urgent)

@@ -11,6 +11,20 @@ from test_frame_trace import FrameBase
 
 
 class LayoutLanguages(FrameBase):
+    def test_versioned_profile_title_is_localized_without_translating_the_source(self):
+        from forks_documents import Profile, tier
+        profile = Profile('-10099', 'Эта комната', 'f' * 64)
+        for lang in frame_language.LANGUAGES:
+            for form in ('old', 'new'):
+                with self.subTest(lang=lang, form=form), frame_language.use(lang), \
+                        patch.dict(os.environ, PRAXIS_FRAME_FORM=form), frame_trace.capture():
+                    layout.begin(room_profile_id=profile.peer)
+                    text, _, _ = layout.section(profile.title, profile.raw)
+                    self.assertIn(tier().upper() if form == 'new' else tier(), text)
+                    self.assertIn('sha256=' + profile.version, text)
+                    self.assertIn(profile.raw, text)
+                    self.assertEqual(layout.cause_for(profile.title), 'документ')
+
     def test_all_ui_frame_pairs_render_owned_labels_without_reclassifying_sections(self):
         config = self.tmp / 'config.json'
         title = 'Дом (общий слой: Алекс и родные)'

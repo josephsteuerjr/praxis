@@ -163,10 +163,11 @@ class ReceiptTests(unittest.TestCase):
             self.assertIsNotNone(reopened)
 
     def test_wake_seed_has_no_gender(self):
+        self.enterContext(live.frame_language.use('ru'))
         payload = live._scheduled_wake_payload({'kind': 'wake', 'goal': 'проверить почту'}, 'x')
-        self.assertTrue(payload['content'].startswith('Твоя просьба разбудить себя вот с чем:'))
+        self.assertEqual(payload['content'], 'проверить почту\n\n[расписание: wake, author=unknown]')
         payload = live._scheduled_wake_payload({'kind': 'wake', 'goal': ''}, 'x')
-        self.assertTrue(payload['content'].startswith('Твоя просьба — разбудить себя'))
+        self.assertEqual(payload['content'], '\n\n[расписание: wake, author=unknown]')
 
 
 if __name__ == '__main__':

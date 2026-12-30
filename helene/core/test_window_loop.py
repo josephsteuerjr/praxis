@@ -238,6 +238,7 @@ class TestTheMissingCapability(Base):
                          "connected")
 
     def test_the_frame_tells_the_truth_when_the_line_is_actually_down(self):
+        self.enterContext(agent.frame_language.use('en'))
         self.assertIn("Telegram is OPEN", agent._wake_frame("connected"))
         for broken in ("disconnected", "closed_for_window", "unknown"):
             self.assertNotIn("Telegram is OPEN", agent._wake_frame(broken), broken)
@@ -425,8 +426,9 @@ class TestThePulseStaysReachable(Base):
 
     def test_the_legacy_constant_still_describes_her_ordinary_world(self):
         """Тесты шва опираются на константу — она обязана остаться закрытым миром."""
-        self.assertEqual(agent._TASK_WINDOW_FRAME,
-                         agent._task_window_frame("closed_for_window"))
+        with agent.frame_language.use('en'):
+            self.assertEqual(agent._TASK_WINDOW_FRAME,
+                             agent._task_window_frame("closed_for_window"))
 
     def test_the_journal_reads_a_live_window_as_live(self):
         def line(**extra):

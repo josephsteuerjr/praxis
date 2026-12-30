@@ -322,7 +322,11 @@ def receipted_programs(container,places):
 
 
 def data_sources(roots,configs,places):
+    from .life_storage import require_unenrolled
     found={Path(row['tree']) for row in configs if Path(row['tree']).is_dir() and _data_allowed(Path(row['tree']),places)}
+    for row in configs:
+        if row.get('mixed') and Path(row['tree']) in found:
+            require_unenrolled(row['tree'])  # Even a canonical mixed root would be extracted.
     skip={'app','runtime','tree','code','node_modules','.git','components','verification','memory','soul','workspace','backups','archives'}
     for root in roots:
         if not root.is_dir():continue
@@ -352,7 +356,10 @@ def data_sources(roots,configs,places):
     if places.data.is_dir():found.add(plain(places.data))
     result=[]
     for path in sorted(found,key=lambda p:len(p.parts)):
-        if not any(path.is_relative_to(parent) for parent in result):result.append(path)
+        if any(path.is_relative_to(parent) for parent in result):
+            # The enclosing move must not hide a second, enrolled profile.
+            require_unenrolled(path)
+        else:result.append(path)
     return result
 
 def guard_cleanup_data(candidates,places,admitted=()):
@@ -622,7 +629,11 @@ def _move(source,target):
 
 def reset_execution(data):
     """Discard old executable queues/leases, retaining memory and task history."""
+    from .life_storage import enrolled
     data=plain(data);removed=0
+    # A missing programme receipt does not turn a current profile (including
+    # a return to files) or its inbox into disposable migration remnants.
+    if enrolled(data):return 0
     def discard(path):
         plain(path)
         def writable(function,name,_error):
@@ -803,6 +814,8 @@ def settle_legacy_jobs(root,places,plan,configs):
 
 def retire_legacy(root,target,places,backend,plan,sources,primary,report,*,modern=False,shortcuts=True):
     """Shared retirement/move boundary; callers retain their own config policy."""
+    from .life_storage import check_consolidation
+    check_consolidation([*sources,primary],target,root)
     validate_legacy_plan(plan,places)
     old_roots,siblings=plan['old_roots'],plan['siblings']
     keep_files=plan.get('keep_program_files',[])
@@ -879,6 +892,8 @@ def sweep_legacy(root,*,places=None,backend=None,progress=None):
         roots=[*plan['old_roots'],*[p for p in plan['siblings'] if p.is_dir() and not linked(p)]]
         configs=configurations(roots,places)
         sources=data_sources(plan['old_roots'],configs,places)
+        from .life_storage import check_consolidation
+        check_consolidation(sources,target,root)
         guard_cleanup_data([*plan['old_roots'],*plan['siblings']],places,[*sources,*plan.get('keep_program_files',[])])
         snapshots={Path(row['directory'])/'helene.json':hashlib.sha256((Path(row['directory'])/'helene.json').read_bytes()).hexdigest() for row in configs}
         from .first_start_assets import prepare as prepare_assets,retain as retain_assets
@@ -899,6 +914,7 @@ def sweep_legacy(root,*,places=None,backend=None,progress=None):
         # prune using a discovery snapshot from before the writers stopped.
         sources=data_sources(plan['old_roots'],configs,places)
         guard_cleanup_data([*plan['old_roots'],*plan['siblings']],places,[*sources,*plan.get('keep_program_files',[])])
+        check_consolidation(sources,target,root)
         assets=prepare_assets(target,roots,sources,configs,{},None)
         for source in sources:
             if any(source.is_relative_to(base) for base in places.program_files):
@@ -982,6 +998,8 @@ def prepare(root,*,places=None,backend=None,progress=None):
             previous=load(receipt(root))
             if previous.get('format')!=FORMAT:raise NativeValueError('first_unknown_receipt', 'Unknown first-start receipt')
         preview_sources=data_sources(old_roots,configs,places)
+        from .life_storage import check_consolidation
+        check_consolidation(preview_sources,target,root)
         guard_cleanup_data([*old_roots,*siblings],places,[*preview_sources,*plan.get('keep_program_files',[])])
         primary=target if agent_exists(target) else max(preview_sources,key=lambda p:_score(p,configs),default=target)
         selected=next((row for row in configs if Path(row['tree'])==primary),None)
@@ -1008,6 +1026,7 @@ def prepare(root,*,places=None,backend=None,progress=None):
         if set(owner_sources)-set(protected):backend.stop(all_roots,owner_sources)
         else:backend.assert_quiet(all_roots,protected)
         sources=list(dict.fromkeys([*sources,*data_sources(old_roots,configs,places)]))
+        check_consolidation(sources,target,root)
         guard_cleanup_data([*old_roots,*siblings],places,[*sources,*plan.get('keep_program_files',[])])
         settled_configs={Path(row['directory'])/'helene.json' for row in configurations(all_roots,places)}
         if settled_configs!=set(snapshots) or any(not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=digest for path,digest in snapshots.items()):
@@ -1117,6 +1136,8 @@ def handover(root,*,places=None):
         current=load(descriptor)
         if current.get('generation')!=value.get('generation') or current.get('pid')!=value.get('pid'):
             raise NativeRuntimeError('first_owner_changed', 'Владелец данных сменился во время запуска')
+        from .life_storage import check_transition
+        check_transition(places.data,places.data,root,root/'tree')
         if state=='alive':
             if normalized(value.get('tree',''))!=normalized(places.data):raise NativeValueError('first_process_data', 'Прежний процесс принадлежит другой папке данных')
             if admitted:
@@ -1124,6 +1145,7 @@ def handover(root,*,places=None):
                 except (OSError,RuntimeError):pass
             roots=[other] if admitted else []
             backend.stop(roots,[places.data]);backend.assert_quiet(roots,[places.data])
+            check_transition(places.data,places.data,root,root/'tree')
         config=other/'helene.json'
         if admitted and config.is_file():
             saved=load(config)

@@ -133,8 +133,26 @@ def _desk_offer(tool, focused):
     schema['properties'] = props
 
 
+_REPLY_FIELDS = ('goal', 'next_move', 'report_required', 'slot', 'when')
+_REPLY_MODES = ('ready', 'time')
+
+
+def _offer_reply(reply, fields):
+    # The work schema was already localized. Do not mutate it or inherit new
+    # decisions, worker handles or manual waits in a send-time commitment.
+    import work_lifecycle
+    text = frame_language.text
+    props = {k: fields[k] for k in _REPLY_FIELDS}
+    props['wait_for'] = _field('string', text('work.reply.wait'), enum=list(_REPLY_MODES))
+    target = reply['input_schema']['properties']
+    target['commitment'] = _field('object', text('work.reply.commitment'), additionalProperties=False,
+                                  required=['goal', 'next_move', 'report_required'], properties=props)
+    if work_lifecycle.enabled():
+        target['linked_task_id'] = _field('string', text('work.reply.linked'))
+
+
 @frame_language.pinned
-def extend_offer(by_name):
+def extend_offer(by_name, *, channel=None):
     """Only change the translated, per-turn copies, not the stock registry."""
     import work_desk
     ctx = run_context.current_run()
@@ -143,6 +161,9 @@ def extend_offer(by_name):
     if desk and 'work' in by_name:
         _desk_offer(by_name['work'], bool(ctx.work_id))
     elif 'wait_for' in props:
+        import work_exit
+        if 'reply' in by_name and work_exit.reply_available(ctx, channel):
+            _offer_reply(by_name['reply'], props)
         props['wait_for']['enum'].extend(('forge', 'all'))
         fields = {'forge_task': {'type': 'string'}, 'forge_agent': {'type': 'string'}}
         props.update(fields, workers={'type': 'array', 'minItems': 2,
@@ -175,6 +196,68 @@ def extend_offer(by_name):
 @frame_language.pinned
 def hint() -> str:
     return frame_language.text("work.local.hint")
+
+
+def reply_id(ctx, args):
+    """The original selection, even if a late receipt follows a withdrawal."""
+    import work_cases
+    if args.get('linked_task_id') is not None:
+        return args['linked_task_id']
+    if isinstance(choice := args.get('commitment'), dict):
+        return work_cases.case_id(ctx, choice.get('slot') or '')
+    return None
+
+
+@frame_language.pinned
+def check_reply(base, ctx, call, args, *, register=False):
+    """Register once. A transport's final admission can only read the original choice."""
+    import work_cases as cases
+    import work_exit
+    import work_lifecycle as linked
+    import work_reporting
+    from tool_offerings import without_nulls
+
+    if (not work_exit.enabled() or not call or getattr(ctx, 'kind', '') != 'chat_turn'
+            or ctx.origin_chat_id != ctx.delivery_chat_id):
+        raise ValueError('unavailable')
+    commitment, root = args.get('commitment'), args.get('linked_task_id')
+    if root is not None:
+        if (commitment is not None or not linked.enabled() or not isinstance(root, str)
+                or not linked.ROOT.fullmatch(root)):
+            raise ValueError('reply_link')
+        row = linked.read(base, root)
+        if (not row or not linked.admit(row, ctx) or row['source_run'] != ctx.run_id
+                or work_reporting.state(row) != 'owed' or row['report']['decision_revision']
+                or row['report']['promise']['source'] != cases._source(ctx)
+                or not work_exit._route(base, row, strict_schedule=True, recheck=not register)):
+            raise ValueError('reply_route')
+        return frame_language.text('work.reply.checked', wid=root)
+    if (not isinstance(commitment, dict) or commitment.keys() - set(_REPLY_FIELDS) - {'wait_for'}
+            or type(commitment.get('report_required')) is not bool):
+        raise ValueError('reply_choice')
+    choice = without_nulls(commitment)
+    mode = choice.get('wait_for', 'ready')
+    if mode not in _REPLY_MODES:
+        raise ValueError('reply_wait')
+    if register:
+        row = cases.execute(ctx, 'accept', _call_id=call, **choice)
+    else:
+        row = cases.execute(ctx, 'show', work_id=reply_id(ctx, args))
+    c = row['continuity']
+    if (c['source']['run_id'] != ctx.run_id or c['source']['call_id'] != call
+            or c['accept_sha256'] != cases._digest(['accept', choice]) or row['revision'] != 1
+            or row['status'] not in ('ready', 'waiting') or row['frozen_by_her']):
+        raise ValueError('reply_changed')
+    return frame_language.text('work.reply.saved', wid=row['id'], revision=row['revision'],
+                               mode=mode, report=str(c['report_required']).lower())
+
+
+@frame_language.pinned
+def reply_refusal(exc):
+    key = 'work.local.error.' + str(exc)
+    if key not in frame_language.catalog(frame_language.language()):
+        key = 'work.local.error.check'
+    return frame_language.text('work.reply.refused', hint=frame_language.text(key))
 
 
 def _json(value: dict) -> str:

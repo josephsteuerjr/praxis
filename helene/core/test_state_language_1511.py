@@ -108,7 +108,9 @@ class StateLanguage(unittest.TestCase):
         core=ModuleType('core');core.processes=SimpleNamespace(state_line=lambda:RAW)
         # 03.12.2026: the fold offers of the live Praxis memory-headroom port are projected by
         # the builder's own helper; the note is one reviewed catalog entry in every language.
-        built=functions('agent.py',['build_state_evidence_block','_fold_offer_places'],
+        built=functions('agent.py',['build_state_evidence_block','_fold_offer_places',
+                                    '_restart_request_history','_artifact_observations'],
+            _TURN_CHANNEL=SimpleNamespace(get=lambda:None),
             NOT_HERS_LABELS=set(),build_runner_counters=lambda:{'calls':1},
             build_frame_tail=lambda:None,_notices_block=lambda **kw:RAW,
             pre_model_timing=SimpleNamespace(span=lambda name:nullcontext()),

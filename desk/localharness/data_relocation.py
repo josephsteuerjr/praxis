@@ -67,6 +67,13 @@ def _inventory(root,cancelled=None):
     return files,sorted(directories)
 
 
+def check_profiles(aliases,program):
+    """One physical copy can carry several independently enrolled profiles."""
+    from .life_storage import check_transition
+    for before,after in aliases.items():
+        check_transition(before,after,program,Path(program)/'tree')
+
+
 def plan(rows,source,destination,program,old,receipt):
     """Read-only path admission, before the uninstaller; no old tree traversal."""
     source,destination,program,old=map(_regular_path,(source,destination,program,old))
@@ -85,6 +92,7 @@ def plan(rows,source,destination,program,old,receipt):
         if parent:
             aliases[before]=str(Path(parent['destination'])/path.relative_to(parent['source']))
         else:selected.append({'source':before,'destination':aliases[before]})
+    check_profiles(aliases,program)
     previous=read(receipt)
     if Path(receipt).exists() and previous.get('format')!=FORMAT:
         raise ValueError('Invalid data transfer receipt; it was retained')
@@ -121,7 +129,9 @@ def remap(path,transfer):
 
 def prepare(transfer,receipt,progress,cancelled=None):
     """Copy and independently hash every selected byte before rebinding config."""
-    _check(cancelled);write(receipt,transfer)
+    _check(cancelled)
+    check_profiles(transfer['aliases'],Path(receipt).parent)
+    write(receipt,transfer)
     inventories=[];total=0;total_bytes=0
     for row in transfer['roots']:
         source=Path(row['source']);files,dirs=_inventory(source,cancelled)
@@ -225,6 +235,13 @@ def retire_sources(transfer,*,startup_proof):
     """Only verified startup on the new tree authorizes retiring original data."""
     if not startup_proof or Path(startup_proof.get('tree','')).resolve()!=Path(transfer['destination']):
         raise ValueError('New application has not confirmed the transferred data')
+    # Startup of the main profile is not proof of offline recovery of every
+    # enrolled agent. Keep the original set together, even after rollback.
+    from .life_storage import enrolled
+    profiles=dict.fromkeys([*(transfer.get('aliases') or {}),*(row['source'] for row in transfer['roots'])])
+    retained=[str(path) for path in profiles if enrolled(path)]
+    if retained:
+        return dict(transfer,state='source_retained',removed_sources=[],errors=retained)
     errors=[];removed=[]
     # Verify ALL roots first. A changed original or missing destination is never deleted.
     for row in transfer['roots']:
