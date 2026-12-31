@@ -74,6 +74,40 @@ def probe_model(base_url, key="", framework="openai"):
         return {"ok": False, "models": [], "note": str(exc)}
 
 
+async def _check_server_agent(payload):
+    """Check only the supplied HTTPS origin, with the native window's transport policy."""
+    import aiohttp
+    unavailable = {'ok': False, 'reason': 'unavailable'}
+    base, key = payload.get('base'), payload.get('key')
+    if not isinstance(base, str) or not isinstance(key, str) or not key or not key.isprintable():
+        return unavailable
+    try:
+        origin = urllib.parse.urlsplit(base)
+        # WindowProxy only supports an origin, never a subpath. Reject it before local Stop.
+        if (origin.scheme != 'https' or not origin.hostname or origin.username is not None
+                or origin.path or any(c in base for c in '?#\\') or not base.isprintable()):
+            return unavailable
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), trust_env=False) as client:
+            async with client.get(base + '/api/state', headers={'Authorization': 'Bearer ' + key},
+                                  allow_redirects=False) as response:
+                if response.status in (401, 403):
+                    return {'ok': False, 'reason': 'key'}
+                if response.status != 200:
+                    return unavailable
+                raw = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    raw.extend(chunk)
+                    if len(raw) > 262144:  # same state limit as remote_locator.read
+                        return unavailable
+        state = json.loads(raw)
+    except (aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError, RecursionError):
+        # Neither a remote response nor a transport error belongs in the renderer.
+        return unavailable
+    if not isinstance(state, dict) or not isinstance(state.get('agent'), str) or not state['agent'].strip():
+        return {'ok': False, 'reason': 'agent'}
+    return {'ok': True}
+
+
 def invoke(owner, command, args):
     if command in ('windows_mcp_remote_status','windows_mcp_remote_call'):
         from .windows_mcp_remote import authorize_profile
@@ -110,14 +144,28 @@ def invoke(owner, command, args):
     if command=='cleanup_status':
         from .cleanup_notice import status
         return status(owner.root)
+    if command=='memory_upgrade_retry':
+        from . import memory_upgrade, owner_stop
+        if (args.get('agent_id') != agent.id or cfg.get('mode') == 'remote'
+                or not agent.enabled or agent.conflict or owner_stop.stopped()):
+            return {'ok': False}
+        return {'ok': memory_upgrade.retry(agent.tree)}
     if command=='owner_state':
-        from . import owner_stop
+        from . import memory_upgrade, owner_stop
         try:state=owner.status().get('agents',{}).get(agent.id,{})
         except RuntimeError as error:state={'problems':{'engine':str(error)}}
+        # The reader heartbeat doesn't exist yet. Use the supervisor's owned PID,
+        # and only read progress when a window asks, not on every supervisor tick.
+        pid = state.get('pids', {}).get('runner')
+        startup = state.get('startup')
+        if pid and startup and cfg.get('mode') != 'remote':
+            progress = memory_upgrade.status(agent.tree, pid)
+            if progress:
+                startup = {**startup, 'memory_upgrade': progress}
         return {'agent_id':agent.id,'supported':True,'stopped':owner_stop.stopped(),
-                'runner_alive':'runner' in state.get('roles',[]),'pid':state.get('pids',{}).get('runner'),
+                'runner_alive':'runner' in state.get('roles',[]),'pid':pid,
                 'enabled':agent.enabled,'service':False,
-                'startup':state.get('startup'),
+                'startup':startup,
                 'note':owner.error or '; '.join(dict.fromkeys(state.get('problems',{}).values()))}
     if command=='owner_control':
         from . import owner_stop
@@ -132,10 +180,10 @@ def invoke(owner, command, args):
             from . import server_transfer
             if server_transfer.saved_transfer(agent.config).get('phase') not in (None,'server-stopped'):
                 raise RuntimeError('Сначала останови серверную копию через восстановление переноса')
-            if owner.transfer_lock.locked():raise RuntimeError('Server transfer is in progress')
             if not owner.resume_lock.acquire(blocking=False):raise RuntimeError('Возобновление уже выполняется')
             from . import owner_resume,startup_diagnostics
             try:
+                if owner.transfer_lock.locked():raise RuntimeError('Transfer is in progress')
                 removed=owner_resume.clear(cancelled=lambda:getattr(owner,'exiting',False))
                 if cfg.get('return_pending'):
                     from . import server_return
@@ -147,6 +195,11 @@ def invoke(owner, command, args):
                 owner.start()
                 proof=owner.readiness(timeout=600,require_runner=True,
                     cancelled=lambda:getattr(owner,'exiting',False) or owner_stop.stopped())
+                if cfg.get('return_pending') and not owner_stop.stopped() and not getattr(owner,'exiting',False):
+                    # The channel is ready. A later relay failure must not strand
+                    # this window in management-only mode with no Resume button.
+                    owner.event('replace-window', {'script': 'window.DESK_CONFIG_OVERRIDE = '
+                                 + json.dumps(owner.channel()) + ';'})
                 if cfg.get('mode','local')=='local' and (cfg.get('relay') or {}).get('enabled'):
                     while True:
                         if getattr(owner,'exiting',False) or owner_stop.stopped():raise InterruptedError('Возобновление отменено владельцем')
@@ -219,9 +272,10 @@ def invoke(owner, command, args):
         from . import server_bridge
         return server_bridge.probe_local_proxy(args.get('port'))
     if command=='server_connection':
-        from . import server_connections
         action=args.get('action')
         payload=json.loads(args.get('request','{}'))
+        if action=='check-agent':return asyncio.run(_check_server_agent(payload))
+        from . import server_connections
         if action=='list':return server_connections.profiles()
         if action=='inspect':return server_connections.inspect(payload)
         if action=='save':return server_connections.save(payload)
@@ -314,7 +368,11 @@ def invoke(owner, command, args):
         raise ValueError('Unknown server install action')
     if command=='carry_export':
         from . import carry
-        return carry.export(agent.config, program=owner.root)['archive']
+        if not owner.transfer_lock.acquire(blocking=False):raise RuntimeError('Transfer already in progress')
+        try:
+            if owner.resume_lock.locked():raise RuntimeError('Resume is in progress')
+            return carry.export(agent.config, program=owner.root)['archive']
+        finally:owner.transfer_lock.release()
     if command=='probe_model':
         from .model_catalog import read, relay_revision
         base, key, framework = args['baseUrl'], args.get('key', ''), args.get('framework', 'openai')

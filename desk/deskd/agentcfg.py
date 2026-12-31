@@ -108,6 +108,7 @@ def state() -> dict:
         "why": "",
         "path": str(path),
         "config": shown,
+        "codex_speech": True,
         "editable": list(EDITABLE),
         "access": server_access(cfg),
         "mtime_ns": seen,
@@ -154,6 +155,13 @@ def _save(patch: Any, seen: str | None = None, path: Path | None = None) -> dict
                          "открыло — перечитай и перенеси правку заново."}
 
     access = patch.get("access")
+    if isinstance(patch.get('voice'), dict) and patch['voice'].get('codex_enabled') is True:
+        from localharness import codex_speech
+        try:
+            candidate = {**current, **{key: value for key, value in patch.items() if key in EDITABLE}}
+            codex_speech.validate_change(current, candidate, path, seen)
+        except codex_speech.VoiceError as exc:
+            return {'ok': False, 'code': 'voice_conflict', 'error': exc.code}
     try:
         from localharness.language_settings import validate as validate_languages
         validate_languages({**current, **{key: value for key, value in patch.items() if key in EDITABLE}})

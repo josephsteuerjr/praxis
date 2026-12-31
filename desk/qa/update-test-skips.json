@@ -11,6 +11,108 @@
       }
     ]
   },
+  "desk/tests/t_codex_bridge_host.py": {
+    "sha256": "cbd8327544a9a6e1e6c8c093501fc6896be7d394b8c0f35ee100d3057c6414a7",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "POSIX split roles only",
+        "cases": [
+          "VoiceHost.test_server_permissions"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_install_recovery31.py": {
+    "sha256": "6dfe56d1d892607d4924825f5326472feb0b13632503203dca10aa0e22cd20ea",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "Linux installer, image Python 3.11+",
+        "cases": [
+          "InstallRecovery.test_after_install_never_replaces_new_life_or_repeats_preparation",
+          "InstallRecovery.test_application_gap",
+          "InstallRecovery.test_configuration_gap",
+          "InstallRecovery.test_core_gap",
+          "InstallRecovery.test_database_gap",
+          "InstallRecovery.test_failed_prepare_and_created_container_resume_the_correct_phase",
+          "InstallRecovery.test_new_gui_install_without_an_archive_keeps_prewritten_configuration",
+          "InstallRecovery.test_pre_journal_established_transfer_still_updates_but_claim_alone_cannot_start",
+          "InstallRecovery.test_refuse_foreign_claim_project_or_existing_offline_installation",
+          "InstallRecovery.test_updater_has_the_lock_during_watch_but_not_plan"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_outbound31.py": {
+    "sha256": "c4a60b30879ae3d5eca898c657db85cb837ef4754fdf8c7b2ca183e6d88d5a3d",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "POSIX import and fsync",
+        "cases": [
+          "Bootstrap.test_publish_retries_between_stage_and_claim_without_overwriting_either",
+          "Bootstrap.test_source_importer_finishes_after_app_rename_and_preserves_later_life"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_return31.py": {
+    "sha256": "2e13b0a7e05048085715f4da60777c85e74aab3a4defbc6cdd0ba9459b5af472",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "server flock requires POSIX",
+        "cases": [
+          "Server.test_import_update_and_replacement_containers_cannot_race_fencing",
+          "Server.test_interrupted_after_first_stop_retries_owned_ids_only",
+          "Server.test_return_requires_visible_host_profile_but_stop_does_not",
+          "Server.test_transferred_profile_after_update_resume_with_new_snapshot_and_pristine"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_server_upgrade31.py": {
+    "sha256": "8d2ba21b893830d52498031ff21a4a7898daa9f62c33781e79e69045d8e935a7",
+    "skips": [
+      {
+        "platforms": ["darwin", "win32"],
+        "reason": "Linux server locks and receipts",
+        "cases": [
+          "Switching.test_changed_override_after_build_never_launches_another_reader",
+          "Switching.test_compose_memory_overlay_refused_before_backup_or_admission",
+          "Switching.test_duplicate_supervisor_never_unlinks_existing_lock",
+          "Switching.test_existing_offline_lease_blocks_both_backup_and_admission",
+          "Switching.test_failed_admission_blocks_installer_and_new_plans_until_verified_retry",
+          "Switching.test_failed_compose_up_leaves_created_container_for_rollback",
+          "Switching.test_foreign_partial_or_shadowed_code_mount_refused_before_build",
+          "Switching.test_host_consent_does_not_discard_rollback_in_progress",
+          "Switching.test_journal_failure_does_not_start_a_switch",
+          "Switching.test_new_reader_mismatch_rolls_back_before_launch",
+          "Switching.test_no_memory_restore_on_rollback_even_when_old_health_fails",
+          "Switching.test_recovery_after_image_cleanup_keeps_verified_rollback_running",
+          "Switching.test_recovery_between_server_renames_preserves_pending_stop",
+          "Switching.test_rollback_health_cannot_certify_wrong_image",
+          "Switching.test_sql_readers_from_release_not_edits_and_cold_backup",
+          "Switching.test_transfer_lock_and_return_fence_block_new_plan",
+          "Switching.test_unknown_or_stale_image_aborts_before_stop",
+          "Switching.test_unwritten_rollback_keeps_image_for_replayed_life_check"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_vps_transfer_0511.py": {
+    "sha256": "f49cc19d12b51c88cea637b44d86e6dfe72737c63d12d95387a24a36cac3eff9",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "real rename/fsync/import transaction belongs to Linux stand",
+        "cases": [
+          "ImportRecovery.test_missing_reader_blocks_life_before_first_rename"
+        ]
+      }
+    ]
+  },
   "live/test_addressed_active_fifo.py": {
     "sha256": "daf81a40f2121aaba63436ce157596b3817957186b86548c583ce1408efbdc66",
     "skips": [
@@ -150,7 +252,7 @@
     ]
   },
   "live/test_forge_critic_crash.py": {
-    "sha256": "f94758e6586f6763c28c68458b8bf2150814c76bf474803ad29ed3b9abbff72a",
+    "sha256": "f9b943d6c37669c397bc9505cc680233130e1a91308f100c25a43eb5682d187f",
     "skips": [
       {
         "platforms": ["darwin", "win32"],

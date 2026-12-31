@@ -227,6 +227,31 @@ async fn http_json_preserves_parallel_tools_unknown_usage_and_failure() {
         .unwrap();
     assert_eq!(output["choices"][0]["finish_reason"], "stop");
     assert!(output.get("usage").is_none());
+    // A provider cap is terminal even with previously streamed tool items.
+    // Neither a partial request nor its author may be committed as success.
+    for stream in [false, true] {
+        *wire.lock().unwrap() = sse(vec![
+            tool("call_a", "alpha", "{}"),
+            json!({"type":"response.incomplete","response":{"model":"gpt-6.2-sol",
+                "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                "usage":{"input_tokens":11,"output_tokens":4},"service_tier":"priority"}}),
+        ]);
+        let mut capped = body.clone();
+        capped["stream"] = json!(stream);
+        let raw = client.post(format!("{url}/v1/chat/completions")).json(&capped)
+            .send().await.unwrap().text().await.unwrap();
+        assert_eq!(raw.matches("data: [DONE]").count(), usize::from(stream));
+        let end: Value = if stream {
+            decoded_chat_events(&raw).pop().unwrap()
+        } else {
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(end["choices"][0]["finish_reason"], "length");
+        assert_eq!(end["usage"]["completion_tokens"], 4);
+        assert_eq!(end["service_tier"], "priority");
+        assert!(end["choices"][0]["message"]["tool_calls"].is_null());
+        assert!(end.get("relay_served_model").is_none());
+    }
     relay_task.abort();
     upstream_task.abort();
     chat_completions::set_test_upstream_url(None);
@@ -316,7 +341,6 @@ async fn json_error_keeps_legacy_diagnosis_and_typed_attempts_out_of_assistant_t
         let event: ResponseEvent = serde_json::from_value(raw).unwrap();
         let response = crate::chat_response::json_response(
             futures::stream::iter(vec![Ok(event)]),
-            "gpt-5.6-sol".into(),
         );
         let bytes = axum::body::to_bytes(response.into_body(), 100000)
             .await
@@ -773,7 +797,14 @@ async fn astra_media_parallel_calls_and_terminal_contract_through_both_http_mode
             } else {
                 vec![serde_json::from_str(&raw).unwrap()]
             };
-            assert!(out.iter().all(|e| e["model"] == "gpt-6.3-astra"));
+            assert!(out[..out.len() - 1].iter().all(|e| e["model"] == "" && e.get("relay_served_model").is_none()));
+            let end = out.last().unwrap();
+            if success {
+                assert_eq!(end["model"], "gpt-6.3-astra");
+                assert_eq!(end["relay_served_model"], end["model"]);
+            } else {
+                assert!(end.get("relay_served_model").is_none());
+            }
             assert_eq!(
                 out.iter().filter(|e| e["usage"].is_object()).count(),
                 usize::from(success)

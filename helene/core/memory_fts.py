@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import memory_provenance
+import forks_runtime
+import frame_language
 
 SCHEMA_VERSION = "praxis.memory.fts.v8"
 _LOCK = threading.RLock()
@@ -219,6 +221,8 @@ def _recover_stale_refresh_claims(*, memory_dir: Path) -> None:
                 os.close(fd)
 
 def request_refresh(*, memory_dir: Path, reason: str = "explicit-recall") -> bool:
+    if forks_runtime.active() is not None:
+        return False
     path = _refresh_request_path(Path(memory_dir))
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,6 +240,8 @@ def request_refresh(*, memory_dir: Path, reason: str = "explicit-recall") -> boo
     except OSError: return False
 
 def refresh_requested(*, memory_dir: Path) -> bool:
+    if forks_runtime.active() is not None:
+        return False
     request = _refresh_request_path(Path(memory_dir))
     for path in [request, *request.parent.glob("recall_refresh.claim.*.json")]:
         try: data = json.loads(path.read_text(encoding="utf-8"))
@@ -252,6 +258,8 @@ def refresh_requested(*, memory_dir: Path) -> bool:
 
 def claim_refresh_request(*, memory_dir: Path) -> Path | None:
     """Claim a request and retain shared builder ownership until ack/restore."""
+    if forks_runtime.active() is not None:
+        return None
     fd = acquire_builder_lock(memory_dir=memory_dir)
     if fd is None:
         return None
@@ -827,6 +835,12 @@ def index_runs_enabled() -> bool:
         "1", "true", "yes", "on"}
 
 
+def require_legacy() -> None:
+    if forks_runtime.active() is not None:
+        from forks_legacy import offline
+        raise RuntimeError(offline())
+
+
 def iter_sources(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
                  include_runs: bool | None = None) -> list[Source]:
     """Return a stable, explicit list of canonical sources eligible for recall.
@@ -834,6 +848,7 @@ def iter_sources(*, base: Path, memory_dir: Path, skills_dir: Path | None = None
     `include_runs=None` — спросить рычаг `index_runs_enabled()`; явное значение —
     как раньше (автоматический путь передаёт False сам).
     """
+    require_legacy()
     if include_runs is None:
         include_runs = index_runs_enabled()
     base, memory_dir = Path(base), Path(memory_dir)
@@ -851,6 +866,10 @@ def iter_sources(*, base: Path, memory_dir: Path, skills_dir: Path | None = None
         if event_id in current_life_event_ids
         and memory_provenance.event_automatic_recall_allowed(row)
     )
+    # Only affected groups depend on Life as well as their own archive. Do
+    # not re-tokenize every group on every conversation message.
+    import forks_file_view
+    group_versions, held = forks_file_view.recall_state(memory_dir)
     if memory_dir.exists():
         for path in _memory_files(memory_dir, "*.md", include_runs=include_runs):
             if (not path.is_file() or not _inside(path, memory_dir)
@@ -908,7 +927,10 @@ def iter_sources(*, base: Path, memory_dir: Path, skills_dir: Path | None = None
                     "automatic_event_ids": automatic_life_event_ids,
                     "current_event_ids": current_life_event_ids,
                     "current_event_digest": current_life_event_digest,
+                    "held_life_ids": held,
                 } if kind == "life_event" else None)
+                if kind == 'group_message' and path in group_versions:
+                    meta = {'file_pins': group_versions[path]}
                 rows.append(Source(path, _rel(path, base), kind, visibility, meta))
         # Inventory history is canonical JSON rather than JSONL.  Index only the
         # newest timestamped snapshot per device: CURRENT.{json,md} are derived
@@ -1110,6 +1132,8 @@ def _stream_windows(rows: list[dict]) -> list[dict]:
                                           for r in bucket) else head.get("visibility")),
             "automatic_eligible": all(bool(r.get("automatic_eligible")) for r in bucket),
         })
+        if any('_display_text' in r for r in bucket):
+            out[-1]['_display_text'] = '\n'.join(r.get('_display_text', r['text']) for r in bucket)
         bucket, size = [], 0
     for row in rows:
         text = str(row.get("text") or "")
@@ -1223,8 +1247,19 @@ def _current_group_rows(path: Path, *, cooperative: bool = False) -> tuple[list[
     # unknown-topic marker can arrive after the archived original, too.
     deleted = {mid for (_, mid), (_, item) in latest.items()
                if item.get("kind") == "deletion"}
-    return [item for (_, mid), (_, item) in latest.items()
-            if mid not in deleted or item.get("kind") == "deletion"], corrupt
+    current = [item for (_, mid), (_, item) in latest.items()
+               if mid not in deleted or item.get("kind") == "deletion"]
+    # Explicit recall rebuilds candidate windows from this same stream. A Life
+    # deletion need not have touched the archive or the stale FTS index at all.
+    import group_context as gc
+    if path.parent.parent == gc.GROUPS_DIR:
+        from forks_file_view import for_peer
+        peer = next((r['peer_id'] for r in current if r.get('peer_id')), None)
+        if peer and gc.archive_path(peer) == path:
+            pins = for_peer(peer)
+            if pins:
+                current = [gc._file_view(pins, item) for item in current]
+    return current, corrupt
 
 
 def _source_chunks(source: Source) -> tuple[list[dict], int]:
@@ -1407,6 +1442,10 @@ def _project_stream(source: Source, numbered: Iterable[tuple[int, str]],
             continue
         if source.kind == 'run_event':
             meta = item.get('metadata')
+            if (item.get('projection') == 'memory_navigate' or
+                    isinstance(meta, dict) and meta.get('projection') == 'memory_navigate'):
+                # Keep the receipt but never turn a lookup or script copy into another hit.
+                continue
             if (item.get('projection') == 'desk' or
                     isinstance(meta, dict) and meta.get('projection') == 'desk'):
                 desk_seen = True
@@ -1460,6 +1499,15 @@ def _project_stream(source: Source, numbered: Iterable[tuple[int, str]],
             "supersedes": supersedes, "entities": _json_entities(item),
             "desire_id": str(item.get("desire_id") or ""),
         }
+        # A localized warning is proof metadata, not part of the original:
+        # do not index it, let it change window boundaries or let a language
+        # change hide a valid hit. Only show it on the freshly elected row.
+        if source.kind == 'group_message' and item.get('disputed'):
+            import group_context
+            row['_display_text'] = group_context._archive_warning(item) + text
+        elif source.kind == 'life_event' and event_id in ((source.meta or {}).get('held_life_ids') or ()):
+            from forks_file_view import life_notice
+            row['_display_text'] = life_notice() + text
         if source.kind == "computer_event" and automatic_text != text:
             rows.append({
                 **row, "chunk_key": f"{key}:explicit", "text": text,
@@ -1481,6 +1529,10 @@ def _source_snapshot(source: Source) -> str:
     # Refresh old group projections on the next maintenance pass even if
     # their archive bytes did not change. Other source snapshots stay valid.
     kind = "group_message.v2" if source.kind == "group_message" else source.kind
+    if source.kind == 'group_message' and (source.meta or {}).get('file_pins'):
+        kind += ':' + source.meta['file_pins']
+    if source.kind == 'life_event' and (source.meta or {}).get('held_life_ids'):
+        kind += ':held:' + hashlib.sha256(json.dumps(sorted(source.meta['held_life_ids'])).encode()).hexdigest()
     return f"{kind}\x00{stat.st_size}\x00{stat.st_mtime_ns}"
 
 
@@ -1598,9 +1650,11 @@ def _insert_source(db: sqlite3.Connection, source: Source, memory_dir: Path,
     return len(chunks), corrupt
 
 
+@frame_language.pinned
 def rebuild(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
             db_path: Path | None = None) -> dict:
     """Atomically rebuild the disposable database from canonical sources."""
+    require_legacy()
     base, memory_dir = Path(base), Path(memory_dir)
     path = Path(db_path) if db_path is not None else _db_path(memory_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1772,6 +1826,7 @@ def _meta(path: Path) -> dict[str, str]:
         return {}
 
 
+@frame_language.pinned
 def ensure(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
            db_path: Path | None = None, sources: list[Source] | None = None) -> dict:
     """`sources` — уже сделанная перепись корпуса, если она у вызывающего есть.
@@ -1780,6 +1835,7 @@ def ensure(*, base: Path, memory_dir: Path, skills_dir: Path | None = None,
     и `search` делал его дважды: здесь и в `_canonical_candidates`. Умолчание `None`
     сохраняет прежнее поведение для всех, кто зовёт `ensure` в одиночку.
     """
+    require_legacy()
     path = Path(db_path) if db_path is not None else _db_path(Path(memory_dir))
     if sources is None:
         sources = iter_sources(base=Path(base), memory_dir=Path(memory_dir),
@@ -2040,9 +2096,10 @@ def _explicit_source(rel: str, *, base: Path, memory_dir: Path,
             kind, visibility = selected
             meta = None
             if kind == "life_event":
+                import forks_file_view
                 evidence = memory_provenance.claim_evidence_index(resolved_memory)
-                meta = {"current_event_ids": frozenset(
-                    evidence.get("current_event_ids") or ())}
+                meta = {"current_event_ids": frozenset(evidence.get("current_event_ids") or ()),
+                        "held_life_ids": forks_file_view.recall_state(resolved_memory)[1]}
             return Source(path, rel, kind, visibility, meta)
     return None
 
@@ -2202,7 +2259,7 @@ def _select_explicit_lazily(*, base: Path, memory_dir: Path, skills_dir: Path | 
             continue
         if row.get("source_type") == "desire_event" and desire_id:
             seen_desires.add(desire_id)
-        selected.append(row)
+        selected.append(dict(row, text=canonical[1].get('_display_text', row['text'])))
         if len(selected) >= cap:
             break
     for rel, (source, stamp) in checks.items():
@@ -2353,6 +2410,8 @@ def _build_source_rows(source: "Source", memory_dir: Path) -> list[dict]:
             "text": text,
             "_mtokens": match_tokens,
         })
+        if '_display_text' in chunk:
+            out[-1]['_display_text'] = chunk['_display_text']
     return out
 
 
@@ -2377,6 +2436,8 @@ def _automatic_canonical_chunks(*, base: Path, memory_dir: Path,
         if source.kind == "life_event":
             current_digest = str((source.meta or {}).get("current_event_digest") or "")
             snapshot = f"{snapshot}\x00current:{current_digest}"
+        if (source.meta or {}).get('held_life_ids') or (source.meta or {}).get('file_pins'):
+            snapshot += '\x00notice:' + frame_language.language()
         cached = _CANON_CACHE.get(source.rel)
         if cached is not None and snapshot and cached[0] == snapshot:
             source_rows = cached[1]
@@ -2535,7 +2596,7 @@ def _automatic_search(query: str, *, base: Path, memory_dir: Path,
         refs = json.loads(row["refs_json"] or "[]")
         supersedes = json.loads(row["supersedes_json"] or "[]")
         out.append({
-            "id": f"{row['path']}#{row['chunk_key']}", "text": row["text"],
+            "id": f"{row['path']}#{row['chunk_key']}", "text": row.get('_display_text', row['text']),
             "source": row["source"], "path": row["path"],
             "lexical": round(score / strongest, 6), "source_type": row["source_type"],
             "visibility": row["visibility"], "automatic_eligible": True,
@@ -2611,6 +2672,7 @@ def _audit_transport_hits(query: str, *, base: Path, memory_dir: Path,
     return hits
 
 
+@frame_language.pinned
 def search(query: str, *, base: Path, memory_dir: Path, skills_dir: Path | None = None,
            limit: int = 30, scope: str = "owner", purpose: str = "explicit",
            db_path: Path | None = None) -> list[dict]:
@@ -2628,6 +2690,11 @@ def search(query: str, *, base: Path, memory_dir: Path, skills_dir: Path | None 
     skills_dir = Path(skills_dir) if skills_dir is not None else None
     purpose = ("automatic" if purpose == "automatic"
                else "audit" if purpose == "audit" else "explicit")
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_legacy
+        return forks_legacy.search(store, query, base=base, memory_dir=memory_dir,
+                                   skills_dir=skills_dir, limit=limit, scope=scope, purpose=purpose)
     if purpose == "automatic":
         return _automatic_search(
             query, base=base, memory_dir=memory_dir, skills_dir=skills_dir,
@@ -2753,9 +2820,14 @@ def _canonical_journal_upsert_source(path: str | Path, *, base: Path,
     )
 
 
+@frame_language.pinned
 def upsert(path: str | Path, *, base: Path, memory_dir: Path,
            skills_dir: Path | None = None, db_path: Path | None = None) -> dict:
-    """Refresh one eligible source; rebuild if the database is absent or incompatible."""
+    """Point refresh in active mode; only offline legacy can rebuild a missing index."""
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_legacy
+        return forks_legacy.upsert(store, path, base=base, memory_dir=memory_dir)
     base, memory_dir = Path(base), Path(memory_dir)
     database = Path(db_path) if db_path is not None else _db_path(memory_dir)
     current = _meta(database)

@@ -188,12 +188,11 @@ def exercise(base, phase):
             assert row['status'] == 'waiting' and not row['run_ids']
             assert row['continuity']['report_required'] is True
 
-        # Lost the processed ACK after both acceptances: new run and new call IDs,
-        # same note and slots. A third case or a rejected retry are both wrong.
+        # A lost inbox ACK after both acceptances must not create another
+        # model turn. Its decisions could differ even with stable case slots.
         ack.unlink()
-        responses.extend([accept('retry-'), accepted('retry-')])
-        assert runner._replay_unclaimed_notes(processed) == [ack.name.removesuffix('.done')]
-        assert not errors and not responses and seen[2][0].run_id != origin.run_id, errors
+        assert runner._replay_unclaimed_notes(processed) == []
+        assert ack.exists() and not errors and not responses and len(seen) == 2, errors
         assert cards() == original
         assert sum(r['text'] == REQUEST for r in desk.rows()) == 1
 
@@ -208,7 +207,7 @@ def exercise(base, phase):
         assert TOPIC in frame, frame[-1000:]
         assert 'work_frame' in frame and all(row['id'] in frame for row in original.values())
         runner._cases_due()
-        assert not errors and len(seen) == 6 and cards() == original, errors
+        assert not errors and len(seen) == 4 and cards() == original, errors
         file = base / DOCUMENT
         file.parent.mkdir(parents=True)
         file.write_bytes(DATA)

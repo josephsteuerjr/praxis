@@ -1,5 +1,3 @@
-# ⚠ ИЗДАНИЕ: затравка будильника без рода («Твоя просьба разбудить себя…») — как все
-# тексты издания (keat_live, agent.legacy_seed). Её стенд ждал «Ты просила…».
 """Scheduled-wake KEAT adapter regressions; no provider or live filesystem."""
 import asyncio
 import copy
@@ -20,6 +18,7 @@ import tasks
 
 class ScheduledWakeCaptureTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(agent.frame_language.use('ru'))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.policy_path = Path(self.tmp.name) / 'policy.json'
@@ -65,7 +64,7 @@ class ScheduledWakeCaptureTests(unittest.TestCase):
         task = self._task()
         state, seed = live.adopt_scheduled_wake(task)
         self.assertIsNotNone(state)
-        self.assertEqual(seed, 'Твоя просьба разбудить себя вот с чем: wake seed\n\n[твой будильник]')
+        self.assertEqual(seed, 'wake seed\n\n[расписание: wake, author=praxis]')
         self.assertIs(state, state)
         self.assertEqual(len(state.ledger.snapshot()['receipts']), 1)
         self.assertIsNone(live.capture_scheduled_wake(task, 'another rendering of the same intent'))
@@ -76,6 +75,7 @@ class ScheduledWakeCaptureTests(unittest.TestCase):
         self.assertIsNone(live.capture_scheduled_wake(legacy))
 
     def test_message_receipt_authorizes_the_reassessment_seed(self):
+        self.enterContext(agent.frame_language.use('en'))
         task = {
             'id': '0badf00d', 'kind': 'message', 'goal': 'birthday body',
             'target': '@friend_fixture', 'target_id': 4242,
@@ -150,7 +150,7 @@ class ScheduledWakeCaptureTests(unittest.TestCase):
         selected = []
 
         def voice(seed, history, **kwargs):
-            self.assertEqual(seed, 'Твоя просьба разбудить себя вот с чем: wake seed\n\n[твой будильник]')
+            self.assertEqual(seed, 'wake seed\n\n[расписание: wake, author=praxis]')
             state = agent._KEAT_CAPTURE_STATE.get()
             messages = [{'role': 'user', 'content': seed}]
             with live.bind_turn(state, messages):
@@ -369,8 +369,7 @@ class ScheduledWakeCaptureTests(unittest.TestCase):
              patch.object(agent, '_self_intent_eligible', return_value=False):
             self.assertEqual(agent.wake_turn('wake seed', source_id=task), 'answer')
         self.assertEqual(voice.call_args.args[0],
-                         'Твоя просьба разбудить себя вот с чем: wake seed\n\n'
-                         '[твой будильник; Telegram открыт — связь живая]')
+                         'wake seed\n\n[расписание: wake, author=praxis; Telegram открыт — связь живая]')
 
     def test_agent_uses_preissued_state_without_runtime_recapture(self):
         state = live.capture_scheduled_wake({'task_id': '1234abcd', 'occurrence': 'one-shot'}, 'seed')

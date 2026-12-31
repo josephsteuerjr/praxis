@@ -255,8 +255,9 @@ def fresh(package:Path,new:Path,data:Path,*,extensions=None,launch=True,progress
     if prepared and new!=package:raise ValueError('Prepared application must stay in its selected folder')
     from localharness.package_notice import read
     prior=read(new/'python-migration.json')
+    if data.is_relative_to(new) or (data_exact and new.is_relative_to(data)):
+        raise ValueError('Keep the data and program folders separate')
     if data_exact:
-        if data==new or new.is_relative_to(data):raise ValueError('Data folder must not contain the program')
         recorded=prior.get('kind')=='fresh' and prior.get('new_root')==str(new) and str(data) in prior.get('data_paths',[])
         if prior.get('data_paths') and not recorded:raise ValueError('Этот мастер уже привязан к другой папке данных; выбери новую рабочую папку')
         if connect_data:

@@ -18,12 +18,20 @@ def check(browser, lang, theme, dist, output):
     page.on('console', lambda msg: errors.append(msg.text) if msg.type == 'error' else None)
     page.set_default_timeout(7000)
     page.add_init_script('''
+      if (window.SpeechSynthesis) SpeechSynthesis.prototype.speak = () => {};
       window.WebSocket = class {constructor(){window.channel = this;}};
       window.DESK_CONFIG_OVERRIDE = {agent:'Jarvis',base:location.origin,key:'',lang:navigator.language,
         local_agent:!location.search.includes('remote')};
       window.owner = {agent_id:'one',supported:true,pid:42,runner_alive:true,stopped:false};
-      window.__HELENE__ = {shell:'python',platform:'windows',win(){},async invoke(cmd) {
+      window.retries = [];
+      window.__HELENE__ = {shell:'python',platform:'windows',win(){},async invoke(cmd,args) {
         if(cmd==='owner_state') return structuredClone(owner);
+        if(cmd==='memory_upgrade_retry') {
+          retries.push(args);
+          if (retries.length === 1) return {ok:false};
+          delete owner.startup.memory_upgrade;
+          return {ok:true};
+        }
         if(cmd==='config_load') return {config:{agent:{name:'Jarvis',frame_language:'zh'},mode:'local'}};
         if(cmd==='app_info') return {platform:'windows',version:'3.7.1'};
         if(cmd==='agents_list') return [];
@@ -74,6 +82,22 @@ def check(browser, lang, theme, dist, output):
 
     verify(words['shell.connecting'], 'off')
     expect(page.locator('#head-title')).to_have_text('Jarvis')
+    # Startup progress is a native observation, before any /state or heartbeat.
+    page.evaluate("owner.startup={state:'starting',phase:'code',elapsed:2,memory_upgrade:{state:'running',percent:37,stage:'import'}}")
+    verify(words['memory.upgrade.running'].replace('{percent}', '37'), 'live')
+    expect(pill.locator('.state-dot')).to_be_hidden()
+    assert text.evaluate("e => getComputedStyle(e).getPropertyValue('--memory-progress')") == '37%'
+    assert text.evaluate("e => getComputedStyle(e).backgroundSize") == '100% 2px'
+    assert text.evaluate('e => e.scrollWidth <= e.clientWidth')
+    page.screenshot(path=output / f'memory-{lang}.png')
+    page.set_viewport_size(dict(width=375, height=800))
+    page.locator('#head').screenshot(path=output / f'memory-narrow-{lang}.png')
+    assert text.evaluate('''e => e.scrollWidth <= e.clientWidth &&
+        e.getBoundingClientRect().bottom <= e.closest('#head').getBoundingClientRect().bottom''')
+    page.set_viewport_size(dict(width=1280, height=800))
+    page.evaluate('owner.startup.memory_upgrade.percent=81')
+    verify(words['memory.upgrade.running'].replace('{percent}', '81'), 'live')
+    no_restart()
     page.evaluate("owner.startup={state:'starting',phase:'recovery',elapsed:17}")
     phase = words['supervisor.startup.elapsed'].replace('{phase}', words['supervisor.startup.recovery']).replace('{seconds}', '17')
     verify(phase, 'live')
@@ -109,6 +133,20 @@ def check(browser, lang, theme, dist, output):
     page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
     verify(words['status.online'], 'ok')
     no_restart()
+    assert not text.evaluate("e => getComputedStyle(e).getPropertyValue('--memory-progress')")
+    page.evaluate("owner.startup.memory_upgrade={state:'failed',percent:0,stage:'deferred'}")
+    offer = page.locator('.memory-notice')
+    retry = offer.get_by_role('button', name=words['memory.upgrade.retry'])
+    expect(offer).to_contain_text(words['memory.upgrade.failed'])
+    expect(retry).to_be_visible()
+    verify(words['status.online'], 'ok')
+    page.screenshot(path=output / f'memory-retry-{lang}.png')
+    retry.click()
+    expect(page.locator('#toast')).to_have_text(words['memory.upgrade.unconfirmed'])
+    retry.click()
+    expect(page.locator('#toast')).to_have_text(words['memory.upgrade.queued'])
+    expect(offer).to_be_hidden()
+    assert page.evaluate('retries') == [{'agent_id': 'one'}] * 2
     # A fresh file is not proof that its PID belongs to this process.
     state['runner']['pid'] = 41
     refresh()
@@ -169,7 +207,9 @@ def check(browser, lang, theme, dist, output):
               return a.width>=24 && a.left>=r.left && a.right<=r.right && a.top>=r.top && a.bottom<=r.bottom &&
                  b.contains(document.elementFromPoint(a.x+a.width/2,a.y+a.height/2));})];
         }''')
-        assert (size[0] == (84 if width < 370 else 52) and size[1] <= 1 and min(size[2:4]) >= 40
+        # A complete short label (e.g. Chinese 已暂停) needs less than 40 px.
+        assert (size[0] == (84 if width < 370 else 52) and size[1] <= 1 and size[2] >= 40
+                and size[3] >= min(40, text.evaluate('e => e.scrollWidth')) > 0
                 and size[4:] == [9, True]), (width, size)
     page.locator('.top-tools [data-view=skills]').click()
     expect(head.locator('.tool-back')).to_be_visible()
@@ -186,17 +226,19 @@ def check(browser, lang, theme, dist, output):
     no_restart()
     assert not errors, errors
     page.close()
-    print(f'{lang} {theme}: recovery, late poll, PID mismatch, stopped, reader error, idle, model, tool, sleep, pause, offline, stop, remote; layout OK')
+    print(f'{lang} {theme}: memory upgrade + retry, recovery, late poll, PID mismatch, stopped, reader error, idle, model, tool, sleep, pause, offline, stop, remote; layout OK', flush=True)
 
 
 if __name__ == '__main__':
     output = Path(sys.argv[1])
     output.mkdir(exist_ok=True, parents=True)
     dist = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else DESK / 'app/dist'
+    channel = sys.argv[3] if len(sys.argv) > 3 else ('msedge' if sys.platform == 'win32' else None)
     with sync_playwright() as w:
-        browser = w.chromium.launch(channel='msedge') if sys.platform == 'win32' else w.chromium.launch()
+        browser = w.chromium.launch(channel=channel,
+                                    args=['--disable-audio-output', '--mute-audio', '--disable-background-mode'])
         try:
-            for lang, theme in [('ru', 'dark'), ('fr', 'light')]:
+            for lang, theme in [('ru', 'dark'), ('fr', 'light'), ('en', 'light'), ('zh', 'dark')]:
                 check(browser, lang, theme, dist, output)
         finally:
             browser.close()

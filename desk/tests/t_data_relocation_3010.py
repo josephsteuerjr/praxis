@@ -25,6 +25,84 @@ class DataRelocation(unittest.TestCase):
         plan=transfer.plan(self.rows,self.source,self.destination,self.new,self.old,self.receipt)
         return transfer.prepare(plan,self.receipt,lambda row:None)
 
+    def mark(self,tree,mode=b'active\n'):
+        marker=tree/'memory/.state/forks.mode'
+        marker.parent.mkdir(parents=True,exist_ok=True);marker.write_bytes(mode)
+        return marker
+
+    def test_active_primary_refused_before_transfer_receipt(self):
+        marker=self.mark(self.source)
+        with self.assertRaises(RuntimeError):self.prepare()
+        self.assertEqual(marker.read_bytes(),b'active\n')
+        self.assertFalse(self.destination.exists());self.assertFalse(self.receipt.exists())
+
+    def test_nested_enrollment_checked_at_plan_and_again_before_copy(self):
+        nested=self.source/'nested';nested.mkdir()
+        self.rows.append({'relative':'agents/nested/helene.json','tree':str(nested),'value':{}})
+        plan=transfer.plan(self.rows,self.source,self.destination,self.new,self.old,self.receipt)
+        self.assertEqual(len(plan['roots']),1)
+        marker=self.mark(nested)
+        with self.assertRaises(RuntimeError):transfer.prepare(plan,self.receipt,lambda row:None)
+        with self.assertRaises(RuntimeError):transfer.plan(self.rows,self.source,self.destination,self.new,self.old,self.receipt)
+        self.assertFalse(self.destination.exists());self.assertFalse(self.receipt.exists())
+        self.assertEqual(marker.read_bytes(),b'active\n')
+
+    def test_rolled_back_nested_profile_requires_compatible_core_and_keeps_source(self):
+        nested=self.source/'nested';marker=self.mark(nested,b'legacy\n')
+        self.rows.append({'relative':'agents/nested/helene.json','tree':str(nested),'value':{}})
+        (self.new/'app/localharness').mkdir(parents=True)
+        (self.new/'app/localharness/life_storage.py').touch()
+        with self.assertRaises(RuntimeError):self.prepare()
+        (self.new/'tree').mkdir();(self.new/'tree/forks_service.py').touch()
+        result=self.prepare()
+        self.assertEqual((self.destination/marker.relative_to(self.source)).read_bytes(),b'legacy\n')
+        final=transfer.retire_sources(result,startup_proof={'tree':str(self.destination)})
+        self.assertEqual(final['state'],'source_retained');self.assertEqual(final['removed_sources'],[])
+        self.assertIn(str(nested),final['errors'])
+        self.assertEqual(marker.read_bytes(),b'legacy\n')
+        self.assertEqual((self.source/'memory/history.jsonl').read_bytes(),self.history)
+
+    def test_offline_copy_checks_nested_profile_before_backup_or_preservation(self):
+        from localharness import app_migration
+        nested=self.source/'nested';marker=self.mark(nested)
+        write(self.old/'helene.json',{'tree':str(self.source),'code':'code'})
+        write(self.old/'agents/nested/helene.json',{'tree':str(nested),'code':'code'})
+        with patch.object(app_migration,'snapshot') as backup,patch.object(app_migration,'preserve_source') as copy:
+            with self.assertRaises(RuntimeError):app_migration.prepare(self.old,self.new,self.destination)
+        backup.assert_not_called();copy.assert_not_called()
+        self.assertEqual(marker.read_bytes(),b'active\n')
+        self.assertFalse((self.new/'python-migration.json').exists())
+
+    def test_attach_rechecks_selected_tree_before_portable_retirement(self):
+        import t_migration_clean_windows_2810 as fixtures
+        from localharness import migration_lifecycle as lifecycle,source_update_host
+        old,new=fixtures.CleanMigration().fixture(self.base/'attachment')
+        original=(old/'helene.json').read_bytes()
+        def stop(_old):
+            self.mark(self.source,b'rollback\n')
+            return {}
+        with patch.object(source_update_host,'verified_runtime',return_value={}), \
+             patch.object(lifecycle,'uninstaller_for',return_value=None,create=True), \
+             patch.object(lifecycle,'stop',side_effect=stop) as stopped,patch.object(lifecycle,'quiescent'), \
+             patch.object(lifecycle,'cleanup_installation') as cleanup,patch.object(lifecycle,'remove_program') as remove:
+            with self.assertRaises(RuntimeError):installation.run(new,new,old=old,data=self.source,launch=False)
+        stopped.assert_called_once_with(old);cleanup.assert_not_called();remove.assert_not_called()
+        self.assertEqual((old/'helene.json').read_bytes(),original)
+        self.assertTrue((old/'code/agent.py').is_file());self.assertFalse((new/'helene.json').exists())
+
+    def test_incompatible_attachment_never_uninstalls_or_binds_existing_data(self):
+        import t_migration_clean_windows_2810 as fixtures
+        from localharness import migration_lifecycle as lifecycle,source_update_host
+        old,new=fixtures.CleanMigration().fixture(self.base/'attachment')
+        marker=self.mark(self.source,b'legacy\n')
+        with patch.object(source_update_host,'verified_runtime',return_value={}), \
+             patch.object(lifecycle,'uninstaller_for',return_value=['fixture'],create=True), \
+             patch.object(lifecycle,'uninstall_before_attach',create=True) as uninstall,patch.object(lifecycle,'stop') as stop:
+            with self.assertRaises(RuntimeError):installation.run(new,new,old=old,data=self.source,launch=False)
+            with self.assertRaises(RuntimeError):installation.run(new,new,data=self.source,launch=False)
+        uninstall.assert_not_called();stop.assert_not_called()
+        self.assertEqual(marker.read_bytes(),b'legacy\n');self.assertFalse((new/'helene.json').exists())
+
     def test_verified_copy_keeps_original_until_new_application_proves_destination(self):
         result=self.prepare()
         self.assertEqual((self.destination/'memory/history.jsonl').read_bytes(),self.history)

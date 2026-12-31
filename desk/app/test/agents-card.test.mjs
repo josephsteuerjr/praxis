@@ -331,12 +331,12 @@ const soulParts = (soulBox) => soulBox.children; // [label, pick, textarea, warn
   assert.equal(kill.hidden, false);
   const killField = kill.children[1];
   type(killField, "не-тот-id");
-  btnByText(kill.children[2], "Удалить навсегда").click();
+  btnByText(kill.children[2], "Убрать из списка").click();
   await tick();
   assert.ok(!shellCalls.some(([c]) => c === "agent_remove"), "нечёткий id обязан не пустить удаление");
   assert.match(toastText(), /Не совпало/);
   type(killField, "MIRA"); // регистр не должен спасать от опечатки наоборот
-  btnByText(kill.children[2], "Удалить навсегда").click();
+  btnByText(kill.children[2], "Убрать из списка").click();
   await tick();
   assert.deepEqual(shellCalls.find(([c]) => c === "agent_remove")[1], { id: "mira" });
   // Фикс-волна 06.10 (F5): путь чердака — из ответа agent_remove (attic);
@@ -368,7 +368,7 @@ const soulParts = (soulBox) => soulBox.children; // [label, pick, textarea, warn
   type(kill.children[1], "mira");
   shellErrors.agent_remove = new Error("агент уже перенесён в чердак C:\\install\\agents-attic\\mira; выбор не очищен");
   agentsFixture = { agents: [agentsFixture.agents[0]], current: "main" };
-  btnByText(kill.children[2], "Удалить навсегда").click();
+  btnByText(kill.children[2], "Убрать из списка").click();
   await tick();
   await tick();
   assert.match(toastText(), /уже перенесён в чердак/);

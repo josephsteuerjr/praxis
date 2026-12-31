@@ -13,9 +13,60 @@ class Deferred(InterruptedError):
     """Existing owner intent/work keeps this prepared installation unstarted."""
 
 
+def _admit_previous(old):
+    """A launcher is not a recovery tool for a still-pending update."""
+    from .app_migration import discover
+    from .python_archive_update import require_idle_data
+    from .python_source_updater import active_update
+    from .runner_startup import committed_program
+    if active_update(old).exists() or not committed_program(old):
+        raise RuntimeError('Finish or recover the existing update before opening this archive')
+    marker = read(clean_update.plain(old/'portable-program.json'))
+    if marker.get('moving'):
+        raise RuntimeError('Finish the existing profile transfer before opening this archive')
+    for row in discover(old)['agents']:
+        tree = clean_update.plain(row['tree'])
+        require_idle_data(tree)
+        prior = marker.get('profiles', {}).get(row['relative'])
+        if prior and row['value'].get('mode') != 'remote':
+            identity = read(tree/'memory/.control/profile-identity.json')
+            if not prior.get('id') or prior['id'] != identity.get('id'):
+                raise ValueError('Previous profile identity changed; reconnect it explicitly')
+
+
+def _adopt_previous(program):
+    """Join only the source captured when the private generation was created.
+
+    Never feed a legacy Downloads folder to archive discovery/retirement. A
+    partial preparation can retry from the same old owner; an established
+    private installation never imports settings from that owner again.
+    """
+    from . import portable_seed
+    if (program/'portable-program.json').exists():
+        return
+    old = portable_seed.previous(program)
+    if old is None:
+        return
+    from python_migrate import installation_lock
+    from .first_start import receipt
+    with installation_lock(program, timeout_sec=30):
+        if (any(clean_update.plain(path).exists() for path in (
+                program/'python-migration.json', program/'portable-program.json'))
+                or (clean_update.plain(receipt(program)).exists() and not portable_seed.connected(program))):
+            return
+        _admit_previous(old)
+        value = clean_update.prepare(old, program, seed_adoption=True)
+        # Also repairs a crash between sidecar and note publication.
+        if not (program/'python-migration.json').exists():
+            write(program/'python-migration.json', value['note'])
+
+
 def pending(program, operation=''):
     program = clean_update.plain(program)
-    note = read(clean_update.plain(program/'python-migration.json'))
+    path = clean_update.plain(program/'python-migration.json')
+    if not operation and not path.exists():
+        _adopt_previous(program)
+    note = read(path)
     if note.get('clean_switch') != clean_update.FORMAT or note.get('state') != 'prepared':
         return None
     if operation and note.get('id') != operation:
@@ -26,6 +77,10 @@ def pending(program, operation=''):
     value = read(clean_update.plain(prepared_install_path(program)))
     old, program = clean_update.roots(note['old_root'], program)
     clean_update.identity(old, program, value)
+    if note.get('seed_adoption'):
+        from . import portable_seed
+        if note.get('remove_old') is not False or portable_seed.previous(program) != old:
+            raise ValueError('Private startup belongs to another installation')
     def preparation(item):
         return {key: field for key, field in item.items()
                 if key not in ('app_retirement', 'startup_handoff')}
@@ -39,9 +94,24 @@ def pending(program, operation=''):
     return value
 
 
-def _check_stop(program, old=None, automatic=False):
+def _exit_snapshot(program):
+    """An Exit published while a manual launch waits is a new instruction."""
+    from . import session_exit
+    from .portable_profile import digest
+    result = {}
+    for path in [session_exit.path(program), *session_exit.profile_paths(program)]:
+        try:
+            info = clean_update.plain(path).stat()
+            result[path] = (info.st_dev, info.st_ino, info.st_mtime_ns, digest(path))
+        except FileNotFoundError:
+            continue
+    return result
+
+
+def _check_stop(program, old=None, automatic=False, *, control_only=False, prior_exit=None):
     from . import owner_stop, session_exit
-    if (owner_stop.stopped() or session_exit.requested(program)
+    if (owner_stop.stopped() != control_only
+            or (session_exit.requested(program) and (not prior_exit or _exit_snapshot(program) != prior_exit))
             or (automatic and old is not None and session_exit.requested(old))):
         raise Deferred('Owner Stop/Exit retains the prepared update for a later launch')
 
@@ -81,42 +151,111 @@ def _settings_bindings(old, program, value):
             raise ValueError('Incoming selected profile differs from the admitted retention path')
 
 
-def _refresh_settings(old, program, value):
+def _settings_files(root):
     from .essential_backup import configs
-    from .program_state import directory
-    from .python_source_updater import prepared_install_path
-    from .private_files import write_private
     from .component_store import PINS
+    return [*configs(root), *(root/name for name in
+            ('agent-default.json', 'window-preferences.json', 'owner-stop.json', PINS))]
+
+
+def _settings_snapshot(root):
+    from .portable_profile import digest
+    return {path.relative_to(root).as_posix():digest(path) for path in _settings_files(root)
+            if clean_update.plain(path).is_file()}
+
+
+def require_current_settings(old, program, note, *, partial=False):
+    """After relocation, neither replay OLD over NEW nor retire changed OLD."""
+    from .program_state import directory
+    from .essential_backup import load
+    journal = clean_update.plain(directory(program, 'clean-settings', create=False)/note['id']/'refresh.json')
+    if not journal.exists():
+        return  # Legacy producers did not record a settings refresh.
+    saved = load(journal)
+    if (saved.get('id') != note['id'] or saved.get('old') != str(old) or saved.get('new') != str(program)
+            or saved.get('state') != 'committed'):
+        raise ValueError('Settings refresh differs from the committed clean handoff')
+    if 'source' not in saved:
+        return  # A legacy refresh saved incoming preimages only.
+    current = _settings_snapshot(old)
+    # A previous rmtree may have removed some files. Never forgive a new
+    # file, or any change to a surviving one, on a cleanup retry.
+    expected = saved['source']
+    if not isinstance(expected, dict) or (current != expected and not (partial and current.items() <= expected.items())):
+        raise ValueError('Previous settings changed after handoff; both installations retained')
+    return current
+
+
+def retain_legacy_settings(old, program, note):
+    """No OLD receipt: preserve divergent settings, never replay them over NEW."""
+    import hashlib
+    from .portable_profile import digest, peer_root
+    from .private_files import write_private
+    current = _settings_snapshot(old)
+    for relative, expected in current.items():
+        incoming = clean_update.plain(program/relative)
+        if incoming.is_file() and digest(incoming) == expected:
+            continue
+        target = clean_update._outside(peer_root()/'legacy-settings'/expected/relative, old, program)
+        if not target.exists():
+            data = clean_update.plain(old/relative).read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError('Previous settings changed during retirement; both installations retained')
+            write_private(target, data)
+        if digest(target) != expected:
+            raise ValueError('Retained previous settings differ; both installations retained')
+        note.setdefault('retained_settings', {})[relative] = str(target)
+    return current
+
+
+def _refresh_settings(old, program, value):
+    import hashlib
+    from .program_state import directory
+    from .private_files import write_private
+    from . import agents
     folder = clean_update.plain(directory(program, 'clean-settings')/value['note']['id'])
     journal = clean_update.plain(folder/'refresh.json')
     previous = read(journal)
     binding = {'id':value['note']['id'], 'old':str(old), 'new':str(program)}
     if previous and any(previous.get(key) != item for key, item in binding.items()):
         raise ValueError('Settings refresh belongs to another clean handoff')
-    if previous.get('state') == 'committed':
-        return clean_update.identity(old, program, read(clean_update.plain(prepared_install_path(program))))
+    # A committed refresh is not a relocation receipt. OLD may have been
+    # reopened and edited after a crash between preparation and the first move.
+    snapshot = _settings_snapshot(old)
     _settings_bindings(old, program, value)
-    paths = [*configs(program), *(program/name for name in
-             ('agent-default.json', 'window-preferences.json', 'owner-stop.json', PINS))]
+    active, held = agents.update_roster(old)
+    if held and not active and not value['note'].get('seed_adoption'):
+        raise RuntimeError('No active profile can confirm migration; resume a returned profile before updating')
+    paths = _settings_files(program)
     allowed = {path.relative_to(program).as_posix() for path in paths}
     if not previous:
         previous = dict(binding, state='retaining', files=[path.relative_to(program).as_posix()
                         for path in paths if clean_update.plain(path).is_file()])
         write(journal, previous)
-    for relative in previous['files']:
+    # Keep the original incoming copy forever. On retry a different draft
+    # or a newly created file in NEW also deserves a preimage before recopy.
+    current = {path.relative_to(program).as_posix() for path in paths if clean_update.plain(path).is_file()}
+    for relative in sorted(current.union(previous['files'])):
         if relative not in allowed:
             raise ValueError('Settings preimage escaped the selected configurations')
         source = clean_update.plain(program/relative)
         target = clean_update.plain(folder/'incoming'/relative)
+        if target.exists() and relative not in current:
+            continue
+        data = source.read_bytes()
+        if target.exists() and target.read_bytes() != data:
+            target = clean_update.plain(folder/'retries'/hashlib.sha256(data).hexdigest()/relative)
         if not target.exists():
-            write_private(target, source.read_bytes())
+            write_private(target, data)
     # Same operation, exact data destinations and the existing path-rebinding
     # transform. Legacy preparations need no new baseline to retain preimages.
     primary = Path(value['note']['data_paths'][0])
     retained = next((item for item in value['moves'] if primary.is_relative_to(item['target'])), None)
     attached = Path(retained['source'])/primary.relative_to(retained['target']) if retained else primary
     value = clean_update.prepare(old, program, refresh=True, attached_data=attached)
-    write(journal, dict(previous, state='committed'))
+    if snapshot != _settings_snapshot(old):
+        raise ValueError('Previous settings changed during clean preparation; retry before moving data')
+    write(journal, dict(previous, state='committed', source=snapshot))
     return value
 
 
@@ -216,6 +355,7 @@ def _relocation_snapshot(old, program, value):
             for ref in export_references(owner)['pins'].values():
                 if _reference(ref).is_relative_to(old):
                     raise ValueError('Retained component still belongs to the former programme')
+    require_current_settings(old, program, value['note'])
     return True
 
 
@@ -295,6 +435,17 @@ def handoff(program, operation='', *, timeout=30, automatic=False):
         yield False
         return
     old, program = clean_update.roots(value['old'], value['new'])
+    from . import owner_stop
+    # Allow a manual control window to reach Resume, never clear Stop or
+    # launch an automatic update. A new Stop during ordinary startup defers.
+    adopting = bool(value['note'].get('seed_adoption'))
+    control_only = adopting and not automatic and owner_stop.stopped()
+    # A bound private session can exit before the UI acknowledges migration.
+    # Only Host.run clears its intent, after admitting the manual replacement.
+    prior_exit = None
+    if (adopting and not automatic and os.environ.get('HELENE_RECOVERY_AUTOMATIC') != '1'
+            and clean_update.plain(program/'portable-program.json').is_file()):
+        prior_exit = _exit_snapshot(program)
     old_target = clean_update.plain(Path(value['note']['old_data_paths'][0])/'memory/.control/desktop-session.json')
     targets = {clean_update.plain(Path(data)/'memory/.control/desktop-session.json')
                for data in [*value['note']['old_data_paths'], *value['note']['data_paths']]}
@@ -326,7 +477,7 @@ def handoff(program, operation='', *, timeout=30, automatic=False):
             yield True
             return
         value = pending(program, operation)
-        if value is None:
+        if value is None or bool(value['note'].get('seed_adoption')) != adopting:
             raise ValueError('Prepared clean startup changed while waiting')
         fresh_targets = {clean_update.plain(Path(data)/'memory/.control/desktop-session.json')
                          for data in [*value['note']['old_data_paths'], *value['note']['data_paths']]}
@@ -360,24 +511,32 @@ def handoff(program, operation='', *, timeout=30, automatic=False):
                     raise RuntimeError('Active installer has not completed its data handoff')
             yield True
             return
-        _check_stop(program, old, automatic)
+        if not prior_exit or state == 'alive':
+            _check_stop(program, old, automatic, control_only=control_only)
         if state == 'alive':
+            if control_only:
+                raise RuntimeError('Exit the previous Hélène window before reopening this archive. Stop remains active.')
             _settings_bindings(old, program, value)
             if session_host.control_path(old) != old_target:
                 raise ValueError('Previous selected data differs from the prepared migration')
             _exit_old(old, program, value, descriptor, timeout, automatic)
-            staged = False  # The current OLD owner remains settings authority.
+            staged = _relocation_snapshot(old, program, value)
         else:
             _quiet(old, value)
             staged = _relocation_snapshot(old, program, value)
             if not staged:
                 _settings_bindings(old, program, value)
-        _check_stop(program, old, automatic)
         if not staged:
+            prior_exit = None
+            _check_stop(program, old, automatic, control_only=control_only)
+            if adopting:
+                _admit_previous(old)
             value = _refresh_settings(old, program, value)
-        _check_stop(program, old, automatic)
+        _check_stop(program, old, automatic, control_only=control_only, prior_exit=prior_exit)
         clean_update.relocate(old, program, value)
-        note = dict(value['note'], app_retirement=True,
+        note = dict(value['note'], app_retirement=not adopting,
                     startup_handoff={key: descriptor.get(key) for key in ('pid', 'birth', 'generation')})
         write(program/'python-migration.json', note)
+        if adopting:
+            _check_stop(program, old, automatic, control_only=control_only, prior_exit=prior_exit)
         yield True

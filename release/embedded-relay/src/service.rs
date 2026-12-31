@@ -85,7 +85,6 @@ pub struct Relay {
     events: Arc<Mutex<VecDeque<Value>>>,
     settings: Mutex<Settings>,
     _lock: fs::File,
-    _lease: Option<fs::File>,
     draining: std::sync::atomic::AtomicBool,
 }
 
@@ -108,7 +107,6 @@ fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
 
 impl Relay {
     pub async fn new() -> Result<Arc<Self>> {
-        let lease = crate::update::running_lease()?;
         let config = Arc::new(Config::load()?);
         fs::create_dir_all(&config.codex_home)
             .context("Relay data directory is not writable; set RELAY_AUTH_DIR")?;
@@ -150,7 +148,6 @@ impl Relay {
             events: Arc::new(Mutex::new(VecDeque::new())),
             settings: Mutex::new(settings),
             _lock: lock,
-            _lease: lease,
             draining: false.into(),
         }))
     }
@@ -190,7 +187,7 @@ impl Relay {
             let config = Arc::new(settings.config(&self.state.config));
             let mut state = self.state.clone();
             state.config = config.clone();
-            let app = app_router(state).merge(control);
+            let app = crate::serving_router(state, port).merge(control);
             private_json(&descriptor(&self.state.config.codex_home), &address)?;
             let (shutdown, receive) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(async move {
@@ -214,11 +211,14 @@ impl Relay {
     // Unlike a manual stop, an update must wait for every response body,
     // including slow SSE streams. Do not hold the mutex needed by control clients.
     pub async fn drain_for_update(&self) -> Result<bool> {
-        if self.login_state.lock().await.pending {
-            bail!("Сначала завершите вход");
-        }
         let server = {
             let mut running = self.running.lock().await;
+            // Serialize the pending check and transition to draining with
+            // begin_login_with_method, including requests from the CLI.
+            let _login = self.login_task.lock().await;
+            if self.login_state.lock().await.pending {
+                bail!("Сначала завершите вход");
+            }
             if self
                 .draining
                 .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -368,6 +368,9 @@ impl Relay {
     ) -> Result<()> {
         self.state.accounts.auth_home(slot)?;
         let mut task = self.login_task.lock().await;
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("Устанавливается обновление");
+        }
         if task.as_ref().is_some_and(|t| !t.is_finished()) {
             bail!("A login is already in progress; finish or cancel it first");
         }
@@ -477,17 +480,18 @@ impl Relay {
                 {
                     use std::os::windows::process::CommandExt;
                     std::process::Command::new("rundll32.exe")
+                        .env_remove("PRAXIS_VOICE_KEY")
                         .args(["url.dll,FileProtocolHandler", &url])
                         .creation_flags(0x08000000)
                         .spawn()?;
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    std::process::Command::new("open").arg(&url).spawn()?;
+                    std::process::Command::new("open").env_remove("PRAXIS_VOICE_KEY").arg(&url).spawn()?;
                 }
                 #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    std::process::Command::new("xdg-open").arg(&url).spawn()?;
+                    std::process::Command::new("xdg-open").env_remove("PRAXIS_VOICE_KEY").arg(&url).spawn()?;
                 }
             }
             "logout" => {
@@ -646,7 +650,6 @@ mod tests {
         });
         let lock = fs::File::create(root.join("lock")).unwrap();
         Arc::new(Relay {
-            _lease: None,
             draining: false.into(),
             state: AppState {
                 api_key: Some(Arc::from("test-relay-client-key")),
@@ -691,6 +694,11 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(relay.start().await.is_err());
+        relay.state.accounts.stage_next_login(
+            crate::core::catalog::test_support::staged_login("primary", "during-drain"),
+        );
+        assert!(relay.begin_login("primary").await.is_err());
+        assert!(!relay.login_state.lock().await.pending);
         assert!(!drain.is_finished());
         stream.write_all(b"{}").await.unwrap();
         let mut rest = Vec::new();
@@ -1451,7 +1459,7 @@ pub async fn cli() -> Result<()> {
     }
     if matches!(action, "version" | "--version" | "-V") {
         println!(
-            "Praxis Relay {} (independent relay; Codex-compatible upstream protocol)",
+            "Praxis Relay {} (Hélène edition; Codex-compatible upstream protocol)",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());

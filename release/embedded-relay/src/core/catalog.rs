@@ -724,9 +724,9 @@ pub fn parse_catalog(raw: &Value) -> Result<Vec<CatalogModel>> {
 
 /// Build the OpenAI-shaped `/v1/models` document from a snapshot: listed models
 /// only, in priority order, with the backend's metadata beside the four
-/// standard fields. `meta.n_ctx_train` / `context_length` are the llama.cpp
-/// spellings that local-model client lanes read. `relay_catalog` carries the
-/// snapshot's own provenance: its source and the slot that fetched it.
+/// standard fields. Keep both Codex windows verbatim. Clients reading only
+/// `context_length` or `meta.n_ctx_train` need the advertised capacity, not
+/// the default. `relay_catalog` names the source and the slot that fetched it.
 pub fn model_list_from(snapshot: &CatalogSnapshot) -> ModelList {
     let created = chrono::Utc::now().timestamp();
     ModelList {
@@ -735,24 +735,29 @@ pub fn model_list_from(snapshot: &CatalogSnapshot) -> ModelList {
             .models
             .iter()
             .filter(|m| m.listed)
-            .map(|m| Model {
-                id: m.slug.clone(),
-                object: "model".to_string(),
-                created,
-                owned_by: "chatgpt".to_string(),
-                display_name: m.display_name.clone(),
-                context_window: m.context_window,
-                context_length: m.context_window,
-                max_context_window: m.max_context_window,
-                meta: m
+            .map(|m| {
+                // A missing, zero or contradictory maximum cannot shrink a known window.
+                let context_length = m
                     .context_window
-                    .map(|window| json!({ "n_ctx_train": window })),
-                input_modalities: m.input_modalities.clone(),
-                reasoning_efforts: m.reasoning_efforts.clone(),
-                service_tiers: m.service_tiers.clone(),
-                additional_speed_tiers: m.additional_speed_tiers.clone(),
-                default_reasoning_effort: m.default_reasoning_effort.clone(),
-                upgrade: m.upgrade.clone(),
+                    .max(m.max_context_window)
+                    .filter(|&window| window > 0);
+                Model {
+                    id: m.slug.clone(),
+                    object: "model".to_string(),
+                    created,
+                    owned_by: "chatgpt".to_string(),
+                    display_name: m.display_name.clone(),
+                    context_window: m.context_window,
+                    context_length,
+                    max_context_window: m.max_context_window,
+                    meta: context_length.map(|window| json!({ "n_ctx_train": window })),
+                    input_modalities: m.input_modalities.clone(),
+                    reasoning_efforts: m.reasoning_efforts.clone(),
+                    service_tiers: m.service_tiers.clone(),
+                    additional_speed_tiers: m.additional_speed_tiers.clone(),
+                    default_reasoning_effort: m.default_reasoning_effort.clone(),
+                    upgrade: m.upgrade.clone(),
+                }
             })
             .collect(),
         relay_catalog: Some(CatalogProvenance {
@@ -889,6 +894,43 @@ mod tests {
             snapshot.listed_slugs(),
             ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.4"]
         );
+    }
+
+    #[test]
+    fn client_windows_use_positive_catalog_capacity_without_rewriting_codex_fields() {
+        for (base, maximum, expected) in [
+            (json!(272000), json!(872000), Some(872000)),
+            (json!(500000), json!(872000), Some(872000)),
+            (json!(null), json!(960000), Some(960000)),
+            (json!(0), json!(960000), Some(960000)),
+            (json!(128000), json!(null), Some(128000)),
+            (json!(128000), json!(0), Some(128000)),
+            (json!(128000), json!(64000), Some(128000)),
+            (json!(128000), json!("960000"), Some(128000)),
+            (json!(128000), json!(-1), Some(128000)),
+            (json!(0), json!(0), None),
+            (json!(null), json!(null), None),
+        ] {
+            let raw = json!({"models": [{
+                "slug": "fixture", "context_window": base, "max_context_window": maximum
+            }]});
+            let snapshot = CatalogSnapshot {
+                models: parse_catalog(&raw).unwrap(),
+                source: CatalogSource::Live,
+                slot: Some("primary".into()),
+            };
+            let document = serde_json::to_value(model_list_from(&snapshot)).unwrap();
+            let row = &document["data"][0];
+            assert_eq!(row["context_window"].as_u64(), base.as_u64());
+            assert_eq!(row["max_context_window"].as_u64(), maximum.as_u64());
+            if let Some(window) = expected {
+                assert_eq!(row["context_length"], window, "{raw}");
+                assert_eq!(row["meta"]["n_ctx_train"], window, "{raw}");
+            } else {
+                assert!(row.get("context_length").is_none(), "{raw}");
+                assert!(row.get("meta").is_none(), "{raw}");
+            }
+        }
     }
 
     #[test]
@@ -1605,6 +1647,8 @@ pub(crate) mod test_support {
                         };
                         axum::Json(json!({"models": [{
                             "slug": model_for(&account), "visibility": "list", "priority": 1,
+                            "context_window": 272000,
+                            "max_context_window": if account == "acct-primary" { Some(872000) } else { None },
                             "service_tiers": service_tiers, "additional_speed_tiers": speed_tiers
                         }]}))
                         .into_response()

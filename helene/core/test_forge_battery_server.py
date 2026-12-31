@@ -37,9 +37,49 @@ class BoundBattery(unittest.TestCase):
         self.assertEqual(json.loads((unit/'result.json').read_text())['status'],'passed')
         return match.group(),unit
 
+    def test_stand_publishes_request_under_coordinator_mutex(self):
+        save = forge._atomic_json
+        locked = []
+        def capture(path, value):
+            if path.name == 'request.json' and value.get('status') == 'starting':
+                locked.append((forge._task_dir(self.tid)/'.mutation.lock').exists())
+            return save(path, value)
+        with mock.patch.object(forge, '_atomic_json', capture):
+            self.execute()
+        self.assertEqual(locked, [True])
+
+    def test_stand_rechecks_coordinator_control_before_reservation(self):
+        stand = self.plan['task_id']
+        parent = forge._task_dir(self.tid)
+        reserve = forge._reserve_verification
+        def pause(*args):
+            forge._atomic_json(parent / 'control.json', {'action': 'pause'})
+            return reserve(*args)
+        with mock.patch.object(forge, '_spawn_runner') as launch, \
+             mock.patch.object(forge, '_reserve_verification', side_effect=pause):
+            reply = forge.verify(stand, 'start', full=True)
+            self.assertIn(forge.frame_language.text('forge.workers.8', v1='pause'), reply)
+            launch.assert_not_called()
+        self.assertFalse(list(forge._task_dir(stand).glob('verifications/*/request.json')))
+
+    def test_stale_stand_does_not_revive_or_start(self):
+        folder, record = forge_review._record(self.tid, self.rid)
+        record['verification']['task_id'] = 'code-99999999'
+        forge_runtime.atomic_json(folder / 'record.json', record)
+        forge._save_task(dict(forge.get(self.tid), status='lost', lost_count=1))
+        with mock.patch.object(forge, '_spawn_runner') as launch:
+            reply = forge.verify(self.plan['task_id'], 'start', full=True)
+            self.assertIn(forge.frame_language.text('forge.review.stand_changed'), reply)
+            launch.assert_not_called()
+        self.assertEqual(forge.get(self.tid)['status'], 'lost')
+
     def test_actual_battery_attaches_exact_logs_to_fresh_critic_subject(self):
+        forge._save_task(dict(forge.get(self.tid), status='lost', lost_count=1))
         vid,unit=self.execute()
+        self.assertEqual(forge.get(self.tid)['status'], 'active')
+        forge._save_task(dict(forge.get(self.tid), status='lost', lost_count=2))
         bound=forge_battery.bind(self.tid,self.rid,vid,self.plan['candidate_sha256'])
+        self.assertEqual(forge.get(self.tid)['status'], 'active')
         self.assertTrue(bound['qualified']);self.assertGreater(bound['report']['tests_observed'],0)
         self.assertEqual(forge_battery.bind(self.tid,self.rid,vid,self.plan['candidate_sha256'])['report'],bound['report'])
         value=forge_review.prepare(self.tid,previous_review_id=self.rid)
@@ -103,15 +143,18 @@ class BoundBattery(unittest.TestCase):
         vid,_=self.execute();forge_battery.bind(self.tid,self.rid,vid,self.plan['candidate_sha256'])
         subject=forge_review.prepare(self.tid,merge_id=merged['id'])
         spawn=forge._spawn_runner
-        def critics(script,request,log):return spawn(Path(__file__).resolve(),request,log)
-        with mock.patch.object(forge,'_spawn_runner',side_effect=critics):
-            started=forge_review.start(self.tid,subject['id'],critics=2,max_iters=3)
-        review_tid=started['review_task_id']
+        writers = []
+        def critics(script, request, log):
+            pid = spawn(Path(__file__).resolve(), request, log)
+            writers.append(forge._RUNNERS[pid])
+            return pid
         try:
-            end=time.monotonic()+20
-            while time.monotonic()<end:
-                if all((forge._unit_dir(review_tid,'agents',u['id'])/'result.json').exists() for u in started['units']):break
-                time.sleep(.03)
+            with mock.patch.object(forge,'_spawn_runner',side_effect=critics):
+                started=forge_review.start(self.tid,subject['id'],critics=2,max_iters=3)
+            review_tid=started['review_task_id']
+            # The journal can still change after result.json appears. Wait for
+            # both real writers, not a 20-second poll on a loaded desktop.
+            self.assertEqual([proc.wait(timeout=90) for proc in writers], [0, 0])
             status=forge_review.status(self.tid,subject['id'])
             self.assertEqual(status['verdict'],'clear',status)
             self.assertTrue(status['tested_and_reviewed'])
@@ -120,10 +163,9 @@ class BoundBattery(unittest.TestCase):
             self.assertEqual(len({r['supervisor_pid'] for r in requests}),2)
             self.assertEqual(len({r['id'] for r in requests}),2)
         finally:
-            for u in started['units']:
-                req=forge_runtime._read(forge._unit_dir(review_tid,'agents',u['id'])/'request.json')
-                proc=forge._RUNNERS.get(req.get('supervisor_pid'))
-                if proc:proc.wait(timeout=10)
+            for proc in writers:
+                proc.wait(timeout=10)
+                forge._RUNNERS.pop(proc.pid, None)
 
 
 def process_critic(path):
@@ -150,7 +192,8 @@ def process_critic(path):
         elif n == 2:
             tool('review_note', dict(memo='checked candidate and evidence', findings=[], questions=[], answers=[]))
         else:
-            assert n == 3 and 'tools' not in kwargs
+            assert n == 3 and json.loads(kwargs['messages'][1]['content'])['verdict_due']
+            assert {t['function']['name'] for t in kwargs['tools']} == {'review_source', 'review_note'}
             text = json.dumps(dict(subject_sha256=request['self_review']['subject_sha256'], verdict='clear',
                                    summary='actual frozen-source and battery-log reads', findings=[], coverage=coverage))
         return ns(choices=[ns(message=ns(content=text, tool_calls=calls),

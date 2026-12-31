@@ -573,8 +573,14 @@ def finish(old,new,value,window,*,stopped=None):
     # Do not classify the NEW owner as an orphan of shared data during cleanup.
     backend.protected=[];backend.keep=[Path(p) for p in value['note']['data_paths']]
     backend.assert_quiet([old])
+    from . import portable_seed
+    if not portable_seed.activate(new,previous=old) and portable_seed.managed(old):
+        raise ValueError('Private update would retire the active working copy')
     backend.shortcuts([old],new)
     cleanup_work(new,value)
+    from .clean_update import attic_paths,preserve_attics
+    saved=preserve_attics(attic_paths(old),new,[old])
+    if saved and stopped and stopped():raise InterruptedError('Owner stopped before programme retirement')
     backend.remove(old)
     from .first_start import receipt,_write,cleanup_leftovers
     # 11.11 (the owner): protected files stay and are named instead of an administrator prompt.
@@ -584,6 +590,7 @@ def finish(old,new,value,window,*,stopped=None):
     _write(receipt(new),completed)
     note=read(new/'python-migration.json');note.update(state='retirement_incomplete' if leftovers else 'completed',
                                                        healthy_seconds=TRIAL_SECONDS,cleanup_errors=leftovers)
+    if saved:note['retained_attics']=saved
     write(new/'python-migration.json',note)
 
 

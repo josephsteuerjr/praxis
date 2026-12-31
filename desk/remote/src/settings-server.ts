@@ -20,6 +20,7 @@ import { el } from "../../ui-kit/window/lib";
 import { card } from "../../ui-kit/dom";
 import { serverAgentCard } from "./serveragent";
 import { serverSpeechCard } from "../../ui-kit/window/server-speech";
+import { serverVoiceFields } from './server-voice';
 import type { Config, Edition, EditionContext } from "../../ui-kit/window/views/settings-frame";
 
 /** Одна карточка вместо семи: где живёт агент и что остаётся здесь. */
@@ -41,7 +42,7 @@ export async function serverEdition({ draft, saved }: EditionContext): Promise<E
     // собственном конфиге на сервере (). Это не возвращение
     // карточек Элен: те правят файл рядом с окном через оболочку, которой здесь
     // нет вовсе.
-    cards: [card(uiText("ui.remote.src.settings.server.3b2f8c23dd"), box), serverAgentCard().el, serverSpeechCard()],
+    cards: [card(uiText("ui.remote.src.settings.server.3b2f8c23dd"), box), serverAgentCard(serverVoiceFields).el, serverSpeechCard()],
     // Подпись у изданий разная: здесь имена — подписи ОКНА, а не агента.
     namesHint:
       uiText("ui.remote.src.settings.server.705d43e97f"),

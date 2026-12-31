@@ -89,12 +89,13 @@ class JournalHealth(unittest.TestCase):
         self.assertEqual(life.iter_events(), self.rows[-1:])
         self.assertEqual(set(proof.claim_evidence_index(self.memory)['events']), {self.rows[-1]['id']})
         self.assertFalse(life._lookup_events(event_id=self.rows[0]['id']))
+        before = set(self.memory.rglob('*'))
         preview = self.preview()
         self.assertEqual(preview['status'], 'preview')
         self.assertEqual({issue['reason'] for issue in preview['issues']},
                          {'utf8_bom', 'joined_events', 'missing_final_lf'})
         self.assertEqual(self.path.read_bytes(), broken)
-        self.assertFalse((self.memory / '.state').exists())
+        self.assertEqual(set(self.memory.rglob('*')), before)
         applied = self.apply(preview)
         self.assertEqual(applied['status'], 'applied', applied)
         self.assertNotEqual(applied['token'], preview['token'])
@@ -131,7 +132,44 @@ class JournalHealth(unittest.TestCase):
         self.assertEqual(self.apply(self.preview())['status'], 'applied')
         self.assertEqual(life.iter_events(), [message])
 
+    def test_undo_from_file_mode_cannot_replace_an_enrolled_day(self):
+        self.path.write_bytes(self.clean[:-1])
+        applied = self.apply(self.preview())
+        self.assertEqual(applied['status'], 'applied')
+        for mode in (b'active\n', b'rollback\n'):
+            (self.memory / '.state/forks.mode').write_bytes(mode)
+            result = self.undo(applied)
+            self.assertEqual(result['reason'], 'offline_reconciliation_required')
+            self.assertFalse(result['changed'])
+            self.assertEqual(self.path.read_bytes(), self.clean)
+
+    def test_append_and_repair_obtain_local_lock_before_file_lease(self):
+        import forks_runtime
+        from contextlib import contextmanager
+        from concurrent.futures import ThreadPoolExecutor
+        lease = forks_runtime.legacy_write
+        observed = []
+
+        @contextmanager
+        def watch(root):
+            def available():
+                if not life._WRITE_LOCK.acquire(blocking=False):
+                    return False
+                life._WRITE_LOCK.release()
+                return True
+            with ThreadPoolExecutor(max_workers=1) as other:
+                observed.append(other.submit(available).result(timeout=5))
+            with lease(root):
+                yield
+
+        with patch.object(forks_runtime, 'legacy_write', watch):
+            life.append_event('note', text='direct', ts=4)
+            self.path.write_bytes(self.path.read_bytes()[:-1])
+            self.assertTrue(self.apply(self.preview())['ok'])
+        self.assertEqual(observed, [False, False])
+
     def test_invalid_or_ambiguous_never_gets_a_token(self):
+        before = set(self.memory.rglob('*'))
         for raw in (self.clean, self.clean[:-3], b'\xff\n', b'{"text":"oops"}\n',
                     self.a + self.a, self.a + self.b + self.c, self.a + b'garbage' + self.b,
                     self.a.replace(b'"meta":{}', b'"meta":{"x":1,"x":2}'),
@@ -143,7 +181,7 @@ class JournalHealth(unittest.TestCase):
                 self.path.write_bytes(raw)
                 self.assertNotIn('token', self.preview())
                 self.assertEqual(self.path.read_bytes(), raw)
-        self.assertFalse((self.memory / '.state').exists())
+        self.assertEqual(set(self.memory.rglob('*')), before)
 
     def test_same_size_edit_and_real_append_invalidate_preview_or_undo(self):
         self.path.write_bytes(self.clean[:-1])
@@ -195,6 +233,7 @@ class JournalHealth(unittest.TestCase):
         self.path.write_bytes(self.clean[:-1])
         other = self.base / 'unrelated'
         other.mkdir()
+        (self.memory / '.state').rename(self.base / 'saved-state')
         try:
             (self.memory / '.state').symlink_to(other, target_is_directory=True)
         except OSError as exc:

@@ -344,10 +344,14 @@ def build(source, work, output, version, target, inputs, fetch):
                 native.mkdir()
                 bootstrap = launcher(native)
         overlay, overlay_sha256 = dependency_overlay(donor, source, work, kind)
+        vps = os.environ.get('HELENE_VPS_RELAY')
+        if not vps and target != 'debian-x86_64':
+            raise ValueError('Set HELENE_VPS_RELAY to the Linux x64 relay from this same commit (release/README.md)')
         plan, changes, removed = portable_refresh.plan(
             donor, source, version, kind, expected_sha256=item["sha256"], frontend_receipt=receipt,
             verification_bundle=bundle, verification_sha256=bundle_hash, windows_bootstrap=bootstrap,
-            runtime_overlay=overlay, runtime_overlay_sha256=overlay_sha256, relay_dir=native_relay)
+            runtime_overlay=overlay, runtime_overlay_sha256=overlay_sha256, relay_dir=native_relay,
+            vps_relay_dir=Path(vps) if vps else native_relay)
         built = work / item["asset"].replace(inputs["version"], version, 1)
         portable_refresh.build(donor, built, plan, changes, removed, expected_plan=plan["sha256"])
     with zipfile.ZipFile(built) as z:

@@ -59,7 +59,31 @@ def window(life, place, rows):
     return kept[first:]
 
 
-def companion(life, place) -> str:
+def telegram_records(life, target, rooms, limit, *, proof=None):
+    """Filter before applying the budget: peer IDs are reused across accounts."""
+    from localharness.group_tape import archive_guard, direct_cut
+    with rooms._record_lock:
+        account = rooms.account
+        if not account:
+            return []  # No confirmed profile yet. Don't adopt an unscoped DM.
+        with archive_guard(rooms, account, str(target)) as revisions:
+            if proof is not None:
+                proof.update(direct_cut(rooms, str(target), revisions))
+            selected = []
+            for row in life.hot_records(target, None):
+                meta = row.get('meta') or {}
+                if meta.get('telegram_account') != account:
+                    continue
+                native, _, revision = str(row.get('source_id') or '').partition(':')
+                state = revisions.get(native)
+                if (revision == 'delete' or state and state != (0, 1) and (state[0] < 0 or state[1]
+                        or state[0] != meta.get('revision_order', 0))):
+                    continue
+                selected.append(row)
+            return selected[-limit:] if limit else selected
+
+
+def companion(life, place, *, telegram_rooms=None, proof=None) -> str:
     """Recent other half of the owner's main/Telegram conversation.
 
     Keep the current transcript and its continuation prefix unchanged. The
@@ -83,7 +107,23 @@ def companion(life, place) -> str:
     rows = []
     seen = set()
     for target in targets:
-        for row in life.hot_records(target, limit):
+        if target in main:
+            records = life.hot_records(target, limit)
+        elif telegram_rooms is not None:
+            if str(telegram_rooms.owner_id) != target:
+                continue
+            from deskd import freeze
+            if freeze.blocked(telegram_rooms.tree, target, account=telegram_rooms.account):
+                continue
+            selection = {}
+            records = telegram_records(life, target, telegram_rooms, limit, proof=selection)
+            if records and proof is not None:
+                proof.update(selection)
+        elif hasattr(life, 'botapi_archive_guard'):
+            continue  # Telegram disconnected; a numeric owner ID alone is not a profile.
+        else:
+            records = life.hot_records(target, limit)  # retained, pre-account Life trees
+        for row in records:
             if not str(row.get('line') or '').strip():
                 continue
             source = row.get('source_id') or row.get('id')

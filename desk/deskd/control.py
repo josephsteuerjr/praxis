@@ -159,6 +159,41 @@ def fold_bounds(room: str) -> tuple[int, int, int]:
 
 
 def _life_state(tree: Path, room: str) -> dict:
+    # This process does not own Life. Never report a legacy cursor as the
+    # current hot count during migration, after a refusal or under SQLite.
+    state = _state_dir(tree)
+    try:
+        try:
+            mode = (state / 'forks.mode').read_bytes()
+        except FileNotFoundError:
+            try:
+                if (state / 'forks.service').stat().st_size:
+                    return {}
+            except FileNotFoundError:
+                pass
+            if any((state / name).exists() for name in ('forks.epoch', 'forks.archive-only.json', 'forks.dated.json')):
+                return {}
+            mode = b'legacy\n'
+        if mode == b'active\n':
+            import sqlite3
+            from contextlib import closing
+            path = (state / 'forks2.sqlite3').resolve().as_uri() + '?mode=ro'
+            try:
+                with closing(sqlite3.connect(path, uri=True, timeout=0.1)) as db:
+                    db.execute('BEGIN')
+                    row = db.execute('SELECT incarnation,status FROM control WHERE id=1').fetchone()
+                    epoch = (state / 'forks.epoch').read_text('ascii').strip()
+                    if not re.fullmatch('[0-9a-f]{32}', epoch) or row != (epoch, 'ready'):
+                        return {}
+                    cut = db.execute('SELECT body FROM ev WHERE current=1 AND covered=0 AND '
+                                     'place=coalesce((SELECT place FROM route WHERE chat=?),?)', (room, room))
+                    return {'hot': [{'line': json.loads(body)['text']} for body, in cut]}
+            except (sqlite3.Error, KeyError, TypeError):
+                return {}
+        if mode != b'legacy\n':
+            return {}
+    except (OSError, ValueError):
+        return {}
     safe = re.sub(r"[^\w-]", "_", str(room)) or "chat"
     return _read(_state_dir(tree) / "life" / f"{safe}.json")
 

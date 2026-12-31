@@ -126,16 +126,18 @@ def _switches_open(base, control):
     return work.enabled() and events.enabled()
 
 
-def _allow(base, row, manager, *, require_open=False):
+def _allow(base, row, manager, *, require_open=False, record_hold=False):
     root = row["root_id"]
     if row.get("reconciliation"):
         return False
+    source_state = 'unverified'
     if row["durable_source"]:
         original = manager.manifest(row["source_run"])
+        source_state = original['status']
         ctx = original["context"]
         if (ctx["run_id"] != row["source_run"] or ctx["scope"] != row["address"]["scope"]
                 or str(ctx.get("origin_chat_id") or "") != row["address"]["chat"]
-                or original.get("status") not in work.run_manager.TERMINAL_STATUSES):
+                or source_state not in work.run_manager.TERMINAL_STATUSES):
             return False
         admission = getattr(manager, "admits_linked_source", None)
         if admission is not None:
@@ -146,6 +148,13 @@ def _allow(base, row, manager, *, require_open=False):
             return False
     # The sealed link may disappear or be replaced independently of the projection.
     if work._verified(work.task(base, root))["seal"] != row["start_seal"]:
+        return False
+    # A promised local report can only be delivered after a successful source
+    # turn. Do not start a private return that can never fulfill that promise.
+    # Only the two reservation paths, under the card lock, record a hold.
+    if row.get('report') and source_state != 'done':
+        if record_hold:
+            _uncertain(base, row, 'linked_source_' + source_state)
         return False
     control = Path(base) / "memory/.forge/tasks" / root / "control.json"
     if not _switches_open(base, control):
@@ -996,7 +1005,7 @@ def reserve(base, root, manager, wake_key):
     import work_exit
     with work.work_store._Lock(work._location(base, root)):
         row = work.read(base, root)
-        if row["phase"] in work.STOPPED or not _allow(base, row, manager):
+        if row["phase"] in work.STOPPED or not _allow(base, row, manager, record_hold=True):
             return None
         claim = row.get("claim")
         if not claim:
@@ -1040,10 +1049,13 @@ def created(base, root, manager, run_id):
                     "work stopped or receipt changed")
 
 
+@frame_language.pinned
 def _supplement_text(supplement):
     """One supplement message: the same machine receipts as the first bundle."""
+    from core.subagents import review_line
     payloads = [e.get("payload") or {} for e in supplement["events"]]
     note = "\n" + frame_language.text("work.extra") + " " + frame_language.text("work.return") + "\n"
+    note += ''.join(line + '\n' for p in payloads if (line := review_line(p)))
     return (note + "[receipts Forge events: schema in each record]\n"
             + json.dumps(payloads, ensure_ascii=False, separators=(",", ":"))
             + "\n" + SUPPLEMENT_MARK + supplement["bundle"])
@@ -1204,6 +1216,11 @@ def _answered_projection(manager, inline, fact, calls, request):
     return False
 
 
+def _review_preview(saved, inline, fact):
+    return (inline['origin']['tool'] == 'coding_review' and fact['kind'] == 'review'
+            and saved is not None and saved.ref['inline']['truncated'])
+
+
 def _inline_results(row, messages, manager, run_id, *, before=None, covered=None):
     """For admission and uncertainty, include every read in this tape, even a reread."""
     for key, item in row["results"].items():
@@ -1221,6 +1238,11 @@ def _inline_results(row, messages, manager, run_id, *, before=None, covered=None
                 # but neither partial form proves a full poll.
                 saved = _poll_artifact(manager, origin)
                 preview = inline.get("preview_only")
+                # The host can clip a full review after the durable poll. Admit its
+                # exact ResultRef as a preview, never as proof of a complete read.
+                if key not in covered and _review_preview(saved, inline, item['fact']):
+                    preview = True
+                    inline = dict(inline, preview_only=True)
                 work._check(item["fact"]["key"] == key and item["fact"]["root"] == row["root_id"]
                             and _exact_projection(saved, inline, item["fact"], messages, before)
                             and (preview or (key in covered and saved.ref["inline"]["truncated"])),
@@ -1791,7 +1813,8 @@ def _foreign_pending(manager, row, key):
         for cid, (_, request, output) in calls.items():
             if output is None and cid in started and _tool_blocks(
                     _artifact(path, request)["messages"], origin["call_id"]):
-                if inline.get("preview_only") and _answered_projection(manager, inline, item["fact"], calls, request):
+                preview = inline.get('preview_only') or _review_preview(_poll_artifact(manager, origin), inline, item['fact'])
+                if preview and _answered_projection(manager, inline, item["fact"], calls, request):
                     continue
                 # A concurrent pump must wait for the result. Do not leave
                 # a permanent problem on a healthy, still active request.

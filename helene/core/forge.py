@@ -1612,6 +1612,17 @@ def reconcile_submitted_tasks() -> int:
     return settled
 
 
+def _unit_last_trace(unit: Path) -> float:
+    last = 0.0
+    for name in ('request.json', 'events.jsonl', 'checkpoint.json', 'progress.json',
+                 'result.json', 'state.json', 'handoff.json', 'stop.json', 'stop-request.json'):
+        try:
+            last = max(last, (unit / name).stat().st_mtime)
+        except OSError:
+            pass
+    return last
+
+
 def _task_last_trace(task_id: str, task: dict) -> float:
     """Время последней рабочей записи. Само наблюдение liveness.json меняет mtime каталога.
     Удалённых операций отсюда не видно — это честно сказано в тексте пробуждения."""
@@ -1629,12 +1640,7 @@ def _task_last_trace(task_id: str, task: dict) -> float:
             continue
         try:
             for unit in base.iterdir():
-                for name in ("request.json", "events.jsonl", "checkpoint.json", "progress.json",
-                             "result.json", "state.json", "handoff.json", "stop.json", "stop-request.json"):
-                    try:
-                        stamps.append((unit / name).stat().st_mtime)
-                    except OSError:
-                        pass
+                stamps.append(_unit_last_trace(unit))
         except OSError:
             pass
     return max(stamps or [0.0])
@@ -1683,7 +1689,11 @@ def reconcile_lost_tasks() -> int:
                     continue
                 if not _wake_parse_iso(str(task.get("created") or "")):
                     continue        # возраста не знаем — молчим, а не выдумываем смерть
-                quiet_for = now - _task_last_trace(task_id, task)
+                # Only scan review links for otherwise abandoned coordinators.
+                # Their independent critics run under another task id.
+                import forge_activity
+                quiet_for = now - max(_task_last_trace(task_id, task),
+                                      forge_activity.review_trace(task_id, now))
                 if quiet_for < TASK_ABANDONED_SEC:
                     continue
                 live = [row for kind in ("agents", "processes", "verifications")
@@ -4853,6 +4863,31 @@ def verify(task_id: str, action: str = "plan", verification_id: str = "",
                             max_parallel, timeout, tail)
 
 
+def _reserve_verification(task, root, req, request):
+    # A stand may have a disjoint physical root. Serialize its first trace
+    # with the coordinator's last idle check, not with the whole process.
+    owner = task.get('coordinator_task_id')
+    rid = task.get('coordinator_review_id')
+    if owner or rid:
+        import forge_review
+        if not owner or not rid or owner == task['id']:
+            raise ValueError(frame_language.text('forge.review.stand_changed'))
+        forge_review._task_directory(owner)
+        with _task_mutation_lock(owner, timeout=1, create_task_dir=False):
+            folder, record = forge_review._record(owner, rid)
+            stand = record.get('verification') or {}
+            expected = str(folder / 'verification' / 'work')
+            if stand.get('task_id') != task['id'] or stand.get('root') != expected or str(root) != expected:
+                raise ValueError(frame_language.text('forge.review.stand_changed'))
+            # The first control check preceded planning and the parent mutex.
+            if reason := _admission_reason(owner):
+                raise ValueError(reason)
+            forge_review._resume_work(owner)
+            _atomic_json(req, request)
+            return
+    _atomic_json(req, request)
+
+
 @frame_language.pinned
 def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = "",
            commands: str = "", full: bool = False, max_parallel: int = 4,
@@ -4928,7 +4963,7 @@ def _verify_unlocked(task_id: str, action: str = "plan", verification_id: str = 
             "timeout": max(0, int(timeout or 0)), "created": _now(), "status": "starting",
         }
         req = d / "request.json"
-        _atomic_json(req, request)
+        _reserve_verification(task, root, req, request)
         try:
             pid = _spawn_runner(REPO / "forge_verify.py", req, d / "supervisor.log")
         except _RunnerStartedBeforeError as exc:

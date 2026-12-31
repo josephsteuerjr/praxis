@@ -53,6 +53,11 @@ class SpeechAssemblyServer(unittest.TestCase):
                      'installer/ЛИЦЕНЗИЯ.md', 'installer/THIRD-PARTY.md',
                      'installer/PYTHON-START-HERE.md','installer/PYTHON-LINUX-START-HERE.md'):
             put(self.desk, name)
+        put(self.desk.parent, 'RELEASE-ORIGIN.json', json.dumps({'version':'2.2.0','commit':'a'*40}).encode())
+        for name in ('resources/HELENE-MAP.md', 'installer/PYTHON-START-HERE.md', 'installer/PYTHON-MACOS-START-HERE.md'):
+            put(self.desk, name, (DESK / name).read_bytes())
+        for name in ('kit.py','build.py','source_archive.py','privacy.py','ci.py','ci_worker.py','README.md','inputs.json'):
+            put(self.desk.parent, 'release/' + name, (DESK.parent / 'release' / name).read_bytes())
         for name in ('speech_worker.py', 'speech_protocol.py', 'speech_encode.py'):
             put(self.desk, 'localharness/' + name, (DESK / 'localharness' / name).read_bytes())
         self.canonical = (DESK.parent / 'helene/core/xtts_tts_worker.py').read_bytes()

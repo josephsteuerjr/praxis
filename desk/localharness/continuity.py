@@ -221,7 +221,11 @@ class Continuity:
         @functools.wraps(original_persist)
         def persist(context, markdown):
             with owner_stop.LOCK:
-                if self._activation is not None or context.kind != 'chat_turn':
+                # Direct owner chat remains available during autonomy pause,
+                # even when the Window inbox binds its note to this run.
+                note = self._ingress.get()
+                if context.kind != 'chat_turn' or (self._activation is not None and not (
+                        note and note[0] == context.delivery_chat_id and transport.is_room(note[0]))):
                     owner_stop.require_admission()
                 return persist_admitted(context, markdown)
 

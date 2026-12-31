@@ -5,6 +5,8 @@ import { nativeError } from '../native-error';
 
 export interface Cfg {
   base: string;
+  /** Disposable native relay. Keep base itself as the remote identity and display address. */
+  transport_base?: string;
   key: string;
   agent?: string;
   /** Имя продукта для подписи и заголовка (хостинг издания к серверу — «Praxis»). */
@@ -15,6 +17,7 @@ export interface Cfg {
   needs_subscription_login?: boolean;
   local_agent?: boolean;
   discover_server?: boolean;
+  control_only?: boolean;
   lang?: 'ru' | 'en' | 'fr' | 'zh' | '';
   locales?: string[];
 }
@@ -76,8 +79,14 @@ if(electron?.shell==='python'){
  */
 export const inTauri = !!electron;
 
+export function channelBase(): string {
+  if (cfg.control_only || (cfg.discover_server && !cfg.transport_base && !originVerified))
+    throw new UiError(uiText("ui.ui.kit.window.api.52a1e5fc79"));
+  return cfg.transport_base || cfg.base || "";
+}
+
 export function channelURL(path: string): string {
-  const full = (cfg.base || "") + path;
+  const full = channelBase() + path;
   if (!cfg.key) return full;
   return full + (path.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(cfg.key);
 }
@@ -98,8 +107,7 @@ const url = channelURL;
  * надо экранировать как параметр, а не приклеивать к адресу.
  */
 export function mediaURL(rel: string): string {
-  const base = (cfg.base || "") + "/api/media?path=" + encodeURIComponent(rel);
-  return cfg.key ? base + "&key=" + encodeURIComponent(cfg.key) : base;
+  return url("/api/media?path=" + encodeURIComponent(rel));
 }
 
 export function artifactURL(rel: string, preview = false): string {
@@ -136,7 +144,7 @@ export function onConnection(fn: (ok: boolean) => void) {
 }
 
 function tunnelURL(): string {
-  const base = cfg.base || location.origin;
+  const base = channelBase() || location.origin;
   const ws = base.replace(/^http/, "ws") + "/tunnel";
   return cfg.key ? ws + "?key=" + encodeURIComponent(cfg.key) : ws;
 }
@@ -144,6 +152,7 @@ function tunnelURL(): string {
 let discovery:Promise<void>|null=null;
 let originVerified=false;
 async function discover() {
+  if(cfg.control_only)throw new UiError(uiText("ui.ui.kit.window.api.52a1e5fc79"));
   if(!cfg.discover_server||originVerified)return;
   if(!discovery)discovery=(async()=>{
     const result=await shell<{ok:boolean;base?:string;message?:string}>("server_transfer",{action:"locate",request:"{}"});
@@ -156,6 +165,7 @@ async function discover() {
 }
 
 export async function connect() {
+  if (cfg.control_only) return;
   try{await discover();}catch{for(const fn of connHandlers)fn(false);setTimeout(connect,4000);return;}
   let s: WebSocket;
   try {

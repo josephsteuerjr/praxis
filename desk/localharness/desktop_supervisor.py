@@ -95,7 +95,7 @@ class Coordinator:
     """Pure child-exit decision over complete, host-observed snapshots."""
     def __init__(self, roles: dict[str, str], *, allow_empty=False):
         if (not roles and not allow_empty) or any(not isinstance(key, str) or not key or role not in
-                            ("channel", "runner", "relay", "xtts") for key, role in roles.items()):
+                            ("channel", "runner", "relay", "xtts", "codex_voice") for key, role in roles.items()):
             raise ValueError("invalid child inventory")
         self.children = {key: ChildState(role) for key, role in roles.items()}
         self.last_seq = 0
@@ -255,6 +255,10 @@ def relay_spec(config: Path, cfg: dict, tree: Path, python: Path, *,
         env["RELAY_API_KEY"] = key
     env["RELAY_PYTHON"] = str(python)
     env.update(relay_environment(relay))
+    # Source-update review leases this same spec for text alone. Only the
+    # actual application owner configures a voice token and optional bridge.
+    from localharness.voice_bridge import scrub
+    scrub(env)
     argv = ((str(exe), "--minimized", "--start-api", "--config", str(config.resolve()))
             if os.name == 'nt' and exe.name.lower() == 'helene-relay.exe'
             else (str(exe), 'serve', '--headless'))
@@ -301,9 +305,12 @@ def _specs(config: Path, *, session_host: bool = False,
     session_keys=('HELENE_MIGRATION_SESSION_TREE','HELENE_MIGRATION_SESSION_JOB')
     for key in session_keys:common.pop(key,None)
     common.pop('HELENE_WINDOW_ROOT', None)
+    common.pop('HELENE_SUPERVISOR', None)
     if window_root is not None:common['HELENE_WINDOW_ROOT']=str(window_root.resolve())
     common.pop("PRAXIS_DESK_TOKEN", None)
     common.pop("RELAY_API_KEY", None)  # a sibling's ambient relay key is not this agent's authority
+    from localharness.voice_bridge import scrub
+    scrub(common)
     phone = cfg.get("phone") or {}
     lan = isinstance(phone, dict) and phone.get("enabled") is True and phone.get("mode") not in ("automatic","stable")
     channel_env = dict(common, HELENE_HOST="0.0.0.0" if lan else "127.0.0.1")
@@ -324,6 +331,14 @@ def _specs(config: Path, *, session_host: bool = False,
                                 allow_missing=True)
     if selected_relay is not None:
         specs[f"{agent_id}:relay"] = selected_relay
+        if not selected_relay.unavailable:
+            from localharness.voice_bridge import configure, launch
+            configure(selected_relay.env, cfg)
+            bridge = launch(selected_relay.env, cfg, settings=ambient)
+            if bridge is not None:
+                argv, bridge_env = bridge
+                specs[f'{agent_id}:codex_voice'] = Spec('codex_voice', tuple(argv), app.parent,
+                    bridge_env, tree / 'codex-voice.log', int(bridge_env['PRAXIS_VOICE_BRIDGE_PORT']))
         if selected_relay.unavailable and (cfg.get('relay') or {}).get('enabled') is True:
             # Keep the channel/settings usable without spawning a model against
             # a missing text transport. Image-only relay does not block text.
@@ -396,6 +411,31 @@ def _plans(config: Path, *, session_host: bool,
             plans[agent.id] = tree, specs
         except (OSError, ValueError, TypeError) as exc:
             print(f"[python-supervisor] agent {agent.id} refused: {exc}", file=sys.stderr, flush=True)
+    # A peer can inherit the main text endpoint, never its voice transport.
+    # Reserve channels first, then one Relay per port in roster order, then
+    # optional bridges. Do not let process startup timing choose a profile.
+    from localharness.voice_bridge import scrub
+    reserved = {spec.port: agent_id for agent_id, (_, group) in plans.items()
+                for spec in group.values() if spec.role == 'channel'}
+    for agent_id, (_, group) in plans.items():
+        key = f'{agent_id}:relay'
+        relay = group.get(key)
+        if relay is None or relay.unavailable:
+            continue
+        if relay.port in reserved:
+            scrub(relay.env)
+            group[key] = replace(relay, unavailable=(
+                f'Порт Relay {relay.port} занят профилем {reserved[relay.port]}. '
+                'Для отдельной подписки укажи другой порт Relay.'))
+            group.pop(f'{agent_id}:codex_voice', None)
+        else:
+            reserved[relay.port] = agent_id
+    for agent_id, (_, group) in plans.items():
+        bridge = group.get(f'{agent_id}:codex_voice')
+        if bridge and bridge.port in reserved:
+            del group[f'{agent_id}:codex_voice']
+        elif bridge:
+            reserved[bridge.port] = agent_id
     return plans
 
 
@@ -525,7 +565,7 @@ def _desktop_status(tree: Path, nonce: str, seq: int, ack: str | None,
 def run(config: Path, *, stop=None, session_host: bool = False,
         desktop_roster: bool = False, status_nonce: str | None = None,
         commands: Queue | None = None, runtime_program=None, environ=None,
-        status_observer=None) -> int:
+        status_observer=None, memory_upgrade=False) -> int:
     """Run one owner generation; errors never fall back to another spawner."""
     if os.name != 'nt' and not (sys.platform.startswith('linux') or sys.platform == 'darwin'):
         raise RuntimeError('Desktop child custody has no qualified adapter for this OS')
@@ -538,7 +578,15 @@ def run(config: Path, *, stop=None, session_host: bool = False,
     # GUI libraries mutate process-wide environment during initialization. They
     # are not configuration edits and must not retire a healthy agent generation.
     ambient = dict(os.environ if environ is None else environ)
+    ambient.pop('HELENE_MEMORY_UPGRADE', None)
     desired = _plans(config, session_host=session_host, desktop_roster=desktop_roster,environ=ambient,runtime_program=runtime_program)
+    # Keep the initial runner eligible on crash recovery. A later refresh can
+    # admit a returned profile with a separate readiness deadline; exclude it.
+    upgrades = {}
+    ordinary = memory_upgrade and desktop_roster and runtime_program is None
+    if ordinary:
+        upgrades = {key: spec for _, group in desired.values() for key, spec in group.items()
+                    if spec.role == 'runner' and not spec.unavailable}
     if desktop_roster:
         from localharness.program_state import directory
         # An installation outlives changes of the main profile's mode and data path.
@@ -614,7 +662,7 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                         changed = {key for key in old_specs.keys() | new_specs.keys()
                                    if old_specs.get(key) != new_specs.get(key)}
                         if (not changed or old_tree.resolve(strict=True) != new_tree.resolve(strict=True)
-                                or any(spec.role not in ('relay','channel') for key in changed
+                                or any(spec.role not in ('relay','channel','codex_voice') for key in changed
                                        for spec in (old_specs.get(key), new_specs.get(key)) if spec is not None)):
                             continue
                         for key in changed:
@@ -728,6 +776,8 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                     # A rival channel on this port means its runner owns the
                     # tree. A relay port belongs to a separate local service.
                     own_channel = key.split(":", 1)[0] + ":channel"
+                    if spec.role == 'codex_voice' and key.split(':', 1)[0] + ':relay' not in active:
+                        continue  # no private bridge for an unclaimed Relay port
                     if ((spec.role == "runner" and own_channel not in active and _port_busy(spec.port))
                             or (spec.role in ("channel", "relay") and _port_busy(spec.port))):
                         policy.children[key].retry_at = int((time.monotonic() - started) * 1000) + 20000
@@ -737,8 +787,21 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                         if spec.role == 'xtts':
                             # Fresh per physical spawn, not per config refresh.
                             argv.extend(('--generation', secrets.token_hex(16)))
-                        active[key] = JobChild.spawn(argv, cwd=spec.cwd, env=spec.env,
+                        env = spec.env
+                        if ordinary and spec.role == 'runner' and key not in upgrades:
+                            # The wizard or Add Agent can finish *after* the
+                            # owner starts. A new birth is not a VPS return.
+                            from localharness.package_notice import read
+                            ticket = read(Path(env['HELENE_CONFIG']).with_name('kit-birth.json'))
+                            if ticket.get('state') == 'prepared' and ticket.get('tree') == env['HELENE_TREE']:
+                                upgrades[key] = spec
+                        if upgrades.get(key) == spec:
+                            env = dict(env, HELENE_MEMORY_UPGRADE='1')
+                        active[key] = JobChild.spawn(argv, cwd=spec.cwd, env=env,
                                                      log=spec.log, stopped=stopped)
+                        if spec.role == 'relay':
+                            from localharness.voice_bridge import bind_relay
+                            bind_relay(env, active[key].pid)
                         print(f"[python-supervisor] {key} pid {active[key].pid}", flush=True)
                     except CustodyFault as exc:
                         uncertain = True

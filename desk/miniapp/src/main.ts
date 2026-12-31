@@ -1,5 +1,5 @@
 import { t as uiText } from "../../lang/lang";
-// Authenticate first, then load the exact desktop program and its settings.
+// Authenticate before loading either the desktop gateway or the VPS channel.
 import './styles.css';
 import { mountTelegramShell, type TelegramWebApp } from './telegram-shell';
 import { initializeLocale } from '../../lang/lang';
@@ -24,11 +24,32 @@ async function start() {
     note.textContent=uiText("ui.miniapp.src.main.7cb5154f85");
     const response=await fetch(base+'/pair/telegram',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:tg.initData})});
     if(!response.ok)throw Error(response.status===403?uiText("ui.miniapp.src.main.5fc728bc66"):uiText("ui.miniapp.src.main.786de8a37e"));
-    const paired=await response.json() as {key?:string;agent?:string};
+    const paired=await response.json() as {key?:string;agent?:string;server_channel?:boolean};
     if(!paired.key)throw Error(uiText("ui.miniapp.src.main.5aea4f0c9f"));
+    if(paired.server_channel===true){
+      // Only a signed server pairing selects direct mode. Never fall back on a
+      // desktop RPC error, and never install a desktop bridge on the VPS.
+      window.DESK_CONFIG_OVERRIDE={base,key:paired.key,agent:paired.agent,product:'Hélène',local_agent:false};
+      const [{setWebSettingsCards},{serverAgentCard},{serverVoiceFields},{serverSpeechCard}]=await Promise.all([
+        import('../../ui-kit/window/views/settings-frame'),import('../../remote/src/serveragent'),
+        import('../../remote/src/server-voice'),import('../../ui-kit/window/server-speech'),
+      ]);
+      setWebSettingsCards(()=>[serverAgentCard(serverVoiceFields).el,serverSpeechCard()]);
+    }else await configureDesktop(paired.key);
+    app.hidden=false;
+    await import('../../app/src/main');
+    login.remove();
+    tg.BackButton.onClick(()=>{
+      app.classList.remove('narrow-navigation','narrow-activity');
+      history.back();
+    });
+  }catch(error){app.hidden=true;note.textContent=error instanceof Error?error.message:String(error);starting=false;retry.disabled=false}
+}
+
+async function configureDesktop(key:string) {
     let selected=sessionStorage.getItem('helene.program.agent')||'';
     async function call(command:string,args:Record<string,unknown>) {
-      const result=await fetch(base+'/api/program/invoke',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+paired.key},body:JSON.stringify({command,arguments:args,...(selected?{agent:selected}:{})})});
+      const result=await fetch(base+'/api/program/invoke',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},body:JSON.stringify({command,arguments:args,...(selected?{agent:selected}:{})})});
       if(!result.ok)throw Error((await result.text()).trim()||uiText("ui.miniapp.src.main.ece9432817"));
       return result.json();
     }
@@ -59,7 +80,7 @@ async function start() {
     try{channel=await invoke('program_bootstrap')}
     catch(error){if(!selected)throw error;selected='';sessionStorage.removeItem('helene.program.agent');channel=await invoke('program_bootstrap')}
     selected=channel.agent_id;
-    window.DESK_CONFIG_OVERRIDE={...channel,base:base+channel.base,key:paired.key,product:'Hélène'};
+    window.DESK_CONFIG_OVERRIDE={...channel,base:base+channel.base,key,product:'Hélène'};
     initializeLocale(channel.lang);
     const appearance=await invoke('appearance_read') as {values:Record<string,string>;seen?:string};
     for(const [key,value] of Object.entries(appearance.values||{}))localStorage.setItem(key,value);
@@ -89,14 +110,6 @@ async function start() {
     const info=await invoke('app_info') as {platform?:string};
     Object.assign(window,{__HELENE__:{shell:'python',presentation:'miniapp',platform:info.platform||'',invoke,
       win(){/* Telegram owns this window. */}}});
-    app.hidden=false;
-    await import('../../app/src/main');
-    login.remove();
-    tg.BackButton.onClick(()=>{
-      app.classList.remove('narrow-navigation','narrow-activity');
-      history.back();
-    });
-  }catch(error){app.hidden=true;note.textContent=error instanceof Error?error.message:String(error);starting=false;retry.disabled=false}
 }
 retry.addEventListener('click',()=>void start());
 void start();

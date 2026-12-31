@@ -287,6 +287,10 @@ export interface Edition {
 
 export type EditionFactory = (ctx: EditionContext) => Promise<Edition>;
 
+// Channel-owned cards need no native config, shell or desktop Save action.
+let webCards: (() => HTMLElement[]) | undefined;
+export function setWebSettingsCards(cards: () => HTMLElement[]) { webCards = cards; }
+
 /**
  * Адрес выпусков по умолчанию — тот же, что сборка кладёт в `helene.json`
  * (installer/build_dist.py: HELENE_JSON и PRAXIS_JSON). Нужен, потому что
@@ -305,7 +309,8 @@ export async function render(container: HTMLElement, edition: EditionFactory): P
     // Тумблер телефона в вебе был пустышкой: черновик выбрасывался в мусор,
     // кнопки «Сохранить» в этой ветке нет вовсе — человек щёлкал, и ничего не
     // происходило, и никто не говорил, что не происходит.
-    center.append(el("div", "card muted", uiText("ui.ui.kit.window.views.settings.frame.f2b95e109e", {p0: String(PRODUCT_NAME)})));
+    if (webCards) center.append(...webCards());
+    else center.append(el("div", "card muted", uiText("ui.ui.kit.window.views.settings.frame.f2b95e109e", {p0: String(PRODUCT_NAME)})));
     // «Вид» — удобство этого окна, а не настройка агента: доступен и здесь.
     center.append(selfReviewCard(), lookCard());
     mountSettings(container, center);

@@ -208,6 +208,9 @@ async function attachServer(base:string,key:string,source:Loaded,locator?:string
   await shell("restart_self");
 }
 function drawExistingServer(host:HTMLElement) {
+  if(electron?.presentation==="miniapp"){
+    host.replaceChildren(el("p","field-hint",uiText("server.transfer.desktop")));return;
+  }
   let base="",key="";const out=el("p","receipt");
   host.replaceChildren(el("h4","",uiText("ui.ui.kit.window.connection.guide.e8091ec1f1")),field(uiText("ui.ui.kit.window.connection.guide.d55b3da929"),base,value=>base=value,{placeholder:"https://…"}),field(uiText("ui.ui.kit.window.connection.guide.4a5a0cbeaa"),key,value=>key=value,{type:"password",hint:uiText("ui.ui.kit.window.connection.guide.22fec37b6e")}));
   const connect=button(uiText("ui.ui.kit.window.connection.guide.403dbcb170"),"primary",async()=>{
@@ -216,9 +219,10 @@ function drawExistingServer(host:HTMLElement) {
       const candidate:Record<string,unknown>={mode:"remote",base,key};const issue=collectConnection(candidate,candidate);if(issue)throw new UiError(issue);
       const endpoint=new URL(String(candidate.base));if(endpoint.protocol!=="https:")throw new UiError(uiText("ui.ui.kit.window.connection.guide.c2160ecddd"));
       receipt(out,uiText("ui.ui.kit.window.connection.guide.00c6564844"));
-      const response=await fetch(String(candidate.base)+"/api/state",{headers:{Authorization:"Bearer "+String(candidate.key)},redirect:"error",signal:AbortSignal.timeout(20000)});
-      if(!response.ok)throw new UiError(response.status===403?uiText("ui.ui.kit.window.connection.guide.11868678cb"):uiText("ui.ui.kit.window.connection.guide.10f7f8535a"));
-      const state=await response.json();if(!state.agent)throw new UiError(uiText("ui.ui.kit.window.connection.guide.61d09672ad"));
+      const response=await shell<{ok:boolean;reason?:string}>("server_connection",{action:"check-agent",request:JSON.stringify({base:candidate.base,key:candidate.key})});
+      if(response.ok!==true)throw new UiError(response.reason==="key"?uiText("ui.ui.kit.window.connection.guide.11868678cb"):
+        response.reason==="agent"?uiText("ui.ui.kit.window.connection.guide.61d09672ad"):uiText("ui.ui.kit.window.connection.guide.10f7f8535a"));
+      if(!connect.isConnected)return;
       const source=await shell<Loaded>("config_load");
       if(source.config.mode!=="remote")await stopForTransfer(out);
       receipt(out,uiText("ui.ui.kit.window.connection.guide.1f4d57383b"));
@@ -232,6 +236,7 @@ function drawExistingServer(host:HTMLElement) {
   }).catch(error=>receipt(out,humanError(error).text,true));
 }
 async function stopForTransfer(out:HTMLElement) {
+  if(electron?.presentation==="miniapp")throw new UiError(uiText("server.transfer.desktop"));
   receipt(out,uiText("ui.ui.kit.window.connection.guide.9c74a7d2d2"));
   await shell("owner_control",{action:"panic"});
   for(let attempt=0;attempt<30;attempt++) {
@@ -252,7 +257,9 @@ function drawNewServer(host:HTMLElement) {
   const out=el("p","receipt");const trust=el("div");trust.hidden=true;
   // Owner's mounted folders stay here unless chosen: a copy on the server is a deliberate decision.
   const review=el("div","return-review");let decisions:Array<{path:string;bring:boolean}>=[];
-  const changed=()=>{ready=false;trust.hidden=true;delete data.fingerprint;delete data.confirmed_host;start.disabled=true;};
+  let edited=false;
+  let revision=0;
+  const changed=()=>{revision++;edited=true;ready=false;trust.hidden=true;recover.hidden=true;delete data.fingerprint;delete data.confirmed_host;start.disabled=true;};
   const {grid,advanced}=sshForm(data,changed,out);const inner=advanced.querySelector<HTMLElement>('.fold-body')!;
   const deployment=data.deployment as Record<string,unknown>;
   const docker=toggle(uiText("ui.ui.kit.window.connection.guide.dc8e4fd0e8"),false,value=>data.install_docker=value);
@@ -280,12 +287,15 @@ function drawNewServer(host:HTMLElement) {
     finally{busy=false;transferBusy=false;host.querySelectorAll<HTMLInputElement|HTMLButtonElement>("input,button").forEach(node=>node.disabled=false);check.disabled=false;start.disabled=!ready;}
   });start.disabled=true;
   const recover=button(uiText("ui.ui.kit.window.connection.guide.699d287d44"),"quiet",async()=>{
-    if(!ready||busy||transferBusy)return;
+    if(recover.hidden||busy||transferBusy)return;
     busy=true;transferBusy=true;recover.disabled=true;
+    const requestRevision=revision;
     try {
       const source=await shell<Loaded>("config_load");
+      if(requestRevision!==revision)return;
       const result=await shell<{ok:boolean;message?:string}>("server_transfer",{action:"recover-local",request:JSON.stringify({...data,expected_config:source.path})});
       if(!result.ok)throw new Error(result.message||uiText("ui.ui.kit.window.connection.guide.6a53f9ebf1"));
+      changed();
       receipt(out,result.message||uiText("ui.ui.kit.window.connection.guide.20269420a2"));
     } catch(error){receipt(out,humanError(error).text,true);}
     finally{busy=false;transferBusy=false;recover.disabled=false;}
@@ -294,19 +304,27 @@ function drawNewServer(host:HTMLElement) {
   async function probe() {
     if(busy)return;busy=true;check.disabled=true;receipt(out,uiText("ui.ui.kit.window.connection.guide.7f6b19b694"));
     try{
-      const result=await shell<{ok:boolean;message:string;trust_needed?:boolean;fingerprint?:string;existing?:boolean;resumable?:boolean}>("server_transfer",{action:"probe",request:JSON.stringify(data)});
+      const requestRevision=revision;
+      recover.hidden=true;ready=false;start.disabled=true;
+      const result=await shell<{ok:boolean;message:string;trust_needed?:boolean;fingerprint?:string;existing?:boolean;resumable?:boolean;recoverable?:boolean}>("server_transfer",{action:"probe",request:JSON.stringify(data)});
+      if(requestRevision!==revision)return;
       ready=result.ok&&!result.trust_needed&&(!result.existing||!!result.resumable);
-      recover.hidden=!result.resumable;
+      recover.hidden=!!result.trust_needed||!(result.recoverable??result.resumable);
       start.textContent=result.resumable?uiText("ui.ui.kit.window.connection.guide.38959f9e7c"):uiText("ui.ui.kit.window.connection.guide.93684c61f8");
       if(result.fingerprint)data.fingerprint=result.fingerprint;
       if(result.trust_needed) {
         trust.hidden=false;trust.replaceChildren(el("p","field-hint",result.message),el("p","mono server-fingerprint",result.fingerprint||""),button(uiText("ui.ui.kit.window.connection.guide.0db5785a92"),"quiet",()=>{data.confirmed_host=true;void probe();}));
       }else trust.hidden=true;
-      receipt(out,result.resumable?uiText("ui.ui.kit.window.connection.guide.9e22ef50e7"):result.existing?uiText("ui.ui.kit.window.connection.guide.04a8ce9456"):result.message,!ready&&!result.trust_needed);
+      receipt(out,result.resumable?uiText("ui.ui.kit.window.connection.guide.9e22ef50e7"):result.existing&&!result.recoverable?uiText("ui.ui.kit.window.connection.guide.04a8ce9456"):result.message,!ready&&!result.trust_needed);
       start.disabled=!ready;
     }catch(error){ready=false;receipt(out,humanError(error).text,true);}finally{busy=false;check.disabled=false;}
   }
   const preparation=el("div","server-preparation");preparation.append(docker,check);
+  // The phone's transport disappears at the local Stop, before the upload.
+  if(electron?.presentation==="miniapp"){
+    start.hidden=true;
+    preparation.append(el("p","field-hint",uiText("server.transfer.desktop")));
+  }
   const actions=el("div","server-actions");actions.append(start,recover);
   host.replaceChildren(el("h4","",uiText("ui.ui.kit.window.connection.guide.b4bf5ba114")),el("p","field-hint",uiText("ui.ui.kit.window.connection.guide.2ac1b05bad")),grid,advanced,review,preparation,trust,actions,out);
   void shell<ReturnScope>("server_transfer",{action:"transfer-scope",request:"{}"}).then(result=>{
@@ -316,13 +334,16 @@ function drawNewServer(host:HTMLElement) {
       uiText("ui.ui.kit.window.connection.guide.a9de124bad"),
       uiText("ui.ui.kit.window.connection.guide.9652d2c82f")));
   }).catch(error=>receipt(out,humanError(error).text,true));
-  void shell<{pending:boolean;message:string;host?:string;login?:string;ssh_port?:number;deployment?:Record<string,unknown>}>("server_transfer",{action:"status",request:"{}"}).then(result=>{
-    if(result.pending&&host.isConnected){
+  void shell<{pending:boolean;message:string;host?:string;login?:string;ssh_port?:number;deployment?:Record<string,unknown>;next_deployment?:Record<string,unknown>}>("server_transfer",{action:"status",request:"{}"}).then(result=>{
+    if(result.pending&&host.isConnected&&!edited&&!busy){
       receipt(out,result.message+(result.host?uiText("ui.ui.kit.window.connection.guide.2f2ccf14c0")+result.host+".":""));
       if(!data.host){
         data.host=result.host;data.login=result.login||"root";data.port=result.ssh_port||22;
         grid.dispatchEvent(new Event('ssh-fields-updated'));
-        if(result.deployment)Object.assign(deployment,result.deployment);
+        // A returned deployment stays stopped. Show the new destination before probing it.
+        const proposed=result.next_deployment??result.deployment;
+        if(proposed)Object.assign(deployment,proposed);
+        if(result.next_deployment)advanced.open=true;
         const extra=inner.querySelectorAll<HTMLInputElement>("input");[deployment.directory,deployment.project,deployment.port].forEach((value,index)=>{if(extra[index])extra[index].value=String(value);});
       }
     }
@@ -379,10 +400,12 @@ function drawReturn(host:HTMLElement) {
     restartApp.disabled=true;
     try{
       if(resumeProfile){
-        const result=await shell<{ok:boolean;message?:string}>("server_transfer",{action:"resume-returned",request:JSON.stringify({expected_config:reviewedConfig})});
-        if(!result.ok)throw new Error(result.message||uiText("ui.ui.kit.window.connection.guide.d6584be0b8"));
+        const result=await shell<{ok:boolean;agent_id?:string;message?:string}>("server_transfer",{action:"resume-returned",request:JSON.stringify({expected_config:reviewedConfig})});
+        if(!result.ok||!result.agent_id)throw new Error(result.message||uiText("ui.ui.kit.window.connection.guide.d6584be0b8"));
         restartApp.hidden=true;
         receipt(out,uiText("server.return.resumed"));
+        // The current view still points at the retired server, even for the same agent id.
+        await shell("switch_agent",{id:result.agent_id});
       }else await shell("restart_self",{full:true});
     }catch(error){receipt(out,humanError(error).text,true);restartApp.disabled=false;}
   });restartApp.hidden=true;
@@ -419,7 +442,7 @@ function drawReturn(host:HTMLElement) {
         apply.addEventListener("change",()=>{sharedCode=apply.checked?scope.binding:null;});
         label.append(apply,document.createTextNode(uiText("server.return.shared_choice")));review.append(label);
       }
-      reviewed=true;start.disabled=false;out.textContent="";
+      reviewed=result.compatible!==false;start.disabled=!reviewed;out.textContent="";
     }catch(error){reviewed=false;receipt(out,humanError(error).text,true);}finally{busy=false;check.disabled=false;}
   }
   async function bring() {

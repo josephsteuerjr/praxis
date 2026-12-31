@@ -8,6 +8,49 @@ import time
 from .package_notice import read, write
 
 
+def _receipt(path):
+    # Missing is normal; package_notice.read alone also returns {} on errors.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    return read(path)
+
+
+def take_memory_upgrade():
+    """Consume desktop launch intent before importing the core or starting helpers."""
+    enabled = os.environ.pop('HELENE_MEMORY_UPGRADE', None)
+    root = os.getenv('HELENE_WINDOW_ROOT')
+    tree = os.getenv('HELENE_TREE')
+    if (enabled != '1' or not root or not tree or os.getenv('HELENE_SUPERVISOR') != 'python-owner'
+            or os.getenv('PRAXIS_TEST') or os.getenv('HELENE_TEST_SOURCE_ROOT')):
+        return False
+    # A deferred profile move must finish before first enrollment.
+    try:
+        program = Path(root).resolve(strict=True)
+        if Path(tree).resolve(strict=True).is_relative_to(program):
+            return False
+        return committed_program(program)
+    except (OSError, RuntimeError):
+        return False
+
+
+def committed_program(program):
+    """Neither a data move nor first enrollment may invalidate rollback."""
+    # new_app_started is a window acknowledgement, still subject to rollback.
+    note = _receipt(program/'python-migration.json')
+    if note is not None and (not note.get('startup_proof') or
+                             note.get('state') not in ('completed', 'retirement_incomplete')):
+        return False
+    # A Windows archive can have a five-minute trial *without* a migration note.
+    trial = _receipt(program/'.helene/retirement.json')
+    if trial is None:
+        return True
+    if trial.get('state') != 'completed':
+        return False
+    return trial.get('mode') == 'archive' or (trial.get('mode') == 'update' and bool(trial.get('finalized_at')))
+
+
 def phase(tree, name, *, selected_code=None):
     write(Path(tree) / 'memory/.state/runner-startup.json',
           {'pid': os.getpid(), 'phase': name, 'at': time.time()})

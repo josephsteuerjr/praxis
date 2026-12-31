@@ -34,7 +34,10 @@ NIGHT_NOMINEE = ContextVar('telegram_night_nominee', default=None)
 
 
 def identity(record):
-    return record["room"] + ":" + record["message_id"]
+    key = record["room"] + ":" + record["message_id"]
+    if record.get('account_qualified'):
+        return key + ':' + record['row']['telegram_account']
+    return key
 
 
 def marker(record):
@@ -99,14 +102,15 @@ class PendingInputs:
     Loading is once per transport start. Selection is count/byte bounded.
     A rotating view prevents failed heads from starving independent later input.
     """
-    def __init__(self, tree):
+    def __init__(self, tree, *, rooms=None):
         self.tree = Path(tree)
         self.root = self.tree / "memory/.state/telegram-input-pending"
         self.lock = threading.RLock()
         self.items = {}
+        self.rooms = rooms
         self.cursors = {}  # independent global maintenance and room selection scans
         self.last_tick = 0.0
-        for path in sorted(self.root.glob("*.json")):
+        for path in sorted([*self.root.glob('*.json'), *(self.root / 'qualified').glob('*.json')]):
             raw = path.read_bytes()
             if len(raw) > RECORD_LIMIT:
                 raise ValueError("Telegram pending record exceeds its format limit")
@@ -117,7 +121,21 @@ class PendingInputs:
             self.items[identity(value)] = value
 
     def path(self, key):
-        return self.root / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+        directory = self.root / 'qualified' if key.count(':') == 2 else self.root
+        return directory / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+
+    def key(self, room, message_id, account):
+        # Keep the existing identity for outstanding bindings and checkpoints.
+        # Only a genuinely different account reusing that address needs a
+        # second path. Never overwrite the old nonce or stall the poll cursor.
+        base = f'{room}:{message_id}'
+        with self.lock:
+            old = self.items.get(base)
+            qualified = f'{base}:{account}'
+            if account and (qualified in self.items or old is not None
+                            and old['row'].get('telegram_account', '') != account):
+                return qualified
+            return base
 
     @staticmethod
     def _validate(value):
@@ -127,6 +145,8 @@ class PendingInputs:
                 or not PRINCIPAL.fullmatch(str(value.get("sender_id") or ""))
                 or not re.fullmatch(r"[0-9a-f]{32}", str(value.get("nonce") or ""))
                 or not isinstance(value.get("row"), dict)
+                or value.get('account_qualified') and not PRINCIPAL.fullmatch(
+                    str(value['row'].get('telegram_account') or ''))
                 or value["row"].get("outgoing")
                 or str(value["row"].get("source_message_id") or "") != value["message_id"]):
             raise ValueError("Invalid Telegram pending record")
@@ -172,9 +192,16 @@ class PendingInputs:
                 "speech_sha256": "",
             }
             with self.lock:
+                account = row.get('telegram_account', '')
+                if self.key(room, value['message_id'], account) != identity(value):
+                    value['account_qualified'] = True
                 old = self.items.get(identity(value))
                 if old is None:
                     self._save(value)
+                elif old['row'].get('telegram_account', '') != row.get('telegram_account', ''):
+                    # The pending path predates account binding. Never mark the
+                    # other account's source published or borrow its nonce.
+                    raise ValueError('telegram_pending_account_conflict')
                 else:
                     value = deepcopy(old)
             key, nonce = identity(value), value["nonce"]
@@ -189,12 +216,13 @@ class PendingInputs:
             value["published"] = True
             self._save(value)
 
-    def media_update(self, room, message_id, expected, payload):
+    def media_update(self, room, message_id, expected, payload, *, account=''):
         """Pending source first, archive second; stale edits cannot swap originals."""
-        key = str(room) + ":" + str(message_id)
         with self.lock:
+            key = self.key(room, message_id, account)
             old = self.items.get(key)
-            if old is None or old["row"].get("media_source") != expected:
+            if (old is None or old['row'].get('telegram_account', '') != account
+                    or old["row"].get("media_source") != expected):
                 return None
             value = deepcopy(old)
             value["row"].pop("media_error", None)
@@ -207,6 +235,8 @@ class PendingInputs:
     def _retire_frozen(self,value):
         if value.get("run_id"):
             return False
+        if self.rooms is not None and value['row'].get('telegram_account', '') != self.rooms.account:
+            return False  # A different profile is not evidence this input was revoked.
         from deskd import freeze
         if not freeze.blocked(self.tree, value["room"], when=value["created_at"],
                               account=value["row"].get("telegram_account")):
@@ -222,9 +252,15 @@ class PendingInputs:
     def recover_archive(self, rooms):
         """Finish capture->archive publication before accepting new ingress."""
         with self.lock:
+            self.rooms = rooms
             values = deepcopy(list(self.items.values()))
         for value in values:
-            if value["published"] or self._retire_frozen(value):
+            # Before getMe the receiver has no account. A captured message
+            # must not be replayed as unscoped legacy Life (or into a new
+            # account with a coincidentally equal peer and message id).
+            if (value["published"] or value['row'].get('telegram_account', '') != rooms.account
+                    or (rooms.account and value['owner_id'] != str(rooms.owner_id))
+                    or self._retire_frozen(value)):
                 continue
             row = value["row"]
             rooms.describe(value["room"], title=value["title"], is_dm=value["is_dm"],
@@ -249,6 +285,10 @@ class PendingInputs:
 
         with self.lock:
             values = sorted(self.items.values(), key=order)
+            # A different profile is not a room freeze. Keep its outstanding
+            # records untouched until that profile's own recovery can run.
+            if self.rooms is not None:
+                values = [v for v in values if v['row'].get('telegram_account', '') == self.rooms.account]
             if room is not None:
                 values = [v for v in values if v["room"] == str(room)]
             if principal is not None:

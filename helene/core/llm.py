@@ -197,11 +197,12 @@ class EmptyResponseError(BrokenChannelError):
 
 
 class RunawayGenerationError(BrokenChannelError):
-    """Explicit relay ceiling; no model result or tool invocation was admitted."""
+    """Relay ceiling: discard generated content, not actions already seen upstream."""
     code = 'runaway_generation'
 
-    def __init__(self, message='runaway_generation', metrics=None):
+    def __init__(self, message='runaway_generation', metrics=None, *, partial=None):
         import model_progress
+        self.partial = partial
         self.metrics = model_progress.project(metrics)
         if message == 'runaway_generation' and self.metrics:
             counts = {k:self.metrics[k] for k in ('max_call_argument_bytes', 'longest_whitespace_run', 'attempt_ms', 'limits') if k in self.metrics}
@@ -1468,9 +1469,16 @@ class _OutputEvidence:
         return result
 
 
+def _provider_action_observed(receipt):
+    # Relay saw a hosted call even when its ID/status could not be projected.
+    # Partial coverage alone (or an empty completion) makes no such claim.
+    return bool(receipt.get('events')) or receipt.get('invalid_events') is True or receipt.get('truncated') is True
+
+
 def _generation_observed(result):
     count = (result.usage or {}).get('out')
     return ((type(count) is int and count > 0)
+            or _provider_action_observed(result.provider_observation or {})
             or (result.provider_observation or {}).get('hidden_output_received') is True)
 
 
@@ -2737,7 +2745,8 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
             return observe(_guard_answer(result, terminal=typed))
         # итератор чанков (relay/реальный OpenAI stream); здоровье канала проверяет тот же сторож
         marks = [wire_start, None, None]
-        result = _openai_from_stream(resp, model, speed_route=tier == "priority", marks=marks)
+        result = _openai_from_stream(resp, model, speed_route=tier == "priority", marks=marks,
+                                     sdk_base=getattr(cli, 'base_url', None))
         result._stream_ms = [round((v-wire_start)*1000, 3) if v is not None else None for v in marks[1:]]
         log.info("stream first_packet_ms=%s first_output_ms=%s", *result._stream_ms)
         if result.continuation:
@@ -2803,6 +2812,8 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
     blocks = blocks_from_openai(msg) if msg is not None else []
     usage = getattr(resp, "usage", None)
     served = getattr(resp, "model", None)
+    observations = provider_observation.Collector()
+    observations.merge(provider_observation.packet_of(resp))
     output = _OutputEvidence()
     output.observe(_usage_field(usage, 'completion_tokens'))
     return output.apply(LLMResponse(
@@ -2810,7 +2821,8 @@ def _openai_from_completion(resp, model: str) -> LLMResponse:
         blocks=blocks, stop_reason=_OPENAI_STOP.get(finish, finish),
         usage=_openai_usage(_openai_usage_values(usage)),
         framework="openai", model=model, service_tier=_observed_service_tier(resp),
-        provider_observation={"served_model": served} if isinstance(served, str) and served else {},
+        provider_observation={**(observations.receipt() if observations.coverage != 'unknown' else {}),
+                              **({'served_model': served} if isinstance(served, str) and served else {})},
         final_seen=bool(getattr(choice, "finish_reason", None)), usage_seen=usage is not None))
 
 
@@ -2901,7 +2913,7 @@ def _stream_transport_error(exc: Exception) -> bool:
 _SPEED_RELAY_FAILURES = frozenset({"upstream_error", "speed_request_rejected", "upstream_torn"})
 
 
-def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=None) -> LLMResponse:
+def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=None, sdk_base=None) -> LLMResponse:
     """Собрать ответ из SSE-чанков openai-протокола (delta.content + delta.tool_calls)."""
     parts: list[str] = []
     tools_acc: dict[int, dict] = {}
@@ -2914,6 +2926,7 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
     typed = None
     observations = provider_observation.Collector()
     served_models = set()
+    speech_terminal = False
     actual_tier = None
     transport_error = None
     import model_preview
@@ -2931,7 +2944,9 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
             if progress:model_progress.emit(progress)
             observations.merge(provider_observation.packet_of(chunk))
             served = getattr(chunk, "model", None)
-            if isinstance(served, str) and served and len(served_models) < 2:
+            progress_only = ((progress or getattr(chunk, 'id', None) == 'relay-generation')
+                             and not getattr(chunk, 'choices', None))
+            if not progress_only and isinstance(served, str) and served and len(served_models) < 2:
                 served_models.add(served)
             u = _usage_field(chunk, 'usage')
             if u is not None:
@@ -2949,7 +2964,15 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
                     if close is not None:
                         try:close()
                         except Exception:pass
-                    raise RunawayGenerationError(metrics=progress)
+                    # Do not parse or carry oversized arguments through the worker pipe.
+                    receipt = observations.receipt()
+                    partial = None
+                    if _provider_action_observed(receipt):
+                        partial = output.apply(LLMResponse(
+                            framework='openai', model=model, stop_reason='error',
+                            provider_observation=receipt, usage=_openai_usage(measured),
+                            final_seen=final_seen, usage_seen=usage_seen, service_tier=actual_tier))
+                    raise RunawayGenerationError(metrics=progress, partial=partial)
                 if speed_route and term["code"] in _SPEED_RELAY_FAILURES:
                     speed_rejected = True
                     break
@@ -2961,6 +2984,11 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
                 continue
             ch = chs[0]
             reason = getattr(ch, "finish_reason", None)
+            if reason == 'tool_calls':
+                # Only this Relay's terminal attestation proves the author.
+                # Older relays echoed the requested model on progress chunks.
+                speech_terminal = (not final_seen and served == model
+                                   and getattr(chunk, 'relay_served_model', None) == model)
             if speed_route and reason in _SPEED_RELAY_FAILURES:
                 speed_rejected = True
                 break
@@ -3010,7 +3038,8 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
     except Exception as exc:
         if not _stream_transport_error(exc) and not (
                 _is_network_error(exc) and (parts or tools_acc or any(reasoning.values())
-                                            or reasoning_details or output.count or output.hidden)):
+                                            or reasoning_details or output.count or output.hidden
+                                            or _provider_action_observed(observations.receipt()))):
             raise
         finish = "error"
         transport_error = exc
@@ -3021,6 +3050,16 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
                                    observation={**observations.receipt(),
                                                 **({"served_model": next(iter(served_models)) if len(served_models) == 1 else ""}
                                                    if served_models else {})})
+    if sdk_base and finish == 'tool_calls' and speech_terminal and served_models == {model}:
+        wire = getattr(stream, 'response', None)
+        base = str(sdk_base).rstrip('/')
+        address = urlparse(base)
+        if (address.scheme == 'http' and address.hostname in ('localhost', '127.0.0.1')
+                and address.username is None and not address.query and not address.fragment
+                and address.path in ('', '/v1', '/v1/praxis-speed-v1')
+                and not getattr(wire, 'history', None)
+                and str(getattr(wire, 'url', '')) == base + '/chat/completions'):
+            result.provider_observation['speech_relay_port'] = address.port
     output.apply(result)
     result.service_tier = actual_tier
     result.final_seen, result.usage_seen = final_seen, usage_seen
@@ -3339,10 +3378,16 @@ def _call(framework: str, model: str, *, _resolved: bool = False, **kw) -> LLMRe
             exc.service_tier_actual = getattr(getattr(exc, 'partial', None), 'service_tier', None)
         raise
     response.service_tier_requested = tier
+    if framework != 'voice_primary' or spec.get('provider') != 'relay':
+        response.provider_observation.pop('speech_relay_port', None)
     return response
 
 
 def _fallbackable(e: Exception) -> bool:
+    # A provider-side action can be the only evidence before a torn stream.
+    # Neither a transport retry nor a second provider should repeat that work.
+    if _provider_action_observed(getattr(getattr(e, 'partial', None), 'provider_observation', None) or {}):
+        return False
     if isinstance(e, (SpeedRequestRejected, SpeedStreamRejected)):
         return False
     if isinstance(e, BrokenChannelError):

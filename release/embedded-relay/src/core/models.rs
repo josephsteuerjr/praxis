@@ -302,6 +302,10 @@ pub struct InputAudioContent {
 impl InputAudioContent {
     /// Canonical PCM only. No external URL, playlist, metadata or extra chunks.
     fn validate(&self) -> Result<(), String> {
+        self.decode_wav().map(drop)
+    }
+
+    pub(crate) fn decode_wav(&self) -> Result<Vec<u8>, String> {
         if self.format != "wav" {
             return Err("input_audio format must be wav".into());
         }
@@ -333,7 +337,7 @@ impl InputAudioContent {
         {
             return Err("expected canonical mono PCM16 16 kHz wav".into());
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -645,12 +649,12 @@ pub struct Model {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// llama.cpp spelling of `context_window`, read by local-model client lanes.
+    /// Largest positive window advertised by Codex, not necessarily its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_window: Option<u64>,
-    /// `{"n_ctx_train": ...}`: the llama-cpp-python field the same lanes read first.
+    /// `{"n_ctx_train": ...}` mirrors `context_length` for llama-cpp-python clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -754,6 +758,11 @@ pub struct ResponseEvent {
     pub relay_terminal: Option<RelayTerminal>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub relay_generation: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub relay_provider_observation: Option<serde_json::Value>,
+    /// Upstream model evidence, never the requested route or a provisional event.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub relay_served_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

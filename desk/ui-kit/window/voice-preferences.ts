@@ -37,6 +37,13 @@ export function voiceHelp() {
 export function voicePreferencesFields(): HTMLElement {
   const box = document.createElement('section'); box.dataset.voicePreferences = ''; box.className = 'voice-preferences';
   const prefs = voicePreferences();
+  if (electron?.presentation === 'miniapp') {
+    const label = document.createElement('label'); label.className = 'voice-option';
+    const input = document.createElement('input'); input.type = 'checkbox'; input.dataset.autoplay = ''; input.checked = prefs.autoplay;
+    input.onchange = () => writeVoicePreferences({autoplay:input.checked});
+    label.append(input, uiText('voice.mini.autoplay')); box.append(label);
+    return box;
+  }
   box.innerHTML = uiText("ui.ui.kit.window.voice.preferences.8ef9b14661", {p0: String(esc(prefs.hotkey)), p1: String(prefs.global ? 'checked' : ''), p2: String(prefs.autoplay ? 'checked' : '')});
   const status = box.querySelector<HTMLElement>('[data-voice-native-status]')!;
   const describe = async () => {

@@ -35,6 +35,7 @@ import mailer
 import selfdev
 import mailroom
 import mail_text
+import notification_text
 import frame_language
 import interface_language
 import memory_viz
@@ -1648,40 +1649,14 @@ async def on_note_text(message: Message) -> None:
 
 
 def _proposal_card(t: dict) -> str:
-    tests = t.get("tests") or {}
-    files = t.get("files") or []
-    flist = ", ".join(files[:6]) + (f" (+{len(files) - 6})" if len(files) > 6 else "")
-    zone = {"protected": "⚠️ защищённая зона (рельсы/секреты)", "review": "обычная",
-            "auto": "авто"}.get(t.get("zone"), t.get("zone") or "—")
-    status = selfdev.test_status(tests)
-    test_icon = {"passed": "✅", "skipped": "⏭", "timed_out": "⏱", "not_run": "➖",
-                 "running": "⏳", "failed": "❌"}.get(status, "❔")
-    im = t.get("immune") or {}
-    im_line = ""
-    if im.get("verdict"):
-        mark = {"ok": "✅", "warn": "⚠️", "red": "⛔"}.get(im["verdict"], "")
-        im_line = (f"\nИммунитет: {mark} {im['verdict']}"
-                   + (f" — {im.get('why')}" if im.get("why") else "")
-                   + ("\n(red — сильное второе мнение, не veto)"
-                      if im["verdict"] == "red" else ""))
-    review = (t.get("review") or "").strip()       # PASS 16.4: её собственное ревью диффа
-    checked = (t.get("checked") or "").strip()     # и чем она проверила
-    rv_line = f"\nЕё ревью: {review[:600]}" if review else ""
-    ck_line = f"\nПроверено: {checked[:200]}" if checked else ""
-    return (f"🛠 Она предлагает изменить свой код — #{t['id']}\n"
-            f"«{t.get('title') or 'без названия'}»\n"
-            f"Зачем: {t.get('why') or '—'}\n"
-            f"Файлы: {flist or '—'}\n"
-            f"Дифф: {t.get('diffstat') or '—'}\n"
-            f"Тесты: {test_icon} {(tests.get('summary') or '—').splitlines()[0]}"
-            f"{rv_line}{ck_line}\n"
-            f"Зона: {zone}{im_line}")
+    return notification_text.proposal_card(t)
 
 
+@interface_language.localized
 def _proposal_kb(pid: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Мёрж", callback_data=f"prop:ok:{pid}"),
-        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"prop:no:{pid}"),
+        InlineKeyboardButton(text=frame_language.text('notify.proposal.merge'), callback_data=f"prop:ok:{pid}"),
+        InlineKeyboardButton(text=frame_language.text('notify.proposal.reject'), callback_data=f"prop:no:{pid}"),
     ]])
 
 
@@ -1697,25 +1672,7 @@ async def _watch_proposals(bot: Bot) -> None:
                         await bot.send_message(OWNER_ID, _proposal_card(t),
                                                reply_markup=_proposal_kb(t["id"]))
                     else:  # self-merged — post-factum receipt, not an approval request
-                        im = t.get("immune") or {}
-                        im_note = f" Иммунитет: {im['verdict']}." if im.get("verdict") else ""
-                        rv = (t.get("review") or "").strip()   # PASS 16.4: ревью видно и здесь
-                        rv_note = f"\nЕё ревью: {rv[:400]}" if rv else ""
-                        tests = t.get("tests") or {}
-                        state = selfdev.test_status(tests)
-                        test_note = {
-                            "passed": "Тесты зелёные.",
-                            "timed_out": "⏱ timed_out",
-                            "skipped": "⏭ skipped",
-                            "not_run": "Тесты не запускались.",
-                        }.get(state, f"{state}: {(tests.get('summary') or '—').splitlines()[0]}.")
-                        override = str(t.get("override_reason") or "").strip()
-                        override_note = f"\nОсознанный override: {override[:500]}" if override else ""
-                        await bot.send_message(
-                            OWNER_ID, f"🔧 Смёржила сама (зона {t.get('zone') or '—'}): "
-                                      f"«{t.get('title') or t['id']}» ({t.get('diffstat') or '—'})."
-                                      f" {test_note}{im_note} "
-                                      f"Перезапустится на новом коде.{rv_note}{override_note}")
+                        await bot.send_message(OWNER_ID, notification_text.self_merged_card(t))
                     await asyncio.to_thread(selfdev.mark_notified, t["id"])
                 except Exception:
                     log.warning("карточка предложения %s не ушла (Start у бота?)", t.get("id"))
@@ -1866,4 +1823,6 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    import forks_service
+    with forks_service.service():
+        asyncio.run(main())

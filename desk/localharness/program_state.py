@@ -42,7 +42,7 @@ def tidy_program(program):
         if not parts or Path(name).is_absolute() or '..' in parts:raise ValueError('Invalid package visibility inventory')
         names.add(parts[0])
     names.update(('.helene','python-package-files.json','python-migration.json','data-relocation.json',
-                  'helene.json','portable-program.json','agent-default.json','window-preferences.json',
+                  'helene.json','portable-program.json','agent-default.json','.agent-default.lock','window-preferences.json',
                   'owner-stop.json','helene-bootstrap.json','code','code-backup','.source-updates',
                   'code-transition.json','code-transition-plan.json','old-program-retirement.json',
                   'source-materials.json','source-materials-retired.json','.webview','.migration-webview'))

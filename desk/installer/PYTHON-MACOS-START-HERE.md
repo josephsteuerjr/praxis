@@ -1,19 +1,27 @@
 # Hélène for Apple silicon
 
-Unpack the complete archive into a permanent writable folder and open
+Unpack the complete archive into a new folder and open
 **Helene.app** inside it. Python, the interface and the agent code are included.
 Do not move Helene.app out of the surrounding Helene folder. No system service,
 administrator installation, Tauri shell or global Python installation is used.
 
-The first window creates an agent or connects an existing data folder. The new
+From 3.10, a clean ZIP makes a full working copy in
+`~/.praxis-desktop/macos-arm64`. Keep this directory: `active.json` selects the
+working folder with your settings, drafts, roster and edits. After startup you
+may discard the new extraction. Another fresh ZIP opens the same installation.
+Use Update to change versions. Do not discard older configured folders. To keep
+authored changes across the first handoff, use Update in the old program first.
+After the switch, do not launch the old copy, including from the Dock.
+
+Without an existing agent, create one or connect an existing data folder. The new
 profile defaults to **~/Helene**, outside the program folder. For a new agent,
 choose the Hélène constitution or your own editable text or file. API connections do
-not install a relay. Choosing a ChatGPT subscription installs the separate pinned
-MIT praxis-relay component, then opens its sign-in settings. The agent remains
+not need a relay. Choosing a ChatGPT subscription uses the bundled native
+Praxis Relay and opens its sign-in settings. The agent remains
 paused until you sign in and explicitly continue it.
 
-The **app/** and **tree/** folders contain editable Python. Close the application
-before moving its complete program folder; the separate profile keeps its
+The working **app/** and **tree/** folders contain editable Python. Back up
+both the working copy and your profiles; the separate profile keeps its
 conversations, queued work, device bindings and phone pairing ledger. A fixed
 phone origin also needs its existing external HTTPS route to remain available;
 temporary automatic tunnel addresses can change.
@@ -32,7 +40,7 @@ an installation when their declared tools or tests are unavailable or fail.
 
 The release packet supplies the pinned **Whisper** library ZIP separately for
 offline installation. To
-prepare it offline, with the application closed, run from the Helene folder:
+prepare it offline, with the application closed, run from the working folder:
 
 ```
 ./runtime/bin/python3 -B app/localharness/component_downloads.py --prepare . --extensions whisper --offline /path/to/component-archives

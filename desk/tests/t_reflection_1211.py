@@ -141,6 +141,7 @@ class ReflectionTests(unittest.TestCase):
         self.call(reflection='on')
         invoke=Mock()
         with patch.object(appetite,'background_hold',return_value=False), \
+             patch.object(heartbeat,'hour_in',return_value=False), \
              patch.object(social_pulse,'STATE_PATH',ledger), self.assertLogs('helene.reflection',level='ERROR') as named:
             for _ in range(4): self.reflection.tick(invoke)
             self.assertEqual(ledger.read_text(encoding='utf-8'),'{"last_started_at": 1, "runs": [{"started_at": "not a time"}]}')

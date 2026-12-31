@@ -218,16 +218,26 @@ def render(row) -> str:
         facts['blocker_notice'] = {key: notice[key] for key in ('state', 'notice_revision', 'input_ingress_id')
                                    if key in notice}
     guide = frame_language.text('native.cases.return')
+    # Protocol 1 also covers the preserved 3.8.1 catalog, where the base
+    # guide contains the reporting instructions instead of a separate pair.
+    catalog = frame_language.catalog(frame_language.language())
+    if 'work.reply.report' in catalog or 'work.reply.no_report' in catalog:
+        guide += '\n' + frame_language.text('work.reply.report' if c['report_required'] else 'work.reply.no_report')
     if c['wait_for'] in ('forge', 'all'):
         guide += '\n' + frame_language.text('work.linked.read')
     return guide + '\n' + json.dumps(
         facts, ensure_ascii=False, separators=(',', ':'))
 
 
+def returns_enabled(continuity, room):
+    """The active owner note itself is still pending when reply takes a commitment."""
+    return cases.enabled() and not owner_stop.paused() and _room_open(continuity, room)
+
+
 def _open(continuity, c):
     room = c['source']['chat_id']
-    return (cases.enabled() and not owner_stop.paused() and _room_open(continuity, room)
-            and work_origin.verify(c['source']) and not continuity.pending_input(room))
+    return (returns_enabled(continuity, room) and work_origin.verify(c['source'])
+            and not continuity.pending_input(room))
 
 
 def _due(row, now):

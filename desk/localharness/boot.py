@@ -1069,7 +1069,9 @@ def ensure_layout(tree: Path, cfg: dict | None = None, *, soul_seed: str | None 
 # пишет отдельный поток.
 _LOCK_FRESH_SEC = 180.0
 _LOCK: dict = {"path": None, "token": ""}
-_BIRTH_CUSTODY = threading.Lock()
+# Nested maintenance on the same thread must reach the ownership refusal
+# in birth_custody instead of waiting for itself.
+_BIRTH_CUSTODY = threading.RLock()
 
 
 def tree_lock_path(tree: Path) -> Path:
@@ -1142,7 +1144,7 @@ def _lock_is_live(holder: dict) -> bool:
     """Владелец замка жив? Сомнение — в пользу ЖИВОГО: два агента хуже, чем один."""
     if not holder:
         return False
-    if holder.get('role') in ('explicit first-create','server-transfer'):
+    if holder.get('role') in ('explicit first-create','server-transfer') or 'birth' in holder:
         # Component installation can outlast the legacy heartbeat TTL. This
         # short-lived lease is tied to an actual process generation instead;
         # an unknown or remote owner never becomes permission to take it.
@@ -1150,6 +1152,11 @@ def _lock_is_live(holder: dict) -> bool:
         if holder.get('host')!=platform.node():return True
         try:
             pid=holder.get('pid');birth=holder.get('birth')
+            # Older transfers wrote birth in a second step. A crash in that
+            # gap must not hold the profile forever; never guess on PID reuse.
+            if (holder.get('role') == 'server-transfer' and 'birth' not in holder
+                    and holder.get('token') and type(pid) is int and 0 < pid < 2**31):
+                return psutil.pid_exists(pid)
             if type(pid) is not int or pid<=0 or type(birth) not in (int,float) or not math.isfinite(birth) or birth<=0:return True
             process=psutil.Process(pid)
             return process.create_time()==birth and process.status()!=psutil.STATUS_ZOMBIE
@@ -1185,6 +1192,16 @@ def _lock_is_live(holder: dict) -> bool:
     return True
 
 
+def _check_transfer(tree: Path) -> None:
+    transfer = Path(tree)/'memory/.state/server-transfer.json'
+    try:
+        moved = json.loads(transfer.read_text(encoding='utf-8'))
+    except FileNotFoundError: return
+    except (OSError,ValueError): raise NativeLayoutError('layout_transfer_unreadable', 'Не прочитана квитанция переноса на VPS; местный запуск заблокирован') from None
+    if not isinstance(moved,dict) or moved.get('phase')!='server-stopped':
+        raise NativeLayoutError('layout_transfer_active', 'Этот агент перенесён на VPS или перенос ещё не завершён; сначала останови серверную копию через восстановление')
+
+
 def claim_tree(tree: Path, *, agent: str = "", role: str = "", reclaim_stale: bool = True) -> dict:
     """Забрать дерево себе. -> {} наш; иначе снимок ЖИВОГО владельца замка.
 
@@ -1200,24 +1217,27 @@ def claim_tree(tree: Path, *, agent: str = "", role: str = "", reclaim_stale: bo
     Гонка двух одновременных стартов закрыта O_EXCL; брошенный замок (руннер
     убит) снимается проверкой живости pid.
     """
-    # A different selected agent/global Resume must never restart this local
-    # copy while a VPS may own its life. This survives controller replacement.
-    transfer = Path(tree)/'memory/.state/server-transfer.json'
-    try:
-        moved = json.loads(transfer.read_text(encoding='utf-8'))
-    except FileNotFoundError: moved = None
-    except (OSError,ValueError): raise NativeLayoutError('layout_transfer_unreadable', 'Не прочитана квитанция переноса на VPS; местный запуск заблокирован') from None
-    if moved is not None and (not isinstance(moved,dict) or moved.get('phase')!='server-stopped'):
-        raise NativeLayoutError('layout_transfer_active', 'Этот агент перенесён на VPS или перенос ещё не завершён; сначала останови серверную копию через восстановление')
+    _check_transfer(tree)
     path = tree_lock_path(tree)
     mine = {"pid": os.getpid(), "at": time.time(), "agent": str(agent or ""),
             "role": str(role or ""), "host": platform.node(),
             "token": hashlib.sha1(f"{os.getpid()}:{time.time()}".encode()).hexdigest()[:12]}
+    if role in ('explicit first-create','server-transfer'):
+        import psutil
+        mine['birth'] = psutil.Process().create_time()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Two simultaneous recoveries of a stale file must not unlink each
+        # other's new lease. The short gate covers only acquisition, not use.
+        from localharness.config_transaction import transaction
+        with transaction(path):
+            return _claim_locked(tree, path, mine, reclaim_stale)
     except OSError as exc:
-        log.warning("замок дерева не завести (%s) — иду без него: %s", path, exc)
-        return {}
+        log.warning("замок дерева не подтверждён (%s): %s", path, exc)
+        return {"pid": 0, "state": "identity-unknown"}
+
+
+def _claim_locked(tree, path, mine, reclaim_stale):
     for attempt in (1, 2):
         try:
             handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -1237,18 +1257,33 @@ def claim_tree(tree: Path, *, agent: str = "", role: str = "", reclaim_stale: bo
             except OSError:
                 return _read_lock(path) or {"pid": 0}
             continue
-        except OSError as exc:
-            # Своей неудачей замок не имеет права остановить продукт: без него
-            # мы возвращаемся ровно к прежнему поведению, и это сказано в логе.
-            log.warning("замок дерева не завести (%s) — иду без него: %s", path, exc)
-            return {}
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as sink:
             json.dump(mine, sink, ensure_ascii=False)
         _LOCK["path"], _LOCK["token"] = path, mine["token"]
+        # A transfer may have claimed, fenced and released the tree while
+        # this starter was waiting. Only a check under our lease admits it.
+        try:
+            _check_transfer(tree)
+        except LayoutError:
+            release_tree()
+            raise
         atexit.register(release_tree)
         log.info("замок дерева взят: %s (pid %d)", path, mine["pid"])
         return {}
     return {}
+
+
+def pin_tree(tree: Path) -> None:
+    """An import can outlast the heartbeat TTL before the reader is ready."""
+    import psutil
+    from .package_notice import write
+    path = tree_lock_path(tree)
+    holder = _read_lock(path)
+    if (_LOCK['path'] != path or not _LOCK['token'] or holder.get('token') != _LOCK['token']
+            or holder.get('pid') != os.getpid()):
+        raise RuntimeError('Life upgrade requires confirmed profile custody')
+    holder['birth'] = psutil.Process().create_time()
+    write(path, holder)
 
 
 def refresh_tree_lock() -> None:
@@ -1302,12 +1337,28 @@ def release_tree() -> None:
         pass
 
 
+def dead_local_owner(path: Path) -> bool:
+    """A hard stop may leave a heartbeat. Neither age nor a foreign PID is proof."""
+    import psutil
+    holder = _read_lock(path)
+    pid = holder.get('pid')
+    return bool(holder.get('host') == platform.node() and holder.get('token')
+                and type(pid) is int and 0 < pid < 2**31 and not psutil.pid_exists(pid)
+                and _read_lock(path) == holder)
+
+
 @contextmanager
-def birth_custody(tree: Path):
+def birth_custody(tree: Path, *, maintenance=False):
     """First Create must own a real tree lock; legacy fail-open is insufficient."""
     with _BIRTH_CUSTODY:
         if _LOCK['path'] is not None:
             raise NativeLayoutError('layout_custody_held', 'Этот процесс уже владеет деревом; новое рождение не начато')
+        if maintenance and os.path.lexists(tree_lock_path(tree)):
+            path = tree_lock_path(tree)
+            from localharness.config_transaction import transaction
+            with transaction(path):
+                if dead_local_owner(path):
+                    path.unlink()
         if os.path.lexists(tree_lock_path(tree)):
             raise NativeLayoutError('layout_custody_previous', 'Есть прежняя запись владения данными; первое создание не удаляет чужие или неопределённые замки')
         busy=claim_tree(tree,role='explicit first-create',reclaim_stale=False)

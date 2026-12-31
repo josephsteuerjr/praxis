@@ -2200,14 +2200,14 @@
     "zh": "73a0f69d"
   },
   "ui.ui.kit.window.views.settings.frame.b604b54308": {
-    "en": "b604b543",
-    "fr": "b604b543",
-    "zh": "b604b543"
+    "en": "5f9f6dd3",
+    "fr": "5f9f6dd3",
+    "zh": "5f9f6dd3"
   },
   "ui.ui.kit.window.views.settings.frame.3ffb594e94": {
-    "en": "3ffb594e",
-    "fr": "3ffb594e",
-    "zh": "3ffb594e"
+    "en": "99536663",
+    "fr": "99536663",
+    "zh": "99536663"
   },
   "ui.ui.kit.window.views.settings.frame.51ec8d5076": {
     "en": "51ec8d50",
@@ -2280,9 +2280,9 @@
     "zh": "28ced6de"
   },
   "ui.ui.kit.window.views.settings.frame.d6ee4b3b15": {
-    "en": "d6ee4b3b",
-    "fr": "d6ee4b3b",
-    "zh": "d6ee4b3b"
+    "en": "4025cf5a",
+    "fr": "4025cf5a",
+    "zh": "4025cf5a"
   },
   "ui.ui.kit.window.views.settings.frame.0076b35b56": {
     "en": "0076b35b",
@@ -2340,9 +2340,9 @@
     "zh": "d3520ce5"
   },
   "ui.ui.kit.window.views.settings.frame.4624978ffe": {
-    "en": "4624978f",
-    "fr": "4624978f",
-    "zh": "4624978f"
+    "en": "3c4b3754",
+    "fr": "3c4b3754",
+    "zh": "3c4b3754"
   },
   "ui.ui.kit.window.views.settings.frame.2d33c98813": {
     "en": "2d33c988",
@@ -2365,9 +2365,9 @@
     "zh": "c7ce599c"
   },
   "ui.ui.kit.window.views.settings.frame.5e8dfa0906": {
-    "en": "5e8dfa09",
-    "fr": "5e8dfa09",
-    "zh": "5e8dfa09"
+    "en": "92d53b2e",
+    "fr": "92d53b2e",
+    "zh": "92d53b2e"
   },
   "ui.ui.kit.window.views.settings.frame.52ae75e074": {
     "en": "52ae75e0",
@@ -8060,24 +8060,24 @@
     "zh": "40782055"
   },
   "ui.app.src.agentscard.abac4685c6": {
-    "en": "abac4685",
-    "fr": "abac4685",
-    "zh": "abac4685"
+    "en": "328e7466",
+    "fr": "328e7466",
+    "zh": "328e7466"
   },
   "ui.app.src.agentscard.ebdb71c214": {
-    "en": "ebdb71c2",
-    "fr": "ebdb71c2",
-    "zh": "ebdb71c2"
+    "en": "cc0c4e28",
+    "fr": "cc0c4e28",
+    "zh": "cc0c4e28"
   },
   "ui.app.src.agentscard.60f9499cea": {
-    "en": "60f9499c",
-    "fr": "60f9499c",
-    "zh": "60f9499c"
+    "en": "3f17da55",
+    "fr": "3f17da55",
+    "zh": "3f17da55"
   },
   "ui.app.src.agentscard.e86533f422": {
-    "en": "e86533f4",
-    "fr": "e86533f4",
-    "zh": "e86533f4"
+    "en": "215a48e7",
+    "fr": "215a48e7",
+    "zh": "215a48e7"
   },
   "ui.app.src.agentscard.b358bfac6f": {
     "en": "b358bfac",
@@ -8090,9 +8090,9 @@
     "zh": "8fbe9b75"
   },
   "ui.app.src.agentscard.9b1010e57f": {
-    "en": "9b1010e5",
-    "fr": "9b1010e5",
-    "zh": "9b1010e5"
+    "en": "7cdd56f7",
+    "fr": "7cdd56f7",
+    "zh": "7cdd56f7"
   },
   "ui.app.src.agentscard.0610e6bc2f": {
     "en": "0610e6bc",
@@ -13255,9 +13255,9 @@
     "zh": "4b000be1"
   },
   "ui.ui.kit.window.connection.guide.ed8962d012": {
-    "en": "ed8962d0",
-    "fr": "ed8962d0",
-    "zh": "ed8962d0"
+    "en": "ea7cceec",
+    "fr": "ea7cceec",
+    "zh": "ea7cceec"
   },
   "ui.ui.kit.window.connection.guide.be7ddb0d9a": {
     "en": "be7ddb0d",
@@ -22360,9 +22360,9 @@
     "zh": "c441318e"
   },
   "media.demonotice": {
-    "en": "ce228ab6",
-    "fr": "ce228ab6",
-    "zh": "ce228ab6"
+    "en": "016afee6",
+    "fr": "016afee6",
+    "zh": "016afee6"
   },
   "media.demofail": {
     "en": "86452af2",
@@ -23453,5 +23453,200 @@
     "en": "2081b95f",
     "fr": "2081b95f",
     "zh": "2081b95f"
+  },
+  "update.changes.3.9.0": {
+    "en": "e0dc0cc8",
+    "fr": "e0dc0cc8",
+    "zh": "e0dc0cc8"
+  },
+  "memory.upgrade.running": {
+    "en": "ddd40745",
+    "fr": "ddd40745",
+    "zh": "ddd40745"
+  },
+  "memory.upgrade.failed": {
+    "en": "64615c95",
+    "fr": "64615c95",
+    "zh": "64615c95"
+  },
+  "memory.upgrade.retry": {
+    "en": "4574b0a9",
+    "fr": "4574b0a9",
+    "zh": "4574b0a9"
+  },
+  "memory.upgrade.queued": {
+    "en": "ace4ca0d",
+    "fr": "ace4ca0d",
+    "zh": "ace4ca0d"
+  },
+  "memory.upgrade.unconfirmed": {
+    "en": "949d3565",
+    "fr": "949d3565",
+    "zh": "949d3565"
+  },
+  "update.changes.3.10.0": {
+    "en": "58fdeb9b",
+    "fr": "58fdeb9b",
+    "zh": "58fdeb9b"
+  },
+  "voice.codex.allow": {
+    "en": "d04ab1f6",
+    "fr": "d04ab1f6",
+    "zh": "d04ab1f6"
+  },
+  "voice.codex.route": {
+    "en": "6667dacf",
+    "fr": "6667dacf",
+    "zh": "6667dacf"
+  },
+  "voice.codex.input": {
+    "en": "fe0615d1",
+    "fr": "fe0615d1",
+    "zh": "fe0615d1"
+  },
+  "voice.codex.disclosure": {
+    "en": "b855ff39",
+    "fr": "b855ff39",
+    "zh": "b855ff39"
+  },
+  "voice.codex.off": {
+    "en": "84d4808f",
+    "fr": "84d4808f",
+    "zh": "84d4808f"
+  },
+  "voice.codex.title": {
+    "en": "50a41229",
+    "fr": "50a41229",
+    "zh": "50a41229"
+  },
+  "voice.codex.subtitle": {
+    "en": "b0750428",
+    "fr": "b0750428",
+    "zh": "b0750428"
+  },
+  "voice.codex.setup": {
+    "en": "f74726db",
+    "fr": "f74726db",
+    "zh": "f74726db"
+  },
+  "voice.codex.account": {
+    "en": "2abadd4c",
+    "fr": "2abadd4c",
+    "zh": "2abadd4c"
+  },
+  "voice.codex.instructions": {
+    "en": "19b1e6a8",
+    "fr": "19b1e6a8",
+    "zh": "19b1e6a8"
+  },
+  "voice.codex.unselected": {
+    "en": "ee2ff5db",
+    "fr": "ee2ff5db",
+    "zh": "ee2ff5db"
+  },
+  "voice.codex.refresh": {
+    "en": "7171e366",
+    "fr": "7171e366",
+    "zh": "7171e366"
+  },
+  "voice.codex.others": {
+    "en": "07d4ce66",
+    "fr": "07d4ce66",
+    "zh": "07d4ce66"
+  },
+  "voice.codex.chosen": {
+    "en": "6cc5ea9f",
+    "fr": "6cc5ea9f",
+    "zh": "6cc5ea9f"
+  },
+  "voice.codex.bind": {
+    "en": "d1fe484c",
+    "fr": "d1fe484c",
+    "zh": "d1fe484c"
+  },
+  "voice.codex.required": {
+    "en": "85af43de",
+    "fr": "85af43de",
+    "zh": "85af43de"
+  },
+  "voice.codex.privacy": {
+    "en": "858977ea",
+    "fr": "858977ea",
+    "zh": "858977ea"
+  },
+  "voice.codex.prepare": {
+    "en": "290dc1f9",
+    "fr": "290dc1f9",
+    "zh": "290dc1f9"
+  },
+  "voice.codex.wait": {
+    "en": "2f4a0614",
+    "fr": "2f4a0614",
+    "zh": "2f4a0614"
+  },
+  "voice.codex.listen": {
+    "en": "b6d672b6",
+    "fr": "b6d672b6",
+    "zh": "b6d672b6"
+  },
+  "voice.codex.loading": {
+    "en": "5f4acaff",
+    "fr": "5f4acaff",
+    "zh": "5f4acaff"
+  },
+  "voice.codex.catalog_error": {
+    "en": "4c34f128",
+    "fr": "4c34f128",
+    "zh": "4c34f128"
+  },
+  "voice.codex.sample_error": {
+    "en": "af30e865",
+    "fr": "af30e865",
+    "zh": "af30e865"
+  },
+  "voice.codex.login": {
+    "en": "5bd7678b",
+    "fr": "5bd7678b",
+    "zh": "5bd7678b"
+  },
+  "voice.codex.mismatch": {
+    "en": "4bb4b698",
+    "fr": "4bb4b698",
+    "zh": "4bb4b698"
+  },
+  "voice.codex.busy": {
+    "en": "3d2b5569",
+    "fr": "3d2b5569",
+    "zh": "3d2b5569"
+  },
+  "voice.codex.shorter": {
+    "en": "b5022ba1",
+    "fr": "b5022ba1",
+    "zh": "b5022ba1"
+  },
+  "voice.codex.cancelled": {
+    "en": "7ed73d85",
+    "fr": "7ed73d85",
+    "zh": "7ed73d85"
+  },
+  "voice.codex.play_error": {
+    "en": "ef005d83",
+    "fr": "ef005d83",
+    "zh": "ef005d83"
+  },
+  "voice.mini.autoplay": {
+    "en": "ef2b705f",
+    "fr": "ef2b705f",
+    "zh": "ef2b705f"
+  },
+  "voice.codex.save_local": {
+    "en": "06b6851b",
+    "fr": "06b6851b",
+    "zh": "06b6851b"
+  },
+  "server.transfer.desktop": {
+    "en": "2dcd5956",
+    "fr": "2dcd5956",
+    "zh": "2dcd5956"
   }
 }

@@ -728,6 +728,7 @@ def run(depth: str | None = None, *, handover=None) -> str:
         night_lines.append(frame_language.text('owned.sleep.f6acb0b3f3d7'))
     # --- конец шагов C1 ---------------------------------------------------- #
     checkpoint('night_memory')
+    import forks_runtime
     svs = consolidate.run()
     checkpoint('index')
     try:  # PASS 19: после forward harvest — итеративное копание по fresh compact frontier
@@ -810,11 +811,12 @@ def run(depth: str | None = None, *, handover=None) -> str:
         log.exception("сон: инвентаризация компьютера упала")
         inventory_line = frame_language.text('owned.sleep.b15413deaf8c')
     checkpoint('inventory')
-    try:
-        import memory_catalog
-        memory_catalog.rebuild()
-    except Exception:
-        log.exception("сон: карта памяти не пересобралась")
+    if forks_runtime.active() is None:
+        try:
+            import memory_catalog
+            memory_catalog.rebuild()
+        except Exception:
+            log.exception("сон: карта памяти не пересобралась")
     checkpoint('catalog')
     try:  # 12.09: ретенция прогонов — снимки старше недели, события старше 60 дней
         import runs_prune

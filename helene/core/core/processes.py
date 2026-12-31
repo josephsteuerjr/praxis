@@ -115,15 +115,9 @@ def _save(items: list[dict]) -> None:
 
 
 def _alive(pid: int) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except Exception:
-        return False
-    return True
+    # Windows os.kill(pid, 0) terminates the observed process.
+    from process_liveness import is_process_alive
+    return is_process_alive(pid)
 
 
 def register(pid: int, command: str, *, run_id: str = "", run_kind: str = "",

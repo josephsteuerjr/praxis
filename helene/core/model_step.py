@@ -34,7 +34,7 @@ def _error(error):
             ('code', 'slot', 'resets_at', 'attempts', 'synthetic')}
     if isinstance(error, llm.EmptyResponseError) and getattr(error, "_empty_frame", None) is not None:
         value["empty_frame"] = asdict(error._empty_frame)
-    if isinstance(error, (llm.TornStreamError, llm.RelayTerminalError)) and error.partial is not None:
+    if isinstance(error, (llm.TornStreamError, llm.RelayTerminalError, llm.RunawayGenerationError)) and error.partial is not None:
         value['partial'] = asdict(error.partial)
     if isinstance(error, llm.RunawayGenerationError):value['metrics'] = error.metrics
     value['edition'] = {key: getattr(error, key) for key in
@@ -65,10 +65,12 @@ def _raise_adapter(value):
         if value.get('partial') is not None:
             error.partial = llm.LLMResponse(**value['partial'])
         raise error
-    if name in ('TornStreamError', 'SpeedStreamRejected'):
+    if name in ('TornStreamError', 'SpeedStreamRejected', 'RunawayGenerationError'):
         partial = value.get('partial')
-        raise getattr(llm, name)(message, partial=llm.LLMResponse(**partial) if partial else None)
-    if name == 'RunawayGenerationError':raise llm.RunawayGenerationError(message, metrics=value.get('metrics'))
+        evidence = llm.LLMResponse(**partial) if partial else None
+        if name == 'RunawayGenerationError':
+            raise llm.RunawayGenerationError(message, metrics=value.get('metrics'), partial=evidence)
+        raise getattr(llm, name)(message, partial=evidence)
     if name == 'EmptyResponseError' and value.get('empty_frame'):
         raise llm.EmptyResponseError(message, frame=llm.LLMResponse(**value['empty_frame']))
     if name in ('EmptyResponseError', 'BrokenChannelError',

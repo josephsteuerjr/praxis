@@ -177,18 +177,24 @@ class ServerSnapshot(unittest.TestCase):
                 return identity if args[4].endswith('helene$') else ''
             return json.dumps([{'Id': identity, 'State': {'Running': True},
                                 'Config': {'Labels': {'com.docker.compose.project': 'helene'}},
-                                'Mounts': [{'Source': str(self.install)}]}])
+                                'Mounts': [{'Source': str(self.install), 'Destination': '/opt/helene'}]}])
         with mock.patch.object(self.helper.ownership, 'command', running):
             with self.assertRaisesRegex(ValueError, 'running'):
                 self.helper.snapshot(self.row, self.plan())
 
     def test_snapshot_is_complete_explicit_and_reused(self):
+        db = 'memory/.state/forks2.sqlite3'
+        for suffix in ('', '-wal', '-shm'):
+            write(self.install / 'data' / (db + suffix), 'fixture')
         first = self.helper.snapshot(self.row, self.plan())
         self.assertFalse(first['reused'])
         stage = Path(str(self.install) + '.return-1234567890abcdef')
         self.assertEqual(Path(first['archive']), stage / 'payload.zip')
         checked = carry_payload.inspect(first['archive'])
         names = set(zipfile.ZipFile(first['archive']).namelist())
+        self.assertIn('roots/data/' + db, names)
+        self.assertIn('roots/data/' + db + '-wal', names)
+        self.assertNotIn('roots/data/' + db + '-shm', names)
         self.assertIn('roots/data/workspace/big.bin', names)
         self.assertIn('roots/data/workspace/run.log', names)
         self.assertIn('roots/data/workspace/empty/', names)
@@ -288,6 +294,7 @@ class LocalActivation(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.scene = Scenario(Path(temp.name).resolve())
+        self.enterContext(mock.patch.object(Path, 'home', return_value=Path(temp.name) / 'user'))
         server = Path(temp.name) / 'server'
         for name, text in CLEAN.items():
             write(server / name.replace('tree/', 'code/'), text)
@@ -298,7 +305,13 @@ class LocalActivation(unittest.TestCase):
         write(server / 'data/workspace/notes/one.md', 'note\n')
         link(server / 'data/workspace/latest', server / 'data/workspace/notes')
         self.config_on_server = {'agent': {'name': 'Atlas'}, 'model': {'model': 'astra-switched'}, 'tree': 'data'}
-        archive = Path(temp.name) / 'built.zip'
+        self.prepare_payload(server)
+        patcher = mock.patch.object(back.transfer.owner_stop, 'stopped', return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def prepare_payload(self, server):
+        archive = server.parent / 'built.zip'
         self.receipt = carry_payload.create(archive, {'data': server / 'data', 'code': server / 'code',
                                                       'app': server / 'app', 'base': server / 'base'},
                                             metadata={'version': '2.7.0', 'config': self.config_on_server, 'git': []})
@@ -306,15 +319,36 @@ class LocalActivation(unittest.TestCase):
                       'remote': {'sha256': self.receipt['sha256'], 'bytes': archive.stat().st_size,
                                  'archive': '/srv/x/payload.zip', 'version': '2.7.0', 'exclusions': []}}
         folder = back.places(self.scene.config, self.state['id'])['payload']
-        folder.mkdir(parents=True)
+        folder.mkdir(parents=True, exist_ok=True)
         shutil.copy2(archive, folder / 'payload.zip')
         write(self.scene.data / 'memory/.state/server-transfer.json', json.dumps({**self.scene.row, 'return': self.state}))
-        patcher = mock.patch.object(back.transfer.owner_stop, 'stopped', return_value=True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def run_return(self):
         return back.run(self.scene.raw, self.scene.config, self.scene.program, projects=[])
+
+    def test_missing_life_from_an_incomplete_install_cannot_retire_the_only_copy(self):
+        write(self.scene.data / 'memory/.state/forks.mode', 'active\n')
+        with self.assertRaisesRegex(back.ReturnError, 'Life'):
+            self.run_return()
+        self.assertEqual(back.transfer.saved_transfer(self.scene.config)['return']['phase'], 'staged')
+        self.assertEqual(carry_scope.read_config(self.scene.config)['mode'], 'remote')
+
+    def test_return_checks_local_readers_and_keeps_them_during_code_merge(self):
+        server = self.scene.root / 'server'
+        write(server / 'data/memory/.state/forks.mode', 'legacy\n')
+        write(server / 'code/forks_service.py', 'older server edit')
+        write(server / 'base/tree/forks_service.py', 'local reader')
+        self.prepare_payload(server)
+        with self.assertRaisesRegex(back.ReturnError, 'Life'):
+            self.run_return()
+        self.assertEqual((self.scene.program / 'tree/b.py').read_text(), 'b clean\n')
+        for path in ('tree/forks_service.py', 'app/localharness/life_storage.py', 'app/localharness/runner.py'):
+            write(self.scene.program / path, 'local reader')
+        result = self.run_return()
+        self.assertEqual((self.scene.program / 'tree/forks_service.py').read_text(), 'local reader')
+        self.assertEqual((Path(result['home']) / 'roots/code/forks_service.py').read_text(), 'older server edit')
+        self.assertIn('tree/forks_service.py', [r['path'] for r in result['code']['skipped']])
+        self.assertEqual((self.scene.program / 'tree/b.py').read_text(), 'b edited on the server\n')
 
     def test_activation_switches_only_the_config_and_keeps_previous_copy(self):
         result = self.run_return()
@@ -415,6 +449,8 @@ class LocalActivation(unittest.TestCase):
 
     def test_interruption_before_the_config_switch_converges_on_retry(self):
         original = back.transfer.carry._write_config
+        marker = self.scene.config.with_name('kit-birth.json')
+        write(marker, json.dumps({'schema': 1, 'state': 'complete', 'tree': str(self.scene.data)}))
 
         def broken(path, value):
             raise OSError('power loss before the config switch')
@@ -426,6 +462,7 @@ class LocalActivation(unittest.TestCase):
         self.assertEqual(row['return']['phase'], 'activating')
         self.assertIs(back.transfer.carry._write_config, original)
         result = self.run_return()
+        self.assertEqual(json.loads(marker.read_text()), {'schema': 1, 'state': 'complete', 'tree': result['data']})
         self.assertEqual((self.scene.program / 'tree/b.py').read_text(), 'b edited on the server\n')
         self.assertEqual(Path(json.loads(self.scene.config.read_text())['tree']), Path(result['data']))
 

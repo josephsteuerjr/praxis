@@ -110,6 +110,10 @@ def _source(ctx):
     return work_origin.source(ctx)
 
 
+def case_id(ctx, slot=''):
+    return _address(_source(ctx), slot)
+
+
 def _admit(ctx, row, wid):
     """Read and edit in the exact owner room, or in this one reserved return."""
     _check(enabled() and isinstance(ctx, RunContext) and _valid(row, wid))
@@ -489,6 +493,8 @@ def execute(ctx, action, *, _call_id='', **kwargs) -> dict:
             c = row['continuity']
             if action == 'accept':
                 _check(c['accept_sha256'] == request, 'slot')
+                # The replacement can be visible after a crash before its directory sync.
+                sync_directory(store._dir(wid))
                 return row
             if key in c['decisions']:
                 _check(c['decisions'][key] == request, 'replay')

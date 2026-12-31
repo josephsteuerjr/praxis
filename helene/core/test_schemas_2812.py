@@ -1,12 +1,19 @@
 """Exercise the translated core, case and delegate contracts, not only their digests."""
 import copy
+from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import activity_service
 import agent
+import forks_navigation
+import forks_runtime
 import frame_language
+import run_context
 import test_forge_worker_durability_2610 as durability
 import tool_language
 import tool_offerings
@@ -30,6 +37,8 @@ class ToolContracts(unittest.TestCase):
                     self.assertEqual(tool_language.sources()[name]['raw'], tool_language.fingerprint(source))
                     self.assertEqual(offered[name], tool_language.apply([source])[0])
                 self.assertIn('list_sha256', offered['coding_agent']['description'])
+                self.assertIn('review_leads', offered['coding_review']['description'])
+                self.assertIn('insufficient', offered['coding_review']['description'])
                 self.assertIn('target_old', offered['coding_review']['input_schema']['properties']['paths']['description'])
                 self.assertIn('id=...', offered['project']['description'])
                 fields = offered['proposal']['input_schema']['properties']
@@ -101,3 +110,112 @@ class ToolContracts(unittest.TestCase):
                     else:
                         delegate.assert_not_called()
                         self.assertEqual(offered, tool_language.apply([case.worker.CONTEXT_DELEGATE_TOOL])[0])
+
+
+class LookupOffers(unittest.TestCase):
+    window = agent.ChannelContext(chat_id='window', owner=True, addressed=True)
+    telegram = replace(window, chat_id='42', principal_id='42', origin_message_id=7)
+    group = replace(telegram, chat_id='-10077', is_dm=False, telegram_group_source='botapi:77')
+    desk = agent.ChannelContext(principal_id=agent.PRAXIS_SELF_PRINCIPAL, _scope_override='owner')
+
+    def setUp(self):
+        self.client = Mock()
+        self.clock = Mock()
+        self.clock.admits_owner.return_value = True
+        self.service = self.enterContext(patch.object(activity_service, 'current', return_value=self.client))
+        self.life = self.enterContext(patch.object(forks_runtime, 'active', return_value=object()))
+        self.enterContext(patch.object(agent, '_helene_continuity', SimpleNamespace(alarm_clock=self.clock), create=True))
+        self.enterContext(patch.object(agent, '_is_human_owner', return_value=True))
+        self.enterContext(patch.dict(os.environ, PRAXIS_TOOLS_POINTERS='off'))
+
+    @contextmanager
+    def turn(self, ctx, kind='chat_turn', **changes):
+        current = run_context.RunContext.create(kind=kind, goal='synthetic', scope=ctx.scope,
+            principal_id=ctx.principal_id or 'unknown', origin_chat_id=ctx.chat_id, delivery_chat_id=ctx.chat_id)
+        token = agent._TURN_CHANNEL.set(ctx)
+        try:
+            with run_context.bind_run(replace(current, **changes)):
+                yield current
+        finally:
+            agent._TURN_CHANNEL.reset(token)
+
+    def assert_offers(self, ctx, expected):
+        all_names = {'memory_link', 'activity_sql', 'memory_navigate'}
+        stale = [forks_navigation.TOOL, forks_navigation.LINK, activity_service.TOOL]
+        offered = {t.get('name') for t in agent.offered_tools_for(ctx)}
+        self.assertEqual(offered & all_names, expected)
+        with agent._bind_tool_catalog(ctx, override=stale):
+            self.assertEqual(agent._catalog_for_turn().keys() & all_names, expected)
+            self.assertEqual({name for name in all_names if name in agent._hands_contract_text(ctx)}, expected)
+            if 'activity_sql' not in expected:
+                self.assertFalse(json.loads(agent.TOOL_IMPL['activity_sql']('status'))['ok'])
+                self.client.ask.assert_not_called()
+
+    def test_self_requires_an_actual_private_window_and_services_are_independent(self):
+        for kind in ('wake', 'task_window', 'coding_window'):
+            with self.subTest(kind=kind), self.turn(self.desk, kind):
+                self.assert_offers(self.desk, {'activity_sql', 'memory_navigate'})
+        with self.turn(self.desk, 'task_window', hourly_pulse_id='pulse_123456789abc'):
+            self.assert_offers(self.desk, {'activity_sql', 'memory_navigate'})
+            self.life.return_value = None
+            self.assert_offers(self.desk, {'activity_sql'})
+            self.life.return_value = object()
+        for changes in ({'origin_chat_id': '42'}, {'delivery_chat_id': '42'}, {'principal_id': '42'},
+                        {'scope': 'group'}):
+            with self.subTest(changes=changes), self.turn(self.desk, 'wake', **changes):
+                self.assert_offers(self.desk, set())
+        for ctx in (self.group, replace(self.group, owner=False), replace(self.telegram, owner=False)):
+            with self.turn(ctx) as current:
+                self.assert_offers(ctx, {'activity_sql', 'memory_navigate', 'memory_link'})
+                with agent._bind_tool_catalog(ctx), run_context.bind_run(replace(current, principal_id='99')):
+                    self.assertFalse(json.loads(agent.tool_activity_sql('status'))['ok'])
+        with self.turn(self.window):
+            self.life.return_value = None
+            self.assert_offers(self.window, {'activity_sql'})
+            self.service.return_value = None
+            self.assert_offers(self.window, set())
+            self.life.return_value = object()
+            self.assert_offers(self.window, {'memory_navigate', 'memory_link'})
+
+    def test_owner_catalog_and_pointer_keep_literal_arguments_and_recheck_authority(self):
+        literal = "SELECT '中文 {literal} — пример'"
+        for ctx in (self.window, self.telegram):
+            for ui, language in zip(('zh', 'en', 'fr', 'ru'), ('ru', 'fr', 'zh', 'en')):
+                with self.subTest(chat=ctx.chat_id, frame=language), self.turn(ctx) as run, \
+                        patch.object(frame_language, 'settings', return_value={'lang': ui, 'agent': {'frame_language': language}}), \
+                        patch.object(agent.mailer, 'configured', return_value=True), agent._bind_tool_catalog(ctx):
+                    catalog = agent._catalog_for_turn()
+                    with patch.object(agent.capabilities, 'describe', return_value='fixture'):
+                        snapshot = agent.tool_my_capabilities()
+                    for name in ('activity_sql', 'memory_navigate', 'memory_link'):
+                        tool = json.loads(agent.tool_describe(name))
+                        self.assertEqual(tool, catalog[name])
+                        self.assertEqual(tool['description'], frame_language.catalog(language)[f'schema.tool.{name}.description'])
+                        self.assertIn(frame_language.text(f'hands.lookup.{name}'), agent._hands_contract_text(ctx))
+                        self.assertIn(frame_language.text(f'hands.lookup.{name}'), snapshot)
+                        self.assertIn(agent._hand_purpose(tool), agent.hands_pointer_text([tool], frozenset()))
+                    self.assertIn('#index', catalog['mail_read']['description'])
+                    self.assertIn('#index', catalog['mail_read']['input_schema']['properties']['hash']['description'])
+                    self.client.ask.reset_mock()
+                    self.client.ask.return_value = dict(ok=True, rows=[[literal]])
+                    self.assertEqual(json.loads(agent.tool_activity_sql('sql', literal))['rows'], [[literal]])
+                    with run_context.bind_run(replace(run, delivery_chat_id='other')):
+                        self.assertFalse(json.loads(agent.tool_activity_sql('sql', literal))['ok'])
+                    self.client.ask.assert_called_once()
+        ctx = self.desk
+        for language in ('ru', 'en', 'fr', 'zh'):
+            with self.turn(ctx, 'task_window', hourly_pulse_id='pulse_123456789abc') as run, \
+                    frame_language.use(language), agent._bind_tool_catalog(ctx):
+                tool = agent._catalog_for_turn()['activity_sql']
+                self.assertEqual(tool['description'], frame_language.catalog(language)['schema.tool.activity_sql.description'])
+                self.assertIn(frame_language.text('hands.lookup.activity_sql'), agent._hands_contract_text(ctx))
+                args = dict(action='sql', query=literal, version='v.1', row_start=3, limit=1, offset=4)
+                self.client.ask.reset_mock()
+                self.client.ask.return_value = dict(ok=True, rows=[[literal]])
+                with patch.dict(os.environ, PRAXIS_TOOLS_POINTERS='on'):
+                    page = json.loads(agent.tool_call('activity_sql', json.dumps(args)))
+                self.assertEqual(page['rows'], [[literal]])
+                self.client.ask.assert_called_once_with(**args, current_run=run.run_id)
+                with run_context.bind_run(replace(run, origin_chat_id='42')):
+                    self.assertFalse(json.loads(agent.tool_activity_sql(**args))['ok'])
+                self.client.ask.assert_called_once()

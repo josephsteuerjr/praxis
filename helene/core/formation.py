@@ -15,15 +15,19 @@ import logging
 import os
 import re
 import time
+from collections import Counter
 from pathlib import Path
 
 import appetite
+import forks_proof
+import forks_runtime
 import graph
 import llm
 import memory_index
 import memory_life as life
 import memory_provenance
 import people
+from core.secrets import credential_floor
 
 log = logging.getLogger("praxis-formation")
 
@@ -52,6 +56,9 @@ def _load(path: Path, default: dict | None = None) -> dict:
 
 
 def state() -> dict:
+    store = forks_runtime.active()
+    if store is not None:
+        return forks_proof.state(store)
     d = _load(STATE_PATH, {"schema": 1, "processed_compacts": [], "last_run": None})
     d.setdefault("processed_compacts", [])
     return d
@@ -117,6 +124,9 @@ def _frontier_metas() -> list[dict]:
 
 
 def pending_compacts(limit: int = SOURCE_LIMIT) -> list[dict]:
+    store = forks_runtime.active()
+    if store is not None:
+        return forks_proof.pending(store, limit)
     done = set(str(x) for x in state().get("processed_compacts") or [])
     evidence = memory_provenance.claim_evidence_index(life.MEM_DIR)
     eligible = []
@@ -125,13 +135,34 @@ def pending_compacts(limit: int = SOURCE_LIMIT) -> list[dict]:
         if compact_id in done or meta.get("legacy") or meta.get("degraded"):
             continue
         resolved = memory_provenance.compact_evidence(compact_id, evidence)
-        if resolved.get("automatic"):
+        if resolved.get("automatic") and all(forks_proof.eligible_event(evidence['events'][eid])
+                                             for eid in resolved['leaves']):
             eligible.append(meta)
     eligible += _pending_run_digests(done)
     return eligible[-limit:]
 
 
-def _pending_run_digests(done: set[str]) -> list[dict]:
+def _safe_digest(meta):
+    """Admit complete typed receipts only; never promote a digest id to a Life id."""
+    cid, events = meta.get('id'), meta.get('events')
+    if (not isinstance(cid, str) or not cid.startswith('run-digest-') or len(cid) > 2000
+            or not isinstance(events, list) or not events
+            or credential_floor(cid, meta.get('task_id'), meta.get('text'))):
+        return False
+    seen = set()
+    for row in events:
+        if not isinstance(row, dict):
+            return False
+        eid, text = row.get('id'), row.get('text')
+        if (not isinstance(eid, str) or not eid.strip() or eid in seen or len(eid) > 2000
+                or eid.startswith(('evt-', 'cmp-')) or row.get('kind', 'run_digest') != 'run_digest'
+                or not isinstance(text, str) or not text.strip() or credential_floor(eid, text)):
+            return False
+        seen.add(eid)
+    return True
+
+
+def _pending_run_digests(done: set[str], *, exclusions=None) -> list[dict]:
     """07.10 (oro/runs-nightly-0710): дайджесты прогонов как источники формирования.
 
     Фронтир пишет runs_nightly.publish_for_formation (только при
@@ -141,14 +172,21 @@ def _pending_run_digests(done: set[str]) -> list[dict]:
     """
     path = life.STATE_DIR / "formation_runs.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=forks_runtime.unique)
+    except (OSError, ValueError):
         return []
+    if not isinstance(data, dict) or not isinstance(data.get('frontier'), list):
+        return []
+    counts = Counter(str(m.get('id')) for m in data['frontier'] if isinstance(m, dict))
     out = []
-    for meta in (data or {}).get("frontier") or []:
+    for meta in data['frontier']:
         if not isinstance(meta, dict) or meta.get("kind") != "run_digest":
             continue
         if str(meta.get("id") or "") in done:
+            continue
+        if not _safe_digest(meta) or counts[meta['id']] != 1:
+            if exclusions is not None:
+                exclusions['digests'] += 1
             continue
         out.append({"id": str(meta.get("id") or ""), "kind": "run_digest",
                     "created_at": meta.get("created_at"),
@@ -158,7 +196,7 @@ def _pending_run_digests(done: set[str]) -> list[dict]:
 
 
 @frame_language.pinned
-def _harvest(source_text: str) -> dict:
+def _harvest(source_text: str, *, ask=None) -> dict:
     """Чанковый HARVEST: большой бандл режется на куски, каждый спросится отдельно,
     результаты сливаются. Один вызов с 50к входа на glm не влезает в потолок выхода —
     отсюда были ночи «0 проходов, model_unavailable»."""
@@ -193,10 +231,13 @@ def _harvest(source_text: str) -> dict:
         chunks = [header + "\n\n" + c for c in chunks]
     merged: dict = {}
     for chunk in chunks:
-        part = _ask(_system("harvest"), chunk, max_tokens=2200)
-        if not part:
-            continue
-        for key in ("entities", "claims", "open_threads", "contradictions"):
+        part = (ask or _ask)(_system("harvest"), chunk, max_tokens=2200)
+        fields = ("entities", "claims", "open_threads", "contradictions")
+        # A checkpoint covers the whole batch. A failed chunk cannot be
+        # promoted to an honest empty harvest by a different chunk's reply.
+        if not part or not any(isinstance(part.get(k), list) for k in fields):
+            return {}
+        for key in fields:
             items = part.get(key)
             if isinstance(items, list):
                 merged.setdefault(key, []).extend(items)
@@ -222,7 +263,7 @@ def _json_obj(raw: str) -> dict:
         return {}
 
 
-def _ask(system: str, user: str, max_tokens: int = 1800) -> dict:
+def _ask(system: str, user: str, max_tokens: int = 1800, *, recheck=None) -> dict:
     if not llm.configured("evaluator"):
         return {}
     # ⚠ 02.10.2026. HARVEST на glm-5.3 рвал JSON по потолку max_tokens (кириллица:
@@ -230,6 +271,8 @@ def _ask(system: str, user: str, max_tokens: int = 1800) -> dict:
     # стопорилось с ложным диагнозом model_unavailable. Теперь обрыв распознаётся по
     # stop_reason и даётся один повтор с удвоенным потолком — не «модель недоступна».
     for attempt in range(3):
+        if attempt and recheck:
+            recheck()
         try:
             resp = llm.chat("evaluator", system=system,
                             messages=[{"role": "user", "content": user[:60000]}],
@@ -281,7 +324,11 @@ def _system(phase: str) -> str:
 
 
 @frame_language.pinned
-def _source_bundle(metas: list[dict]) -> tuple[str, set[str]]:
+def _source_bundle(metas: list[dict], *, receipt=None) -> tuple[str, set[str]]:
+    store = forks_runtime.active()
+    if store is not None:
+        with store.lock:
+            return _active_bundle(store, metas, receipt)
     chunks, allowed = [], set()
     evidence = memory_provenance.claim_evidence_index(life.MEM_DIR)
     for meta in metas:
@@ -289,6 +336,8 @@ def _source_bundle(metas: list[dict]) -> tuple[str, set[str]]:
         if not cid:
             continue
         if meta.get("kind") == "run_digest":
+            if not _safe_digest(meta):
+                continue
             # 07.10 (oro/runs-nightly-0710): дайджест прогона — свой собственный
             # источник: event-строки уже в мете (runs_nightly.digest_events);
             # claim-evidence диалогов к нему не применяется.
@@ -306,6 +355,8 @@ def _source_bundle(metas: list[dict]) -> tuple[str, set[str]]:
         if not resolved.get("automatic"):
             continue
         leaf_ids = [str(value) for value in resolved.get("leaves") or []]
+        if not all(forks_proof.eligible_event(evidence['events'][eid]) for eid in leaf_ids):
+            continue
         allowed.update(leaf_ids)
         for event_id in leaf_ids:
             event = (evidence.get("events") or {}).get(event_id) or {}
@@ -324,6 +375,37 @@ def _source_bundle(metas: list[dict]) -> tuple[str, set[str]]:
             frame_language.text('owned.formation.5eba986f948c'),
         )
     return "\n\n".join(chunks)[:50000], allowed
+
+
+def _active_bundle(store, metas, receipt):
+    """Same primary events and DFS order, but never cite a row outside the prompt."""
+    forks_proof.require_sources(store, metas)
+    chunks = [frame_language.text('owned.formation.5eba986f948c')]
+    remaining = 50000 - len(chunks[0])
+    allowed = set()
+    for index, meta in enumerate(metas):
+        started = False
+        digest = meta.get('kind') == 'run_digest'
+        rows = meta.get('events', []) if digest else forks_proof.source_events(store, meta['id'])
+        for event in rows:
+            eid = str(event.get('id') or '')
+            if not eid:
+                continue
+            row = {'id': eid, 'kind': event.get('kind')}
+            if not digest:
+                row.update((key, event.get(key)) for key in ('actor', 'direction', 'source', 'source_id'))
+            row['text'] = str(event.get('text') or '')[:4000]
+            chunk = json.dumps(row, ensure_ascii=False, separators=(',', ':'))
+            remaining -= len(chunk) + 2
+            if remaining < 0:
+                if receipt is not None:
+                    receipt.update(truncated=True, first_omitted=eid, source=meta['id'],
+                                   sampled_sources=index + int(started))
+                return '\n\n'.join(chunks), allowed
+            chunks.append(chunk)
+            allowed.add(eid)
+            started = True
+    return ('\n\n'.join(chunks) if allowed else ''), allowed
 
 
 def _clean_claim(raw: dict, allowed: set[str]) -> dict | None:
@@ -416,6 +498,9 @@ def _write_claim(candidate: dict, verdict: dict, run_id: str) -> tuple[str, bool
     tmp = path.with_suffix(".md.tmp")
     tmp.write_text(body, encoding="utf-8")
     tmp.replace(path)
+    store = forks_runtime.active()
+    if store is not None:
+        forks_proof.written(store, 'claims', path, created)
     return cid, created
 
 
@@ -447,7 +532,9 @@ def _link_contradicting_claims(candidate: dict, claim_id: str, run_id: str) -> l
         if old_id == claim_id:
             continue
         path = _claim_path(old_id)
-        declared, meta = memory_provenance.claim_source(path)
+        # The link preserves the old verdict; only its exact statement and
+        # declared class are needed, never the automatic-evidence projection.
+        declared, meta = memory_provenance.claim_source(path, evidence_index={})
         if (declared not in memory_provenance.AUTOMATIC_CLAIM_KINDS
                 or str(meta.get("subject") or "").casefold()
                 != candidate["subject"].casefold()):
@@ -527,7 +614,11 @@ def _write_patch(run_id: str, pass_no: int, operations: list[str], claim_ids: li
             frame_language.text("formation.claims_heading") + ("\n".join(f"- {x}" for x in claim_ids) if claim_ids else frame_language.text('owned.formation.7d2e75ed2860')) +
             frame_language.text('owned.formation.cdefdcb3a1d9') + "\n".join(f"- {x}" for x in sources) + "\n")
     path.parent.mkdir(parents=True, exist_ok=True)
+    created = not path.exists()
     path.write_text(body, encoding="utf-8")
+    store = forks_runtime.active()
+    if store is not None:
+        forks_proof.written(store, 'patches', path, created)
     life.append_event("memory_patch", text=frame_language.text('owned.formation.e9f36de25e36', v0=pid, v1=len(operations)),
                       source="formation", refs=sources + claim_ids,
                       meta={"patch_id": pid, "run_id": run_id, "pass": pass_no})
@@ -540,6 +631,8 @@ def _write_report(run: dict) -> Path:
     meta = {k: run.get(k) for k in ("id", "created_at", "depth", "source_ids", "stop_reason",
                                      "passes", "changes", "coverage", "usage")}
     meta.update(schema="praxis.life.reflection_run.v1", path=path.relative_to(life.BASE).as_posix())
+    if run.get('source_cut'):
+        meta['source_cut'] = run['source_cut']
     parts = [f"<!-- praxis-reflection-run: {json.dumps(meta, ensure_ascii=False, separators=(',', ':'))} -->",
              f"# ReflectionRun {run['id']}", "",
              frame_language.text("formation.report.fields", depth=run["depth"], passes=run["passes"],
@@ -554,7 +647,11 @@ def _write_report(run: dict) -> Path:
             outcome=report.get("outcome") or frame_language.text("owned.formation.4b48c003e54c"),
             patch=report.get("patch_id") or frame_language.text("owned.formation.dc9337ff5b42"))]
     path.parent.mkdir(parents=True, exist_ok=True)
+    created = not path.exists()
     path.write_text("\n".join(parts).rstrip() + "\n", encoding="utf-8")
+    store = forks_runtime.active()
+    if store is not None:
+        forks_proof.written(store, 'reflections', path, created)
     return path
 
 
@@ -586,9 +683,30 @@ def run(depth: str = "full", *, force: bool = False, reason: str | None = None) 
         run_id = life._id("rr")
         started = appetite.usage_delta()
         created_at = life._utc_iso()
-        source_text, allowed = _source_bundle(sources)
+        store = forks_runtime.active()
+        source_cut = {}
+        source_text, allowed = _source_bundle(sources, receipt=source_cut)
+        if source_cut:
+            # A compact is sampled at the historical 50k ceiling, not read in
+            # full. Leave later, entirely unseen sources for a subsequent run.
+            sources = sources[:source_cut['sampled_sources']]
         source_ids = [str(x.get("id")) for x in sources]
-        harvest = _harvest(source_text) if source_text else {}
+
+        def recheck():
+            with store.lock:
+                forks_proof.require_sources(store, sources)
+
+        def ask(system, user, max_tokens):
+            # Re-admit every HARVEST chunk, DIG, ATTACK and retry. Never hold
+            # the cross-process Gate while an evaluator is answering.
+            if credential_floor(user[:60000]):
+                raise RuntimeError('formation prompt rejected by credential floor')
+            if store is not None:
+                recheck()
+                return _ask(system, user, max_tokens=max_tokens, recheck=recheck)
+            return _ask(system, user, max_tokens=max_tokens)
+
+        harvest = _harvest(source_text, ask=ask) if source_text else {}
         entities = [x for x in (harvest.get("entities") or []) if isinstance(x, dict) and str(x.get("name") or "").strip()]
         claims = _merge_claims([x for x in (harvest.get("claims") or []) if isinstance(x, dict)], allowed)
         max_passes = MAX_PASSES_LIGHT if depth == "light" else MAX_PASSES_FULL
@@ -615,7 +733,7 @@ def run(depth: str = "full", *, force: bool = False, reason: str | None = None) 
             operation = operations[(pass_no - 1) % len(operations)]
             dig_user = frame_language.text("formation.dig_input", operation=operation, entity=name,
                                            sources=source_text, candidates=json.dumps(claims, ensure_ascii=False))
-            dig = _ask(_system("dig"), dig_user, max_tokens=2200)
+            dig = ask(_system("dig"), dig_user, max_tokens=2200)
             if not dig:
                 model_failed = True
                 stop_reason = "model_unavailable"
@@ -624,7 +742,7 @@ def run(depth: str = "full", *, force: bool = False, reason: str | None = None) 
             # produce questions/reflections, never new claim-producing material.
             attack_user = frame_language.text("formation.attack_input",
                 candidates=json.dumps(claims, ensure_ascii=False), sources=source_text)
-            attack = _ask(_system("attack"), attack_user, max_tokens=1800)
+            attack = ask(_system("attack"), attack_user, max_tokens=1800)
             if not attack:
                 model_failed = True
                 stop_reason = "model_unavailable"
@@ -632,30 +750,33 @@ def run(depth: str = "full", *, force: bool = False, reason: str | None = None) 
             verdicts = {str(v.get("key")): v for v in (attack.get("verdicts") or []) if isinstance(v, dict)}
             ops, claim_ids, changed_claims, rejected = [], [], [], 0
             evidence_raised = [str(x) for x in (dig.get("evidence_found") or []) if str(x) in allowed]
-            for c in claims:
-                v = verdicts.get(c["key"], {"key": c["key"], "status": "unsupported",
-                                             "reason": frame_language.text('owned.formation.03bb4e3cd2c6'), "evidence_ids": []})
-                frozen_evidence = set(c.get("evidence_ids") or [])
-                valid_evidence = sorted(set(
-                    str(x) for x in (v.get("evidence_ids") or [])
-                    if str(x) in frozen_evidence
-                ))
-                v["evidence_ids"] = valid_evidence
-                if not valid_evidence:
-                    v["status"] = "unsupported"
-                    v["reason"] = frame_language.text('owned.formation.125687678540')
-                cid, _created = _write_claim(c, v, run_id)
-                claim_ids.append(cid)
-                if v.get("status") == "supported" and c["key"] not in applied_keys:
-                    applied_keys.add(c["key"])
-                    linked = _link_contradicting_claims(c, cid, run_id)
-                    ops += _apply_supported(c, cid)
-                    ops += [frame_language.text("formation.conflict_operation", old=old_id, new=cid)
-                            for old_id in linked]
-                    changed_claims.append(c)
-                elif v.get("status") != "supported":
-                    rejected += 1
-            patch_id = _write_patch(run_id, pass_no, ops, claim_ids, source_ids)
+            with store.lock if store is not None else contextlib.nullcontext():
+                if store is not None:
+                    forks_proof.require_sources(store, sources)
+                for c in claims:
+                    v = verdicts.get(c["key"], {"key": c["key"], "status": "unsupported",
+                                                 "reason": frame_language.text('owned.formation.03bb4e3cd2c6'), "evidence_ids": []})
+                    frozen_evidence = set(c.get("evidence_ids") or [])
+                    valid_evidence = sorted(set(
+                        str(x) for x in (v.get("evidence_ids") or [])
+                        if str(x) in frozen_evidence
+                    ))
+                    v["evidence_ids"] = valid_evidence
+                    if not valid_evidence:
+                        v["status"] = "unsupported"
+                        v["reason"] = frame_language.text('owned.formation.125687678540')
+                    cid, _created = _write_claim(c, v, run_id)
+                    claim_ids.append(cid)
+                    if v.get("status") == "supported" and c["key"] not in applied_keys:
+                        applied_keys.add(c["key"])
+                        linked = _link_contradicting_claims(c, cid, run_id)
+                        ops += _apply_supported(c, cid)
+                        ops += [frame_language.text("formation.conflict_operation", old=old_id, new=cid)
+                                for old_id in linked]
+                        changed_claims.append(c)
+                    elif v.get("status") != "supported":
+                        rejected += 1
+                patch_id = _write_patch(run_id, pass_no, ops, claim_ids, source_ids)
             changes = len(changed_claims) + len(ops)
             total_changes += changes
             no_change = no_change + 1 if changes == 0 else 0
@@ -685,20 +806,28 @@ def run(depth: str = "full", *, force: bool = False, reason: str | None = None) 
                     "passes": len(pass_reports), "changes": total_changes,
                     "coverage": coverage, "usage": usage, "pass_reports": pass_reports,
                     "recall_probes": probes, "reason": reason}
-        report = _write_report(run_data)
-        life.append_event("reflection_run", text=(frame_language.text('owned.formation.a0d74d64d50c', v0=run_id, v1=len(pass_reports), v2=total_changes, v3=stop_reason, v4=usage)),
-                          source="formation", refs=source_ids,
-                          meta={"run_id": run_id, "report": report.relative_to(life.BASE).as_posix(),
-                                "depth": depth, "passes": len(pass_reports), "changes": total_changes,
-                                "stop_reason": stop_reason, "coverage": coverage, "usage": usage,
-                                "recall_probes": probes})
-        st = state()
-        # Model outage keeps sources pending for a real retry; honest no-change/saturation consumes them.
-        if stop_reason != "model_unavailable":
-            st["processed_compacts"] = sorted(set(st.get("processed_compacts") or []) | set(source_ids))
-        st["last_run"] = {k: run_data[k] for k in ("id", "created_at", "depth", "source_ids",
-                                                  "stop_reason", "passes", "changes", "coverage", "usage")}
-        _atomic(STATE_PATH, st)
+        last = {k: run_data[k] for k in ("id", "created_at", "depth", "source_ids",
+                                          "stop_reason", "passes", "changes", "coverage", "usage")}
+        if source_cut:
+            last['source_cut'] = run_data['source_cut'] = source_cut
+        with store.lock if store is not None else contextlib.nullcontext():
+            if store is not None:
+                forks_proof.require_sources(store, sources)
+            report = _write_report(run_data)
+            life.append_event("reflection_run", text=(frame_language.text('owned.formation.a0d74d64d50c', v0=run_id, v1=len(pass_reports), v2=total_changes, v3=stop_reason, v4=usage)),
+                              source="formation", refs=source_ids,
+                              meta={"run_id": run_id, "report": report.relative_to(life.BASE).as_posix(),
+                                    "depth": depth, "passes": len(pass_reports), "changes": total_changes,
+                                    "stop_reason": stop_reason, "coverage": coverage, "usage": usage,
+                                    "recall_probes": probes,
+                                    **({'formation_checkpoint': last} if store is not None else {})})
+        if store is None:
+            st = state()
+            # Model outage keeps sources pending for a real retry; honest no-change/saturation consumes them.
+            if stop_reason != "model_unavailable":
+                st["processed_compacts"] = sorted(set(st.get("processed_compacts") or []) | set(source_ids))
+            st["last_run"] = last
+            _atomic(STATE_PATH, st)
         return {"ok": stop_reason != "model_unavailable", "run": run_data,
                 "report": report.relative_to(life.BASE).as_posix(),
                 "summary": frame_language.text('owned.formation.48f3fbc33822', v0=len(pass_reports), v1=total_changes, v2=stop_reason, v3=usage)}
@@ -722,6 +851,9 @@ def run_requested() -> dict:
 
 
 def status() -> dict:
+    store = forks_runtime.active()
+    if store is not None:
+        return dict(forks_proof.status(store), request=requested())
     st = state()
     return {"pending": len(pending_compacts(limit=10_000)), "request": requested(),
             "last_run": st.get("last_run"),

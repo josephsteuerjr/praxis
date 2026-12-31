@@ -70,7 +70,32 @@ def prepare_before_imports(argv):
         activate(known.root)
 
 
+def seed_before_imports(argv):
+    if '--panic' in argv:return None
+    parser=argparse.ArgumentParser(add_help=False,allow_abbrev=False)
+    parser.add_argument('--root',type=Path)
+    known,arguments=parser.parse_known_args(argv)
+    if known.root is None:return None
+    root=known.root.resolve()
+    # A configured app may be midway through replacing localharness itself.
+    # Its recovery path must not depend on importing any new desktop code.
+    if arguments!=['--prepare-only'] and ((root/'helene.json').exists() or (root/'python-migration.json').exists()):return None
+    from localharness import portable_seed
+    return portable_seed.bootstrap(root,arguments)
+
+
 if __name__=='__main__':
+    try:
+        status=seed_before_imports(sys.argv[1:])
+        if status is not None:raise SystemExit(status)
+    except Exception as exc:
+        # This can still be a read-only ZIP. Do not write a startup log there.
+        message=_ui_error(Path(__file__).resolve().parents[1],exc)
+        print(message,file=sys.stderr)
+        if sys.platform=='darwin' and '--prepare-only' not in sys.argv:
+            import subprocess
+            subprocess.run(['osascript','-e','on run argv\ndisplay alert "Hélène" message (item 1 of argv) as critical\nend run',message],check=False)
+        raise SystemExit(1)
     try:
         recover_before_imports(sys.argv[1:])
         prepare_before_imports(sys.argv[1:])
@@ -114,6 +139,7 @@ class Application:
         self.restart_session = False
         self.migration_wizard = False
         self.migration_id = ''
+        self.held_adoption = None
         self.confirm_lock = threading.Lock()
         self.confirmed_ui = False
         self.ui_ready = False
@@ -127,6 +153,7 @@ class Application:
         self.exit_session = False
         self.session_exit_intent = True
         self.token = secrets.token_urlsafe(32)
+        self.window_proxy = None
         self.events: list[dict] = []
         self.stopping = threading.Event()
         self.lock = threading.Lock()
@@ -160,6 +187,13 @@ class Application:
             raise NativeValueError('channel_missing', 'Движок не передал канал окна')
         return json.loads(line[len(prefix):-1])
 
+    def replace_channel(self, channel):
+        with self.lock:
+            self.channel = channel
+            previous, self.window_proxy = self.window_proxy, None
+        if previous:
+            previous.close()
+
     def event(self, name, data):
         if name=='session-exited':
             if self.exiting:return
@@ -178,7 +212,8 @@ class Application:
             self.relaunch = True
             name = "exit"
         if name == "replace-window":
-            self.channel = self._channel(data["script"])
+            self.replace_channel(self._channel(data["script"]))
+            data = {}  # The renderer reloads; it never needs a new agent's credentials in its events.
         with self.lock:
             self.events.append({"name": name, "data": data})
 
@@ -248,6 +283,7 @@ class Application:
                 if callable(shutdown):shutdown(owner_exit=False)
                 else:self.host.close()
                 self.host = None
+                self.replace_channel({})
             return app_components.install(self.program, self.root, str(args.get("name", "")))
         if command == "components_start":
             if self.host is None:
@@ -303,6 +339,16 @@ class Application:
             return None
         if self.host is None:
             raise NativeRuntimeError('components_first', 'Install the bundled components and start the application first')
+        if command == 'server_transfer' and args.get('action') == 'locate' and (proxy := self.window_proxy):
+            # Only the native locator may assign the upstream, never browser arguments.
+            proxy.base = ''
+            current = self.host.channel(program=True)
+            if (self.window_proxy is not proxy or current.get('local_agent') is not False or
+                    current.get('control_only') or current.get('agent_id') != proxy.channel.get('agent_id') or
+                    current.get('key') != proxy.channel['key']):
+                raise RuntimeError('Remote profile changed during discovery')
+            proxy.base = current['base']
+            return {'ok': True, 'base': proxy.base}
         return self.host.invoke(command, args)
 
     def confirm_ui(self):
@@ -325,8 +371,15 @@ class Application:
                 if note.get('id')!=self.migration_id:raise NativeValueError('migration_identity', 'Migration confirmation identity changed')
                 if note.get('state')=='failed_before_retirement':return {'confirmed':False,'terminal':True}
                 try:
-                    proof=({'stopped':True,'root':str(self.root)} if owner_stop.stopped()
-                           else migration_proof(self.host,self.root,timeout=5))
+                    if owner_stop.stopped():
+                        proof = {'stopped':True, 'root':str(self.root)}
+                    elif self.held_adoption is not None:
+                        proof = self.held_adoption
+                        if (self.channel.get('control_only') is not True or self.channel.get('local_agent') is not True
+                                or self.channel.get('agent_id') != proof['id']):
+                            raise ValueError('Returned profile control window is unconfirmed')
+                    else:
+                        proof = migration_proof(self.host,self.root,timeout=5)
                     confirmed=app_migration.confirm_started(self.root,self.migration_id,proof=proof)
                     if confirmed.get('state') not in ('new_app_started','completed','retirement_incomplete'):
                         return {'confirmed':False,'terminal':True}
@@ -366,6 +419,13 @@ class Application:
     def bridge(self):
         from localharness.window_preferences import bootstrap
         saved, seen = bootstrap(self.root)
+        with self.lock:
+            channel = self.channel
+            if channel.get('local_agent') is False and channel.get('key') and not channel.get('control_only'):
+                from localharness.window_proxy import WindowProxy
+                if self.window_proxy is None:
+                    self.window_proxy = WindowProxy(self.origin, channel)
+                channel = dict(channel, transport_base='http://' + self.window_proxy.host, key=self.window_proxy.alias)
         return """window.DESK_CONFIG_OVERRIDE = %s;
 window.__HELENE__ = {shell:'python', platform:%s, minimizeOnClose:%s,
  invoke: async (command,args={}) => {
@@ -459,7 +519,7 @@ window.addEventListener('helene:ui-ready',async()=>{
   else window.dispatchEvent(new CustomEvent('helene:'+e.name,{detail:e.data}));
  }
 } catch(e){console.error(e)} setTimeout(events,500)})();
-""" % (json.dumps(self.channel, ensure_ascii=False), json.dumps(desktop_identity()['platform']),
+""" % (json.dumps(channel, ensure_ascii=False), json.dumps(desktop_identity()['platform']),
        json.dumps(sys.platform.startswith('linux') and not self.browser_mode and self.host is not None),
        json.dumps(self.token), json.dumps(seen), json.dumps(saved, ensure_ascii=False), json.dumps(self.token))
 
@@ -593,6 +653,7 @@ window.addEventListener('helene:ui-ready',async()=>{
         if getattr(self,'thread',None):finish(self.server.shutdown)
         finish(self.server.server_close)
         if getattr(self,'thread',None):finish(lambda:self.thread.join(5))
+        finish(lambda:self.replace_channel({}))
         if getattr(self,'preference_wake',None):finish(self.preference_wake.close)
         finish(lambda:self.control_file.unlink(missing_ok=True))
         if failures:
@@ -917,6 +978,11 @@ def _main(argv=None):
         configure()
     root = args.root.resolve()
     program = (args.program or root).resolve()
+    if sys.platform=='win32' and not args.session_job:
+        from localharness import portable_seed
+        if portable_seed.managed(root):
+            from localharness.first_start import Places
+            os.environ['HELENE_USER_DATA']=str(Places.current().data)
     from localharness import owner_stop
     if args.launch_intent == "automatic" and owner_stop.stopped():
         bootstrap_ready.signal()
@@ -994,17 +1060,23 @@ def _main(argv=None):
             app.migration_id=args.migration
             app.session_job=args.session_job
             app.browser_mode=args.browser
+            held_window = None
             from localharness.session_host import attach,attach_migration
-            if args.migration and not args.agent and not args.session_job:
+            if args.migration and not args.session_job:
                 # A returned default profile has no local listener. Only the
                 # update window may select a live peer; keep the saved default.
                 from localharness import agents, owner_stop
                 from localharness.python_controller import Controller
                 if not owner_stop.stopped():
                     active, held = agents.update_roster(root)
-                    if held and Controller(root, app.event).selected in held:
-                        if not active:
+                    if not active:
+                        if not clean_pending or not clean_pending['note'].get('seed_adoption'):
                             raise RuntimeError('No active profile can confirm migration')
+                        selected = args.agent or Controller(root, app.event).selected
+                        if selected not in held:
+                            raise ValueError('Selected profile is not a returned profile')
+                        held_window = (selected, held)
+                    elif not args.agent and held and Controller(root, app.event).selected in held:
                         args.agent = active[0].id
             host = (attach_migration(root,program,args.session_job,app.event,app.origin,args.agent,
                                     browser_mode=args.browser,tree=args.session_tree) if args.session_job else
@@ -1020,8 +1092,13 @@ def _main(argv=None):
         if not args.session_job:host.start()
         from localharness import owner_stop
         if not owner_stop.stopped() and not args.session_job:
-            host.readiness(timeout=30)
+            host.readiness(timeout=30, window=True)
         app.channel = host.channel()
+        if held_window is not None:
+            # Host startup may repair a reserved port. Bind the exact config
+            # seen by this window, after that repair and before rendering.
+            from localharness.app_migration import held_adoption
+            app.held_adoption = held_adoption(root, load(pending), *held_window)
         app.host = host
     except BaseException:
         if host:
@@ -1073,10 +1150,14 @@ def _main(argv=None):
         previous = iter(arguments)
         arguments = []
         for argument in previous:
-            if argument == '--launch-intent':
+            if argument in ('--launch-intent', '--agent'):
                 next(previous, None)
-            elif argument != '--migration-wizard' and not argument.startswith('--launch-intent='):
+            elif argument != '--migration-wizard' and not argument.startswith(('--launch-intent=', '--agent=')):
                 arguments.append(argument)
+        # A window can switch agents without changing the installation default.
+        selected = getattr(app.host, 'selected', args.agent)
+        if selected:
+            arguments.extend(['--agent', selected])
         arguments.extend(['--launch-intent', 'manual'])
         if app.migration_wizard:arguments.append('--migration-wizard')
         from localharness.python_platform import desktop_argv

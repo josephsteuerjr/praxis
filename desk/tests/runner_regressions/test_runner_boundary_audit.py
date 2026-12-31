@@ -17,13 +17,21 @@ SOURCE = Path(os.environ.get("RUNNER_BOUNDARY_SOURCE", Path(__file__).resolve().
 
 
 def load_functions():
+    sys.path.insert(0, str(SOURCE.parents[1]))
+    try:
+        from localharness import product_notices
+    finally:
+        sys.path.pop(0)
     tree = ast.parse(SOURCE.read_text(encoding="utf-8-sig"))
-    names = {"boundary_word", "_turn_in_window", "handle_bot"}
+    names = {"boundary_word", "_turn_in_window", "handle_bot", "_dialogue_store"}
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in nodes} == names
-    env = {"STREAM": "desk", "WORD": "word", "SILENCE": "silence", "BLANK": "blank",
+    env = {"STREAM": "desk", "WORD": "word", "SILENCE": "silence", "BLANK": "blank", "_life": None,
            "_OUTCOME_PREFIXES": ("done", "wait", "blocked"), "sys": sys, "__name__": __name__,
-           "telegram_inputs": NS(select=lambda runner, chat: [{"record": {"is_dm": True, "title": "room", "sender_id": "owner", "row": {"sender_name": "Owner"}}}], activation=permitted)}
+           "product_notices": product_notices, "_continue_failed_command": lambda *a: False,
+           "telegram_inputs": NS(select=lambda runner, chat: [{"record": {"is_dm": True, "title": "room", "sender_id": "owner", "input_text": "incoming", "row": {"sender_name": "Owner"}}}],
+                                 activation=permitted, identity=lambda record: 'desk:1',
+                                 origin_fields=lambda item: {'origin_message_id':1,'origin_text':'incoming'})}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), env)
     return env
 
@@ -86,6 +94,7 @@ class BoundaryAudit(unittest.TestCase):
                         _telegram_media_refs=lambda *a: ([], []), _status_message=False,
                         time=NS(time=lambda: 1.0), log=NS(info=noop, warning=noop, exception=noop))
         modules = {"control_watch": NS(delivery=permitted),
+                   "telegram_recovery": NS(),
                    "addressing": NS(priority_banner=lambda *a: ""),
                    "turn_pulse": NS(TurnPulse=lambda *a, **kw: NS(start=noop, stop=noop))}
         with patch.dict(sys.modules, modules):

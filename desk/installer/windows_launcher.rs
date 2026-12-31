@@ -99,6 +99,7 @@ fn launch() -> Result<bool, LaunchError> {
     let ready = event(&name)?;
     let failed = event(&format!("{name}-failed"))?;
     let mut child = Command::new(root.join("runtime/pythonw.exe"))
+        .arg("-B")
         .arg("-s")
         .arg(root.join("app/windows_start.py"))
         .arg("--root")

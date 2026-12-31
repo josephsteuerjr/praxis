@@ -314,6 +314,10 @@ def prepare(old, new, note, *, progress=None):
         prior = Path(value.get('code', '')).resolve()
         if prior in selected:
             value['code'] = str(selected[prior])
+            if value.get('mode') != 'remote' and value.get('tree'):
+                from .life_storage import check_transition
+                data = config.parent / value['tree']
+                check_transition(data, data, new, selected[prior])
         write(config, value)
     if portable:
         record=read(new/'code-transition-plan.json')

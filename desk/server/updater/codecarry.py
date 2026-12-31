@@ -301,7 +301,7 @@ def _blocked(new: Path, rel: str) -> str:
 
 def carry_code(base: Path | None, mine: Path, new: Path, *, work: Path, labels: tuple[str, str, str],
                prefix: str, budget: list[int] | None = None, base_snap: dict | None = None,
-               skip: tuple[str, ...] = ()) -> dict:
+               skip: tuple[str, ...] = (), protected: tuple[str, ...] = ()) -> dict:
     """Перенести правки агента (`mine` против чистой `base`) на новую версию `new` — на месте.
 
     Правило одно на все случаи: новая версия, где она не спорит с агентом, получает его
@@ -392,6 +392,9 @@ def carry_code(base: Path | None, mine: Path, new: Path, *, work: Path, labels: 
                 rep["diff"].append(f"# {name}: чистая версия известна только отпечатком — "
                                    "ниже твой файл целиком\n")
             add_diff(name, base_blob, mine_blob)
+            if name in protected and theirs != mine_blob:
+                conflict(name, "модуль чтения памяти Life остаётся из новой поставки", sides)
+                continue
             mine_x = bool(now and now[2])
             theirs_x = bool(theirs is not None and executable(os.lstat(target).st_mode))
             if now and was:                                          # агент правил

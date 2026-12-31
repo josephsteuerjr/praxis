@@ -66,6 +66,9 @@ def prepare(package,target,old,data,*,progress,source_mode='clean',cancelled=Non
             value=clean_update.prepare(old,target,WizardProgress(progress),attached_data=data,data_destination=data_destination)
             check();progress('stopping_old')
             migration_lifecycle.stop(old);migration_lifecycle.quiescent(old)
+            from .clean_startup import _refresh_settings, _relocation_snapshot
+            if not _relocation_snapshot(old,target,value):
+                value=_refresh_settings(old,target,value)
             check();clean_update.relocate(old,target,value)
             progress('prepared');return value['note']
     from . import code_transition,update_profile,update_source,migration_source,migration_lifecycle

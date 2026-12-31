@@ -922,6 +922,22 @@ html.electron #chrome a {
   background: var(--line-strong);
 }
 
+.state-pill.memory-progress .state-dot { display: none; }
+.memory-progress #state-text {
+  padding-bottom: 2px;
+  background: linear-gradient(to right, color-mix(in srgb, var(--err) 60%, red) var(--memory-progress), var(--line) 0) bottom left / 100% 2px no-repeat;
+}
+.memory-notice button {
+  min-height: 28px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .state-action {
   height: 22px;
   margin-left: 2px;

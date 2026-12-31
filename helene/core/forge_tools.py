@@ -66,6 +66,7 @@ def extend(tools,obj):
             'reason':{'type':'string','description':'Concrete reason for legacy custody recovery; required for prepare_recovery.'}},['task_id','action'])},
         {'name':'coding_review','description':(
             'list returns unchecked review and merge IDs. Use status with review_id to verify a verdict. '
+            'Check review_leads even on insufficient: try to reproduce concrete issues before retrying; notes alone are not proof. '
             'Prepare, start or inspect a frozen review or isolated A/L/B/M merge (A=base, L=local, B=incoming, M=candidate). '
             'For core proposals prepare reviews the exact diff by default. Keep findings, request a review of fixes and '
             'record the author decision separately. This tool never applies code. Critics advise; the required '

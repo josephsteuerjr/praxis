@@ -44,6 +44,8 @@ class Audio:
         _check(self.tree, self.configuration, stopped)
         if self.guard is not None:
             self.guard()
+        if self.generation == 'codex':
+            return  # A fully decoded stream, not a local worker lease.
         if self.generation == 'fish':
             from . import fish_speech
             if fish_speech.status(self.tree, self.path.stem).get('cancelled'):
@@ -80,6 +82,14 @@ def synthesize(text, tree: Path, output_dir: Path, *, configuration,
     if selection:
         chosen.update(selection)
     provider = str(chosen.get('voice') or 'xtts')
+    if provider == 'codex':
+        # A caller cannot turn the generic sample endpoint into a cloud POST.
+        if selection or format != 'ogg_opus':
+            raise ValueError('Use the dedicated Codex preview')
+        from . import codex_speech
+        path = codex_speech.synthesize(text, tree, output_dir, admitted, check=guard,
+                                       request_id=request_id, timeout=timeout)
+        return Audio(path, tree, tree, 'codex', configuration, guard)
     if provider not in ('xtts', 'fish'):
         raise ValueError('Unsupported speech provider')
     if provider == 'fish':

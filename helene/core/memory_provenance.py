@@ -250,7 +250,7 @@ def places_index(memory_dir: str | Path) -> dict[str, str]:
     with _PLACES_LOCK:
         cached = _PLACES_CACHE.get(path.as_posix())
         if cached and cached[0] == stamp:
-            return cached[1]
+            return dict(cached[1])
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -261,7 +261,7 @@ def places_index(memory_dir: str | Path) -> dict[str, str]:
               if isinstance(key, str) and isinstance(value, str)}
     with _PLACES_LOCK:
         _PLACES_CACHE[path.as_posix()] = (stamp, result)
-    return result
+    return dict(result)
 
 
 def same_conversation(a: Any, b: Any, places: dict[str, str] | None = None) -> bool:
@@ -873,7 +873,7 @@ def _write_private(target: Path, tag: bytes, *, create=False) -> None:
 
 
 class _EventCounts(dict):
-    """Counts for one day, with a proof of the complete decoded input to splitlines."""
+    """Counts for one day, with a proof of the complete decoded JSONL input."""
 
     __slots__ = ("prefix", "admitted")
     prefix: tuple[int, bytes] | None
@@ -903,7 +903,7 @@ def _event_file_index(path: Path, *, previous=None, strict_io=False
             # A returned evidence row is mutable. Reuse validation decisions,
             # never its object or values. Read *all* fields from the authenticated
             # bytes, including nested metadata, in their original line order.
-            prior_lines = text[:n].splitlines()
+            prior_lines = text[:n].split('\n')[:-1]  # only LF-terminated prefixes qualify
             prior_count = len(prior_lines)
             counts.admitted.extend(previous[0].admitted)
             for position in counts.admitted:
@@ -913,10 +913,13 @@ def _event_file_index(path: Path, *, previous=None, strict_io=False
     counts.prefix = ((len(text), hashlib.sha256(text.encode("utf-8")).digest())
                      if text.endswith("\n") else None)
     # Only complete days, only a cold parse. The digest covers precisely the
-    # strict UTF-8 input after universal newline decoding, before splitlines.
+    # strict UTF-8 input after universal newline decoding. Older valid JSON
+    # strings can contain literal U+2028, U+2029 or NEL; these are NOT rows.
     proof = (_day_tag(path, counts.prefix[1])
              if strict_io and previous is None and counts.prefix else None)
-    lines = text[start:].splitlines()
+    lines = text[start:].split('\n')
+    if lines[-1] == '':
+        lines.pop()
     if proof and proof[2]:
         global _VERIFIED_DAY_HITS
         try:
@@ -1032,7 +1035,7 @@ def _valid_compact(meta: dict[str, Any], text: str, path: Path, memory_dir: Path
             or type(meta.get("depth")) is not int or meta["depth"] < 1
             or type(meta.get("preservation_priority")) not in {int, float}
             or type(meta.get("preservation_priority")) is bool
-            or not (1.0 <= float(meta["preservation_priority"]) <= 1000.0)
+            or not (1.0 <= float(meta["preservation_priority"]) <= MAX_COMPACT_PRESERVATION_PRIORITY)
             or type(meta.get("event_count")) is not int or meta["event_count"] < 0
             or any(type(meta.get(key)) is not bool for key in (
                 "continued", "legacy", "degraded",

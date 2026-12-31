@@ -79,7 +79,7 @@ class OrientationLanguage(unittest.TestCase):
         item={'id':'fixture','status':'pending','expires_at':1e20,'target_user_id':'42',
               'target_peer_id':'999','target_label':RAW,'sent_excerpt':RAW}
         data={'items':[item]};saved=copy.deepcopy(data)
-        with patch.object(at,'_present_ids',return_value={'42'}), patch.object(at,'_slug_map',return_value={}), \
+        with patch.object(at,'_present_ids',return_value={'42'}), \
              patch.object(telegram_followups,'_load',return_value=data):
             for frame in LANGS:
                 self.choose('en',frame)

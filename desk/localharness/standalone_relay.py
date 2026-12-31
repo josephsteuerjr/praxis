@@ -9,11 +9,16 @@ PROJECT=PIN['project']
 
 def audio_enabled(config):
     voice = config.get("voice")
-    return (isinstance(voice, dict) and voice.get("enabled") is True
-            and voice.get("recognition") in ("auto", "astra"))
+    return (isinstance(voice, dict) and (voice.get("codex_enabled") is True or (
+            voice.get("enabled") is True and voice.get("recognition") in ("auto", "astra"))))
 
 
 def executable(program,config=None):
+    pinned=os.environ.get('HELENE_PINNED_RELAY')
+    if pinned and Path(pinned).is_absolute() and Path(pinned).is_file():
+        # Docker keeps its verified generation outside mutable mounts. A
+        # transferred desktop path is not a Linux binary; retain it for return.
+        return Path(pinned)
     relay=(config or {}).get('relay') or {}
     if relay.get('executable'):
         path=Path(relay['executable']).expanduser()

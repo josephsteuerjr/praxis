@@ -152,7 +152,8 @@ def install(agent,tree:Path,config_path:Path,*,boundary,owner,deliver,failed=Non
         call_id=(execution or {}).get('call_id');chat_id=str(getattr(ctx,'chat_id','') or '')
         if not run_id or not call_id or not chat_id:return _word(agent,'missing','Озвучка недоступна: нет подтверждённого хода, вызова или адресата.')
         identity=hashlib.sha256((run_id+':'+str(call_id)).encode()).hexdigest()[:32]
-        try:job=service.submit(text,caption,identity=identity,run_id=run_id,chat_id=chat_id)
+        try:job=service.submit(text,caption,identity=identity,run_id=run_id,chat_id=chat_id,
+                               author=(execution or {}).get('_speech_author'))
         except (OSError,ValueError,RuntimeError,InterruptedError) as exc:return _word(agent,'refused','Озвучка не принята: {error}',error=type(exc).__name__)
         return _word(agent,'accepted',
             'Запрос озвучки принят ({id}, {status}). Продолжай работу: приложение отвечает за синтез и доставку; возможны сбой или отмена. Ждать, проверять аудио или повторно отправлять его не нужно.',

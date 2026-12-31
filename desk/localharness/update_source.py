@@ -116,6 +116,10 @@ def clean_prepare(old,new,note,choice):
         if not config.is_file():continue
         value=load(config);previous=Path(value.get('code','')).resolve()
         if previous in targets:
+            if value.get('mode') != 'remote' and value.get('tree'):
+                from .life_storage import check_transition
+                data = config.parent / value['tree']
+                check_transition(data, data, new, targets[previous])
             value.update(code=str(targets[previous]))
             # Clean recovery runs only incoming distribution entry points.
             value.update(app=str(new/'app/deskapp.py'),runner=str(new/'app/localharness/runner.py'))

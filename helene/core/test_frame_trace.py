@@ -806,7 +806,9 @@ class ArityAndShapesOfNeighboursAreUntouched(FrameBase):
         for value in (persona, dynamic, evidence):
             self.assertIsInstance(value, str)
         signature = inspect.signature(agent._build_prompt_parts)
-        self.assertEqual(len(signature.parameters), 9)
+        self.assertEqual(len(signature.parameters), 10)
+        profile = signature.parameters['bind_room_profile']
+        self.assertIs(profile.default, False, 'diagnostic reads must not bind a live request')
         notice = signature.parameters["include_deployment_notice"]
         self.assertEqual(notice.kind, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         self.assertIs(notice.default, False)

@@ -38,9 +38,10 @@ import tempfile
 import time
 import zipfile
 
-from . import agents, carry_git, carry_payload, carry_scope, ui_language
+from . import agents, carry_git, carry_payload, carry_scope, life_storage, ui_language
 from . import server_transfer as transfer
 from .carry_inventory import file_sha256
+from .config_transaction import transaction
 from .private_files import write_private
 
 PHASES = ('started', 'fenced', 'snapshot', 'downloaded', 'staged', 'activating', 'done')
@@ -70,10 +71,61 @@ def _data(config_path):
 
 def places(config_path, identity, attempt=1):
     """Beside the retained data: the download folder and the new permanent home."""
+    if not re.fullmatch('[0-9a-f]{16}', str(identity)):
+        raise ReturnError('Проверь номер незавершённого возврата.')
     data = _data(config_path)
+    # A legacy, already remote profile may still point inside the old ZIP.
+    # A new return (including its secret archive) must outlive the programme.
+    config = Path(config_path).resolve()
+    program = config.parents[2] if config.parent.parent.name == 'agents' else config.parent
+    if data.is_relative_to(program):
+        from .portable_profile import peer_root
+        data = peer_root().resolve() / ('data-' + identity[8:])
+        if data.is_relative_to(program):
+            raise ReturnError('Для возврата нужна папка данных вне программы.')
+    return _beside(data, identity, attempt)
+
+
+def _beside(data, identity, attempt):
     stem = data.name + '-r' + identity[:8]
     home = data.parent / (stem if attempt == 1 else stem + '-' + str(attempt))
     return {'payload': data.parent / (stem + '.payload'), 'home': home}
+
+
+def _resume_layout(config_path, state):
+    """An old remote profile may have downloaded inside a previous programme.
+
+    Keep the old snapshot intact. Restage from its verified bytes rather than
+    moving a prepared tree with absolute Windows junctions. If activation had
+    begun, retain that phase (no cancellation) and the old birth binding.
+    """
+    attempt = int(state.get('attempt') or 1)
+    current = places(config_path, state['id'], attempt)
+    archive = current['payload'] / 'payload.zip'
+    legacy = _beside(_data(config_path), state['id'], attempt)
+    if current == legacy:
+        return archive, False
+    if not archive.exists():
+        source = legacy['payload'] / 'payload.zip'
+        if source.is_file() and source.resolve() == source:
+            part = archive.with_name('payload.zip.copy-' + secrets.token_hex(4))
+            write_private(part, b'')
+            try:
+                with source.open('rb') as src, part.open('r+b') as dst:
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                    dst.seek(0)
+                    if file_sha256(dst) != state['remote']['sha256']:
+                        raise ReturnError('Прежний архив не совпадает с квитанцией возврата.')
+                os.replace(part, archive)
+            finally:
+                part.unlink(missing_ok=True)
+    restage = state.get('home') == str(legacy['home'])
+    if restage and state['phase'] == 'activating':
+        _prepared(legacy['home'], state)
+        state['prior_birth_tree'] = str(legacy['home'] / 'roots/data')
+    return archive, restage
 
 
 def _version(program):
@@ -92,7 +144,7 @@ def compatible(server_version, local_version):
     """Newer server memory needs a programme at least as new; never guess."""
     server, local = _version_key(server_version), _version_key(local_version)
     if server is None or local is None:
-        return server_version == local_version and bool(server_version)
+        return False
     width = max(len(server), len(local))
     return server + (0,) * (width - len(server)) <= local + (0,) * (width - len(local))
 
@@ -160,14 +212,15 @@ def helper_call(client, helper, request, *, timeout=3600):
 
 
 def fence(client, helper, row):
-    command = 'python3 -I ' + shlex.quote(helper + '/transfer_recover.py') + ' ' + shlex.quote(json.dumps(row))
+    command = 'python3 -I ' + shlex.quote(helper + '/transfer_recover.py') + ' ' + shlex.quote(json.dumps(row)) + ' --return'
     _, value, _ = transfer.execute(client, command, timeout=240, check=False)
     try:
         reply = json.loads(value.strip().splitlines()[-1])
     except (ValueError, IndexError):
         reply = {}
     if reply.get('ok') is not True:
-        raise ReturnError(reply.get('message') or 'Сервер не подтвердил остановку своей копии. Местный Stop сохранён.')
+        raise ReturnError(reply.get('message') or 'Сервер не подтвердил остановку своей копии. Местный Stop сохранён.',
+                          code='version_refused' if reply.get('version_refused') else 'transfer_error')
     return reply
 
 
@@ -240,17 +293,52 @@ def stage(config_path, state, archive, *, git=None):
         attempt += 1
     state['attempt'] = attempt
     state['home'] = str(home)
-    meta = metadata(archive)  # stage() verified the outer SHA and every member
+    meta = _prepared(home, state)
     records = meta.get('git') or []
     if records:
         carry_git.rebind(home, records, git=git)
     return home, meta
 
 
-def metadata(archive):
-    """The plan of an archive already verified when it was staged into the home."""
-    with zipfile.ZipFile(archive) as zf:
-        return json.loads(zf.read(carry_payload.META))['metadata']
+def _prepared(home, state):
+    """Use the verified staging receipt, not a second, mutable ZIP on retry."""
+    receipt = carry_scope.read_config(home / '.payload-ready.json')
+    meta = receipt['metadata']
+    if (receipt.get('prepared') is not True or receipt.get('activated')
+            or receipt.get('sha256') != state['remote']['sha256'] or home.resolve() != home
+            or receipt['roots'].get('data') != str(home / 'roots/data')
+            or meta.get('version') != state['remote'].get('version')):
+        raise ReturnError('Подготовленные данные не совпадают с квитанцией возврата.')
+    return meta
+
+
+def _check_binding(row, state, meta):
+    # Older, already downloaded v1 snapshots predate the archive and project
+    # fields. New requests are always bound to all five values.
+    expected = {'format': 'helene.return.v1', 'transfer_id': row['id'], 'return_id': state['id'],
+                'archive_sha': row['archive_sha'], 'projects': state['projects']}
+    if any((state['remote'].get('format') or key in meta) and meta.get(key) != value
+           for key, value in expected.items()):
+        raise ReturnError('Снимок не соответствует выбранному агенту или плану возврата.')
+
+
+def _check_profile(old, new, config_path, program):
+    def identity(tree):
+        try:
+            value = carry_scope.read_config(tree / 'memory/.control/profile-identity.json').get('id')
+        except FileNotFoundError:
+            return None
+        if not isinstance(value, str) or not value:
+            raise ReturnError('Идентификатор профиля не прочитан.')
+        return value
+
+    incoming, previous = identity(new), identity(old)
+    if previous and incoming != previous:
+        raise ReturnError('Серверная память принадлежит другому профилю. Местные данные не переключены.')
+    if incoming:
+        for peer in agents.roster(program):
+            if peer.config.resolve() != config_path.resolve() and identity(peer.tree) == incoming:
+                raise ReturnError('Эта память уже привязана к другому агенту в программе.')
 
 
 def _forward_edits(row):
@@ -283,7 +371,7 @@ def _base(cc, home, meta, row, program, work):
     """
     version = str(meta.get('version') or '')
     roots = home / 'roots'
-    if (roots / 'departure' / 'tree').is_dir():
+    if version == row.get('version') and (roots / 'departure' / 'tree').is_dir():
         # The verified transfer kit: exactly the code that left this computer.
         base = work / 'base'
         shutil.copytree(roots / 'departure', base, ignore=shutil.ignore_patterns('__pycache__', '.kit-signature'))
@@ -416,14 +504,28 @@ def merge_code(config_path, program, row, home, meta, new_data, folder, *, desti
             return report
         materials, diffs, budget = [], [], [cc.MAX_MATERIALS]
         labels = ('агент на сервере (' + version + ')', 'при переезде (' + version + ')', 'здесь ' + (here or '?'))
+        protected = transfer.carry.LIFE_READERS if life_storage.enrolled(new_data) else ()
         for name, mine, target in targets:
             if not mine.is_dir() or not target.is_dir():
                 report['skipped'].append({'path': name, 'why': 'папки кода нет на одной из сторон'})
                 continue
+            # Keep the admitted readers, including for a shared program. The
+            # full server sources remain in roots. Skip BOTH sides of a diff:
+            # an unfiltered hash-only base would otherwise turn a skip into a deletion.
+            skip = tuple(cc.DESK_SKIP[name])
+            snapshot = cc.hashes_snapshot(prints, name) if prints else None
+            for path in protected:
+                prefix, rel = path.split('/', 1)
+                if prefix != name:
+                    continue
+                skip += (rel,)
+                if snapshot is not None:
+                    snapshot.pop(rel, None)
+                if cc.read_plain(mine / rel) != cc.read_plain(target / rel):
+                    report['skipped'].append({'path': path, 'why': 'Серверная версия оставлена в снимке: чтение памяти Life.'})
             rep = cc.carry_code(base / name if base is not None else None, mine, target,
                                 work=work / ('merge-' + name), labels=labels, prefix=name, budget=budget,
-                                base_snap=cc.hashes_snapshot(prints, name) if prints else None,
-                                skip=tuple(cc.DESK_SKIP[name]))
+                                base_snap=snapshot, skip=skip)
             for key in ('edited', 'carried', 'merged', 'conflicts', 'skipped'):
                 report[key].extend(rep[key])
             materials.extend(rep['materials'])
@@ -451,6 +553,7 @@ def merge_code(config_path, program, row, home, meta, new_data, folder, *, desti
 
 def activate(config_path, program, row, state, home, meta):
     """Commit point: config.tree -> the returned data. Retries converge."""
+    _check_binding(row, state, meta)
     server_version = str(meta.get('version') or '')
     local_version = _version(program)
     if not compatible(server_version, local_version):
@@ -462,11 +565,40 @@ def activate(config_path, program, row, state, home, meta):
     new_data = home / 'roots' / 'data'
     if not new_data.is_dir():
         raise ReturnError('В подготовленной копии нет данных агента. Ничего не переключено.')
+    local = _config(config_path)
+    roots = carry_scope.program_roots(config_path, local, program)
+    _check_profile(roots['data'], new_data, config_path, program)
+    # A stopped deployment can be returned even after an interrupted install.
+    # Do not activate an empty staging directory in place of enrolled Life.
+    try:
+        mode = life_storage.check_portable(new_data, roots['code'], recover=True)
+    except (OSError, RuntimeError) as error:
+        raise ReturnError('Память Life с сервера не прошла проверку совместимости. '
+                          'Проверь местное ядро агента. Скачанная копия сохранена.') from error
+    if mode == 'off' and life_storage.enrolled(roots['data']):
+        raise ReturnError('На сервере нет перенесённой памяти Life. Местные данные не переключены.')
+    if mode != 'off':
+        harness = roots['application'] / 'localharness'
+        runner = (config_path.parent / local['runner']).resolve() if local.get('runner') else harness / 'runner.py'
+        if not (harness / 'life_storage.py').is_file() or not runner.is_file() or not runner.with_name('life_storage.py').is_file():
+            raise ReturnError('Для возврата памяти Life обнови программу агента. Скачанная копия сохранена.')
+    # boot.ensure_layout checks even a consumed birth receipt. A retry can
+    # follow a crash between the two atomic writes at the end of activation.
+    marker = config_path.with_name('kit-birth.json')
+    if marker.is_symlink():
+        raise ReturnError('Запись рождения агента не должна быть ссылкой.')
+    birth = None
+    if marker.exists():
+        birth = carry_scope.read_config(marker)
+        allowed = {roots['data'], new_data}
+        if state['phase'] == 'activating' and state.get('prior_birth_tree'):
+            allowed.add(Path(state['prior_birth_tree']))
+        if (birth.get('schema') != 1 or birth.get('state') not in ('complete', 'partial') or
+                not birth.get('tree') or Path(birth['tree']).resolve() not in allowed):
+            raise ReturnError('Проверь запись рождения местного агента. Память не переключена.')
     state['phase'] = 'activating'
     row['return'] = state
     _save(config_path, row)
-    local = _config(config_path)
-    roots = carry_scope.program_roots(config_path, local, program)
     scope = code_scope(config_path, program)
     choice = state.get('shared_code')
     if choice and (choice != scope['binding'] or not scope['stopped']):
@@ -474,6 +606,10 @@ def activate(config_path, program, row, state, home, meta):
     private = None
     if not choice and (scope['agents'] or not scope['stopped']):
         private = private_program(roots, home, program)
+        if mode != 'off':
+            # A private copy left over by an interrupted activation might
+            # predate the local update which made this return possible.
+            life_storage.check_transition(new_data, new_data, private['application'].parent, private['code'])
     code = merge_code(config_path, program, row, home, meta, new_data, folder, destinations=private)
     code['shared_agents'] = scope['agents']
     code['private'] = private is not None
@@ -489,6 +625,14 @@ def activate(config_path, program, row, state, home, meta):
     fresh.update(phase='server-stopped', returned=returned)
     _record(new_data / 'memory/.state/server-transfer.json', fresh)
     merged = transfer.carry.merge_config(local, meta.get('config') or {})
+    # Only the local installation selects its executable, never the Linux
+    # path embedded in the server's relay settings. Keep the agent's options.
+    if isinstance(merged.get('relay'), dict):
+        relay = dict(merged['relay'])
+        relay.pop('executable', None)
+        if (local.get('relay') or {}).get('executable'):
+            relay['executable'] = local['relay']['executable']
+        merged['relay'] = relay
     merged['tree'] = str(new_data)
     if private:
         merged['code'] = str(private['code'])
@@ -500,12 +644,14 @@ def activate(config_path, program, row, state, home, meta):
                 if runner.is_relative_to(roots[kind]):
                     merged['runner'] = str(private[kind] / runner.relative_to(roots[kind]))
                     break
-    if not scope['stopped']:
+    if not scope['stopped'] or not transfer.owner_stop.stopped():
         merged['return_pending'] = row['id']
     # The window watched the server copy; the agent now lives here again.
     merged['mode'] = 'local'
     for key in ('base', 'key', 'server_locator'):
         merged.pop(key, None)
+    if birth:
+        _record(marker, dict(birth, tree=str(new_data)))
     transfer.carry._write_config(Path(config_path), merged)
     retire(old_receipt, row, state)
     return {'ok': True, 'phase': 'done', 'home': str(home), 'data': str(new_data), 'code': code,
@@ -540,8 +686,10 @@ def _require(raw, config_path):
     if row.get('phase') == 'archive':
         raise ReturnError('Агент не успел переехать: на сервере его нет. Останови серверную копию для возврата — '
                           'местная память и так актуальна.')
-    if row.get('phase') not in RETURNABLE and not row.get('return'):
+    if row.get('phase') not in RETURNABLE and not (row.get('phase') == 'returning' and row.get('return')):
         raise ReturnError('Состояние переезда не позволяет возврат: ' + str(row.get('phase')))
+    if not row.get('fingerprint'):
+        raise ReturnError('Нет сохранённого отпечатка сервера. Местный запуск остаётся заблокирован.')
     return row
 
 
@@ -561,7 +709,9 @@ def scope(raw, config_path, program):
 
 
 def _row_for_server(row):
-    return {key: row[key] for key in ('id', 'archive_sha', 'phase', 'deployment', 'program_sha') if key in row}
+    values = {key: row[key] for key in ('id', 'archive_sha', 'phase', 'deployment', 'program_sha', 'version') if key in row}
+    values['phase'] = (row.get('return') or {}).get('previous_phase', row['phase'])
+    return values
 
 
 def run(raw, config_path, program, *, projects=(), progress=None):
@@ -589,8 +739,15 @@ def run(raw, config_path, program, *, projects=(), progress=None):
             scope_now = code_scope(config_path, program)
             if not scope_now['stopped'] or state['shared_code'] != scope_now['binding']:
                 raise ReturnError(_caption(program, 'review_again'))
-        row['return'] = state
-        _save(config_path, row)
+        # A previous stop-only recovery admits the retained tree. Fence it
+        # again *before* doing work, even if we crash just after config commit.
+        retaining = row['phase'] == 'server-stopped'
+        with transfer.snapshot_custody(config_path, _config(config_path)) if retaining else contextlib.nullcontext():
+            if row['phase'] != 'returning':
+                state['previous_phase'] = row['phase']
+            row['phase'] = 'returning'
+            row['return'] = state
+            _save(config_path, row)
 
         def note(phase, **extra):
             state.update(phase=phase, **extra)
@@ -609,16 +766,36 @@ def run(raw, config_path, program, *, projects=(), progress=None):
                 stage_dir = remote_stage(row, state['id'])
                 helper = upload_helper(client, stage_dir)
                 if state['phase'] == 'started':
-                    fence(client, helper, _row_for_server(row))
+                    # The SSH reply can disappear after the last container
+                    # stopped. Cancellation must not depend on a live VPS.
+                    uncertain = bool(state.get('fence_attempted'))
+                    note('started', fence_attempted=True)
+                    try:
+                        fence(client, helper, dict(_row_for_server(row), local_version=_version(program)))
+                    except ReturnError as exc:
+                        if exc.code == 'version_refused' and not uncertain:
+                            note('started', fence_attempted=False)
+                        raise
                     note('fenced')
-                if state['phase'] == 'fenced':
+                if state['phase'] in ('fenced', 'snapshot'):
+                    # The prior server file may have vanished or been damaged
+                    # between SFTP sessions. Reuse only a revalidated receipt.
                     reply = helper_call(client, helper, {'action': 'snapshot', 'row': _row_for_server(row),
                                                          'plan': {'return_id': state['id'], 'projects': projects}})
-                    free = shutil.disk_usage(_data(config_path).parent).free
-                    if free < reply['bytes'] * 3:
-                        raise ReturnError('Для возврата нужно около ' + str(reply['bytes'] * 3 // 2 ** 20)
+                    folder = places(config_path, state['id'])['payload']
+                    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    previous = state.get('remote') or {}
+                    if previous and previous.get('sha256') != reply['sha256']:
+                        partial = folder / 'payload.zip.part'
+                        if partial.is_file():
+                            partial.rename(folder / ('payload-previous-' + secrets.token_hex(4) + '.part'))
+                    partial = folder / 'payload.zip.part'
+                    done = min(partial.stat().st_size, reply['bytes']) if partial.is_file() else 0
+                    needed = reply['bytes'] - done + reply['integrity']['bytes']
+                    if shutil.disk_usage(folder).free < needed:
+                        raise ReturnError('Для возврата нужно около ' + str(needed // 2 ** 20)
                                           + ' МБ свободного места рядом с данными агента. Сервер остановлен, данные на месте.')
-                    note('snapshot', remote={k: reply[k] for k in ('archive', 'sha256', 'bytes', 'version', 'exclusions',
+                    note('snapshot', remote={k: reply[k] for k in ('format', 'archive', 'sha256', 'bytes', 'version', 'exclusions',
                                                                   'roots', 'links')})
                 if state['phase'] == 'snapshot':
                     remote = state['remote']
@@ -630,16 +807,20 @@ def run(raw, config_path, program, *, projects=(), progress=None):
                                           'загрузка продолжится с места обрыва.') from None
                     state.pop('progress', None)
                     note('downloaded')
-        archive = places(config_path, state['id'])['payload'] / 'payload.zip'
+        archive, restage = _resume_layout(config_path, state)
         cc = transfer.carry._codecarry()
         git = cc._bundled_git(program) if cc is not None else None
-        if state['phase'] == 'downloaded':
+        if state['phase'] == 'downloaded' or restage:
             home, meta = stage(config_path, state, archive, git=shutil.which(git) if git else None)
-            note('staged')
-        home = Path(state['home'])
-        meta = metadata(archive)
+            note('activating' if state['phase'] == 'activating' else 'staged')
+        home = places(config_path, state['id'], state['attempt'])['home']
+        if home != Path(state['home']):
+            raise ReturnError('Папка подготовленной копии изменилась. Проверь путь перед продолжением возврата.')
+        meta = _prepared(home, state)
         if state['phase'] in ('staged', 'activating'):
-            with agents._default_writer_lock(program):
+            with agents._default_writer_lock(program), transaction(config_path):
+                if transfer.saved_transfer(config_path) != row:
+                    raise ReturnError('Профиль изменился во время возврата. Проверь выбранного агента и повтори.')
                 return activate(config_path, program, row, state, home, meta)
         raise ReturnError('Неизвестное состояние возврата: ' + str(state['phase']))
 
@@ -656,6 +837,9 @@ def cancel(config_path):
         history = transfer.receipt_path(config_path).parent / 'server-return-history'
         _record(history / (state['id'] + '.json'), state)
         row.pop('return', None)
+        row['phase'] = state.get('previous_phase', row['phase'])
+        if state['phase'] != 'started' or state.get('fence_attempted'):
+            row['return_offline'] = True  # The VPS is stopped or the stop acknowledgement was lost.
         _save(config_path, row)
         return {'ok': True, 'cancelled': True,
                 'message': 'Незавершённый возврат отменён. Серверная копия остаётся остановленной; '
@@ -675,7 +859,7 @@ def pending_marker(config_path, cfg, program=None):
 
 def release_pending(config_path, program=None):
     """Only the explicit resume of this returned profile clears its start hold."""
-    with transfer.custody(config_path):
+    with transfer.custody(config_path), transaction(config_path):
         cfg = _config(config_path)
         if not pending_marker(config_path, cfg, program):
             return

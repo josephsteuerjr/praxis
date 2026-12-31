@@ -15,6 +15,7 @@ class PortablePaths(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='helene-portable-test-');self.addCleanup(self.temp.cleanup)
         self.base=Path(self.temp.name);self.root=self.base/'program with spaces';self.root.mkdir()
+        self.enterContext(patch.object(Path, 'home', return_value=self.base / 'user'))
         self.data=self.base/'existing data';self.data.mkdir()
 
     def config(self,tree=None):
@@ -47,11 +48,11 @@ class PortablePaths(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'unavailable'):portable.bind_program(self.root)
         self.assertFalse(self.data.exists())
 
-    def test_prepared_secondary_can_bind_once_before_its_runner_starts(self):
+    def test_reserved_secondary_can_bind_once_before_its_runner_starts(self):
         from localharness import agents
         self.config()
         peer = agents.create(self.root, 'Peer')
-        self.assertFalse(peer.tree.exists())
+        self.assertEqual(list(peer.tree.iterdir()), [])
         receipt = peer.config.parent / 'kit-birth.json'
         original = receipt.read_bytes()
         bound = portable.bind_program(self.root)
@@ -62,17 +63,60 @@ class PortablePaths(unittest.TestCase):
             portable.bind_program(self.root)
         self.assertFalse(peer.tree.exists())
 
-    def test_spent_or_misaddressed_birth_cannot_create_a_missing_home(self):
-        from localharness import agents
+    def test_only_a_prepared_legacy_birth_can_create_a_missing_home(self):
         self.config()
-        peer = agents.create(self.root, 'Peer')
-        receipt = peer.config.parent / 'kit-birth.json'
-        birth = read(receipt)
+        folder = self.root / 'agents/peer'
+        write(folder / 'helene.json', {'tree': 'data'})
+        receipt = folder / 'kit-birth.json'
+        birth = {'schema': 1, 'source': 'agents.create', 'state': 'prepared',
+                 'tree': str((folder / 'data').resolve())}
         for change in ({'state': 'started'}, {'tree': str(self.data)}, {'source': 'other'}):
             write(receipt, {**birth, **change})
             with self.assertRaisesRegex(ValueError, 'unavailable'):
                 portable.bind_program(self.root)
-            self.assertFalse(peer.tree.exists())
+            self.assertFalse((folder / 'data').exists())
+        write(receipt, birth)
+        portable.bind_program(self.root)
+        self.assertTrue((folder / 'data').is_dir())
+
+    def test_archived_home_survives_same_id_registration_and_program_move(self):
+        from localharness import agents
+        self.config()
+        original = agents.create(self.root, 'Peer')
+        before = portable.bind_program(self.root)['profiles']
+        memory = original.tree / 'memory/story.md'
+        memory.write_bytes(b'old story')
+        agents.set_default(self.root, original.id)
+        attic = agents.remove_agent(self.root, original.id)
+        self.assertFalse((self.root / 'agent-default.json').exists())
+        self.assertFalse(attic.is_relative_to(self.root))
+        self.assertEqual(attic.parent, portable.peer_root().resolve() / 'removed')
+        self.assertEqual(read(attic / 'helene.json')['tree'], str(original.tree))
+        # A stale binding still exists, just as after interruption after rename.
+        peer = agents.create(self.root, 'Peer')
+        self.assertEqual(peer.id, original.id)
+        self.assertNotEqual(peer.tree, original.tree)
+        self.assertFalse((peer.tree / 'memory/story.md').exists())
+        new = portable.bind_program(self.root)['profiles']
+        self.assertEqual(before['helene.json'], new['helene.json'])
+        key = 'agents/peer/helene.json'
+        self.assertNotEqual(before[key]['id'], new[key]['id'])
+        moved = self.root.rename(self.base / 'moved')
+        self.assertEqual(portable.bind_program(moved)['profiles'], new)
+        self.assertEqual(memory.read_bytes(), b'old story')
+        # Restoring a stale pointer over an active profile is not a new birth.
+        write(moved / key, read(attic / 'helene.json'))
+        with self.assertRaisesRegex(ValueError, 'identity changed'):
+            portable.bind_program(moved)
+
+    def test_missing_reserved_home_is_not_recreated_even_with_prepared_receipt(self):
+        from localharness import agents
+        self.config()
+        peer = agents.create(self.root, 'Peer')
+        peer.tree.rmdir()
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            portable.bind_program(self.root)
+        self.assertFalse(peer.tree.exists())
 
     def test_two_agents_cannot_accidentally_share_one_writable_profile(self):
         self.config();write(self.root/'agents/second/helene.json',{'mode':'local','tree':str(self.data),'code':'../../tree'})

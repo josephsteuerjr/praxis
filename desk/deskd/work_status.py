@@ -221,6 +221,23 @@ def _wal(scan, folder, row, at):
     return status, at, source, torn
 
 
+def _run_observation(scan, folder):
+    row, stamp = _manifest(scan, folder)
+    status = row['status']
+    if status in _TERMINAL and not (status == 'cancelled' and
+            (row.get('resume_stale_guard') or {}).get('phase') == 'closed'):
+        return row, status, '', 'manifest', False
+    at = _stamp(row.get('updated_at') or row.get('created_at'))
+    try:
+        status, at, source, partial = _wal(scan, folder, row, at)
+    except _BAD:
+        source, partial = 'manifest', True
+    if partial:
+        scan.issues['wal'] += 1
+    _check(scan.path(folder / 'manifest.json')[1] == stamp)
+    return row, status, at, source, partial
+
+
 def _runs(scan):
     result = []
     for bucket in reversed(scan.names(_RUNS, r'[0-9]{4}-[0-9]{2}')):
@@ -228,19 +245,7 @@ def _runs(scan):
             try:
                 _check(_run_id(rid) and bucket == rid[4:8] + '-' + rid[8:10])
                 folder = _RUNS / bucket / rid
-                row, stamp = _manifest(scan, folder)
-                status = row['status']
-                if status in _TERMINAL and not (status == 'cancelled' and
-                        (row.get('resume_stale_guard') or {}).get('phase') == 'closed'):
-                    continue
-                at = _stamp(row.get('updated_at') or row.get('created_at'))
-                try:
-                    status, at, source, partial = _wal(scan, folder, row, at)
-                except _BAD:
-                    source, partial = 'manifest', True
-                if partial:
-                    scan.issues['wal'] += 1
-                _check(scan.path(folder / 'manifest.json')[1] == stamp)
+                row, status, at, source, partial = _run_observation(scan, folder)
                 if status == 'in_doubt':
                     ctx = row['context']
                     work = ctx.get('work_id') or ''
@@ -491,6 +496,23 @@ def _linked_seal(row, root):
            and _hash(clean) == seal)
 
 
+def _linked_report_held(scan, row):
+    # linked_delivery requires both runs to finish successfully. A ready
+    # draft survives either failure; do not turn it into a delivery attempt.
+    source = row['source_run']
+    author = row['history'][row['report']['decision_revision'] - 1]['origin']['run_id']
+    for rid in ((source,) if source == author else (source, author)):
+        try:
+            _check(_run_id(rid))
+            manifest, status, *_ = _run_observation(scan, _RUNS / (rid[4:8] + '-' + rid[8:10]) / rid)
+            _check(manifest['context']['scope'] == 'owner')
+            if status in ('failed', 'cancelled'):
+                return True
+        except _BAD:
+            scan.issues['origin'] += 1
+    return False
+
+
 def _card(scan, row, key, linked, desires):
     goal, move = row['goal'], row.get('next_move', '')
     blocker = report = root = ''
@@ -543,7 +565,8 @@ def _card(scan, row, key, linked, desires):
             if status == 'waiting' and row.get('wake', {}).get('wake_on'):
                 waits.append(row['wake']['wake_on'])
     _check(report in ('', 'owed', 'ready', 'queued', 'unknown', 'accepted', 'refused', 'withdrawn'))
-    attention = status in ('blocked', 'uncertain') or bool(row.get('reconciliation')) or report == 'unknown'
+    attention = (status in ('blocked', 'uncertain') or bool(row.get('reconciliation')) or report == 'unknown'
+                 or (linked and report == 'ready' and _linked_report_held(scan, row)))
     if not visible:
         goal = move = blocker = chat = rid = root = report = ''
         waits = []

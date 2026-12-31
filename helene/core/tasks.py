@@ -4,7 +4,7 @@ Praxis — её запланированные к сроку НАМЕРЕНИЯ.
 жизни. Пять видов:
   kind=window  — уйти в фокус/к себе (её сознательный ретрит; Telethon закроется на окно);
   kind=linked_window — разовое личное окно для принятого дела Forge;
-  kind=wake    — её собственный будильник: живой ход, Telegram ОТКРЫТ (см. ниже);
+  kind=wake    — пробуждение по расписанию; состояние связи проверяется при подъёме;
   kind=message — намерение что-то сказать человеку; к сроку сначала живой пересмотр;
   kind=note    — напоминание себе/владельцу к сроку.
 (email — совместимость, обычно выключен.)
@@ -13,8 +13,8 @@ Praxis — её запланированные к сроку НАМЕРЕНИЯ.
 ровно два способа оказаться в сознании: окно (связь рвётся по определению) и чужое
 входящее (приходит не по её воле). Сказать «разбуди меня со связью» было НЕЧЕМ — и она
 девятнадцать раз подряд попросила об этом единственным, что было под рукой, окном,
-каждый раз обрывая себе Telegram. Пробуждение — не ретрит: Telethon остаётся живым, она
-может читать и писать сразу, и её никто не будил, кроме неё самой.
+каждый раз обрывая себе Telegram. Пробуждение — не ретрит: Telethon не закрывается
+намеренно. Автор расписания и состояние связи — разные факты.
 
 `memory/tasks.json` — плоский список: {id, kind, goal, target, when, recur, status, created,
 author}. author = кто наметил (praxis | owner | app) — провенанс с рождения, чтобы через неделю
@@ -76,6 +76,25 @@ def _is_open(row: dict) -> bool:
     return row.get("status") == "pending"
 
 
+@frame_language.pinned
+def wake_seed(goal: str, source, *, live: str = "") -> str:
+    """One rendering for creation receipts and live fallback. Even an entry
+    by praxis may come from Forge or an observer rather than remind_self."""
+    task = source if type(source) is dict else {}
+    kind, author = task.get('kind'), task.get('author')
+    if kind == 'message':
+        label = frame_language.text('wake.message')
+    elif kind in ('wake', 'note', 'window', 'email') and goal == str(task.get('goal') or '').strip():
+        label = frame_language.text('wake.schedule', kind=kind,
+                                    author=author if author in AUTHORS else 'unknown')
+        if kind == 'email' and task.get('target'):
+            goal = frame_language.text('wake.email', target=task['target'], body=task.get('goal') or '')
+    else:
+        label = frame_language.text('wake.event')
+    return goal + '\n\n[' + label + (f'; {live}' if live else '') + ']'
+
+
+@frame_language.pinned
 def message_reassessment_prompt(task: dict) -> str:
     """Lossless, non-diagnostic due-time frame for a person-addressed intention.
 
@@ -86,19 +105,9 @@ def message_reassessment_prompt(task: dict) -> str:
     target = str(task.get("target") or task.get("target_id") or "")
     body = str(task.get("goal") or "")
     created = str(task.get("created") or "unknown")
-    author = str(task.get("author") or "praxis")
-    return (
-        "A scheduled person-addressed intention is due for fresh reassessment.\n"
-        f"Original target: {target}\n"
-        f"Original body:\n{body}\n"
-        f"Created at: {created}\n"
-        f"Author/provenance: {author}\n\n"
-        "Old intention is evidence, not a command. Before any person-addressed delivery, "
-        "use the current live frame and, where useful, current conversation/tools to check "
-        "for relationship, moderation, or boundary changes. Make a fresh decision now: "
-        "send (using an ordinary send tool), revise, defer, or let it go. Nothing is sent "
-        "merely because the old due time arrived."
-    )
+    author = str(task.get('author') or 'unknown')
+    return frame_language.text('wake.reassessment', target=target, body=body,
+                               created=created, author=author)
 
 
 def _now() -> _dt.datetime:
@@ -165,13 +174,15 @@ def _serialized_writer(fn):
     return wrapped
 
 
-def _load(*, strict: bool = False) -> list:
+def _load(*, strict: bool = False, missing_ok: bool = True) -> list:
     try:
         d = json.loads(TASKS.read_text(encoding="utf-8"))
         if not isinstance(d, list) or any(not isinstance(row, dict) for row in d):
             raise ValueError("Invalid task schedule document")
         return d
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return []
     except (OSError, ValueError):
         if strict:
@@ -335,8 +346,8 @@ def add(kind: str, goal: str, when: str | None = None, target: str | None = None
     return task
 
 
-def list_open() -> list:
-    return [t for t in _load() if _is_open(t)]
+def list_open(*, strict: bool = False, missing_ok: bool = True) -> list:
+    return [t for t in _load(strict=strict, missing_ok=missing_ok) if _is_open(t)]
 
 
 def selected_forge_pairs() -> set[tuple[str, str]]:

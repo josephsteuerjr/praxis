@@ -75,6 +75,12 @@ def _commit(path, value, seen):
         previous = {}
     if not isinstance(previous, dict):
         previous = {}
+    if isinstance(value.get('voice'), dict) and value['voice'].get('codex_enabled') is True:
+        from localharness import codex_speech
+        try:
+            codex_speech.validate_change(previous, value, path, seen)
+        except codex_speech.VoiceError as exc:
+            return {'ok': False, 'code': 'voice_conflict', 'error': exc.code}
     for name in ("model", "evaluator"):
         if name in value:
             value[name] = endpoint_credentials.bind(previous.get(name), value[name])

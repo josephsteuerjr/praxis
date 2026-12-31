@@ -395,12 +395,12 @@ def send_approved(h: str) -> str:
     return out
 
 
-@frame_language.pinned
-def index_block(max_items: int = 12, *, exclude_hashes: set[str] | None = None) -> str:
-    """Честный компактный индекс ящика для её контекста (хэш · от · тема · статус).
+INDEX_LIMIT = 12
 
-    Она видит это всегда-свежим и потому ДЕЙСТВУЕТ тулом (mail_read/mail_draft_reply),
-    а не ПРОВЕРЯЕТ тулом. Пусто — вернуть '' (блок не инжектится)."""
+
+@frame_language.pinned
+def index_block(max_items: int = INDEX_LIMIT, *, exclude_hashes: set[str] | None = None) -> str:
+    """A bounded view of open messages already stored locally."""
     excluded = exclude_hashes or set()
     items = [entry for entry in list_open() if entry.get("hash") not in excluded][:max_items]
     if not items:

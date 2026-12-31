@@ -219,9 +219,8 @@ class TestAgentMailTools(Base):
             h = self._one()
             _, system, evidence = agent._build_prompt_parts(owner=True, is_dm=True, scope="owner")
             self.assertNotIn(h, system, "строки ящика не должны получать SYSTEM-authority")
-        # ⚑ 09.08: индекс ящика ушёл из ПОСТОЯННОГО кадра — её четвёртый пункт:
-        # «подгружать при почтовом событии, адресном намерении или моём явном обращении
-        # к ящику». Замер: индекс лежал в каждом ходе. Проверяются ОБЕ стороны.
+            # A conversation gets a locator. Mail contents require an actual
+            # mail event or an explicit tool call, not a keyword in a message.
             self.assertIn("ЛОКАТОР", evidence, "без обращения обязан ехать локатор")
         finally:
             mailroom._new_hash = orig_hash
@@ -231,7 +230,19 @@ class TestAgentMailTools(Base):
                                          origin_text="что там в почте?")
         _p, asked_system, asked = agent._build_prompt_parts(
             owner=True, is_dm=True, scope="owner", ctx=asked_ctx)
-        self.assertIn(h, asked, "при обращении к почте честный индекс обязан приехать")
+        self.assertNotIn(h, asked)
+        self.assertIn('#index', asked)
+        self.assertIn(h, agent.tool_mail_read('#index'))
+        asked_ctx = agent.ChannelContext(principal_id=agent.PRAXIS_SELF_PRINCIPAL,
+                                         _scope_override='owner', mailbox_index_override=mailroom.index_block())
+        _, _, pulse_evidence = agent._build_prompt_parts(ctx=asked_ctx)
+        self.assertNotIn(h, pulse_evidence)
+        self.assertIn('#index', pulse_evidence)
+        from unittest.mock import patch
+        with patch.object(agent, 'dossier_contract_enabled', return_value=False):
+            _, mail_system, mail_evidence = agent._build_prompt_parts(ctx=asked_ctx)
+        self.assertIn(h, mail_evidence)
+        self.assertNotIn(h, mail_system)
         self.assertNotIn(h, asked_system, "и там он тоже не системная власть")
         # ⚠ Ярлык тира приезжает в кадр ЗАГОЛОВКОМ секции — капсом, между правилами
         # `────`. Литерал ярлыка в кадре больше не встречается, и это не пропажа:

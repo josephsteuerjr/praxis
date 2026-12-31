@@ -14,6 +14,7 @@ import re
 import time
 import uuid
 
+import frame_language
 from keat_candidate import RECEIPT_TRANSFORM, RENDER_TRANSFORM, _digest, is_render_receipt
 from keat_capture import CaptureLedger, NarrowingReader
 from keat_epoch import _capture, _require
@@ -165,6 +166,7 @@ def capture_turn(ctx, user_msg, history, mode=None):
         return None
 
 
+@frame_language.pinned
 def _scheduled_wake_payload(task, occurrence):
     """Exact model-current message authorized when the occurrence is created.
 
@@ -173,18 +175,10 @@ def _scheduled_wake_payload(task, occurrence):
     description and later accepting an arbitrary rendering would not authorize
     the bytes actually sent to the model.
     """
-    if task.get('kind') == 'message':
-        try:
-            import tasks
-            seed = tasks.message_reassessment_prompt(task)
-        except Exception:
-            seed = "A scheduled person-addressed intention is due for fresh reassessment."
-    else:
-        goal = str(task.get('goal') or '').strip()
-        # Издание: сид без рода — та же формула, что у живого `agent.wake_turn`.
-        seed = (f"Твоя просьба разбудить себя вот с чем: {goal}" if goal else
-                "Твоя просьба — разбудить себя в этот момент.")
-    return {'role': 'user', 'content': seed + "\n\n[твой будильник]"}
+    import tasks
+    goal = (tasks.message_reassessment_prompt(task) if task.get('kind') == 'message'
+            else str(task.get('goal') or '').strip())
+    return {'role': 'user', 'content': tasks.wake_seed(goal, task)}
 
 
 def issue_scheduled_wake(task, occurrence):

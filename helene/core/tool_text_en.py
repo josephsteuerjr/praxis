@@ -52,12 +52,11 @@ def sha8(text: str) -> str:
 # Кириллица, которая остаётся В ПЕРЕВОДЕ намеренно: это не проза, а ЛИТЕРАЛЫ, которые она
 # видит в собственном кадре и по которым сверяется. Перевести их значило бы заставить схему
 # врать про кадр: маркер обреза в ленте выглядит именно так, раздел досье называется именно
-# так, ярус ящика озаглавлен именно так, а время в листинге печатается её словами.
+# так, а время в листинге печатается её словами.
 # Список закрытый: всё, чего в нём нет, в описаниях должно быть по-английски.
 ALLOWED_LITERALS = (
     "[ОБРЕЗАНО: …]",      # group_context: маркер обрезанной строки ленты
     "сегодня 16:13",      # fs_ls: как печатается время её часами
-    "# Почтовый ящик",    # mail_read: заголовок яруса кадра
 )
 
 
@@ -631,12 +630,6 @@ EN: dict[str, dict] = {
               "max_results": "how many results, 1-12 (default 8)",
               "freshness": "only recent: day, week or month"},
     },
-    "mail_read": {
-        "d": ("Read one incoming letter by its short hash from the '# Почтовый ящик' index. "
-              "You only see what is in the box; you cannot poll — the index is your "
-              "knowledge of it. Returns the body."),
-        "p": {"hash": "short hash from the mailbox index"},
-    },
     "mail_draft_reply": {"p": {"hash": "short hash of the letter you are replying to"}},
     "send_email": {"p": {"subject": "subject line", "body": "the letter itself"}},
 }
@@ -659,7 +652,6 @@ BASE_SHA: dict[str, str] = {
 
     "journal": "a08afab7",
     "list_active_runs": "cfa9d0b6",
-    "mail_read": "bac05427",
     "manage_appetite": "b2e96ee3",
 
 
@@ -842,7 +834,10 @@ POINTER_PURPOSE: dict[str, str] = {'tool_profile': 'inspect the tool profile and
  'list_host_changes': 'my host change requests and their fate',
  'list_proposals': 'my proposals and their fate',
  'mail_draft_reply': 'draft an email reply for the owner to send',
- 'mail_read': 'read a letter from the inbox by its hash',
+ 'mail_read': 'read a letter by hash; outside mail events #index lists open letters',
+ 'activity_sql': 'inspect chat and task history in RAM: schema, sql, result',
+ 'memory_navigate': 'find and open sources by address and version, including folded messages',
+ 'memory_link': 'link two message versions in this conversation or remove the link',
  'manage_appetite': 'appetite agreement: mode, windows, sleep',
  'manage_autonomy': 'low-risk glob patterns for my own proposals',
  'manage_desire': 'my intentions: notice -> want -> choose -> act, with evidence',
@@ -1005,7 +1000,10 @@ POINTER_SHA: dict[str, str] = {'tool_profile': 'eb901d9c',
  'list_host_changes': '22f3abb7',
  'list_proposals': '91199939',
  'mail_draft_reply': '2e72e33f',
- 'mail_read': 'd53a28c5',
+ 'mail_read': 'da7e179f',
+ 'activity_sql': '24964bd5',
+ 'memory_navigate': 'e4423837',
+ 'memory_link': 'e2f25a81',
  'manage_appetite': 'b9363a52',
  'manage_autonomy': 'a66a46ec',
  'manage_desire': '31e8922f',

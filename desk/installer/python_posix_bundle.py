@@ -32,7 +32,7 @@ def launcher(target):
                '    done\n'
                '    export LD_LIBRARY_PATH="$helene_libraries${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
                'fi\n') if target.startswith('linux-') else ''
-    return '#!/bin/sh\nset -eu\nhere=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'+libraries+'exec "$here/runtime/bin/python3" -s "$here/app/python_app.py" --root "$here" "$@"\n'
+    return '#!/bin/sh\nset -eu\nexport PYTHONDONTWRITEBYTECODE=1\nhere=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'+libraries+'exec "$here/runtime/bin/python3" -s "$here/app/python_app.py" --root "$here" "$@"\n'
 
 
 def prepare_qt_process(output):

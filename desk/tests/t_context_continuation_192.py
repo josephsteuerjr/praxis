@@ -1,6 +1,8 @@
 """Local selection and actual first-input cache; no provider/process spawning."""
 from __future__ import annotations
 import ast
+import contextlib
+import re
 import copy
 import importlib.util
 import json
@@ -116,11 +118,12 @@ class Continuation(unittest.TestCase):
     def test_real_runner_selection_matches_renderer_and_keeps_130_roles(self):
         import owner_context
         source=ast.parse((ROOT/'desk/localharness/runner.py').read_text(encoding='utf-8'))
-        nodes=[node for node in source.body if isinstance(node,ast.FunctionDef) and node.name in {'_dialogue','_continuation_snapshot'}]
+        nodes=[node for node in source.body if isinstance(node,ast.FunctionDef) and node.name in {'_dialogue_store','_dialogue','_continuation_snapshot'}]
         self.rows[:]=[row(i+1,f'line-{i}',i%2==1) for i in range(130)]+[row(131,'question')]
         life=types.SimpleNamespace(hot_records=lambda *a:copy.deepcopy(self.rows),hot_bounds=lambda c:(100,150,200,200000),
             tape_chars_for=lambda c:600000,tape_window=lambda rows,n:rows,_load_state=lambda c:{'frontier':[]},helene_owner_context={})
         namespace={'Path':Path,'_life':life,'_tree':self.root,'_tail_lines':lambda *a:[], '_last_n':lambda c:200,
+                   'contextlib':contextlib,'re':re,'_bot':None,
                    'log':logging.getLogger(),'transport':types.SimpleNamespace(is_room=lambda c:True)}
         exec(compile(ast.Module(body=nodes,type_ignores=[]),'runner.py','exec'),namespace)
         proof={};history,current=namespace['_dialogue']('window',continuation=proof)

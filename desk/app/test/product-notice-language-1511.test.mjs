@@ -16,10 +16,18 @@ try{
  globalThis.window={addEventListener(){}};globalThis.localStorage={getItem(){return null},setItem(){}};
  const {text,language}=await import(pathToFileURL(join(temporary,'actual.mjs')).href);
  const catalogs=Object.fromEntries(['ru','en','fr','zh'].map(code=>[code,JSON.parse(readFileSync(resolve(desk,'lang/'+code+'.json'),'utf8'))]));
+ const release=JSON.parse(readFileSync(resolve(desk,'app/package.json'),'utf8')).version;
  const raw='Literal Русский 中文 **{agent}** </script>',fields={speech_failed:[],speech_unknown:[],turn_incomplete:[],files_pending:['count','run'],paused:['run'],turn_failed:['run'],turn_cut:['run'],run_in_doubt:['run'],run_stopped:['run'],silence:['agent'],silence_reason:['agent','reason'],closed:[],closed_file:[],closed_unspoken:[],tree_busy:['agent','pid'],birth_silent:['agent'],birth_failed:['tries'],resume_refused:['reason'],note_gave_up:['name','tries','path'],note_rejected:['name','reason']};
  const messages=Object.entries(fields).map(([kind,keys])=>({system:true,text:raw,display_notice:{schema:'helene.product-notice.v1',kind,values:Object.fromEntries(keys.map(key=>[key,raw]))}})),before=JSON.stringify(messages),byUI=new Map();
  for(const ui of ['ru','en','fr','zh'])for(const frame of ['ru','en','fr','zh']){
   globalThis.DESK_CONFIG_OVERRIDE={agent:{frame_language:frame}};language.setLocale(ui);
+  for(const version of ['3.9.0',release]){
+   const values={previous:'3.8.1',version},changes=catalogs[ui]['update.changes.'+version];
+   assert.ok(changes?.split('\n').some(line=>line.startsWith(version+' · ')));
+   const update={system:true,text:raw,display_notice:{schema:'helene.product-notice.v1',kind:'update',values}};
+   assert.equal(text.systemNoticeText(update),language.t('notice.update',values)+'\n'+changes);
+   assert.equal(update.text,raw);
+  }
   const captions=messages.map(message=>text.systemNoticeText(message));
   messages.forEach((message,i)=>{
    assert.equal(captions[i],language.t('notice.'+message.display_notice.kind,message.display_notice.values));

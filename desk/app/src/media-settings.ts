@@ -1,23 +1,12 @@
 import {t} from '../../lang/lang';
 import {button, toggle} from '../../ui-kit/dom';
 import {el} from '../../ui-kit/window/lib';
+import {recognitionFields} from '../../ui-kit/window/codex-speech';
 import demos from './voice-previews.json';
 
 type Voice = Record<string, unknown>;
-export function perception(voice: Voice, enabled: () => boolean) {
-  const box=el('div','media-options');
-  const label=el('label','field');
-  label.append(el('span','field-label',t('media.mode')));
-  const select=document.createElement('select');
-  select.className='field-input'; select.dataset.recognition='true';
-  select.append(new Option(t('media.local'),'whisper'),new Option(t('media.auto'),'auto'),new Option(t('media.all'),'astra'));
-  select.value=voice.recognition==='auto'||voice.recognition==='astra'?voice.recognition:'whisper';
-  const warning=el('p','field-hint',t('media.warning'));
-  const check=()=>{select.disabled=!enabled();warning.hidden=!enabled()||select.value==='whisper'};
-  select.onchange=()=>{voice.recognition=select.value;check()};
-  label.append(select);
-  box.append(label,warning,toggle(t('media.long_audio'),voice.long_audio===true,v=>{voice.long_audio=v}));
-  check();
+export function perception(voice: Voice, enabled: () => boolean, changed: () => void) {
+  const {box,check}=recognitionFields(voice,enabled,changed);
   const clip=el('div','media-options');
   const frames=document.createElement('select'); frames.className='field-input';frames.dataset.frames='true';
   for(let i=1;i<=12;i++)frames.append(new Option(String(i),String(i)));
@@ -68,7 +57,7 @@ export function voices(voice:Voice, identity:string, apply:()=>void) {
     saved=saved.slice(0,32);
     localStorage.setItem(key,JSON.stringify(saved));render();update();
   });
-  const update=()=>{star.textContent=(saved.some(x=>JSON.stringify(x)===JSON.stringify(profile(voice)))?'★ ':'☆ ')+t('media.fav')};
+  const update=()=>{star.hidden=voice.voice==='codex';star.textContent=(saved.some(x=>JSON.stringify(x)===JSON.stringify(profile(voice)))?'★ ':'☆ ')+t('media.fav')};
   const actions=el('div','actions');
   actions.append(star,button(t('media.reset'),'quiet',()=>{restore(original);update()}));
   row.append(list,actions,el('small','field-hint',t('media.apply')));

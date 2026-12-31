@@ -71,8 +71,8 @@ int main(int argc,char **argv){
     void *handle=dlopen(library,RTLD_NOW|RTLD_GLOBAL);if(!handle)return fail(dlerror());
     int (*run)(int,char **)=dlsym(handle,"Py_BytesMain");if(!run)return fail("В комплекте нет совместимого Python.");
     char *code="import os,runpy,sys;os.environ.pop('PYTHONHOME',None);entry=sys.argv.pop(1);sys.path.insert(0,os.path.dirname(entry));runpy.run_path(entry,run_name='__main__')";
-    char **args=calloc((size_t)argc+8,sizeof(char*));if(!args)return fail("Недостаточно памяти.");
-    int n=0;args[n++]=python;args[n++]="-s";args[n++]="-c";args[n++]=code;args[n++]=entry;args[n++]="--root";args[n++]=root;
+    char **args=calloc((size_t)argc+9,sizeof(char*));if(!args)return fail("Недостаточно памяти.");
+    int n=0;args[n++]=python;args[n++]="-B";args[n++]="-s";args[n++]="-c";args[n++]=code;args[n++]=entry;args[n++]="--root";args[n++]=root;
     for(int i=1;i<argc;i++)if(strncmp(argv[i],"-psn_",5)!=0)args[n++]=argv[i];
     int result=run(n,args);free(args);return result;
 }

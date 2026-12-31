@@ -23,16 +23,18 @@ def prepare(path:Path,connect:bool=False):
         from localharness import fish_speech
         fish_speech.profile(flags)
         fish_speech._key(tree)  # Actual role access, no network or paid request.
-    if flags.get('enabled') and not voice.state(tree,config).get('ready'):
+    local_stt = flags.get('enabled') and flags.get('recognition') != 'codex'
+    preflight_tts = flags.get('speak') and voice.chosen_voice(config) != 'codex'
+    if local_stt and not voice.state(tree,config).get('ready'):
         voice.fetch(tree,voice.chosen_model(config),quiet=True)
-    if flags.get('speak') and not voice.speech_state(tree,config).get('ready'):
+    if preflight_tts and not voice.speech_state(tree,config).get('ready'):
         if voice.chosen_voice(config) == 'xtts' and not (path.parent/'python-app.json').is_file():
             raise RuntimeError('Для XTTS на VPS подготовь Linux runtime и модель на сервере или выбери Fish перед переносом. Данные и Stop сохранены.')
         voice.fetch_voice(tree,voice.chosen_voice(config),quiet=True)
     hearing=voice.state(tree,config)
     speech=voice.speech_state(tree,config)
-    if flags.get('enabled') and not hearing.get('ready'):raise RuntimeError('Слух агента ещё не готов')
-    if flags.get('speak') and not speech.get('ready'):raise RuntimeError('Голос агента ещё не готов')
+    if local_stt and not hearing.get('ready'):raise RuntimeError('Слух агента ещё не готов')
+    if preflight_tts and not speech.get('ready'):raise RuntimeError('Голос агента ещё не готов')
     server_components.prepare(path.parent, tree)
     return {'hearing':bool(hearing.get('ready')),'speech':bool(speech.get('ready'))}
 

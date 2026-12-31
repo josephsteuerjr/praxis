@@ -625,12 +625,17 @@ def _fresh_self_claims() -> list[dict]:
     except Exception:
         claims_dir = BASE / "memory" / "life" / "claims"
         memory_dir = BASE / "memory"
+    import forks_runtime
+    store = forks_runtime.active()
     try:
-        evidence_index = memory_provenance.claim_evidence_index(memory_dir)
-        for p in sorted(claims_dir.glob("clm-*.md")):
-            _declared, meta = memory_provenance.claim_source(
-                p, evidence_index=evidence_index,
-            )
+        if store is not None:
+            import forks_proof
+            sources = forks_proof.self_claims(store, horizon, consumed)
+        else:
+            evidence_index = memory_provenance.claim_evidence_index(memory_dir)
+            sources = (memory_provenance.claim_source(p, evidence_index=evidence_index)[1]
+                       for p in sorted(claims_dir.glob("clm-*.md")))
+        for meta in sources:
             if (meta.get("kind") != "self"
                     or meta.get("_automatic_eligible") is not True):
                 continue
@@ -650,7 +655,11 @@ def _fresh_self_claims() -> list[dict]:
                 continue
             out.append({"id": cid, "text": statement[:400],
                         "evidence": list(meta.get("evidence_ids") or [])[:6]})
+            if len(out) == 8:
+                break
     except Exception:
+        if store is not None:
+            raise  # unavailable evidence is not a successful empty review
         log.debug("identity: чтение self-claims не удалось", exc_info=True)
     return out[:8]
 
@@ -921,6 +930,15 @@ def _day_shifts(life, path):
 
 def recent_shifts(n: int = 5) -> list[dict]:
     """Последние события identity_shift/identity_note из позвоночника (глобальный поток)."""
+    import forks_runtime
+    try:
+        store = forks_runtime.active()
+    except OSError:
+        # Optional status line. An unreadable mode marker permits neither a
+        # fallback to legacy data nor a cached claim that this day is empty.
+        return []
+    if store is not None:
+        return store.recent_shifts(n)
     try:
         import memory_life as life
         if not life.events_cache_enabled() or life._EVENTS_CACHE_LIMIT <= 0:

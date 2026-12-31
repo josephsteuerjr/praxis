@@ -137,6 +137,7 @@ def finish(new, note, *, remove_old, progress):
 def clean_attached(package,target,old,data,*,progress,cancelled=None,data_destination=None):
     """Retire a dead legacy owner before attaching any existing data."""
     import python_migrate
+    from . import data_relocation
     from .source_update_host import verified_runtime
     from .migration_windows import owner_lease_available
     package,target,old,data=(Path(p).resolve() for p in (package,target,old,data))
@@ -147,8 +148,8 @@ def clean_attached(package,target,old,data,*,progress,cancelled=None,data_destin
     if package==old or package.is_relative_to(old):raise ValueError('Use the separately unpacked incoming programme')
     if data==target or target.is_relative_to(data):raise ValueError('Data must remain separate from the new program')
     check()
-    # Configuration discovery is read-only. No old data token, runner, lease or
-    # control directory is opened before the old supervisor has been stopped.
+    # Before stop, read settings and Life protocol witnesses only. No old
+    # implementation, data token, lease or control directory is opened.
     rows=app_migration.discover(old)['agents']
     settings={name:(old/name).read_bytes() for name in ('agent-default.json','window-preferences.json','owner-stop.json') if (old/name).is_file()}
     progress('checking_programme');check()
@@ -163,7 +164,6 @@ def clean_attached(package,target,old,data,*,progress,cancelled=None,data_destin
         migration_source.verify(target)
         transfer=None
         if data_destination:
-            from . import data_relocation
             transfer=data_relocation.plan(rows,data,data_destination,target,old,target/'data-relocation.json')
             write(target/'data-relocation.json',transfer)
         # Required text/image transport is prepared from the current pinned
@@ -173,6 +173,8 @@ def clean_attached(package,target,old,data,*,progress,cancelled=None,data_destin
         rows=[dict(row,value=value) for row,value in zip(rows,prepared)]
         check()
         selected=[str(data if row['relative']=='helene.json' else Path(row['tree']).resolve()) for row in rows if row['value'].get('mode')!='remote']
+        profiles=transfer['aliases'] if transfer else {path:path for path in selected}
+        data_relocation.check_profiles(profiles,target)
         command=migration_windows.uninstaller_for(old) if os.name=='nt' else None
         if command:
             progress('uninstalling_old');check()
@@ -183,16 +185,18 @@ def clean_attached(package,target,old,data,*,progress,cancelled=None,data_destin
             # Extracted portable programmes have no installed uninstaller.
             progress('stopping_old');check()
             stopped=migration_windows.stop(old)
-            migration_windows.quiescent(old)
-            integrations=migration_windows.cleanup_installation(old,target)
             retirement=None
         migration_windows.quiescent(old)
-        # This is the first contact with the existing data trees.
+        # A final write at shutdown can change enrollment. A native uninstaller
+        # stops and retires in one call; portable cleanup can still wait.
         if not data.is_dir():raise ValueError('Existing data folder is missing')
         if any(not owner_lease_available(Path(p)/name) for p in selected
                for name in ('.desktop-owner.lock','memory/.control/desktop-session.lock')):
             raise RuntimeError('Old data owner has not released its lease')
         check()
+        data_relocation.check_profiles(profiles,target)
+        if not command:
+            integrations=migration_windows.cleanup_installation(old,target)
         note=dict(prior,source_policy='clean',attached_data=True,copied_data=[],data_home=str(data),
             data_paths=selected,old_data_paths=[r['tree'] for r in rows],
             source_paths=[{'old':str(r['code']),'selected':str(target/'tree')} for r in rows if r['value'].get('mode')!='remote'],
@@ -281,6 +285,8 @@ def run(package, target, *, old=None, data=None, fresh=False, remove_old=False,
             from .migration_windows import owner_lease_available
             if any(not owner_lease_available(selected_data/name) for name in ('.desktop-owner.lock','memory/.control/desktop-session.lock')):
                 raise RuntimeError('Existing data still has an owner; close its supervisor before connecting')
+            from .life_storage import check_transition
+            check_transition(selected_data,selected_data,package,package/'tree')
         return python_migrate.fresh(package,target,selected_data,launch=launch,progress=progress,
             prepared=target==package,data_exact=True,connect_data=not fresh,desktop_shortcut=True,bootstrap_id=bootstrap_id)
 

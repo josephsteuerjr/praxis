@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import functools
+import inspect
 import logging
 
 import transport
@@ -19,6 +20,7 @@ class AlarmClock:
         original_add, original_save = self.tasks.add, self.tasks._save
         self.continuity.alarm_clock = self
         self.continuity.agent._runs().focus_presented = self.focus_presented
+        self._install_linked_receipt()
 
         @functools.wraps(original_add)
         def add(*args, **kwargs):
@@ -53,6 +55,32 @@ class AlarmClock:
             return original_save(items)
 
         self.tasks.add, self.tasks._save = add, save
+
+    def _install_linked_receipt(self):
+        # Protocol 1's original agent invokes focus_presented only for named
+        # work alarms. Bridge its durable completion, including after resume,
+        # before a tool can schedule the next linked alarm on the same root.
+        import boot
+        agent = self.continuity.agent
+        if 'linked_window' not in getattr(self.tasks, 'KINDS', ()) or not boot.local_case_protocol(agent):
+            return
+        import work_return
+        if 'record_hold' in inspect.signature(work_return._allow).parameters:
+            return
+        manager = agent._runs()
+        append = manager.append_event
+
+        @functools.wraps(append)
+        def append_event(run_id, kind, **data):
+            event = append(run_id, kind, **data)
+            if kind == 'model_completed':
+                context = agent.run_context.current_run()
+                if (context and context.run_id == run_id and context.kind == 'task_window'
+                        and (context.goal or '').startswith('linked-window:')):
+                    self.focus_presented(context)
+            return event
+
+        manager.append_event = append_event
 
     def admits_owner(self, context, channel):
         """Only the installed, snapshotted private channel may assert local ownership."""
@@ -96,11 +124,7 @@ class AlarmClock:
             claim = task.get("claim") or {}
             if task.get('kind') == 'linked_window':
                 try:
-                    rid = claim['run_id']
-                    if manager.creation_absent(rid):
-                        self.tasks.release_work_claim(task)
-                    else:
-                        self._confirm_linked(task, manager.context(rid))
+                    self._recover_linked(task, manager)
                 except Exception:
                     log.exception('Linked alarm #%s retained for inspection', task.get('id'))
                 continue
@@ -204,6 +228,14 @@ class AlarmClock:
                 raise ValueError('Selected result not admissible on resume')
 
     def focus_presented(self, context):
+        if not context.work_alarm_id:
+            # Linked windows use their exact reserved run id, not a work_id.
+            # A matching prefix in an ordinary goal is not an alarm receipt.
+            if any(t.get('kind') == 'linked_window' and t.get('status') == 'focus_pending'
+                   and (t.get('claim') or {}).get('run_id') == context.run_id
+                   for t in self.tasks._load(strict=True)):
+                self.verify_linked_resume(context)
+            return
         task = self.verify_focus_resume(context)
         if task.get('status') == 'done':
             return
@@ -302,22 +334,66 @@ class AlarmClock:
         finally:
             self.reconcile_claims()
 
-    def _confirm_linked(self, task, context):
-        from core import notices
-        import work_exit
-        rid = context.run_id
+    def _linked_context(self, task, context):
         self.room(task)
         if (context.kind != 'task_window' or context.principal_id != 'praxis:self'
                 or context.scope != 'owner' or context.delivery_chat_id is not None
                 or context.origin_chat_id is not None or context.goal != task['goal']
                 or context.work_id or context.work_alarm_id):
             raise ValueError('Linked window authority changed')
-        manager = self.continuity.agent._runs()
-        if manager.manifest(rid)['status'] in ('pending', 'running'):
-            work_exit.bind(manager, context, task['id'], task['target'], kind='alarm')
+
+    def _confirm_linked(self, task, rid):
+        from core import notices
         if not self.tasks.confirm_work_run(task['id'], None, rid,
                 handoff=lambda: notices.bind_alarm_run(task['id'], rid)):
             raise ValueError('Linked alarm claim changed')
+
+    def _recover_linked(self, task, manager):
+        """Never consume a wake on creation alone or retry a possible dispatch."""
+        import work_return
+        rid = task['claim']['run_id']
+        if task['claim'].get('failed_without_output'):
+            return
+        if manager.creation_absent(rid):
+            self.tasks.release_work_claim(task)
+            return
+        context = manager.context(rid)
+        self._linked_context(task, context)
+        manifest = manager.manifest(rid)
+        events = work_return._complete_journal(manager, rid, manifest)
+        if any(e['kind'] == 'model_output' for e in events):
+            self.verify_linked_resume(context)
+            return
+        status = manifest['status']
+        if status == 'pending' and not manifest.get('control') and all(
+                e['kind'] in ('run_created', 'context_snapshot_degraded') for e in events):
+            # Startup recovery only moves running manifests. An interrupted
+            # pending creation has neither a checkpoint nor any runnable work.
+            manifest = manager.transition(rid, 'failed', expected='pending', reason='linked_alarm_interrupted')
+            status = manifest['status']
+        if status == 'cancelled' and not self.continuity.closed_without_effects(rid):
+            self._confirm_linked(task, rid)  # explicit Stop, never another occurrence
+        elif status in ('failed', 'cancelled'):
+            clean = work_return._before_response(manager, {'run_id': rid}, manifest)
+            self.tasks.release_work_claim(task, failed_without_output=not clean)
+        # A nonterminal run, including a recovery pause, belongs to resume.
+
+    @staticmethod
+    def _allow_linked(base, row, manager, *, record_hold=False):
+        import work_return
+        if 'record_hold' in inspect.signature(work_return._allow).parameters:
+            return work_return._allow(base, row, manager, record_hold=record_hold)
+        # A retained 3.8.1 core verifies the owner, seal and switches, but
+        # considers *any* terminal source sufficient even for a promised report.
+        if not work_return._allow(base, row, manager):
+            return False
+        if row.get('report'):
+            state = manager.manifest(row['source_run'])['status'] if row['durable_source'] else 'unverified'
+            if state != 'done':
+                if record_hold:
+                    work_return._uncertain(base, row, 'linked_source_' + state)
+                return False
+        return True
 
     def verify_linked_resume(self, context):
         """The alarm handoff and original owner must still describe this exact run."""
@@ -327,36 +403,39 @@ class AlarmClock:
         agent = self.continuity.agent
         rid = context.run_id
         manager = agent._runs()
-        events = [e for e in manager.iter_events(rid, strict=True)
+        journal = work_return._complete_journal(manager, rid, manager.manifest(rid))
+        events = [e for e in journal
                   if e.get('kind') == 'work_exit_subject' and e.get('source') == 'alarm']
         alarms = [t for t in self.tasks._load(strict=True) if t.get('kind') == 'linked_window'
-                  and t.get('status') == 'done' and t.get('opened_run_id') == rid]
+                  and ((t.get('status') == 'done' and t.get('opened_run_id') == rid)
+                       or (t.get('status') == 'focus_pending' and (t.get('claim') or {}).get('run_id') == rid))]
         if len(alarms) != 1 or len(events) != 1 or not work_exit.enabled():
             raise ValueError('Linked alarm handoff not confirmed')
         task, event = alarms[0], events[0]
         root = task['target']
-        self.room(task)
+        self._linked_context(task, context)
         row = work.read(agent.BASE, root)
-        if (not task.get('helene_origin') or not row or task['goal'] != context.goal
-                or context.scope != 'owner' or context.delivery_chat_id is not None
-                or context.origin_chat_id is not None or task['linked']['seal'] != row['start_seal']
+        if (not task.get('helene_origin') or not row or task['linked']['seal'] != row['start_seal']
+                or (task.get('claim') or {}).get('failed_without_output')
                 or event['subject'] != root or event['receipt_key'] != 'exit:' + work.digest(['alarm', task['id'], root])
-                or not work_return._allow(agent.BASE, row, manager)):
+                or not self._allow_linked(agent.BASE, row, manager)):
             raise ValueError('Linked alarm no longer has the original source')
         if row['phase'] in work.STOPPED:
             last = work.last_decision(row) or {}
             if (not last or last.get('unverified')
                     or row['history'][last['revision'] - 1]['origin']['run_id'] != rid):
                 raise ValueError('Linked work stopped outside this run')
+        if task['status'] == 'focus_pending' and any(e['kind'] == 'model_output' for e in journal):
+            self._confirm_linked(task, rid)
 
     def fire_linked(self, task, *, transport_status):
         """An alarm hands off to one private run, never to the chat inbox."""
         import run_context
+        import work_exit
         import work_lifecycle as work
-        import work_return
         agent = self.continuity.agent
         root = task.get('target')
-        if (not work.enabled() or task.get('kind') != 'linked_window' or task.get('recur')
+        if (not work.enabled() or not work_exit.enabled() or task.get('kind') != 'linked_window' or task.get('recur')
                 or task.get('author') != 'praxis' or task.get('work_id') or not task.get('helene_origin')
                 or not isinstance(root, str) or not work.ROOT.fullmatch(root)
                 or not task['goal'].startswith(f'linked-window:{root} ')):
@@ -369,10 +448,12 @@ class AlarmClock:
             self.tasks.cancel(task['id'])
             return False
         if (row['phase'] in work.STOPPED or row['claim']
-                or not agent.run_is_terminal(task['linked']['origin']['run_id'])
-                or not work_return._allow(agent.BASE, row, agent._runs())
-                or not agent.linked_report_available()):
+                or not agent.run_is_terminal(task['linked']['origin']['run_id']) or not agent.linked_report_available()):
             return False
+        with work.work_store._Lock(work._location(agent.BASE, root)):
+            if (work.read(agent.BASE, root) != row
+                    or not self._allow_linked(agent.BASE, row, agent._runs(), record_hold=True)):
+                return False
         rid = run_context.new_run_id()
         if not self.tasks.claim_open(task['id'], 'linked_window', run_id=rid, linked_alarm=task):
             return False
@@ -382,9 +463,13 @@ class AlarmClock:
                 raise ValueError('Unexpected linked window')
 
         def opened(actual):
-            if actual != rid or work.read(agent.BASE, root) != row or not work_return._allow(agent.BASE, row, agent._runs()):
+            if actual != rid or work.read(agent.BASE, root) != row or not self._allow_linked(agent.BASE, row, agent._runs()):
                 raise ValueError('Linked window changed before handoff')
-            self._confirm_linked(task, agent._runs().context(actual))
+            manager = agent._runs()
+            context = manager.context(actual)
+            self._linked_context(task, context)
+            work_exit.bind(manager, context, task['id'], root, kind='alarm')
+            self.verify_linked_resume(context)  # binding only: no durable output yet
 
         try:
             with self.continuity.activation(before) as activation:

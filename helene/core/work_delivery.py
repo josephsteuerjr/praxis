@@ -68,8 +68,8 @@ def check_resets(manager, authors, locks=None):
 def admit_author(manager, rid, statuses, *, related=()):
     """Linearize fresh local admission against ledger and reset publication.
 
-    Both products require a *terminal* author here. No wait for the archive,
-    registry or life projection under these locks. Recovery never sends.
+    A report requires a terminal author; its initial promise is sent by the
+    running turn. No archive, registry or life I/O under these locks.
     """
     directory = manager.path(rid)
     with manager._locked(directory), ExitStack() as locks:

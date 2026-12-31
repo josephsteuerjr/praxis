@@ -1,5 +1,5 @@
 {
-  "version": "3.8.1",
+  "version": "3.10.0",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -227,6 +227,87 @@
       }
     },
     {
+      "id": "life_search",
+      "title": "Life. Не включай постоянный индекс и не меняй профиль. По описаниям проверь, как `memory_navigate` находит в `history` даже свёрнутое сообщение и открывает оригинал по `address` и `version`, а `memory_link` связывает версии без правки текста. Без подтверждения работы укажи `unverified` и причину.",
+      "titles": {
+        "en": "Life. Do not enable the persistent index or change the profile. From the descriptions, check how `memory_navigate` finds even a folded message in `history` and opens the original by `address` and `version`, and how `memory_link` links versions without editing the text. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "Life. N’active pas l’index persistant et ne modifie pas le profil. D’après les descriptions, vérifie comment `memory_navigate` retrouve dans `history` un message même après pliage et ouvre l’original par `address` et `version`, et comment `memory_link` relie les versions sans modifier le texte. Sans preuve du fonctionnement, indique `unverified` et précise pourquoi.",
+        "zh": "Life。不要启用持久化索引或改动配置。只看说明，确认 `memory_navigate` 如何在 `history` 中找到已折叠的消息并按 `address` 和 `version` 打开原文，以及 `memory_link` 如何在不改动原文的情况下关联版本。没有实际运行的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "activity_sql",
+      "title": "Activity 5. По описанию `activity_sql` проверь, что индекс в оперативной памяти допускает произвольный SQL на чтение по разным чатам в любом обычном ходе, включая группы и возвраты к делу. Доступ не разрешает разглашение. Не запрашивай личные данные. Без подтверждения работы укажи `unverified` и причину.",
+      "titles": {
+        "en": "Activity 5. From the `activity_sql` description, check for arbitrary read-only SQL across chats in the in-memory index on any ordinary turn, including groups and returns to a case. Access does not authorize disclosure. Do not query private data. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "Activity 5. D’après la description de `activity_sql`, vérifie que l’index en mémoire vive accepte toute requête SQL en lecture seule sur plusieurs conversations à tout tour ordinaire, y compris dans les groupes et lors des reprises de dossier. L’accès n’autorise pas la divulgation. Ne recherche pas de données privées. Sans preuve du fonctionnement, indique `unverified` et précise pourquoi.",
+        "zh": "Activity 5。只看 `activity_sql` 的说明，确认在任何常规回合中，包括群聊和重返任务时，都可以对内存索引执行任意跨聊天的只读 SQL 查询。能读取不代表可以披露。不要查询私人数据。没有实际运行的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "archive_search",
+      "title": "По описанию схемы проследи поиск фразы в сохранённом запросе к модели, а не только в кратком описании: `step` с `model_input` → `run_file` → `original(record_id)`. Учти пробелы в `coverage`. Не открывай и не цитируй реальные запросы или результаты. Без подтверждения поиска укажи `unverified` и причину.",
+      "titles": {
+        "en": "Use the schema description to trace a phrase search inside a saved model request, not just its preview: `step` with `model_input` → `run_file` → `original(record_id)`. Account for gaps in `coverage`. Do not open or quote real requests or results. Without evidence of a working search, report `unverified` and explain why.",
+        "fr": "D’après la description du schéma, retrace la recherche d’une expression dans le corps d’une requête enregistrée au modèle, pas seulement dans son aperçu : `step` avec `model_input` → `run_file` → `original(record_id)`. Tiens compte des lacunes de `coverage`. N’ouvre ni ne cite de requêtes ou de résultats réels. Sans preuve du bon fonctionnement de la recherche, indique `unverified` et précise pourquoi.",
+        "zh": "根据架构说明，梳理如何在已保存的模型请求正文而不只是预览中搜索短语：`step` 中的 `model_input` → `run_file` → `original(record_id)`。注意 `coverage` 中的缺口。不要打开或引用真实请求或结果。没有实际搜索的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "window_return",
+      "title": "В исходном окне владельца `reply` с `commitment` сохраняет дело и условие возврата до отправки. При `report_required=true` для завершения нужен `report_text`. Первое сообщение и промежуточное уведомление не заменяют итоговый отчёт. Проверь только описания, не создавай дело. Без подтверждения работы укажи `unverified` и причину.",
+      "titles": {
+        "en": "In the owner’s original window, `reply` with `commitment` records the case and return condition before sending. With `report_required=true`, finishing requires `report_text`. Neither the opening reply nor an interim notice replaces the final report. Check descriptions only; do not create a case. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "Dans la fenêtre d’origine du propriétaire, `reply` avec `commitment` enregistre le dossier et la condition de reprise avant l’envoi. Avec `report_required=true`, il faut `report_text` pour terminer. Ni la première réponse ni un avis intermédiaire ne remplace le rapport final. Consulte uniquement les descriptions, sans créer de dossier. Sans preuve du fonctionnement, indique `unverified` et précise pourquoi.",
+        "zh": "在所有者的原窗口中，带 `commitment` 的 `reply` 会先记录任务和返回条件，再发送回复。若 `report_required=true`，完成时需要 `report_text`。首次回复和中途通知都不能代替最终报告。只看说明，不要创建任务。没有实际运行的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "forge_return",
+      "title": "Forge. По описаниям проверь, как `reply` с `linked_task_id` проверяет уже принятое дело и назначенный возврат без дубликата. `linked_window` возвращает к делу, но не подтверждает доставку отчёта. Не меняй дела и не ставь напоминаний. Без подтверждения работы укажи `unverified` и причину.",
+      "titles": {
+        "en": "Forge. From the descriptions, check how `reply` with `linked_task_id` verifies the accepted case and scheduled return without creating a duplicate. `linked_window` brings you back to the case; it is not a report delivery receipt. Do not change cases or set reminders. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "Forge. D’après les descriptions, vérifie comment `reply` avec `linked_task_id` contrôle le dossier déjà accepté et la reprise prévue sans créer de doublon. `linked_window` te ramène au dossier, mais ne confirme pas la remise du rapport. Ne modifie aucun dossier et ne programme aucun rappel. Sans preuve du fonctionnement, indique `unverified` et précise pourquoi.",
+        "zh": "Forge。根据说明，确认带 `linked_task_id` 的 `reply` 如何核对已接受的任务和预定的返回安排，而不重复创建任务。`linked_window` 让你重返任务，但不能证明报告已送达。不要改动任务或设置提醒。没有实际运行的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "life_upgrade",
+      "title": "Life. По доступным признакам отличи подготовку индекса SQLite от его активации. Процент не подтверждает переход. Копия life-before-sql*.zip сохраняет исходные записи Life, а не весь профиль. Не переключай режим. Если он неясен, укажи `unverified` и причину.",
+      "titles": {
+        "en": "Life. Distinguish SQLite index preparation from activation using available evidence. Progress alone does not prove a switch. A life-before-sql*.zip backup covers Life originals, not the entire profile. Do not switch modes. If the mode is unclear, report `unverified` and explain why.",
+        "fr": "Life. Distingue la préparation de l’index SQLite de son activation à partir des éléments disponibles. Le pourcentage ne prouve pas la bascule. Une sauvegarde life-before-sql*.zip couvre les originaux de Life, pas tout le profil. Ne change pas de mode. Si le mode reste incertain, indique `unverified` et précise pourquoi.",
+        "zh": "Life。根据已有证据区分 SQLite 索引的准备和启用。进度百分比不代表已经切换。life-before-sql*.zip 备份的是 Life 原始记录，而非整个配置及其数据。不要切换模式。无法确定模式时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "working_copy",
+      "title": "По описанию запуска отличи чистую распаковку ZIP от рабочей установки. В старой установке могут остаться настройки и данные. Ничего не удаляй и не раскрывай пути или ключи. Без подтверждения разделения укажи `unverified` и причину.",
+      "titles": {
+        "en": "Use the startup documentation to distinguish a fresh ZIP extraction from the working installation. Older installations may still contain settings and data. Do not delete anything or disclose paths or keys. Without evidence of separation, report `unverified` and explain why.",
+        "fr": "D’après la documentation de démarrage, distingue le dossier d’un ZIP fraîchement décompressé de l’installation de travail. Une ancienne installation peut encore contenir des réglages et des données. Ne supprime rien et ne révèle aucun chemin ni aucune clé. Sans preuve de séparation, indique `unverified` et précise pourquoi.",
+        "zh": "根据启动说明区分全新解压的 ZIP 目录和实际运行的安装目录。旧安装目录中可能仍有设置和数据。不要删除任何内容或透露路径、密钥。没有证据表明目录已分开时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "server_transfer",
+      "title": "По описаниям проверь совместимость helene.carry.v2, перенос на VPS и обратно, обновление сервера и сохранение Stop. Не подключайся к серверу и не запускай операции. Без доказательств работы укажи `unverified` и причину.",
+      "titles": {
+        "en": "From descriptions, check helene.carry.v2 compatibility, transfers to and from a VPS, server updates and preservation of Stop. Do not connect to a server or start operations. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "D’après les descriptions, vérifie la compatibilité avec helene.carry.v2, les transferts aller-retour vers un VPS, les mises à jour du serveur et le maintien de Stop. Ne te connecte à aucun serveur et ne lance aucune opération. Sans preuve du fonctionnement, indique `unverified` et précise pourquoi.",
+        "zh": "根据说明检查 helene.carry.v2 的兼容性、与 VPS 之间的双向迁移、服务器更新和 Stop 状态的保留。不要连接服务器或启动操作。没有实际运行的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "relay_speech",
+      "title": "Relay 1.6.0. По локальным описаниям проверь сведения о размере контекста и раздельный выбор Codex для распознавания (STT) и синтеза (TTS) в окне и Mini App. Не включай голос и не отправляй запросы. Без подтверждения работы укажи `unverified` и причину.",
+      "titles": {
+        "en": "Relay 1.6.0. Check local descriptions for model context sizes and separate Codex choices for transcription (STT) and speech synthesis (TTS) on desktop and in the Mini App. Do not enable voice or send requests. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "Relay 1.6.0. Dans les descriptions locales, vérifie la taille de contexte des modèles et le choix indépendant de Codex pour la transcription (STT) et la synthèse vocale (TTS) sur ordinateur et dans la Mini App. N’active pas la voix et n’envoie aucune requête. Sans preuve du fonctionnement, indique `unverified` et précise pourquoi.",
+        "zh": "Relay 1.6.0。查阅本地说明，检查模型上下文长度信息以及桌面窗口和 Mini App 中能否分别选择 Codex 进行语音识别（STT）和语音合成（TTS）。不要启用语音或发送请求。没有实际运行的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
       "id": "compatibility",
       "title": "Проверь совместимость с местными правками и навыками. При чистой замене кода правки не переносятся автоматически.",
       "titles": {
@@ -238,9 +319,10 @@
   ],
   "current_goals": [
     "runtime",
-    "r6",
-    "selfdev",
-    "test_scope",
+    "life_upgrade",
+    "working_copy",
+    "server_transfer",
+    "relay_speech",
     "compatibility"
   ]
 }

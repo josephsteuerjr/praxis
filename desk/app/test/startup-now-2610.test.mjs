@@ -13,7 +13,7 @@ function fragment(from, to) {
   return wrapped.slice(wrapped.indexOf('{') + 1, wrapped.lastIndexOf('}'));
 }
 const initial = new Function('cfg', 'opts', 'localStorage', `
-  const S = {view:'now'};
+  const inTauri = false, S = {view:'now'};
   let LOCAL_AGENT = true;
   const setProductName = () => {};
   const setLocalAgent = value => { LOCAL_AGENT = value; };

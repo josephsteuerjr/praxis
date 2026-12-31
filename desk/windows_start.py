@@ -19,11 +19,18 @@ def main(argv=None,*,places=None):
     # Emergency Stop and admitted session observers retain their own entry.
     if any(flag in arguments for flag in ('--panic','--session-job')):
         return ordinary(root,arguments)
+    from localharness import portable_seed
+    result=portable_seed.bootstrap(root,arguments)
+    if result is not None:return result
+    private=portable_seed.managed(root)
+    if private:
+        from localharness.first_start import Places
+        os.environ['HELENE_USER_DATA']=str((places or Places.current()).data)
     from localharness import clean_update,clean_startup
     if clean_update.ready(root) or ('--migration' not in arguments and clean_startup.pending(root) is not None):
         from localharness.package_notice import read
         note=read(root/'python-migration.json')
-        os.environ['HELENE_USER_DATA']=note['data_paths'][0]
+        if not private:os.environ['HELENE_USER_DATA']=note['data_paths'][0]
         if not note.get('startup_proof') and '--migration' not in arguments:
             arguments=[*arguments,'--migration',note['id']]
         return ordinary(root,arguments)
@@ -49,7 +56,8 @@ if __name__=='__main__':
     except Exception as error:
         from localharness.bootstrap_ready import signal
         signal(failed=True)
-        if os.name=='nt':
+        if os.name=='nt' and '--prepare-only' not in sys.argv:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None,str(error),'Hélène',0x10)
+            from localharness.ui_language import error_text
+            ctypes.windll.user32.MessageBoxW(None,error_text(error,Path(__file__).resolve().parents[1]),'Hélène',0x10)
         raise SystemExit(1)

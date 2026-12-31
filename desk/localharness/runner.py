@@ -43,9 +43,8 @@ from pathlib import Path
 # Desktop and server supervisors launch this file directly, from the profile directory.
 _harness_dir = Path(__file__).resolve().parent
 sys.path[:0] = [str(_harness_dir), str(_harness_dir.parent)]
-from localharness import machine_words, product_notices
+from localharness import boot, machine_words, product_notices
 import body
-import boot
 import botapi
 import telegram_inputs
 import broker
@@ -158,7 +157,7 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
-def _load_tree(code_dir: Path, tree: Path, cfg: dict):
+def _load_tree(code_dir: Path, tree: Path, cfg: dict, *, upgrade=False):
     """Поднять дерево агента в этом процессе.
 
     Порядок здесь не косметический:
@@ -196,6 +195,12 @@ def _load_tree(code_dir: Path, tree: Path, cfg: dict):
     except Exception:
         log.warning("sitecustomize дерева не загрузился — записи пойдут с CRLF", exc_info=True)
     boot.dotenv_gate(code_dir, cfg)
+    from localharness import life_storage
+    try:
+        life_storage.check_core(code_dir, tree)
+    except (RuntimeError, OSError):
+        log.exception('Incompatible Life profile; verify offline before starting')
+        raise SystemExit(3)
     import logsink
     logsink.attach("praxis")
     import agent
@@ -205,6 +210,11 @@ def _load_tree(code_dir: Path, tree: Path, cfg: dict):
             log.warning('PRAXIS_CONTINUITY=0: selected core lacks LOCAL_CASE_PROTOCOL=1 [%s]', code_dir)
         knobs['PRAXIS_CONTINUITY'] = '0'
     boot.apply_env(knobs, where="после импорта")
+    try:
+        life_storage.start(code_dir, tree, cfg, upgrade=upgrade)
+    except (RuntimeError, OSError, ValueError):
+        log.exception('Life startup failed; verify the selected profile offline')
+        raise SystemExit(3)
     _agent, _life = agent, memory_life
     import owner_context
     owner_context.configure(memory_life, cfg, tree=tree)
@@ -231,7 +241,14 @@ def _publish_fold_policy(tree: Path) -> None:
         log.warning("политика свёртки не передана окну", exc_info=True)
 
 
-def _dialogue(chat_id: str, sidecar: dict | None = None, *, continuation: dict | None = None) -> tuple[list[dict], str]:
+def _dialogue_store():
+    # A preserved pre-SQL core has no forks_runtime at all.
+    runtime = getattr(_life, 'forks_runtime', None)
+    return runtime.active() if runtime is not None else None
+
+
+def _dialogue(chat_id: str, sidecar: dict | None = None, *, continuation: dict | None = None,
+              projection: list | None = None, dm_frame: dict | None = None) -> tuple[list[dict], str]:
     """Разговор ролями: (история, то-на-что-она-отвечает-сейчас).
 
     Правило ЕЁ раннера, дословно (`_turns_to_dialogue` в mtproto_runner): граница
@@ -250,30 +267,60 @@ def _dialogue(chat_id: str, sidecar: dict | None = None, *, continuation: dict |
         sidecar.clear()
     if continuation is not None:
         continuation.clear()
+    if projection is not None:
+        projection.clear()
+    store = _dialogue_store()
+    rooms = getattr(_bot, 'rooms', None) if re.fullmatch(r'[1-9][0-9]*', str(chat_id)) else None
     try:
-        records = _life.hot_records(chat_id, None if continuation is not None else _life.hot_bounds(chat_id)[2])
         import dialogue_continuity
-        tree = globals().get('_tree')
-        archive_lines = (_tail_lines(Path(tree) / 'memory/groups' / (str(chat_id) + '.jsonl'), max(_last_n(chat_id), len(records) + 32))
-                         if tree is not None and dialogue_continuity.safe_chat(chat_id) else [])
+        import owner_context
+        limit = None if continuation is not None else _life.hot_bounds(chat_id)[2]
+        archive_lines = []
+        with contextlib.ExitStack() as cut:
+            # Same lock order as ingress. Filter by the actual Telegram
+            # account *before* a tail limit or a native-id-only mirror join.
+            if rooms is not None:
+                cut.enter_context(rooms._record_lock)
+            if store is not None:
+                cut.enter_context(store.lock)
+            records = (owner_context.telegram_records(_life, chat_id, rooms, limit, proof=dm_frame)
+                       if rooms is not None else _life.hot_records(chat_id, limit))
+            if store is not None:
+                # One SQL cut for the visible source and the generation of FIRST.
+                # The legacy state file and flat mirror can predate an authored fold.
+                import forks_folds
+                frontier = [store.incarnation, forks_folds.boundary(store.db, store.resolve(chat_id))]
+            else:
+                frontier = _life._load_state(chat_id).get('frontier', []) if continuation is not None else []
+                tree = globals().get('_tree')
+                if tree is not None and dialogue_continuity.safe_chat(chat_id):
+                    count = max(_last_n(chat_id), len(records) + 32)
+                    if rooms is not None:
+                        archive_lines = [json.dumps(row) for row in rooms.archive_rows(chat_id, count)]
+                    else:
+                        archive_lines = _tail_lines(Path(tree) / 'memory/groups' / (str(chat_id) + '.jsonl'), count)
+            account = rooms.account if rooms is not None else ''
         records = dialogue_continuity.reconcile(records, archive_lines,
             is_room=transport.is_room(chat_id) if archive_lines else False,
             is_dm=bool(_bot.rooms.meta(chat_id).get('is_dm', True)) if archive_lines and globals().get('_bot') is not None else True,
             birth=bool(globals().get('_birth_active', False)),
-            recover_missing=not bool(continuation is not None and _life._load_state(chat_id).get('frontier')))
+            recover_missing=not frontier)
         # ⚠ ПОТОЛОК ЛЕНТЫ В ЗНАКАХ (КЕАТ, 12.09). Сто двадцать пять записей — это
         # потолок ПАМЯТИ, а не кадра: замер ядра дал 43,5 тыс. знаков ленты при
         # договорённых 5 500. Свёртка подтянется следом сама (`compact_if_due`), но
         # кадр этого хода обязан уместиться СЕЙЧАС. Для группы потолок свой: там
         # лента — это и есть разговор, и общий порог оставлял от неё десять реплик.
-        import owner_context
         if continuation is None:
             records = owner_context.window(_life, chat_id, records)
     except Exception:
+        if store is not None:
+            raise  # A failed SQL read must not silently restore the flat archive.
         log.warning("горячий слой не прочитался [%s] — иду сплошным текстом",
                     chat_id, exc_info=True)
         return [], ""
     admitted = [r for r in records if str(r.get("line") or "").strip()]
+    if projection is not None:
+        projection.extend(admitted)
     rows = [(r.get("direction") == "out", str(r.get("line") or "")) for r in admitted]
     if not rows:
         return [], ""
@@ -319,7 +366,7 @@ def _dialogue(chat_id: str, sidecar: dict | None = None, *, continuation: dict |
         try:
             continuation.update(chat=str(chat_id), source=str(Path(_tree).resolve()),
                 cache_root=str(Path(_tree) / 'memory/.state/frame_continuation'),
-                generation={'frontier': _life._load_state(chat_id).get('frontier', []),
+                generation={'frontier': frontier,
                             'bounds': _life.hot_bounds(chat_id),
                             'chars': _life.tape_chars_for(chat_id),
                             'profile': getattr(_life, 'helene_owner_context', {}),
@@ -327,6 +374,8 @@ def _dialogue(chat_id: str, sidecar: dict | None = None, *, continuation: dict |
                 admission={'owner': str(getattr(globals().get('_bot'), 'owner_id', '') or ''),
                            'local_owner': (globals().get('_continuity').owner_stamp()
                                            if globals().get('_continuity') is not None else '')})
+            if account:
+                continuation['generation']['account'] = account
         except (OSError, ValueError, AttributeError):
             continuation.clear()
     return history, current
@@ -336,6 +385,21 @@ def _continuation_snapshot(chat_id):
     source = {}
     _dialogue(chat_id, continuation=source)
     return source
+
+
+def _selected_media(chat_id, rows, archive):
+    """The mirror can add media, never conversation membership or a later revision."""
+    addresses = set()
+    for row in rows:
+        if str(row.get('chat', chat_id)) != str(chat_id):
+            continue
+        source = str(row.get('source_id') or '')
+        native, _, _ = source.partition(':')
+        if source and not source.endswith(':delete'):
+            addresses.add((native if native.isdecimal() else source,
+                           (row.get('meta') or {}).get('revision_order', 0)))
+    return [item for item in archive if not item.get('deleted') and
+            (str(item.get('source_message_id') or ''), item.get('revision', 0)) in addresses]
 
 
 def _group_source(chat_id, numbered):
@@ -536,15 +600,27 @@ def _transcribe_path(src: Path) -> str:
     from localharness import speech_input
     cfg = json.loads(boot.read_config_text(_voice_config_path))
     settings = cfg.get("voice") or {}
+    def codex(wav, reserve):
+        from localharness import codex_speech, speech_protocol
+        model, client = codex_speech.client(cfg, _tree, synthesis=False)
+        def check():
+            if (speech_protocol.blocked(_tree)
+                    or json.loads(boot.read_config_text(_voice_config_path)) != cfg):
+                raise InterruptedError('Speech configuration changed or paused')
+        check()
+        reserve()
+        text = client.transcribe(model, wav)
+        check()
+        return text
     own_window = (src.name.startswith("voice-") and
                   (Path(_tree) / "memory/.control/desk_inbox/attachments").resolve() in src.resolve().parents)
     def notice(enabled):
         if not enabled:
             return _frame_word("media.disabled", "[Распознавание выключено. Запись сохранена.]")
-        return _frame_word("media.unavailable", "[Запись сохранена без расшифровки. Проверьте Whisper и настройки речи.]")
+        return _frame_word("media.unavailable", "[Запись сохранена без расшифровки. Проверьте настройки распознавания речи.]")
     return speech_input.recognize(src, _recognition.transcribe, signature=signature,
                                   settings=settings, owner_dm=own_window or speech_input.TELEGRAM_DM.get(),
-                                  unavailable=notice)
+                                  unavailable=notice, codex=codex)
 
 
 @_frame_pinned
@@ -800,7 +876,8 @@ def _read_passport(home: Path) -> str:
 
 
 def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (),
-              priority_note: str = "", *, package_update: str = '') -> "object | None":
+              priority_note: str = "", *, package_update: str = '',
+              dm_frame: dict | None = None) -> "object | None":
     """Один её ход с уже собранным контекстом. -> envelope или None (упал).
 
     `media_refs` — картинки из окна (0.5.0); без них вызов дерева тот же, что и
@@ -815,6 +892,8 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
     continuation_api = getattr(_agent, 'frame_continuation', None)
     source = {}
     tape = None
+    if dm_frame is None:
+        dm_frame = {}
     refresh = lambda: _continuation_snapshot(chat_id)
     continuation_enabled = os.getenv('PRAXIS_FRAME_CONTINUATION', 'on') == 'on'
     from localharness import group_tape
@@ -828,15 +907,19 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
             tape, observed, media = _group_source(chat_id, bool(group_source))
             if group_source and group_source != 'botapi:' + tape['botapi_account']:
                 raise ValueError('telegram_group_account_changed')
+            observed = group_tape.speech(tape, observed, ctx)
             history, current = continuation_api.dialogue(observed['rows'], exact=True)
             convo = '\n'.join(row['line'] for row in observed['rows'])
             if not convo.strip():
                 raise ValueError('telegram_group_tape_empty')
-            refs, notes = _telegram_media_refs(chat_id, ctx, admitted=media)
+            refs, notes = _telegram_media_refs(chat_id, ctx,
+                admitted=_selected_media(chat_id, observed['rows'], media))
             media_refs = tuple(media_refs) + tuple(refs)
             if current.strip() and continuation_enabled and not media_refs and not notes:
                 source = observed
-                refresh = lambda: _group_source(chat_id, bool(group_source))[1]
+                def refresh():
+                    fresh, snapshot, _ = _group_source(chat_id, bool(group_source))
+                    return group_tape.speech(fresh, snapshot, ctx)
             # Last speaker may be the agent, e.g. an input admitted during
             # delivery. In that case the role renderer requires a flat tape.
             current = current or convo
@@ -849,12 +932,37 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
             # archive tail on a failed read. No activation/ACK has run yet.
             log.exception('Telegram group tape unavailable [%s]', chat_id)
             return None
+    elif _dialogue_store() is not None:
+        # SQL is authoritative even when FIRST is off, the turn has an image,
+        # or there is not yet a previous answer. A raw mirror tail can include
+        # covered messages; use the same selected rows for grounding and roles.
+        projected = []
+        eligible = continuation_api is not None and continuation_enabled and not media_refs and not keat_stream
+        history, current = _dialogue(chat_id, sidecar, continuation=source if eligible else None,
+                                     projection=projected, dm_frame=dm_frame)
+        convo = '\n'.join(row['line'] for row in projected)
+        if not convo.strip():
+            log.warning('No admitted SQL input [%s]; refusing a flat mirror fallback', chat_id)
+            return None
+        if str(chat_id).isdecimal():
+            archive = _bot.rooms.archive_rows(chat_id, _last_n(chat_id))
+            refs, notes = _telegram_media_refs(chat_id, ctx,
+                admitted=_selected_media(chat_id, projected, archive))
+            media_refs = tuple(media_refs) + tuple(refs)
+            if media_refs or notes:
+                source.clear()
+            if notes:
+                suffix = '\n\n' + '\n'.join(notes)
+                convo += suffix
+                if current:
+                    current += suffix
     elif continuation_api is not None and continuation_enabled and not media_refs and not keat_stream:
         history, current = _dialogue(chat_id, sidecar, continuation=source)
     else:
         history, current = (_dialogue(chat_id, sidecar) if sidecar is not None
                             else _dialogue(chat_id))
     orient = _orient(chat_id)
+    previews = []
     # 03.12.2026 (слово владельца): где этот ход стоит в комнате. Ход в теме форума открывается
     # ориентиром — комната, её темы и последние реплики соседних тем, — как у живого Праксис.
     # Личка, окно и группа без тем ориентира не имеют: рядом нет других мест. Рычаг владельца:
@@ -862,14 +970,26 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
     if not getattr(ctx, 'is_dm', True) and _tree is not None:
         try:
             import room_orientation
-            place = room_orientation.bundle(_tree, chat_id)
+            rooms = getattr(_bot, 'rooms', None)
+            if rooms is not None:
+                # Read siblings under the same archive gate as the selected
+                # tape; never take a bot identity from a neighbour's own row.
+                with rooms._record_lock:
+                    account = tape['botapi_account'] if tape is not None else rooms.account
+                    if not account or rooms.account != account or str(rooms.owner_id) != str(_bot.owner_id):
+                        raise ValueError('telegram_orientation_account_changed')
+                    place = room_orientation.bundle(_tree, chat_id, account=account,
+                        owner_id=str(rooms.owner_id), previews=previews)
+            else:
+                place = room_orientation.bundle(_tree, chat_id)
             if place:
                 orient = place + ("\n\n" + orient if orient else "")
         except Exception:
             log.debug("ориентир по комнате не собрался [%s]", chat_id, exc_info=True)
     if getattr(ctx, 'owner', False) and getattr(ctx, 'is_dm', False):
         import owner_context
-        companion = owner_context.companion(_life, chat_id)
+        companion = owner_context.companion(_life, chat_id,
+            telegram_rooms=getattr(globals().get('_bot'), 'rooms', None), proof=dm_frame)
         if companion:
             orient += '\n\n' + companion
     if getattr(ctx, "owner", False) and getattr(ctx, "is_dm", False) and _tree is not None:
@@ -923,6 +1043,9 @@ def _run_turn(chat_id: str, convo: str, speaker: str, ctx, media_refs: tuple = (
                 admission.enter_context(update_inspection.package_turn(ctx, package_update))
             if tape is not None:
                 admission.enter_context(_agent.frame_epoch.bind(chat_id, None, tape=tape))
+                admission.enter_context(group_tape.first_request(_agent, _bot.rooms, tape, previews=previews))
+            elif dm_frame:
+                admission.enter_context(group_tape.first_request(_agent, _bot.rooms, dm_frame))
             observations = getattr(_agent, 'addressed_replies', None)
             if observations is not None and _tree is not None:
                 admission.enter_context(observations.bind(_tree, chat_id))
@@ -992,7 +1115,7 @@ def _compact(chat_id: str) -> None:
 
 def _close_run(envelope, chat_id: str, *, delivered_text: str = "",
                spoken_by_hand: int = 0, media_count: int = 0,
-               declared_silence: bool = False) -> None:
+               declared_silence: bool = False, intent_prepared: bool = False) -> None:
     """Закрыть durable-прогон так, как это делает живой раннер на границе.
 
     Без этого карточка хода вечно оставалась `running`, и КАЖДЫЙ старт руннера
@@ -1008,7 +1131,7 @@ def _close_run(envelope, chat_id: str, *, delivered_text: str = "",
         return
     try:
         if delivered_text:
-            if not getattr(envelope, 'outbound', ()):
+            if not intent_prepared and not getattr(envelope, 'outbound', ()):
                 _agent.run_delivery_started(run_id, chat_id=chat_id,
                                             text_chars=len(delivered_text),
                                             media_count=int(media_count))
@@ -1162,7 +1285,7 @@ def _observe_case_input(room, ingress_id, text, attachments):
 
 
 def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple[str, ...] = (),
-                 *, ingress_id: str = "") -> None:
+                 *, ingress_id: str = "", note_path: Path | None = None) -> None:
     """Одна записка из окна — один ход агента в комнате `room`.
 
     `attachments` — пути картинок из подвала записки (0.5.0): они уезжают в
@@ -1180,6 +1303,13 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     now = _now()
     source_id = str(ingress_id or "").strip() or f"{room}-{int(now.timestamp() * 1000)}"
     desk = _room(room)
+    enrolled = _dialogue_store() is not None
+    if note_path is not None and (enrolled or _continuity is not None):
+        phase = _note_phase(note_path)
+        if phase not in ('', 'life', 'ready'):
+            raise RuntimeError('Window turn already admitted')
+        if not phase:
+            _note_tries_bump(note_path.parent, note_path.name, 0, stage='life' if enrolled else 'ready')
     display_text = message
     write_start = time.monotonic()
     _archive_inputs(attachments,room,source_id,now)
@@ -1194,15 +1324,35 @@ def handle_desk(message: str, room: str = STREAM, attachments: list[str] | tuple
     # слой, и текущая реплика обязана быть в нём, иначе она отвечала бы на пустоту.
     if display_text.strip() or not attachments:
         desk.archive(display_text, outgoing=False, now=now, source_id=source_id)
-    desk.life(message, direction="in", actor=_speaker, source_id=source_id, now=now)
+    desk.life(message, direction="in", actor=_speaker, source_id=source_id, now=now,
+              required=enrolled)
     _observe_case_input(room, source_id, display_text, files)
     log.info("turn window_ingest_ms=%.2f", (time.monotonic()-write_start)*1000)
     token = _INITIAL_FILES.set({"room": room, "source_id": source_id, "paths": files} if files else None)
     try:
-        with (_continuity.owner_note(room, source_id) if _continuity is not None
-              and source_id.startswith('note:') else contextlib.nullcontext()):
-            _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
-                            media_refs=tuple(refs))
+        with contextlib.ExitStack() as stack:
+            activation = None
+            if _continuity is not None and source_id.startswith('note:'):
+                stack.enter_context(_continuity.owner_note(room, source_id))
+                if note_path is not None:
+                    # The first marker precedes manager.create. The second
+                    # precedes any model call and survives run retention.
+                    tries = _note_tries(note_path.parent, note_path.name)
+                    def bind(context, stage):
+                        if context.kind != 'chat_turn' or context.delivery_chat_id != room:
+                            raise ValueError('Window run target changed')
+                        _note_tries_bump(note_path.parent, note_path.name, tries,
+                                         stage=stage + ':' + context.run_id)
+                    activation = stack.enter_context(_continuity.activation(
+                        lambda run: bind(run, 'creating'), lambda run: bind(run, 'started')))
+            outcome = _turn_in_window(source_id, speaker=_speaker, room=room, origin_text=message,
+                                      media_refs=tuple(refs),
+                                      **({'inbox_turn': True} if activation is not None else {}))
+            if activation is not None:
+                if not activation['run_id'] or _note_phase(note_path) != 'started:' + activation['run_id']:
+                    raise RuntimeError('Window run not opened; retain input')
+            elif enrolled and note_path is not None and outcome != 'failed':
+                _note_tries_bump(note_path.parent, note_path.name, 0, stage='started')
     finally:
         _INITIAL_FILES.reset(token)
 
@@ -1266,7 +1416,8 @@ def stopped_notice(envelope) -> str:
 
 def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
                     room: str = STREAM, origin_text: str = "",
-                    media_refs: tuple = (), trigger_kind: str = "", package_update: str = '') -> str:
+                    media_refs: tuple = (), trigger_kind: str = "", package_update: str = '',
+                    inbox_turn: bool = False) -> str:
     """Ход в комнате окна по уже записанному в память входящему.
 
     `origin_text` — точный текст повода (записка владельца, текст будильника):
@@ -1291,7 +1442,7 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
         actor = dict(owner=False, principal_id=_agent.PRAXIS_SELF_PRINCIPAL, _scope_override='owner')
         convo = f'{speaker}: {origin_text}'
     else:
-        convo = _conversation(desk.lines(_last_n(room)), room)
+        convo = '' if _dialogue_store() is not None else _conversation(desk.lines(_last_n(room)), room)
     ctx = _agent.ChannelContext(chat_id=room, is_dm=True, known=True, **actor,
                                 addressed=True, title=desk.title,
                                 origin_text=str(origin_text or ""))
@@ -1315,8 +1466,12 @@ def _turn_in_window(source_id: str, *, speaker: str, birth: bool = False,
                                     room, source_id)
         except (OSError, ValueError):
             log.exception("повод пробуждения не записался [%s]", source_id)
-    if envelope is None:
-        product_notices.deliver(desk, 'turn_incomplete' ,source_id=source_id)
+    # With no configured model an empty envelope can precede run creation.
+    # Do not consult a previous turn's words or post a new notice on each retry.
+    if envelope is None or (inbox_turn and not getattr(envelope, 'run_id', '')):
+        # A previous attempt can fail before reaching this point. Only the
+        # archive can tell whether a notice for this input already exists.
+        product_notices.deliver(desk, 'turn_incomplete', source_id=source_id)
         return "failed"
     import control_watch
     with control_watch.delivery(lambda: _agent._runs(), str(getattr(envelope, "run_id", "") or "")) as permitted:
@@ -1529,6 +1684,11 @@ def _telegram_media_refs(chat_id: str, ctx, *, admitted=None) -> tuple[list, lis
         return [], []
     try:
         from jsonl_tail import tail_lines
+        rooms = getattr(globals().get('_bot'), 'rooms', None)
+        if (admitted is None and str(chat_id).isdecimal()
+                and getattr(rooms, 'account', '') and hasattr(rooms, 'archive_rows')):
+            admitted = [row for row in rooms.archive_rows(chat_id, _last_n(chat_id))
+                        if not row.get('deleted')]
         rows = [] if admitted is None else admitted[-_last_n(chat_id):]
         if admitted is None:
             for line in tail_lines(archive, _last_n(chat_id)):
@@ -1662,8 +1822,26 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
     if not is_dm:
         from localharness import group_tape
         group = group_tape.active(_agent, _life, _bot, chat_id, is_dm)
-    convo = '' if group else _conversation(_bot.rooms.lines(chat_id, _last_n(chat_id)), chat_id)
-    if not group and not convo.strip():
+        if not group and _dialogue_store() is not None:
+            # Before getMe (or with a mismatched account) an unguarded SQL
+            # tail is not a substitute for the edition's Telegram tape.
+            log.warning('Telegram group has no verified account binding [%s]', chat_id)
+            return
+    projected = group or _dialogue_store() is not None
+    dm_frame = None
+    if not projected and is_dm and getattr(_bot.rooms, 'account', ''):
+        # File mode (including rollback) reads the flat conversation and media
+        # before _dialogue. A later cut could bless an already detached image
+        # or fallback text after an edit. Keep this first cut through dispatch.
+        from localharness import group_tape
+        try:
+            with group_tape.archive_guard(_bot.rooms, _bot.rooms.account, chat_id) as revisions:
+                dm_frame = group_tape.direct_cut(_bot.rooms, chat_id, revisions)
+        except (OSError, ValueError):
+            log.exception('Telegram DM archive unavailable [%s]', chat_id)
+            return
+    convo = '' if projected else _conversation(_bot.rooms.lines(chat_id, _last_n(chat_id)), chat_id)
+    if not projected and not convo.strip():
         return
     # ⚠ `principal_id` раньше не передавался вовсе, и кадр на КАЖДОМ ходе из
     # Telegram писал «личность транспортом НЕ подтверждена» — при том, что id
@@ -1692,7 +1870,7 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
     _bot.restore_priorities(chat_id, [row for row in all_priorities
                             if row['id'] not in selected and _bot.inputs.get(row['id'])])
     priority_note = '\n'.join(_addressing.priority_banner(row['sender'], row['gist']) for row in priorities)
-    media_refs,media_notes=([],[]) if group else _telegram_media_refs(chat_id,ctx)
+    media_refs,media_notes=([],[]) if projected else _telegram_media_refs(chat_id,ctx)
     if media_notes: convo+='\n'+'\n'.join(media_notes)
     started = time.time()
     _set_busy(True, chat_id=chat_id)
@@ -1706,13 +1884,11 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
     envelope = None
     try:
         pulse.start()
-        if pending_batch:
-            with telegram_inputs.activation(sys.modules[__name__], pending_batch):
-                envelope = _run_turn(chat_id, convo, sender_name, ctx,
-                                     priority_note=priority_note, media_refs=tuple(media_refs))
-        else:
+        activation = (telegram_inputs.activation(sys.modules[__name__], pending_batch)
+                      if pending_batch else contextlib.nullcontext())
+        with activation:
             envelope = _run_turn(chat_id, convo, sender_name, ctx,
-                                 priority_note=priority_note, media_refs=tuple(media_refs))
+                                 priority_note=priority_note, media_refs=tuple(media_refs), dm_frame=dm_frame)
         if envelope is None:
             failed = "ход не дошёл до конца"
     except BaseException as exc:
@@ -1746,6 +1922,7 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
             ending, word = boundary_word(_turn_record(chat_id))
             if ending == WORD and _deliver_unspoken:
                 text = word
+                log.info('Turn %s: delivering the terminal note at the Telegram boundary', run_id)
         plan = None
         import telegram_recovery
         if (not spoken and text and run_id and _continuity is not None
@@ -1757,7 +1934,25 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
             except Exception:
                 log.exception('Telegram result plan could not be saved [%s]',run_id)
                 return
-        staged = (_stage_outbound(envelope, chat_id, intent_prepared=plan is not None,
+        # A local Window note in a Telegram group is not an incoming Telegram
+        # post. Do not invent a resumable destination for it. It still uses
+        # the same mutable group evidence: persist the intent and check that
+        # exact model input BEFORE the first direct send, not on completion.
+        direct_intent = False
+        if _dialogue_store() is not None and not spoken and text and plan is None:
+            if not run_id or getattr(envelope, 'deferred', False) or getattr(envelope, 'failed', False):
+                return
+            items = getattr(envelope, 'outbound', ()) or ()
+            try:
+                direct_intent = bool(_agent.run_delivery_started(
+                    run_id, chat_id=chat_id, text_chars=len(text), media_count=len(items),
+                    media_queue_ids=[str(item.queue_id) for item in items] or None))
+            except Exception:
+                log.exception('Telegram text not admitted [%s]', run_id)
+                return
+            if not direct_intent:
+                return
+        staged = (_stage_outbound(envelope, chat_id, intent_prepared=plan is not None or direct_intent,
                                   boundary_text='' if spoken else text)
                   if getattr(envelope, 'outbound', ()) else [])
         if plan is not None and not _continuity.deliver_telegram_plan(plan):
@@ -1788,22 +1983,7 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
                         else f"⚠ ход {state} (запуск {run_id}).")
                 except Exception:
                     log.exception("не доложила владельцу о сбое хода")
-        if not spoken and not text:
-            # ⚑ 17.09. ТО ЖЕ ВОССТАНОВЛЕНИЕ, ЧТО У ОКНА (см. `_turn_in_window`), которого у
-            # бота не было — и из-за этого «бот молчит» выглядело её решением.
-            #
-            # Как это происходило. Под поднятым контрактом руки ядро возвращает конверт БЕЗ
-            # текста: последний текст хода — заметка себе, наружу он не идёт. Окно на этом
-            # месте читает запись хода и, если слово там всё-таки есть, доставляет его
-            # границей. Бот же падал прямиком в строку «она промолчала (это её решение, не
-            # сбой)» и писал в расписку `silent_reason="agent chose silence"` — то есть
-            # называл её решением ровно то, чего она не решала: слово было написано, просто
-            # не рукой. На слабых моделях так терялось каждое третье слово.
-            ending, word = boundary_word(_turn_record(chat_id))
-            if ending == WORD and _deliver_unspoken:
-                text = word
-                log.info("ход %s [бот %s]: слово пришло заметкой хода — доставляю на границе",
-                         run_id or "—", chat_id)
+        # Do not re-read a possibly different terminal note after admission.
         delivered_boundary = ""
         if not spoken and text and plan is None:
             try:
@@ -1826,7 +2006,7 @@ def handle_bot(chat_id: str, *, sender_override=None, origin_text='', wake_sourc
         if plan is None:
             _close_run(envelope, chat_id, delivered_text=delivered_boundary,
                        spoken_by_hand=len(spoken), media_count=media_count,
-                       declared_silence=(ending == SILENCE))
+                       declared_silence=(ending == SILENCE), intent_prepared=direct_intent)
     log.info("ход %s [бот %s]: %.1f с, реплик рукой %d%s", run_id or "—", chat_id,
              time.time() - started, len(spoken),
              "" if not media_count else f", медиа {media_count}")
@@ -2095,7 +2275,8 @@ def _warm_voice_models(cfg: dict) -> None:
     """
     import threading
     voice_cfg = dict(cfg.get("voice") or {})
-    stt = bool(_voice_state.get("ready")) and bool(voice_cfg.get("keep_loaded"))
+    stt = (voice_cfg.get('recognition') != 'codex' and bool(_voice_state.get("ready"))
+           and bool(voice_cfg.get("keep_loaded")))
     tts = False  # XTTS loads in the supervisor-owned isolated model process.
     if not (stt or tts):
         return
@@ -2371,6 +2552,11 @@ def _window_once(inbox, processed, *, before_admit=None, nominate=None):
         if path.name.startswith('.tmp-'):
             continue
         try:
+            local = transport.is_room(_inbox_target(path.stem))
+            enrolled = local and _dialogue_store() is not None
+            if local and (processed / (path.name + '.batch.json')).exists():
+                # Crash between binding and rename. Only that run can ACK it.
+                continue
             blob = _note_bytes(path)
         except OSError:
             continue
@@ -2399,6 +2585,9 @@ def _window_once(inbox, processed, *, before_admit=None, nominate=None):
                 continue
             if before_admit is not None:
                 before_admit()  # the owner could have paused during voice admission
+            if enrolled or (local and _continuity is not None):
+                # Do not let age-based adoption consume a crash after rename.
+                _note_tries_bump(processed, path.name, 0, stage='life' if enrolled else 'ready')
             os.replace(path, processed / path.name)
         except OSError:
             if nominate is not None:
@@ -2755,10 +2944,11 @@ def _update_report_due() -> None:
             _desk.archive(note, outgoing=False, now=now, sender="Hélène", source_id=source_id, **display)
         _desk.life(note, direction="in", actor="Hélène", source_id=source_id, now=now,
                    required=bool(display))
-        if saved and not any(row.get('source_id') == source_id and row.get('direction') == 'in'
-                             for row in _life.hot_records(STREAM)):
+        if saved and _dialogue_store() is None and not any(
+                row.get('source_id') == source_id and row.get('direction') == 'in'
+                for row in _life.hot_records(STREAM)):
             # An append-before-state crash can leave a deduplicated event
-            # without a hot row. Reproject it without reviving folded rows.
+            # without a hot row in legacy mode only. SQL owns its own cut.
             _life.rebuild_state(STREAM)
         log.info("обновление: %s (%s → %s) — записка в окне", state,
                  receipt.get("from_version"), receipt.get("to_version"))
@@ -2968,10 +3158,16 @@ _ALARM_FIRED: list[float] = []
 
 @_frame_pinned
 def _alarm_note(task: dict) -> str:
-    """Чем продукт будит агента. Его же словами о его же намерении, без машинных скобок."""
+    """Show actual provenance and ask for a decision, not an automatic send."""
     kind = str(task.get("kind") or "")
     goal = str(task.get("goal") or "").strip()
     target = str(task.get("target") or "").strip()
+    tasks = getattr(_agent, 'tasks', None)
+    if callable(getattr(tasks, 'wake_seed', None)):
+        if kind == 'message':
+            goal = tasks.message_reassessment_prompt(task)
+        return tasks.wake_seed(goal, task)
+    # No new templates are injected into a preserved legacy core.
     if kind == "message" and target:
         return (_frame_word('native.runner._alarm_note.2630', 'Сработал твой будильник: намечено сказать «{p0}» — {p1}\nОтправить за тебя продукт не может: если это ещё нужно, скажи это рукой send_message.', p0=f'{target}', p1=f'{goal}'))
     if kind == "email" and target:
@@ -3674,11 +3870,11 @@ def _handle_note(path: Path, message: str, processed: Path) -> None:
     try:
         if transport.is_room(target):
             handle_desk(message, room=target, attachments=attached,
-                        ingress_id=ingress_id)
+                        ingress_id=ingress_id, note_path=path)
         else:
             handle_owner_note(target,message,attachments=attached,ingress_id=ingress_id)
     except Exception:
-        log.exception("ход окна упал [%s] — записка без .done, replay повторит", target)
+        log.exception("ход окна упал [%s] — записка без .done, replay проверит", target)
         return
     _mark_done(processed, path.name, "done")
 
@@ -3702,6 +3898,8 @@ def _adopt_stale_processed(processed: Path, older_than_sec: int = 1800) -> int:
                 continue  # run-bound input is reconciled by its checkpoint, never by age
             if Path(str(path)+'.voice-admitted').exists():continue
             if path.stat().st_mtime < cutoff and not (processed / (path.name + ".done")).exists():
+                if _note_phase(path):
+                    continue  # explicitly claimed, not an old unmarked pre-upgrade file
                 _mark_done(processed, path.name, "adopted")
                 adopted += 1
         except OSError:
@@ -3752,9 +3950,25 @@ def _note_gave_up(path: Path, tries: int) -> None:
         log.exception("плашка о сдавшейся записке не легла [%s]", path.name)
 
 
-def _note_tries_bump(processed: Path, name: str, tries: int, at: float | None = None) -> None:
+def _note_phase(path: Path) -> str:
+    """The two legacy counter fields are unchanged. Retain the source-to-run claim."""
     try:
-        stamp = time.time() if at is None else float(at)
+        fields = Path(str(path) + '.tries').read_bytes().split()
+    except FileNotFoundError:
+        return ''
+    return fields[2].decode('ascii', 'replace') if len(fields) == 3 else ('unknown' if len(fields) > 3 else '')
+
+
+def _note_tries_bump(processed: Path, name: str, tries: int, at: float | None = None,
+                     *, stage: str = '') -> None:
+    stamp = time.time() if at is None else float(at)
+    if stage:
+        # One inbox consumer. Never truncate an earlier claim or start a
+        # turn on a failed write.
+        from core.file_state import replace_text
+        replace_text(processed / (name + '.tries'), f'{int(tries)} {stamp:.0f} {stage}\n')
+        return
+    try:
         (processed / (name + ".tries")).write_text(f"{int(tries)} {stamp:.0f}\n",
                                                    encoding="utf-8")
     except OSError:
@@ -3771,7 +3985,9 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
     (штампу имени), поэтому память не дублируется. Успешный ход (handle_desk
     вернулся без исключения) ставит `.done`; упавший ждёт следующего прохода (при
     старте и раз в пять минут), но не больше `_REPLAY_MAX_TRIES` раз — потом записка
-    помечается сдавшейся. Возвращаются имена отыгранных записок.
+    помечается сдавшейся. В режиме SQL отказы до допуска в Life не исчерпывают
+    попытки хода, а уже допущенный ход не запускается второй раз из inbox.
+    Возвращаются имена отыгранных записок.
     """
     global _replay_cursor
     replayed: list[str] = []
@@ -3797,6 +4013,7 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         # переживал рестарт; сдавшаяся записка помечается честно и остаётся в processed.
         try:
             blob = _note_bytes(path)
+            phase = _note_phase(path)
         except OSError:
             continue          # не прочиталась (занята) — это не попытка хода
         verdict, why = _seal_claim(path, blob=blob)
@@ -3805,6 +4022,30 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         if verdict is False:
             _mark_done(processed, path.name, f"rejected: {why}")
             log.warning("replay записки %s не принят: %s", path.name, why)
+            continue
+        target = _inbox_target(path.stem)
+        store = _dialogue_store() if transport.is_room(target) else None
+        if phase.startswith('creating:'):
+            # Only a fresh reservation can be released by absence. A partial
+            # run directory, unreadable store or an already opened run cannot.
+            try:
+                if not _agent._runs().creation_absent(phase.partition(':')[2]):
+                    log.warning('Window run creation unresolved: %s', path.name)
+                    continue
+            except (OSError, ValueError, RuntimeError):
+                log.exception('Cannot confirm Window run absence: %s', path.name)
+                continue
+        elif phase == 'started' or phase.startswith('started:'):
+            # The turn may already have sent a reply. Close ingress only,
+            # never assert a model result and never invoke the model again.
+            if store is not None and not store.duplicate(target, f'window:note:{path.stem}:in'):
+                log.error('Admitted Window note lacks its Life record: %s', path.name)
+                continue
+            _mark_done(processed, path.name, f'turn admitted ({phase}); outcome unknown')
+            log.warning('Window turn already admitted, not replayed: %s', path.name)
+            continue
+        elif phase not in ('', 'life', 'ready'):
+            log.error('Unknown Window note claim: %s', path.name)
             continue
         message = _message_text(blob)
         if not message:
@@ -3815,7 +4056,7 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         if not _prepare_note_voice(path, message, processed):
             continue
         tries = _note_tries(processed, path.name)
-        if tries >= _REPLAY_MAX_TRIES:
+        if tries >= _REPLAY_MAX_TRIES and not (phase == 'life' and store is not None):
             _mark_done(processed, path.name, f"gave-up after {tries} replays")
             log.warning("replay записки %s: %d попыток упали — больше не повторяю",
                         path.name, tries)
@@ -3826,8 +4067,15 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         if tries and moment - _note_last_try(processed, path.name) < pause:
             continue
         # Попытка засчитывается, когда ход действительно начинается (ревью 26.09, W3 S3).
-        _note_tries_bump(processed, path.name, tries + 1, at=moment)
-        target = _inbox_target(path.stem)
+        try:
+            # A failed admission costs no model attempt. Retain the capped
+            # backoff, even across restarts, until storage accepts the note.
+            stage = 'ready' if transport.is_room(target) and _continuity is not None else ''
+            _note_tries_bump(processed, path.name, tries + 1, at=moment,
+                             stage='life' if store is not None else stage)
+        except OSError:
+            log.exception('Window note could not be claimed: %s', path.name)
+            continue
         from deskd import freeze
         if freeze.blocked(_tree,target,when=path.stat().st_mtime):
             _mark_done(processed,path.name,"room frozen")
@@ -3837,7 +4085,8 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
         try:
             if transport.is_room(target):
                 handle_desk(message, room=target, attachments=attached,
-                            ingress_id=f"note:{path.stem}")
+                            ingress_id=f"note:{path.stem}",
+                            **({'note_path': path} if store is not None or _continuity is not None else {}))
             else:
                 handle_owner_note(target, message, attachments=attached,
                                   ingress_id=f"note:{path.stem}")
@@ -3851,6 +4100,8 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
 
 def main() -> None:
     global _desk, _desks, _bot, _speaker, _title, _agent_name, _tree, _deliver_unspoken, _mode, _continuity, _alarms, _forge_events, _install_root
+    from localharness import runner_startup
+    upgrade = runner_startup.take_memory_upgrade()
     parser = argparse.ArgumentParser()
     parser.add_argument("--config")
     # Репетиция обновления (25.09, K): `--check-extensions --data <папка данных>` —
@@ -3986,7 +4237,6 @@ def main() -> None:
         raise SystemExit(TREE_BUSY_EXIT_CODE)
 
     # Birth and proposal writes belong to the ONE runner holding this tree.
-    from localharness import runner_startup
     from deskd import autonomy as previous_autonomy
     previous_autonomy.preserve_previous_pause(tree)
     runner_startup.phase(tree, 'layout')
@@ -4087,7 +4337,7 @@ def main() -> None:
             os.environ[key]=value
     except Exception:
         log.exception('синтез не настроен; распознавание речи остаётся независимым')
-    agent, memory_life = _load_tree(code_dir, tree, cfg)
+    agent, memory_life = _load_tree(code_dir, tree, cfg, upgrade=upgrade)
     from localharness import fast_mode
     import importlib
     fast_mode.install(importlib.import_module('llm'), tree)
@@ -4260,7 +4510,8 @@ def main() -> None:
     _desk_control()  # Ensure the shared deskd package is importable before Telegram starts.
     global _status_message
     _status_message = bool(tg.get("status_message", False))
-    if str(tg.get("mode") or "bot") == "account" and tg.get("api_id") and tg.get("api_hash"):
+    from localharness import life_storage
+    if life_storage.uses_mtproto(tg):
         # Свой аккаунт агента по MTProto: сессия после входа в настройках.
         try:
             import mtproto
@@ -4359,7 +4610,9 @@ def main() -> None:
     def warm_local_history():
         try:
             import memory_life
-            memory_life.warm_ingress()
+            runtime = getattr(memory_life, 'forks_runtime', None)
+            if runtime is None or runtime.active() is None:
+                memory_life.warm_ingress()
         except Exception:
             log.warning("History prefetch unavailable. Falling back to regular reads.", exc_info=True)
     threading.Thread(target=warm_local_history, name="history-prefetch", daemon=True).start()

@@ -346,7 +346,14 @@ def repair(action='preview', day='', token=''):
             raise _Refusal('stale_token')
         # Parsing can take time. Lock only the commit, rechecking all bytes
         # under the same cross-process lock the actual daily writer acquires.
-        with life._event_write_guard(path):
+        import forks_runtime
+        import forks_service
+        _directory('.state', create=True)
+        if forks_service._mode(life.MEM_DIR) in ('active', 'rollback') or forks_runtime.active() is not None:
+            raise _Refusal('offline_reconciliation_required')
+        # Same lease and lock order as a file-mode append. A cutover must not
+        # get between checking a day and replacing it, including on undo.
+        with life._file_writer(), life._event_write_guard(path):
             if _events() != path.parent or _read(path) != current:
                 raise _Refusal('changed')
             if not undo:

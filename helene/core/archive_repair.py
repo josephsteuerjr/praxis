@@ -14,6 +14,8 @@ import os
 import re
 from pathlib import Path
 
+import frame_language
+
 BASE = Path(os.environ.get("PRAXIS_BASE") or Path(__file__).resolve().parent)
 log = logging.getLogger("praxis-archive-repair")
 
@@ -110,7 +112,7 @@ def commit(prepared, recap):
                       author="owner-authorized maintenance model; not Praxis")
         path = root / (selection + ".json");md = path.with_suffix(".md")
         if path.exists():
-            if json.loads(path.read_text()) != record or md.read_text() != body:
+            if json.loads(path.read_text(encoding="utf-8")) != record or md.read_text(encoding="utf-8") != body:
                 raise ValueError("immutable archive receipt conflict")
             return {"ok": True, "folded": len(payload["sources"]), "compact_id": selection}
         for target, data in ((md, body), (path, json.dumps(record, ensure_ascii=False, sort_keys=True))):
@@ -124,6 +126,15 @@ def commit(prepared, recap):
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        import forks_runtime
+        store = forks_runtime.active()
+        if store is not None:
+            with store.transaction():
+                store.check()
+                _index(store, str(peer), record)
+                store.db.execute("UPDATE control SET status='loading'")
+                store._bump(str(peer))
+                store._ready()
         import memory_life
         memory_life.append_event("maintenance_archive_compacted", source="archive-repair:" + selection,
             text="Owner-authorized technical archive recap; original bytes retained; not Praxis authorship",
@@ -156,11 +167,42 @@ def _compact_view(selection, body, spans):
                 _verified_spans=spans)
 
 
-def receipts(peer, *, _frame=False):
+def _index(store, peer, record):
+    store.db.executemany('INSERT OR IGNORE INTO repair_source VALUES(?,?,?,?)',
+        ((peer, *key(row), record['selection']) for row in record['payload']['sources']))
+
+
+def index_startup(store):
+    with store.transaction():
+        store.db.execute('''CREATE TABLE IF NOT EXISTS repair_source(
+            peer TEXT, pos INTEGER, digest TEXT, selection TEXT,
+            PRIMARY KEY(peer,pos,digest,selection)) WITHOUT ROWID''')
+        for peer, in store.db.execute('SELECT peer FROM archive_head'):
+            for record in receipts(peer):
+                _index(store, peer, record)
+
+
+def selected_receipts(store, peer, occurrences):
+    """Only relevant file receipts; SQL cannot certify the original bytes."""
+    with store.lock:
+        store.check()
+        matches = set()
+        for row in occurrences:
+            if 'row' in row:
+                matches.update(r[0] for r in store.db.execute('''SELECT selection FROM repair_source
+                        WHERE peer=? AND pos=? AND digest=?''', (str(peer), *key(row))))
+        if not matches:
+            return []
+        return receipts(peer, _frame=True, _selected=matches)
+
+
+def receipts(peer, *, _frame=False, _selected=None):
     """Fail closed to raw sources for malformed, changed or partial receipts."""
     result = []
     try:
-        paths = sorted(directory(peer).glob("*.json"))
+        paths = (sorted(directory(peer).glob("*.json")) if _selected is None else
+                 [directory(peer) / (cid + '.json') for cid in sorted(_selected)
+                  if re.fullmatch('[0-9a-f]{64}', cid)])
     except ValueError:
         return result
     global _verified
@@ -206,6 +248,7 @@ def receipts(peer, *, _frame=False):
     return result
 
 
+@frame_language.pinned
 def project(tape, records):
     """Replace only complete selected source sets; never expose another scope."""
     rows = tape["rows"]
@@ -222,6 +265,10 @@ def project(tape, records):
         first = min(indexes);removed = set(indexes)
         compact = dict(self=False, line=record["body"], role_line=record["body"],
                        archive_maintenance_compact=record["selection"])
+        if any(rows[i].get('disputed') for i in indexes):
+            from group_context import disputed_notice
+            line = disputed_notice() + record['body']
+            compact.update(disputed=True, line=line, role_line=line)
         rows = [compact if i == first else row for i,row in enumerate(rows)
                 if i not in removed or i == first]
     tape["rows"] = rows

@@ -84,7 +84,9 @@ DEFAULT_MODEL = "turbo"
 VOICES = {"xtts": {"voice":"xtts", "title":"XTTS — локальный голос", "size_mb":0,
                    "note":"Отдельный локальный runtime и модель; без сетевого fallback."},
           "fish": {"voice":"fish", "title":"Fish — облачный голос", "size_mb":0,
-                   "note":"Собственный API-ключ и оплата Fish. Без локальных весов и XTTS-worker."}}
+                   "note":"Собственный API-ключ и оплата Fish. Без локальных весов и XTTS-worker."},
+          "codex": {"voice":"codex", "title":"ChatGPT", "size_mb":0,
+                    "note":"Голос аккаунта ChatGPT через настроенное реле."}}
 DEFAULT_VOICE = "xtts"
 
 
@@ -426,10 +428,8 @@ def voices_dir(tree: Path) -> Path:
 
 
 def speech_library() -> dict:
-    if __package__:
-        from .xtts_install import runtime_for
-    else:
-        from xtts_install import runtime_for
+    # A preserved authored tree may also contain an unrelated xtts_install.py.
+    from localharness.xtts_install import runtime_for
     python = Path(os.environ.get("HELENE_XTTS_PYTHON") or runtime_for(install_root()) / ("python.exe" if os.name == "nt" else "bin/python3"))
     from localharness.component_store import path
     metadata=_read(path(install_root(),'components/xtts')/'xtts-bundle.json').get('runtime') or {}
@@ -497,6 +497,28 @@ def download_progress(path):
 
 def speech_state(tree: Path, cfg: dict) -> dict:
     tree = Path(tree)
+    if chosen_voice(cfg) == 'codex':
+        from localharness import codex_speech, speech_protocol
+        flags = block(cfg)
+        enabled = flags.get('speak') is True
+        model = speaker = why = ''
+        try:
+            speaker = codex_speech.name(flags.get('codex_voice'))
+            model, _ = codex_speech.client(cfg, tree, synthesis=True)
+        except codex_speech.VoiceError as exc:
+            why = exc.code
+        if not enabled:
+            why = 'voice_disabled'
+        paused = speech_protocol.blocked(tree)
+        return {'enabled': enabled, 'voice': 'codex',
+                'catalog': [dict(value, id=key, installed=key == 'codex' and bool(model))
+                            for key, value in VOICES.items()],
+                'library': {'present': bool(model), 'downloadable': False, 'why': why},
+                'ready': not why, 'why': why, 'worker_ready': not why and not paused,
+                'worker_phase': 'paused' if paused else 'ready' if not why else 'off',
+                'model': model, 'speaker': speaker, 'language': '', 'download': None, 'dir': '',
+                'voice_note_ready': not why and not paused,
+                'fish': {'configured': (tree/'memory/.secrets/fish/api-key').is_file()}}
     if chosen_voice(cfg) == 'fish':
         from localharness import fish_speech, speech_protocol
         enabled = block(cfg).get('speak') is True
@@ -622,6 +644,20 @@ def preview(tree: Path, cfg: dict, request: dict, timeout=90, *, configuration=N
 def stt_state(tree: Path, cfg: dict) -> dict:
     """Recognition-only availability; synthesis is a separate lane."""
     tree = Path(tree)
+    if block(cfg).get('recognition') == 'codex':
+        from localharness import codex_speech
+        enabled = block(cfg).get('enabled') is True
+        model = why = ''
+        try:
+            model, _ = codex_speech.client(cfg, tree, synthesis=False)
+        except codex_speech.VoiceError as exc:
+            why = exc.code
+        if not enabled:
+            why = 'voice_disabled'
+        return {'schema': SCHEMA, 'enabled': enabled, 'model': model, 'recognition': 'codex',
+                'catalog': [dict(spec, id=key, installed=False) for key, spec in CATALOG.items()],
+                'library': {'present': bool(model), 'downloadable': False, 'why': why},
+                'installed': {}, 'dir': '', 'download': None, 'ready': not why, 'why': why}
     want = chosen_model(cfg)
     lib = library()
     have = manifest(tree)
@@ -675,7 +711,7 @@ def env_for(tree: Path, cfg: dict) -> dict:
 
 
 def _stt_env(tree: Path, cfg: dict, said: dict) -> dict:
-    if not said["ready"]:
+    if not said["ready"] or said.get('recognition') == 'codex':
         return {}
     have = said["installed"]
     voice = block(cfg)
@@ -852,10 +888,7 @@ def fetch_voice(tree: Path, voice_id: str, *, quiet: bool = False) -> dict:
     def publish(value):_write(progress,dict(value,worker=worker))
     publish({'state':'running','voice':'xtts','at':_utc(),'note':'Подготавливаю XTTS'})
     try:
-        if __package__:
-            from .xtts_install import install,runtime_for
-        else:
-            from xtts_install import install,runtime_for
+        from localharness.xtts_install import install,runtime_for
         program=install_root();runtime=runtime_for(program)
         python=runtime/('python.exe' if os.name=='nt' else 'bin/python3')
         from localharness.component_store import path as component_path

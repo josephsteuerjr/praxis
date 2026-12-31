@@ -22,13 +22,13 @@ class FrozenDiff(unittest.TestCase):
             manifests[side] = review.inventory(folder)
         raw = review.encoded({'scope': 'proposal diff', 'manifests': manifests})
         (self.tmp / 'subject.json').write_bytes(raw)
-        self.record = dict(kind='review', subject_sha256=review.digest(raw))
+        self.record = dict(kind='review', task_id='code-12345670', subject_sha256=review.digest(raw))
         self.enterContext(patch.object(review, '_record', return_value=(self.tmp, self.record)))
         self.enterContext(patch.object(review, '_review_lock', return_value=nullcontext()))
         self.enterContext(patch.object(forge, '_admission_reason', return_value=''))
         self.enterContext(patch.object(battery.forge_intelligence, 'verification_plan',
                                        return_value={'checks': [{'command': 'python -m unittest'}]}))
-        self.enterContext(patch.object(forge, 'get', return_value={}))
+        self.enterContext(patch.object(forge, 'get', side_effect=lambda tid: {'id': tid, 'status': 'active'}))
         self.save = self.enterContext(patch.object(forge, '_save_task'))
         self.start = self.enterContext(patch.object(forge, 'start'))
 

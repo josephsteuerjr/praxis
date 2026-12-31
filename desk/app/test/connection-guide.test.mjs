@@ -24,6 +24,10 @@ globalThis.__guideTest={
   shell:async(command,args)=>{
     calls.push({command,args});
     if(command==='config_load')return structuredClone(current);
+    if(command==='server_connection' && args.action==='check-agent'){
+      assert.deepEqual(JSON.parse(args.request),{base:'https://agent.test',key:'owner-test-key'});
+      return {ok:true};
+    }
     if(command==='owner_state')return {stopped:true,runner_alive:false,pid:0};
     if(command==='config_save'){current={...current,mtime_ns:'101',config:JSON.parse(args.config)};return {ok:true};}
     if(command==='server_transfer'){
@@ -35,7 +39,7 @@ globalThis.__guideTest={
     return null;
   },
 };
-const stub=`const {api,post,shell,el,button,field,toggle,humanError,collectConnection,sshAccessForm,SERVER_TRANSFER_AVAILABLE,SERVER_TRANSFER_NOTICE}=globalThis.__guideTest;const cfg={base:''};const inTauri=true;`;
+const stub=`const {api,post,shell,el,button,field,toggle,humanError,collectConnection,sshAccessForm,SERVER_TRANSFER_AVAILABLE,SERVER_TRANSFER_NOTICE}=globalThis.__guideTest;const cfg={base:''};const inTauri=true;const electron={shell:'python'};`;
 const stripped=stripTypeScriptTypes(source.replace(/^import .*;\r?\n/gm,'')+'\nexport {save,stopForTransfer,drawExistingServer,drawNewServer};');
 const {save,stopForTransfer,drawExistingServer,drawNewServer}=await import('data:text/javascript;base64,'+Buffer.from(stub+stripped).toString('base64'));
 
@@ -60,11 +64,12 @@ assert.equal(calls.filter(row=>row.command==='owner_control'&&row.args.action===
 current.config={...current.config,mode:'remote',base:'https://agent.test',key:'owner-test-key'};
 calls.length=0;
 const originalFetch=globalThis.fetch;
-globalThis.fetch=async(url,options)=>{assert.equal(url,'https://agent.test/api/state');assert.equal(options.redirect,'error');return {ok:true,json:async()=>({agent:{name:'real remote agent'}})};};
+globalThis.fetch=async()=>assert.fail('the native client must perform the remote check');
 try{
   drawExistingServer(node('existing-server'));
   await Promise.resolve();await Promise.resolve();
   await nodes.findLast(item=>item.tag==='button'&&item.text==='Проверить и подключить').action();
+  assert.equal(calls.filter(row=>row.command==='server_connection'&&row.args.action==='check-agent').length,1);
   assert.equal(calls.filter(row=>row.command==='config_save').length,1,'a remote-only window must be able to change its server');
   assert.equal(calls.filter(row=>row.command==='owner_control').length,0,'remote windows must not stop an unrelated local installation');
   assert.equal(calls.at(-1).command,'restart_self');

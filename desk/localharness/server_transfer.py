@@ -38,7 +38,7 @@ TOKEN_PATH=TARGET+'/data/.serverboot/desk-token'
 MARKER_PATH=TARGET+'/.window-transfer.json'
 
 def receipt_path(config_path):
-    config=json.loads(config_path.read_text(encoding='utf-8-sig'))
+    config=carry._read_config(config_path)
     return carry.tree_of(config_path,config)/'memory/.state/server-transfer.json'
 
 def saved_transfer(config_path):
@@ -55,9 +55,12 @@ def saved_transfer(config_path):
     except (OSError,ValueError):raise TransferError('Квитанция переноса не прочиталась. Местный запуск заблокирован; сохрани архив и проверь сервер') from None
 
 def save_transfer(config_path,row):
+    _write_receipt(receipt_path(config_path),row)
+
+
+def _write_receipt(path,row):
     from private_files import write_private
-    receipt_path(config_path).parent.mkdir(parents=True,exist_ok=True)
-    write_private(receipt_path(config_path),(json.dumps(row,ensure_ascii=False)+'\n').encode())
+    write_private(path,(json.dumps(row,ensure_ascii=False)+'\n').encode())
 
 @contextlib.contextmanager
 def custody(config_path):
@@ -92,10 +95,36 @@ def phone_custody(config_path):
 def same_destination(row,raw):
     return bool(row.get('id')) and row.get('destination')==list(parameters(raw)) and row.get('fingerprint')==raw.get('fingerprint') and row.get('deployment',destination({}))==destination(raw)
 
+def _outbound(row):
+    if row and (row.get('return') or row.get('phase') not in ('archive','installing','connecting','ready','server-stopped')):
+        raise TransferError('Перенос закрыт для возврата. Заверши возврат и открой актуального агента.')
+    return bool(row) and row['phase']!='server-stopped'
+
+
+def _next_deployment(row):
+    # Keep the retired server intact, including its durable installation fence.
+    # A new departure can reuse the host and port, but not the Compose namespace.
+    previous=destination(row)
+    suffix='-'+row['id'][:8]
+    project=previous['project'][:48-len(suffix)]+suffix
+    directory=previous['directory']+suffix
+    if len(directory)>180:
+        directory='/'+directory.split('/')[1]+'/helene'+suffix
+    return {'directory':directory,'project':project,'container':project,'port':previous['port']}
+
+
 def status(config_path):
     row=saved_transfer(config_path)
+    message=''
+    if row.get('phase')=='server-stopped':
+        message='Серверная копия остановлена. Для нового переноса нужна отдельная папка и проект.'
+    elif row.get('return') or row.get('phase')=='returned-retired':
+        message='Эта копия закрыта для отправки. Заверши возврат или открой вернувшегося агента.'
+    elif row:
+        message='Предыдущий перенос сохранён. Укажи тот же сервер и нажми «Продолжить перенос»; память повторно импортирована не будет.'
     return {'ok':True,'pending':bool(row),'phase':row.get('phase'),'host':(row.get('destination') or [''])[0],
-            'archive':row.get('archive'),'message':('Серверная копия остановлена. Местный Stop сохраняется до отдельной команды владельца.' if row.get('phase')=='server-stopped' else 'Предыдущий перенос сохранён. Укажи тот же сервер и нажми «Продолжить перенос»; память повторно импортирована не будет.') if row else '',
+            'archive':row.get('archive'),'message':message,
+            **({'next_deployment':_next_deployment(row)} if row.get('phase')=='server-stopped' else {}),
             **({'deployment':row.get('deployment',destination({})),'ssh_port':row['destination'][1],'login':row['destination'][2]} if row else {})}
 
 def transfer_scope(config_path):
@@ -211,6 +240,10 @@ def probe(raw,config_path=None):
         if transport:transport.close()
     if raw.get('fingerprint') and raw['fingerprint']!=seen:
         raise TransferError('Отпечаток SSH-сервера изменился. Проверь сервер; прежнее подключение не использовано')
+    row=saved_transfer(config_path) if config_path else {}
+    continuing=_outbound(row)
+    if continuing and not same_destination(row,{**raw,'fingerprint':seen}):
+        raise TransferError('Есть незавершённый перенос. Проверь адрес, отпечаток и параметры того же сервера.')
     trusted=False
     known=paramiko.HostKeys()
     with contextlib.suppress(OSError):known.load(str(Path.home()/'.ssh/known_hosts'))
@@ -233,27 +266,61 @@ def probe(raw,config_path=None):
         # 11.11: ARM64 servers (aarch64) are a supported target, like x64.
         supported=bool(re.search(r'(?m)^ID=(?:"?ubuntu"?|"?debian"?)$',os_info)) and arch in SERVER_ARCHES
         occupied=execute(client,'docker inspect '+container,check=False)[0]==0
-        resumable=False
-        if config_path:
-            row=saved_transfer(config_path)
-            if same_destination(row,{**raw,'fingerprint':seen}):
-                code,value,_=execute(client,'cat '+directory+'/.window-transfer.json',check=False)
-                with contextlib.suppress(ValueError):resumable=code==0 and json.loads(value).get('id')==row['id'] and json.loads(value).get('archive_sha')==row['archive_sha']
+        if docker and not occupied:
+            occupied=execute(client,'docker inspect '+container+'-updater || docker inspect '+container+'-transfer',check=False)[0]==0
+        if docker and not occupied:
+            # A different container name does not isolate a Compose project.
+            for name in (target['project'],target['project']+'-updater'):
+                value=execute(client,'docker ps -aq --filter label=com.docker.compose.project='+name)[1]
+                if value.strip():
+                    occupied=True
+                    break
+        resumable=installed=imported=retired=False
+        if continuing:
+            code,value,_=execute(client,'cat '+directory+'/.window-transfer.json',check=False)
+            if code==0:
+                try:claim=json.loads(value)
+                except ValueError:claim=None
+                resumable=(isinstance(claim,dict) and claim.get('id')==row['id']
+                           and claim.get('archive_sha')==row['archive_sha']
+                           and claim.get('program_sha',row.get('program_sha'))==row.get('program_sha'))
+            if resumable and row['phase']!='archive' and docker:
+                # The SSH reply can be lost after the installer has completed.
+                # Reconnect without running it again or sending an older snapshot.
+                code,value,_=execute(client,f'if test -e {directory}/.window-transfer-stopped; then echo retired; else '
+                                     f'cat {directory}/.transfer-import.sha256 && '
+                                     f'test -s {directory}/data/.serverboot/desk-token && '
+                                     'docker inspect -f "{{.State.Running}}" '+container+' '+container+'-updater; fi',check=False)
+                retired=value.strip()=='retired'
+                imported=value.split()[:1]==[row['archive_sha']]
+                installed=code==0 and value.split()==[row['archive_sha'],'true','true']
         suffix=format(target['port'],'04X')
         port_busy=execute(client,"if command -v ss >/dev/null 2>&1; then ss -ltnH 'sport = :"+str(target['port'])+"'; else test -r /proc/net/tcp && awk 'NR>1 && $2 ~ /:"+suffix+"$/ && $4==\"0A\" {print}' /proc/net/tcp /proc/net/tcp6; fi",check=False)
         if port_busy[0]!=0:raise TransferError('Не удалось проверить занятость порта: на сервере нужен ss (iproute2)')
         port_busy=bool(port_busy[1].strip())
+        if continuing and row['phase']=='archive' and not (exists or nonempty or occupied or port_busy):
+            # The local fence precedes SFTP, hence there may be no remote claim yet.
+            resumable=True
 
     okay=root and arch in SERVER_ARCHES and (supported or docker and compose)
     message='Сервер готов к переносу.' if okay else 'Для автоматической установки нужен администратор сервера Ubuntu/Debian x64 или ARM64.'
+    if continuing and not resumable:
+        okay=False;message='Квитанция сервера не совпала с местной. Установка не заменена; проверь сервер.'
     if (nonempty or occupied or port_busy) and not resumable:
         okay=False;message='Папка, контейнер или порт уже заняты. Укажи отдельные параметры установки; существующие данные не изменены.'
     if port_busy and not resumable and not exists:
         okay=False;message='Порт Hélène на этом сервере занят другой программой. Выбери другой сервер или освободи выбранный порт в его панели.'
     if occupied and not exists and not resumable:
         okay=False;message='Имя контейнера Hélène уже занято другой установкой. Она не изменена; выбери другой сервер.'
+    # A port or destination may have become busy after an interrupted SFTP.
+    # The pinned SSH session can still confirm that no installer was started.
+    recoverable=root and (resumable or (continuing and row['phase']=='archive' and not exists))
+    if retired:
+        okay=resumable=False
+        message='Сервер закрыт для запуска. Заверши возврат или подтверди остановку серверной копии.'
     return {'ok':okay,'fingerprint':seen,'trusted':trusted,'root':root,'docker':docker and compose,
-            'supported':supported,'existing':exists,'resumable':resumable,'message':message,'arch':arch,
+            'supported':supported,'existing':exists,'resumable':resumable,'installed':installed,'message':message,'arch':arch,
+            'imported':imported,'recoverable':recoverable,
             'occupied':bool(nonempty or occupied or port_busy)}
 
 def digest(path):
@@ -263,6 +330,25 @@ def digest(path):
     return value.hexdigest()
 
 SERVER_ARCHES=('x86_64','aarch64')
+
+
+def _check_importer(roots, *, recover=False):
+    """The kit uses the profile's own app and core, not necessarily this window's."""
+    import ast
+    from localharness import life_storage
+    try:
+        if life_storage.check_portable(roots['data'], roots['code'], recover=recover) == 'off':
+            return
+        harness = roots['application'] / 'localharness'
+        source = ast.parse((harness / 'carry.py').read_bytes())
+        schemas = [ast.literal_eval(node.value) for node in source.body if isinstance(node, ast.Assign)
+                   for name in node.targets if isinstance(name, ast.Name) and name.id == 'LIFE_SCHEMA']
+        if schemas == [carry.LIFE_SCHEMA] and all((harness / name).is_file() for name in ('life_storage.py', 'runner.py')):
+            return
+    except (OSError, RuntimeError, SyntaxError, ValueError) as error:
+        raise TransferError('Не удалось проверить совместимость памяти Life с программой для сервера. '
+                            'Проверь память и версию программы агента перед переносом.') from error
+    raise TransferError('Программа агента не поддерживает перенос памяти Life. Сначала обнови её.')
 
 
 def make_program(root:Path,path:Path,*,arch:str='x86_64', profile_roots=None):
@@ -326,14 +412,8 @@ def snapshot_custody(config_path,config):
     token=boot._LOCK.get('token')
     try:
         holder=boot._read_lock(path)
-        if not token or boot._LOCK.get('path')!=path or holder.get('token')!=token or holder.get('pid')!=os.getpid():
+        if not token or boot._LOCK.get('path')!=path or holder.get('token')!=token or holder.get('pid')!=os.getpid() or not holder.get('birth'):
             raise TransferError('Не подтверждено владение памятью; архив переноса не начат')
-        # Reuse the process-generation contract of explicit first-create. A
-        # large archive must not outlive a TTL and look like an abandoned lock.
-        import psutil
-        from private_files import write_private
-        holder['birth']=psutil.Process(os.getpid()).create_time()
-        write_private(path,(json.dumps(holder,ensure_ascii=False)+'\n').encode())
         yield
     finally:
         if token and boot._LOCK.get('path')==path and boot._LOCK.get('token')==token:boot.release_tree()
@@ -341,11 +421,74 @@ def snapshot_custody(config_path,config):
 def run(raw,config_path:Path,program:Path):
     with custody(config_path),phone_custody(config_path):return _run(raw,config_path,program)
 
+
+# Executed by the host Python. Publish the entire kit before claiming the
+# destination. No SFTP stream ever writes into a directory an installer can
+# already be reading, even if an earlier SSH session outlives its client.
+_PUBLISH = '''
+import json, os, sys
+from pathlib import Path
+root, stage, claim = Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3])
+def sync(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+def require(ok):
+    if not ok: raise ValueError('Transfer ownership mismatch')
+require(root.resolve() == root and stage.resolve() == stage)
+if len(sys.argv) > 4:
+    work = Path(sys.argv[4])
+    require(not stage.exists() and work.resolve() == work)
+    with (work / 'claim.json').open('x') as out:
+        json.dump(claim, out); out.flush(); os.fsync(out.fileno())
+    sync(work)
+    work.rename(stage)
+    sync(stage.parent)
+record = stage / 'claim.json'
+require(not record.is_symlink() and json.loads(record.read_text()) == claim)
+root.mkdir(mode=0o700, exist_ok=True)
+marker = root / '.window-transfer.json'
+if not marker.exists():
+    require(not any(root.iterdir()))
+    os.link(record, marker)
+    sync(root); sync(root.parent)
+require(not marker.is_symlink() and json.loads(marker.read_text()) == claim)
+'''
+
+
+def _upload(client, directory, stage, row, kit, archive):
+    claim={k:row[k] for k in ('id','archive_sha','program_sha')}
+    publish='umask 077; python3 -I -c '+shlex.quote(_PUBLISH)+' '+shlex.join([directory,stage,json.dumps(claim)])
+    # A previous attempt could have published the stage and then lost the
+    # reply before the desktop journal advanced. Finish only the claim.
+    if execute(client,'if test -e '+stage+'; then echo present; fi')[1].strip()=='present':
+        execute(client,publish)
+        return
+    work=stage+'.part-'+secrets.token_hex(8)
+    execute(client,f'umask 077; mkdir -p {shlex.quote(directory.rsplit("/",1)[0])} && mkdir -m 700 {work}')
+    with client.open_sftp() as sftp:
+        if hasattr(sftp,'get_channel'):sftp.get_channel().settimeout(120)
+        sftp.put(str(kit),work+'/program.tar.gz')
+        sftp.put(str(archive),work+'/agent.zip')
+    for expected,remote in ((digest(kit),work+'/program.tar.gz'),(row['archive_sha'],work+'/agent.zip')):
+        reported=execute(client,'sha256sum '+shlex.quote(remote),timeout=1200)[1].split()
+        if not reported or reported[0]!=expected:
+            raise TransferError('Архив при передаче повредился. Установка не начата; повтори перенос')
+    execute(client,f'mkdir {work}/program && tar -xzf {work}/program.tar.gz -C {work}/program && sync -f {work}',timeout=1200)
+    execute(client,publish+' '+work)
+
+
 def _run(raw,config_path:Path,program:Path):
+    from localharness.config_transaction import transaction
+    from localharness.standalone_relay import audio_enabled
     target=destination(raw);directory=target['directory']
-    marker_path=directory+'/.window-transfer.json';token_path=directory+'/data/.serverboot/desk-token'
-    config=json.loads(config_path.read_text(encoding='utf-8-sig'))
+    token_path=directory+'/data/.serverboot/desk-token'
+    config=carry._read_config(config_path)
+    receipt=carry.tree_of(config_path,config)/'memory/.state/server-transfer.json'
     if config.get('mode')=='remote':raise TransferError('Этот агент уже на сервере. Подключи окно к нему или выполняй перенос с его компьютера')
+    if config.get('return_pending'):raise TransferError('Сначала заверши возврат и возобнови местного агента отдельной командой.')
+    row=saved_transfer(config_path)
+    continuing=_outbound(row)
     require_cold(config_path,config)
     tg=config.get('telegram') or {}
     if not tg.get('bot_token') or not str(tg.get('owner_id') or '').isdigit():
@@ -355,66 +498,76 @@ def _run(raw,config_path:Path,program:Path):
     if checked.get('existing') and not checked.get('resumable'):raise TransferError('На сервере уже есть Hélène. Подключись к ней кнопкой «Сервер уже работает»; существующий агент не заменён')
     if not checked.get('docker') and not raw.get('install_docker'):raise TransferError('Для переноса требуется подготовить Docker. Разреши приложению сделать это в шаге подключения')
     expected=json.loads((program/'helene-build.json').read_text(encoding='utf-8-sig')).get('version')
-    if checked.get('arch')!='x86_64' and ((config.get('relay') or {}).get('enabled') or str((config.get('model') or {}).get('framework') or '')=='chatgpt'):
-        raise TransferError('Агент работает через подписку ChatGPT, а её реле в этой поставке собрано только для x64. '
-                            'На ARM-сервер его можно перенести с ключом API или выбрать x64-сервер; местная память не тронута')
-    row=saved_transfer(config_path)
+    if checked.get('arch')=='aarch64' and not checked.get('installed') and (
+            (config.get('relay') or {}).get('enabled') or (config.get('images') or {}).get('enabled') is True
+            or audio_enabled(config) or (config.get('model') or {}).get('framework')=='chatgpt'):
+        raise TransferError('Для выбранной модели, изображений или голоса нужен Relay. В этой поставке он только для x64. '
+                            'Выбери x64-сервер или отключи функции Relay перед переносом на ARM.')
     if row.get('phase')=='server-stopped':
         if same_destination(row,{**raw,'fingerprint':checked['fingerprint']}):
             raise TransferError('Этот перенос закрыт для возврата. Для нового переноса выбери отдельную папку/проект; прежний архив и серверные данные сохраняются')
-        from private_files import write_private
-        history=receipt_path(config_path).parent/'server-transfer-history';history.mkdir(exist_ok=True)
-        write_private(history/(row['id']+'.json'),(json.dumps(row,ensure_ascii=False)+'\n').encode())
+        _write_receipt(receipt.parent/'server-transfer-history'/(row['id']+'.json'),row)
         row={}
-    continuing=same_destination(row,{**raw,'fingerprint':checked['fingerprint']})
-    if row and not continuing:raise TransferError('Есть незавершённый перенос на другой сервер. Сначала продолжи его: так не появится второй работающий агент')
+    if continuing and not same_destination(row,{**raw,'fingerprint':checked['fingerprint']}):
+        raise TransferError('Есть незавершённый перенос на другой сервер. Сначала продолжи его: так не появится второй работающий агент')
+    reconnect=continuing and checked.get('installed')
+    # A committed installation with a failed container needs the idempotent
+    # installer, not another upload. Never reimport after a lost commit marker.
+    committed=continuing and row['phase'] in ('connecting','ready')
+    if committed and not checked.get('imported'):
+        legacy=re.fullmatch(r'(\d+)\.(\d+)\.\d+',str(row.get('version') or ''))
+        if not legacy or tuple(map(int,legacy.groups()))>=(3,9):
+            raise TransferError('Сервер не подтвердил импорт. Повторный запуск и замена данных отменены.')
+        reconnect=True  # legacy transfers predate the import marker; connect only
+    from localharness.carry_scope import program_roots
+    if not reconnect and not committed:
+        roots = program_roots(config_path, config, program)
     if continuing:
-        if row.get('version')!=expected:raise TransferError('Перенос начат другой версией приложения. Подключись к уже перенесённому серверу; его данные не заменены')
         archive=Path(row['archive'])
-        if not archive.is_file() or digest(archive)!=row.get('archive_sha'):raise TransferError('Сохранённый архив переноса не найден или изменён. Сервер и местная память оставлены на месте')
+        if not reconnect and not committed:
+            if row.get('version')!=expected:raise TransferError('Перенос начат другой версией приложения. Подключись к уже перенесённому серверу; его данные не заменены')
+            if not archive.is_file() or digest(archive)!=row.get('archive_sha'):raise TransferError('Сохранённый архив переноса не найден или изменён. Сервер и местная память оставлены на месте')
+            _check_importer(roots)
     else:
         require_cold(config_path,config)
-        with snapshot_custody(config_path,config):
-            archive_root=receipt_path(config_path).parent/'server-transfer-archives'/secrets.token_hex(12)
+        with transaction(config_path), snapshot_custody(config_path,config):
+            if carry._read_config(config_path)!=config:raise TransferError('Настройки изменились. Открой перенос заново.')
+            archive_root=receipt.parent/'server-transfer-archives'/secrets.token_hex(12)
             archive_root.mkdir(parents=True,mode=0o700)
             projects=chosen_projects(config_path,raw.get('projects') or [])
             archive=Path(carry.export(config_path,archive_root/('agent-'+secrets.token_hex(12)+'.zip'),preserve_phone_lease=True,projects=projects,program=program)['archive'])
+            # carry.export already recovered the database under both writer leases.
+            _check_importer(roots)
             row={'id':secrets.token_hex(12),'destination':list(parameters(raw)),'fingerprint':checked['fingerprint'],
                  'archive':str(archive),'archive_sha':digest(archive),'version':expected,'phase':'archive','deployment':target}
-            save_transfer(config_path,row)
+            _write_receipt(receipt,row)
     stage=directory+'.transfer-'+row['id']
-    with tempfile.TemporaryDirectory(prefix='helene-server-kit-') as temporary:
-        from localharness.carry_scope import program_roots
-        kit = Path(temporary) / 'program.tar.gz'
-        make_program(program, kit, arch=checked.get('arch') or 'x86_64',
-                     profile_roots=program_roots(config_path, config, program))
-        signature=kit_signature(kit)
-        if row.get('program_sha') and row['program_sha']!=signature:
-            raise TransferError('Исходники программы изменились после начала переноса. Сохранённая серверная установка не заменена')
-        if not row.get('program_sha'):
-            row['program_sha']=signature;save_transfer(config_path,row)
-        with contextlib.closing(connect({**raw,'fingerprint':checked['fingerprint']})) as client:
+    with contextlib.closing(connect({**raw,'fingerprint':checked['fingerprint']})) as client:
+        if not reconnect and not committed:
             if not checked['docker']:install_docker(client)
-            execute(client,f'umask 077; mkdir -p -m 700 {shlex.quote(stage)}; test ! -L {shlex.quote(stage)}')
-            with client.open_sftp() as sftp:
-                sftp.put(str(kit),stage+'/program.tar.gz');sftp.put(str(archive),stage+'/agent.zip')
-            for local,remote in ((kit,stage+'/program.tar.gz'),(archive,stage+'/agent.zip')):
-                reported=execute(client,'sha256sum '+shlex.quote(remote))[1].split()[0]
-                if reported!=digest(local):raise TransferError('Архив при передаче повредился. Установка не начата; повтори перенос')
-            execute(client,f'mkdir -p {stage}/program && tar -xzf {stage}/program.tar.gz -C {stage}/program')
-            # Existing installations and unrelated containers are not touched by this path.
-            if not checked.get('resumable'):
-                execute(client,f'umask 077; test ! -L {directory}; mkdir -p -m 700 {directory}; test -z "$(ls -A {directory})"')
-                with client.open_sftp() as sftp:
-                    with sftp.file(marker_path,'wx') as marker:marker.write(json.dumps({'id':row['id'],'archive_sha':row['archive_sha']}))
-                    sftp.chmod(marker_path,0o600)
-            row['phase']='installing';save_transfer(config_path,row)
-            environment={'HELENE_DIR':directory,'HELENE_PROJECT':target['project'],'HELENE_CONTAINER':target['container'],'HELENE_PORT':str(target['port']),'HELENE_AUTOMATIC_CONNECTION':'1'}
+            with tempfile.TemporaryDirectory(prefix='helene-server-kit-') as temporary:
+                kit = Path(temporary) / 'program.tar.gz'
+                make_program(program, kit, arch=checked.get('arch') or 'x86_64', profile_roots=roots)
+                signature=kit_signature(kit)
+                if row.get('program_sha') and row['program_sha']!=signature:
+                    raise TransferError('Исходники программы изменились после начала переноса. Сохранённая серверная установка не заменена')
+                if not row.get('program_sha'):
+                    row['program_sha']=signature;_write_receipt(receipt,row)
+                if row['phase']=='archive':
+                    _upload(client,directory,stage,row,kit,archive)
+                    row['phase']='installing';_write_receipt(receipt,row)
+        if not reconnect:
+            environment={'HELENE_DIR':directory,'HELENE_PROJECT':target['project'],'HELENE_CONTAINER':target['container'],
+                         'HELENE_PORT':str(target['port']),'HELENE_AUTOMATIC_CONNECTION':'1',
+                         'HELENE_TRANSFER_ID':row['id'],'HELENE_ARCHIVE_SHA':row['archive_sha']}
             command=f'cd {stage}/program && '+ ' '.join(k+'='+shlex.quote(v) for k,v in environment.items())+f' sh server/install.sh {stage}/agent.zip'
             execute(client,command,timeout=2400)
-            token=execute(client,f'cat {token_path}')[1].strip()
-            version=json.loads(execute(client,f'cat {directory}/helene-build.json')[1]).get('version')
-            row['phase']='connecting';save_transfer(config_path,row)
+        if row['phase']=='installing':
+            row['phase']='connecting';_write_receipt(receipt,row)
+        token=execute(client,f'cat {token_path}')[1].strip()
+        version=json.loads(execute(client,f'cat {directory}/helene-build.json')[1]).get('version')
+    if (reconnect or committed) and checked.get('imported') and version:
+        expected=version  # the verified server may have updated since departure
     if version!=expected:raise TransferError('На сервере обнаружена другая версия. Местная память сохранена; проверь сервер перед подключением')
     # Give the owner menu time to acquire its current automatic HTTPS address.
     for _ in range(30):
@@ -425,7 +578,8 @@ def _run(raw,config_path:Path,program:Path):
             supervisor=remote_locator.read(urllib.request.Request(base+'/api/supervisor',headers={'Authorization':'Bearer '+token}))
             panic=remote_locator.read(urllib.request.Request(base+'/api/panic',headers={'Authorization':'Bearer '+token}))
             if accepted(state,supervisor,panic,expected):
-                row['phase']='ready';save_transfer(config_path,row)
+                row.pop('return_offline',None)
+                row['phase']='ready';_write_receipt(receipt,row)
                 return {'ok':True,'base':base,'key':token,'version':version,'archive':str(archive),'server_locator':'telegram-menu','stopped':panic.get('stopped') is True}
         except Exception:pass
         time.sleep(2)
@@ -438,15 +592,26 @@ def recover_local(raw,config_path):
     keeps the durable local fence. Credentials and host pin are checked anew.
     """
     with custody(config_path):
+        receipt=receipt_path(config_path)
         row=saved_transfer(config_path)
-        if not same_destination(row,raw):raise TransferError('Укажи тот же сервер, отпечаток и параметры сохранённого переноса')
+        if not _outbound(row):raise TransferError('Нет открытого переноса для остановки серверной копии.')
+        if not row.get('fingerprint') or not same_destination(row,raw):raise TransferError('Укажи тот же сервер, отпечаток и параметры сохранённого переноса')
         helper=next((p for p in (Path(__file__).resolve().parents[1]/'server/transfer_recover.py',Path(__file__).resolve().parents[2]/'server/transfer_recover.py') if p.is_file()),None)
         if helper is None:raise TransferError('В поставке нет помощника восстановления VPS')
         with contextlib.closing(connect(raw)) as client:
-            _,value,_=execute(client,'python3 -c '+shlex.quote(helper.read_text(encoding='utf-8'))+' '+shlex.quote(json.dumps(row)),timeout=240)
-            reply=json.loads(value)
-            if reply.get('ok') is not True:raise TransferError(reply.get('message') or 'Сервер не подтвердил остановку. Местный Stop сохранён')
-        row['phase']='server-stopped';save_transfer(config_path,row)
+            identity={k:row[k] for k in ('id','archive_sha','phase','deployment') if k in row}
+            unclaimed=False
+            if row['phase']=='archive':
+                # The installing receipt always precedes the first command.
+                # Don't even create .install.lock in somebody else's folder.
+                directory=destination(raw)['directory']
+                claim=directory+'/.window-transfer.json'
+                unclaimed=execute(client,f'test ! -e {claim} && test ! -L {claim} && test ! -e {directory}/helene.json',check=False)[0]==0
+            if not unclaimed:
+                _,value,_=execute(client,'python3 -I -c '+shlex.quote(helper.read_text(encoding='utf-8'))+' '+shlex.quote(json.dumps(identity)),timeout=240)
+                reply=json.loads(value)
+                if reply.get('ok') is not True:raise TransferError(reply.get('message') or 'Сервер не подтвердил остановку. Местный Stop сохранён')
+        row['phase']='server-stopped';_write_receipt(receipt,row)
         return {'ok':True,'message':'Серверная копия остановлена, все данные сохранены. Местная копия содержит снимок до переноса; возобнови её отдельной командой только если это нужная память.'}
 
 def main():

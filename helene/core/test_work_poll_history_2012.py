@@ -145,6 +145,78 @@ def test_worker_version_during_render(pump, monkeypatch, target, mode):
     assert not any(i["polls"] for i in work.read(agent.BASE, target)["results"].values())
 
 
+def _review_fixture(target, reason):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import test_work_receipts_1612 as evidence
+    layout = SimpleNamespace(review=forge.TASKS_DIR / target / 'reviews' / evidence.RID,
+                             child=forge.TASKS_DIR / evidence.CHILD)
+    with patch.object(evidence, 'ROOT', target):
+        event = evidence.ReceiptTest.review_event(layout, verdict='insufficient',
+                                                  lead=dict(path='candidate/code.py', reason=reason))
+    assert events.emit(event['kind'], event['source'], event['payload'], dedup_key=event['dedup_key'])
+    return _tool('coding_review', 'review', action='status', task_id=target, review_id=evidence.RID)
+
+
+@pytest.mark.parametrize('first_loss', [True, False])
+def test_foreign_review_preview_interrupted_history(pump, monkeypatch, first_loss):
+    import run_patience
+    monkeypatch.setattr(run_patience, 'next_road_attempt', lambda events: run_patience.ROAD_RETRY_LIMIT)
+    _prepare(monkeypatch, OTHER)
+    reason = 'start-' + 'x'*2300 + '-end'
+    model = _Model(lambda _: _review_fixture(OTHER, reason),
+                   _lost if first_loss else lambda _: _status('after-b'), _lost, _later)
+    monkeypatch.setattr(agent.llm, 'chat', model)
+    _tick()
+    assert len(model.requests) == (2 if first_loss else 3)
+    block, = wr._tool_blocks(model.requests[1]['messages'], 'review')
+    assert 'review_leads' in block and reason not in block
+    manager = _reopen(monkeypatch, model)
+    row = work.read(agent.BASE, OTHER)
+    item, = row['results'].values()
+    assert not wr._poll_proof(manager, item['polls'][0], fact=item['fact'])
+    assert bool(row.get('reconciliation')) is first_loss
+
+
+def test_insufficient_review_joins_the_wait_without_disclosing_the_lead_until_opened(pump, monkeypatch):
+    import test_work_receipts_1612 as evidence
+    import frame_language
+    _prepare(monkeypatch, ROOT)
+    reason = 'Missing receipt during confirmation'
+    def first(m):
+        m.review = _review_fixture(ROOT, reason)
+        _await_in_run(receipts.lookup(agent.BASE, evidence.CHILD, evidence.CRITICS[0]))
+        return _status()
+    model = _Model(first, lambda m: m.review, _later)
+    monkeypatch.setattr(agent.llm, 'chat', model)
+    _tick()
+    original, joined, opened = model.requests
+    assert not _supplements_in(original['messages'])
+    note = joined['messages'][-1]['content'][0]['text']
+    assert frame_language.text('subagents.review_leads') in note and reason not in note
+    assert 'insufficient' in note and 'coding_review' in note and evidence.RID in note
+    block, = wr._tool_blocks(opened['messages'], 'review')
+    assert reason in block and 'review_leads' in block
+    row = work.read(agent.BASE, ROOT)
+    assert not row.get('reconciliation') and not row['claim'] and not row['waits']
+
+
+@pytest.mark.parametrize('large', [True, False])
+def test_unrequested_review_leads_do_not_turn_a_preview_into_a_full_read(pump, monkeypatch, large):
+    _prepare(monkeypatch, ROOT)
+    reason = 'start-' + 'x'*(2300 if large else 8) + '-end'
+    model = _Model(lambda _: _review_fixture(ROOT, reason), lambda _: _status('after'), _later)
+    monkeypatch.setattr(agent.llm, 'chat', model)
+    _tick()
+    assert len(model.requests) == 3
+    block, = wr._tool_blocks(model.requests[1]['messages'], 'review')
+    assert 'review_leads' in block and (reason in block) is not large
+    row = work.read(agent.BASE, ROOT)
+    item, = [v for v in row['results'].values() if v['fact']['kind'] == 'review']
+    assert bool(wr._poll_proof(agent._runs(), item['polls'][0], fact=item['fact'])) is not large
+    assert not row.get('reconciliation') and not row['claim']
+
+
 @pytest.mark.parametrize("profile", [False, True])
 @pytest.mark.parametrize("target,wait", [(ROOT, True), (ROOT, False), (OTHER, False)])
 @pytest.mark.parametrize("loss", ["first", "history", "new-read", "new-result"])

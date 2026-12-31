@@ -1,6 +1,6 @@
 [package]
 name = "helene-svc"
-version = "3.8.1"
+version = "3.10.0"
 edition = "2021"
 
 [dependencies]

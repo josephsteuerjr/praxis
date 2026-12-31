@@ -73,7 +73,7 @@ class FrameTail(_RunHarness):
             for language in fl.LANGUAGES:
                 with patch.object(fl,'settings',return_value={'lang':ui,'agent':{'frame_language':language}}),patch.object(agent,'_mailbox_index',return_value=RAW) as index:
                     answer=agent._mailbox_frame_block();index.assert_called_once()
-                    self.assertEqual(answer,fl.text('mailbox.mechanics'));self.assertNotIn(RAW,answer)
+                    self.assertEqual(answer,fl.text('present.mail.mechanics'));self.assertNotIn(RAW,answer)
                     self.assertIn(RAW,agent._mailbox_evidence())
                 with fl.use(language),patch.object(agent,'_mailbox_index',return_value=''):
                     self.assertEqual(agent._mailbox_frame_block(),'');self.assertEqual(agent._mailbox_evidence(),'')
