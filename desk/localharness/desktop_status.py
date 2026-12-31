@@ -8,11 +8,9 @@ from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
 import threading
-import time
 
 TITLE = 'Hélène — Update'
 
@@ -21,212 +19,67 @@ def _captions(phase):
     from . import ui_language
     # The configuration itself may be in transit. Never open a profile here.
     language = ui_language.interface_language({}, ui_language.system_tags())
-    return (ui_language.text('native.desktop.' + phase, language),
+    return (language, ui_language.text('native.desktop.' + phase, language),
             ui_language.text('native.desktop.automatic', language))
 
 
-def _win32(heading, detail, ready, stop, updates=None):
-    import ctypes as c
-    from ctypes import wintypes as w
-    user = c.WinDLL('user32', use_last_error=True)
-    gdi = c.WinDLL('gdi32', use_last_error=True)
-    # InitCommonControls() alone does nothing under a v6 activation context.
-    controls = (w.DWORD * 2)(2 * c.sizeof(w.DWORD), 0x20)  # ICC_PROGRESS_CLASS
-    c.WinDLL('comctl32').InitCommonControlsEx(c.byref(controls))
-    user.CreateWindowExW.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
-        c.c_int, c.c_int, c.c_int, c.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID]
-    user.CreateWindowExW.restype = w.HWND
-    user.ShowWindow.argtypes = [w.HWND, c.c_int]
-    user.IsWindowVisible.argtypes = user.UpdateWindow.argtypes = user.DestroyWindow.argtypes = [w.HWND]
-    user.GetClientRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
-    user.SetWindowTextW.argtypes = [w.HWND, w.LPCWSTR]
-    user.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
-    user.SendMessageW.restype = user.DispatchMessageW.restype = c.c_ssize_t
-    gdi.CreateFontW.argtypes = [c.c_int] * 5 + [w.DWORD] * 8 + [w.LPCWSTR]
-    gdi.CreateFontW.restype = w.HFONT
-    gdi.DeleteObject.argtypes = [w.HANDLE]
-
-    def create(kind, text, style, x, y, width, height, parent=None):
-        handle = user.CreateWindowExW(0, kind, text, style, x, y, width, height,
-                                      parent, None, None, None)
-        if not handle:
-            raise c.WinError(c.get_last_error())
-        return handle
-
-    # Use this thread's logical pixels; do not change the app's DPI awareness.
-    scale = user.GetDpiForSystem() / 96 if hasattr(user, 'GetDpiForSystem') else 1
-    startup = updates is not None
-    width, height = round(520 * scale), round((196 if startup else 172) * scale)
-    x, y = ((user.GetSystemMetrics(i) - size) // 2 for i, size in enumerate((width, height)))
-    # WS_POPUP | WS_CAPTION | WS_CLIPCHILDREN. No close button: this is
-    # information only, not a way to interrupt a file transaction.
-    window = create('STATIC', 'Hélène' if startup else TITLE, 0x82C00000, x, y, width, height)
-    fonts = []
-    try:
-        rect = w.RECT()
-        if not user.GetClientRect(window, c.byref(rect)):
-            raise c.WinError(c.get_last_error())
-        middle, bar = round(62 * scale) if startup else rect.bottom // 2, round(5 * scale)
-        child = 0x50000000  # WS_CHILD | WS_VISIBLE
-        labels = []
-        for text, top, bottom, size, weight in ((heading, 0, middle, 19, 600),
-                (detail, middle + bar, rect.bottom, 15, 400)):
-            multiline = startup and top > 0
-            if multiline:top += round(12 * scale)
-            label = create('STATIC', text, child | (1 if multiline else 0x201), 0, top, rect.right, bottom - top, window)
-            labels.append(label)
-            font = gdi.CreateFontW(-round(size * scale), 0, 0, 0, weight,
-                                   0, 0, 0, 1, 0, 0, 0, 0, 'Segoe UI')
-            if font:
-                fonts.append(font)
-                user.SendMessageW(label, 0x30, font, 0)  # WM_SETFONT
-        progress = create('msctls_progress32', '', child | 8, 0, middle, rect.right, bar, window)
-        marquee = user.SendMessageW(progress, 0x40A, 1, 35)  # PBM_SETMARQUEE
-        if stop.is_set():
-            return
-        user.ShowWindow(window, 4)  # SW_SHOWNOACTIVATE; first call may inherit SW_HIDE
-        if not user.IsWindowVisible(window):
-            user.ShowWindow(window, 4)
-            if not user.IsWindowVisible(window):
-                raise OSError('Desktop status window remained hidden')
-        user.UpdateWindow(window)
-        ready.set()
-        message = w.MSG()
-        displayed = (heading, detail)
-        while not stop.is_set():
-            if startup and updates[0] != displayed:
-                displayed = updates[0]
-                for label, text in zip(labels, displayed):
-                    user.SetWindowTextW(label, text.replace('\n', '\r\n'))
-            if user.PeekMessageW(c.byref(message), None, 0, 0, 1):
-                user.TranslateMessage(c.byref(message))
-                user.DispatchMessageW(c.byref(message))
-            else:
-                if not marquee:
-                    # Pre-v6 common controls ignore PBS_MARQUEE. Sweep the
-                    # unnumbered bar back and forth without suggesting completion.
-                    position = 10 + abs(int(time.monotonic() * 50) % 160 - 80)
-                    user.SendMessageW(progress, 0x402, position, 0)  # PBM_SETPOS
-                stop.wait(.025)
-    finally:
-        user.DestroyWindow(window)
-        for font in fonts:
-            gdi.DeleteObject(font)
+def _page(language, heading, detail):
+    # Use the actual wizard panel (including its offline fonts). No setup
+    # scripts, form, profile, HTTP server or application bridge in this process.
+    from html import escape
+    from localharness import ui_language
+    template = (Path(__file__).resolve().parents[1] / 'resources/first-start.html').read_text('utf-8')
+    header, rest = template.split('<!--wizard-controls-->')
+    _, rest = rest.split('<!--launcher-panel-->')
+    panel, _ = rest.split('<!--wizard-form-->')
+    title = ui_language.text('native.first.b38b23d5de', language)
+    header = header.replace('<body>', '<body class="launcher">').replace('lang="en"', f'lang="{language}"')
+    panel = panel.replace('Preparing Hélène', escape(title)).replace('>Preparing</span>', '>'+escape(heading)+'</span>')
+    panel = panel.replace('id="steps" hidden>', 'id="steps">'+escape(detail))
+    return header + '</header><main>' + panel + '</main></body></html>'
 
 
-@contextmanager
-def _windows(heading, detail, *, startup=False):
-    ready, stop = threading.Event(), threading.Event()
-    updates = [(heading, detail)] if startup else None
+def _display(startup, frame):
+    import tempfile
+    from types import SimpleNamespace
+    if sys.platform.startswith('linux'):
+        from localharness.linux_desktop import configure
+        configure()
+    import webview
+    webview.settings['DRAG_REGION_SELECTOR'] = '.bar, .brand'
+    window = webview.create_window('Hélène' if startup else TITLE, html=_page(*frame),
+        width=500, height=360, min_size=(360, 320), frameless=True, easy_drag=False,
+        resizable=False, background_color='#f8eee0')
+    if sys.platform == 'darwin':
+        from localharness.cocoa_js_bridge import install
+        install(SimpleNamespace(window=window))
 
-    def update(title, body):
-        if thread.is_alive():updates[0] = (title, body)
-        else:_console(title, body)
+    def loaded():
+        os.write(1, b'1')
 
-    def run():
+    def follow():
+        # Raw reads don't hold a buffered stdin lock at interpreter shutdown
+        # if the user dismisses the observer while preparation is still busy.
         try:
-            _win32(heading, detail, ready, stop, updates)
-        except OSError:
-            _console(heading, detail)
+            for line in sys.stdin.buffer.raw:
+                language, heading, detail = json.loads(line)
+                from localharness import ui_language
+                title = ui_language.text('native.first.b38b23d5de', language)
+                window.run_js('''(([lang, title, stage, steps]) => {
+                    document.documentElement.lang = lang;
+                    document.querySelector('h1').textContent = title;
+                    document.getElementById('progress').setAttribute('aria-label', title);
+                    document.getElementById('stage').textContent = stage;
+                    document.getElementById('steps').textContent = steps;
+                })(''' + json.dumps([language, title, heading, detail]) + ')')
         finally:
-            ready.set()
+            window.destroy()
 
-    thread = threading.Thread(target=run, daemon=True, name='desktop-preparation')
-    thread.start()
-    try:
-        ready.wait(1)
-        yield update if startup else None
-    finally:
-        stop.set()
-        thread.join(.5)
-
-
-def _next(startup, timeout):
-    if not select.select([0], [], [], timeout)[0]:return ()
-    if not startup:return None
-    # One small, atomic JSON line per phase. Unbuffered reads keep select
-    # meaningful when several transitions arrive in a single paint interval.
-    line = sys.stdin.buffer.raw.readline()
-    return json.loads(line) if line else None
-
-
-def _qt(heading, detail, startup=False):
-    os.environ.setdefault('QT_NO_GLIB', '1')
-    if os.environ.get('DISPLAY'):
-        os.environ.setdefault('QT_QPA_PLATFORM', 'xcb')
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QVBoxLayout, QWidget
-    app = QApplication([])
-    window = QWidget()
-    window.setWindowTitle('Hélène' if startup else TITLE)
-    window.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
-    layout = QVBoxLayout(window)
-    layout.setContentsMargins(26, 22, 26, 22)
-    layout.setSpacing(16)
-    title = QLabel(heading)
-    font = title.font()
-    font.setBold(True)
-    font.setPointSizeF(14)
-    title.setFont(font)
-    bar = QProgressBar()
-    bar.setRange(0, 0)
-    bar.setTextVisible(False)
-    bar.setFixedHeight(6)
-    note = QLabel(detail)
-    if startup:note.setMinimumHeight(3 * note.fontMetrics().lineSpacing())
-    for item in (title, bar, note):
-        layout.addWidget(item)
-    window.setMinimumWidth(460)
-    window.show()
-    app.processEvents()
-    os.write(1, b'1')
-    while (change := _next(startup, .04)) is not None:
-        if change:
-            title.setText(change[0]);note.setText(change[1]);window.adjustSize()
-        app.processEvents()
-    window.close()
-
-
-def _cocoa(heading, detail, startup=False):
-    import Cocoa as ns
-    import objc
-    app = ns.NSApplication.sharedApplication()
-    app.setActivationPolicy_(ns.NSApplicationActivationPolicyAccessory)
-    app.finishLaunching()
-    extra = 40 if startup else 0
-    window = ns.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-        ns.NSMakeRect(0, 0, 480, 132 + extra), ns.NSWindowStyleMaskTitled, ns.NSBackingStoreBuffered, False)
-    window.setTitle_('Hélène' if startup else TITLE)
-    labels = []
-    for text, y, font in ((heading, 82 + extra, ns.NSFont.boldSystemFontOfSize_(17)),
-                           (detail, 20, ns.NSFont.systemFontOfSize_(14))):
-        label = (ns.NSTextField.wrappingLabelWithString_(text) if startup and y == 20
-                 else ns.NSTextField.labelWithString_(text))
-        label.setFrame_(ns.NSMakeRect(24, y, 432, 26 + (extra if y == 20 else 0)))
-        labels.append(label)
-        label.setFont_(font)
-        window.contentView().addSubview_(label)
-    bar = ns.NSProgressIndicator.alloc().initWithFrame_(ns.NSMakeRect(24, 55 + extra, 432, 16))
-    bar.setIndeterminate_(True)
-    window.contentView().addSubview_(bar)
-    bar.startAnimation_(None)
-    window.center()
-    window.orderFrontRegardless()
-    window.display()
-    first = True
-    while (change := _next(startup, 0)) is not None:
-        with objc.autorelease_pool():
-            if change:
-                for label, text in zip(labels, change):label.setStringValue_(text)
-            event = app.nextEventMatchingMask_untilDate_inMode_dequeue_(
-                ns.NSEventMaskAny, ns.NSDate.dateWithTimeIntervalSinceNow_(.04), ns.NSDefaultRunLoopMode, True)
-            if event is not None:
-                app.sendEvent_(event)
-            app.updateWindows()
-            if first:
-                os.write(1, b'1')
-                first = False
-    window.orderOut_(None)
+    window.events.loaded += loaded
+    with tempfile.TemporaryDirectory(prefix='helene-launch-', ignore_cleanup_errors=True) as storage:
+        webview.start(func=threading.Thread(target=follow, daemon=True).start,
+            gui='qt' if sys.platform.startswith('linux') else None,
+            private_mode=True, storage_path=storage)
 
 
 def _console(heading, detail):
@@ -238,46 +91,75 @@ def _console(heading, detail):
 
 
 @contextmanager
-def _posix(heading, detail, *, startup=False):
-    # Qt and Cocoa require a main thread and must not initialize their event
-    # loops in the future application process. EOF also stops us on parent loss.
+def _present(heading, detail, *, language, startup=False):
+    from .update_process import background_flags, python_launch
     script = Path(__file__).resolve()
-    python = script.parents[2] / 'runtime/bin/python3'  # never re-enter the macOS .app
+    root = script.parents[2]
+    # python.exe with CREATE_NO_WINDOW keeps the pipe even on Windows. Do
+    # not re-enter the macOS launcher or acknowledge the real UI's boot event.
+    python = root / ('runtime/python.exe' if os.name == 'nt' else 'runtime/bin/python3')
     process = None
-    if sys.platform == 'darwin' or os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'):
+    if sys.platform in ('win32', 'darwin') or os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'):
+        env = os.environ.copy()
+        env.pop('HELENE_BOOTSTRAP_EVENT', None)
         try:
-            args = [str(python), '-I', '-B', str(script), heading, detail]
-            if startup:args.append('startup')
-            process = subprocess.Popen(args,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        except OSError:
-            process = None
+            args, cwd = python_launch([str(python), '-I', '-B', str(script),
+                json.dumps([startup, [language, heading, detail]])], root)
+            process = subprocess.Popen(args, executable=args[0], cwd=cwd, env=env,
+                creationflags=background_flags(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, bufsize=0)
+        except OSError as error:
+            _console('Status process unavailable', str(error))
     if process is None:
         _console(heading, detail)
-        yield _console
+        yield lambda title, body, **_: _console(title, body)
         return
-    def update(title, body):
+
+    def update(title, body, *, language):
         try:
-            os.write(process.stdin.fileno(), (json.dumps([title, body], ensure_ascii=False) + '\n').encode())
-        except OSError:
+            data = (json.dumps([language, title, body], ensure_ascii=False) + '\n').encode()
+            if process.stdin.write(data) != len(data):
+                _console(title, body)
+        except (OSError, ValueError):
             _console(title, body)
+
+    loaded = threading.Event()
+    def observe():
+        try:
+            if process.stdout.read(1) != b'1':
+                _console(heading, detail)
+        except (OSError, ValueError) as error:
+            _console('Status window unavailable', str(error))
+        finally:
+            loaded.set()
     try:
-        if not select.select([process.stdout], [], [], 2)[0] or process.stdout.read(1) != b'1':
+        threading.Thread(target=observe, daemon=True).start()
+        # Bound the first paint wait. Preparation must also work headless or
+        # with a broken renderer. Never wait for an acknowledgement per step.
+        if not loaded.wait(3):
             _console(heading, detail)
-        if startup:os.set_blocking(process.stdin.fileno(), False)
-        yield update if startup else None
+        if startup:
+            try:
+                os.set_blocking(process.stdin.fileno(), False)
+            except OSError as error:
+                _console('Status updates unavailable', str(error))
+                yield lambda title, body, **_: _console(title, body)
+                return
+        yield update
     finally:
         process.stdin.close()
-        process.stdout.close()
         try:
-            process.wait(.5)
+            # The panel closes first; pythonnet on Windows still has to unload
+            # the CLR. Let that finish before the old package is retired.
+            process.wait(4)
         except subprocess.TimeoutExpired:
-            process.kill()
             try:
+                process.kill()
                 process.wait(1)
-            except subprocess.TimeoutExpired as error:
-                # Never replace the actual migration failure with an observer timeout.
+            except (OSError, subprocess.TimeoutExpired) as error:
                 _console('Status process exit unconfirmed', str(error))
+        finally:
+            process.stdout.close()
 
 
 class _Launch:
@@ -288,9 +170,8 @@ class _Launch:
         self.language = ui_language.interface_language({}, self.tags)
         self.steps = []
         self.stack = ExitStack()
-        backend = _windows if sys.platform == 'win32' else _posix
-        self.update = self.stack.enter_context(backend(ui_language.text('native.desktop.checking', self.language),
-            ui_language.text('native.desktop.automatic', self.language), startup=True))
+        self.update = self.stack.enter_context(_present(ui_language.text('native.desktop.checking', self.language),
+            ui_language.text('native.desktop.automatic', self.language), language=self.language, startup=True))
 
     def paint(self, key, completed=None):
         from . import ui_language
@@ -299,7 +180,7 @@ class _Launch:
         detail = self.steps or ['native.desktop.automatic']
         try:
             self.update(ui_language.text(key, self.language),
-                        '\n'.join(ui_language.text(step, self.language) for step in detail))
+                        '\n'.join(ui_language.text(step, self.language) for step in detail), language=self.language)
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             # A damaged translation must not interrupt an import or retirement.
             _console(key, str(error))
@@ -406,10 +287,11 @@ def show(phase, *, startup=False):
         finally:
             close()
         return
-    backend = _windows if sys.platform == 'win32' else _posix
-    with backend(*_captions(phase)):
+    language, heading, detail = _captions(phase)
+    with _present(heading, detail, language=language):
         yield
 
 
 if __name__ == '__main__':
-    (_cocoa if sys.platform == 'darwin' else _qt)(*sys.argv[1:])
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    _display(*json.loads(sys.argv[1]))

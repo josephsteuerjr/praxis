@@ -1,6 +1,6 @@
 """Make a human download beside the canonical Helene/ updater ZIP.
 
-Run: python -IB portable_folder.py Helene-4.0.1.zip
+Run: python -IB portable_folder.py Helene-4.0.2.zip
 Only the outer directory changes. No extraction, profile or local build tools.
 """
 import argparse

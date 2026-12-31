@@ -1,6 +1,6 @@
-# Hélène 4.0.1 — Python desktop
+# Hélène 4.0.2 — Python desktop
 
-For a manual download, use the `Portable-` ZIP. Open the launcher in `Helene 4.0.1`. It shows when Hélène checks previous installations and connects agent memory. The separate memory upgrade now handles older Telegram Bot API messages without changing the original files.
+For a manual download, use the `Portable-` ZIP. Open the launcher in `Helene 4.0.2`. The preparation window uses the first-start screen without the setup controls. It shows when Hélène checks previous installations and connects agent memory. The separate memory upgrade now handles older Telegram Bot API messages without changing the original files.
 
 The Windows x64, macOS (Apple silicon and Intel), Debian and Fedora x86_64 ZIPs include Python. Extract the whole ZIP **outside `~/Helene`** and open its launcher. Hélène runs this copy, not a hidden installation. Your profile, including desktop settings, stays under `~/Helene`. To change builds, quit completely and open a fresh extraction of a compatible version. Back up the profile and save any code edits first. If the 3.10 updater installs 4.0 in the old hidden folder, Hélène moves the program to Downloads and restarts there. See the [portable update guide](PORTABLE-UPDATE.md) and [changelog](CHANGELOG.md) for the transition from 3.10.
 
@@ -441,7 +441,7 @@ if ($code) { throw "cargo build прокси" }
 Флаг `--allow-partial` у `build_dist.py` превращает эту остановку в
 предупреждение — он для отладочной полусборки, не для выпуска.
 
-**Сборка для macOS** идёт не здесь, а на раннере GitHub `macos-15` (Apple
+**Сборка для macOS** идёт не здесь, а на раннере GitHub `macos-26` (Apple
 Silicon, `.github/workflows/macos.yml`). Пока файла workflow нет в `main`,
 прогон запускается push-ом в `port/macos` или `port/macos-body`, а выкладка —
 руками из артефакта: `gh run download <id> -n Helene-v0.8.0-macos-arm64`, затем

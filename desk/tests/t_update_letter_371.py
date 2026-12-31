@@ -16,8 +16,13 @@ import package_notice as notice
 import update_inspection
 
 # Independent release expectations: bumping the version alone is not enough.
-RELEASE = '4.0.1'
-CURRENT_GOALS = ['runtime', 'life_upgrade', 'portable_profile', 'legacy_directory', 'desktop_recovery', 'compatibility']
+RELEASE = '4.0.2'
+CURRENT_GOALS = ['runtime', 'life_upgrade', 'portable_profile', 'legacy_directory',
+                 'desktop_recovery', 'desktop_launcher', 'compatibility']
+LAUNCHER = {'ru': ('окно запуска', 'прежних установок', 'памяти'),
+            'en': ('launcher', 'previous installations', 'memory'),
+            'fr': ('lanceur', 'installations précédentes', 'mémoire'),
+            'zh': ('启动窗口', '旧安装', '记忆')}
 DOWNLOADS = {'ru': 'Загрузок', 'en': 'Downloads', 'fr': 'Téléchargements', 'zh': '下载'}
 
 
@@ -97,7 +102,8 @@ class Letter(unittest.TestCase):
                     ('life_upgrade', ('Life', 'SQLite', 'life-before-sql*.zip')),
                     ('portable_profile', ('ZIP', '~/Helene/desktop')),
                     ('legacy_directory', ('.praxis-desktop', '3.10', DOWNLOADS[language], 'Stop')),
-                    ('desktop_recovery', ('Portable-', 'Helene 4.0.1', 'Telegram', 'Bot API', 'SQLite')),
+                    ('desktop_recovery', ('Portable-', 'Helene '+RELEASE, 'Telegram', 'Bot API', 'SQLite')),
+                    ('desktop_launcher', (*LAUNCHER[language], 'SQLite')),
                 ]:
                     for marker in (*markers, 'unverified'):
                         self.assertIn(marker, titles[goal], (goal, language))
@@ -135,11 +141,18 @@ class Letter(unittest.TestCase):
             labels = [f'{series}.{n} · ' for n in range(int(patch_number) + 1)]
             for catalog, prefix in ((ui, 'update.changes.'), (frame, 'native.updates.changes.')):
                 text = catalog[prefix+version]
-                previous = catalog[prefix+'4.0.0']
+                original = catalog[prefix+'4.0.0']
+                previous = catalog[prefix+'4.0.1']
                 self.assertNotIn(RELEASE, previous, language)
-                self.assertTrue(text.startswith(previous+'\n4.0.1 · '), language)
+                self.assertTrue(previous.startswith(original+'\n4.0.1 · '), language)
                 for marker in ('Portable-', 'Helene 4.0.1', 'Telegram'):
-                    self.assertIn(marker, text[len(previous):], language)
+                    self.assertIn(marker, previous[len(original):], language)
+                self.assertTrue(text.startswith(previous+'\n'+RELEASE+' · '), language)
+                new_section = text[len(previous):]
+                for marker in ('Portable-', 'Helene '+RELEASE, *LAUNCHER[language]):
+                    self.assertIn(marker, new_section, language)
+                if catalog is frame:
+                    self.assertIn('SQLite', new_section, language)
                 self.assertEqual([line.split(' · ')[0]+' · ' for line in text.splitlines()
                                   if ' · ' in line and line[0].isdigit()], labels)
                 for marker in ('ZIP', '~/Helene', '.praxis-desktop', '3.10', 'Загрузках' if language == 'ru' else DOWNLOADS[language]):
