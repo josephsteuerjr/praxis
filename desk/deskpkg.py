@@ -95,7 +95,8 @@ PARTS: tuple[Part, ...] = (
     Part("deskd", "deskd", FLAVORS, kind="py",
          why="читалки канала: состояние, комнаты, расход, разрезы кадра"),
     *(Part(name,name,(SERVER,),kind="file",why="shared configuration snapshots and kernel locks; no desktop runner")
-      for name in ('localharness/config_transaction.py',
+      for name in ('localharness/config_transaction.py', 'localharness/windows_paths.py',
+                   'localharness/desktop_layout.py',
                    'localharness/program_state.py','localharness/package_notice.py','localharness/owner_stop.py',
                    'localharness/phone_tunnel/__init__.py','localharness/phone_tunnel/platform_support.py')),
     # Окно — ДВА разных фронта, а не один на оба места. Приложения разделены

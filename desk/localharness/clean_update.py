@@ -132,6 +132,9 @@ def _previous_preparation(new,*,refresh=False):
 
 def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,refresh=False,seed_adoption=False):
     """Bind configurations and permanent dependencies without reading programme bytes."""
+    from .desktop_layout import portable
+    if portable(old) or portable(new):
+        raise ValueError('A shared desktop profile cannot use legacy settings relocation')
     from .app_migration import discover
     from .essential_backup import configs
     from .portable_profile import default_data
@@ -337,6 +340,8 @@ def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,ref
 
 def identity(old,new,value):
     old,new=roots(old,new)
+    from .desktop_layout import portable
+    if portable(old) or portable(new):raise ValueError('Legacy relocation cannot own a desktop profile')
     if value.get('format')!=FORMAT or value.get('old')!=str(old) or value.get('new')!=str(new):
         raise ValueError('Prepared clean update belongs to another programme')
     note=value['note']
@@ -605,6 +610,8 @@ def finish_adoption(new,note):
 def finish(old,new,note,*,stopped=lambda:False):
     """Retire exactly the explicitly replaced programme after one startup ack."""
     old,new=roots(old,new)
+    from .desktop_layout import portable
+    if portable(old) or portable(new):raise ValueError('Legacy retirement cannot own a desktop profile')
     if (note.get('clean_switch')!=FORMAT or note.get('source_policy')!='clean' or not note.get('startup_proof')
             or note.get('seed_adoption') or note.get('remove_old') is False
             or note.get('id')!=read(new/'python-migration.json').get('id')

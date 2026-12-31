@@ -42,7 +42,8 @@ def startup_log(root):
         from localharness.program_state import directory
         return directory(root,'logs')/'startup-error.log'
     except (OSError,ValueError,ImportError):
-        return Path(root)/'startup-error.log'
+        from localharness.desktop_layout import state
+        return state(root)/'startup-error.log'
 
 def recover_before_imports(argv):
     """The startup consumer repairs an interrupted overlay before body imports."""
@@ -79,7 +80,9 @@ def seed_before_imports(argv):
     root=known.root.resolve()
     # A configured app may be midway through replacing localharness itself.
     # Its recovery path must not depend on importing any new desktop code.
-    if arguments!=['--prepare-only'] and ((root/'helene.json').exists() or (root/'python-migration.json').exists()):return None
+    if arguments!=['--prepare-only'] and ((root/'helene.json').exists() or (root/'python-migration.json').exists()):
+        from localharness.desktop_layout import portable
+        if not portable(root):return None
     from localharness import portable_seed
     return portable_seed.bootstrap(root,arguments)
 
@@ -118,6 +121,8 @@ if __name__=='__main__':
         raise SystemExit(1)
 
 from localharness.python_controller import Controller
+from localharness.desktop_layout import state as desktop_state
+from localharness.program_state import operation_root
 from localharness.python_platform import desktop_identity
 from localharness.ui_language import NativeValueError, NativeRuntimeError, NativeFileNotFoundError
 
@@ -247,6 +252,8 @@ class Application:
                 return self.host.invoke(command,args)
             return upstream_recovery.launch(self.root)
         if command == 'migration_wizard':
+            if desktop_state(self.root)!=self.root:
+                raise NativeValueError('first_action','Unavailable first-start action')
             if not sys.platform.startswith('linux'):
                 raise NativeValueError('linux_migration', 'This offline migration wizard is available in the Linux application')
             self.migration_wizard = True
@@ -288,10 +295,11 @@ class Application:
         if command == "components_start":
             if self.host is None:
                 from localharness.session_host import attach
-                host = attach(self.root, self.event, self.origin, browser_mode=self.browser_mode)
+                host = attach(self.root, self.event, self.origin, browser_mode=self.browser_mode, window_start=True)
                 try:
                     host.start()
                     channel = host.channel()
+                    host.window_ready()  # the components UI is already open
                 except BaseException:
                     host.close()
                     raise
@@ -332,7 +340,8 @@ class Application:
                         except Exception as error:
                             self.event('window-error', {'error': str(error)})
                         self.window.maximize()
-                elif action == "close" and self.tray is not None and not self.exiting:
+                elif (action == "close" and self.tray is not None and not self.exiting
+                      and getattr(self.host, 'pending_window', False) is not True):
                     self.window.hide()
                 elif action in ("close", "exit"):
                     self.window.destroy()
@@ -352,11 +361,20 @@ class Application:
         return self.host.invoke(command, args)
 
     def confirm_ui(self):
+        # Rendering needs the channel, not the runner. Admit ordinary work
+        # before a migration (unlike startup) asks for runner proof below.
+        if getattr(self.host, 'pending_window', False) is True:
+            self.host.window_ready()
         self.ui_ready=True
         self.publish_control()
         if sys.platform=='win32' and not getattr(self,'retirement_started',False):
             from localharness.portable_retirement import start
             start(self.root,self.host)
+            from localharness.windows_shortcuts import after_import
+            try:after_import(self.root)
+            except (OSError,ValueError,RuntimeError) as error:
+                # A protected shortcut must not invalidate an opened profile.
+                self.event('window-error', {'error':str(error)})
             self.retirement_started=True
         if not self.migration_id:
             if sys.platform=='win32':
@@ -367,7 +385,7 @@ class Application:
             if not self.confirmed_ui:
                 from localharness import app_migration, owner_stop
                 from localharness.package_notice import read, write
-                note=read(self.root/'python-migration.json')
+                note=read(operation_root(self.root,create=False)/'python-migration.json')
                 if note.get('id')!=self.migration_id:raise NativeValueError('migration_identity', 'Migration confirmation identity changed')
                 if note.get('state')=='failed_before_retirement':return {'confirmed':False,'terminal':True}
                 try:
@@ -384,9 +402,9 @@ class Application:
                     if confirmed.get('state') not in ('new_app_started','completed','retirement_incomplete'):
                         return {'confirmed':False,'terminal':True}
                 except Exception as exc:
-                    write(self.root/'migration-ready.json',{'id':self.migration_id,'state':'pending','error':str(exc)[:2000]})
+                    write(operation_root(self.root,create=True)/'migration-ready.json',{'id':self.migration_id,'state':'pending','error':str(exc)[:2000]})
                     raise
-                write(self.root/'migration-ready.json',{'id':self.migration_id,'state':'confirmed'})
+                write(operation_root(self.root,create=True)/'migration-ready.json',{'id':self.migration_id,'state':'confirmed'})
                 self.confirmed_ui=True
         return {'confirmed':True,'migration_id':self.migration_id}
 
@@ -401,7 +419,7 @@ class Application:
 
     def _preference_signature(self):
         try:
-            stat = (self.root / 'window-preferences.json').stat()
+            stat = (desktop_state(self.root) / 'window-preferences.json').stat()
             return stat.st_ino, stat.st_mtime_ns, stat.st_size
         except OSError:
             return None
@@ -427,7 +445,7 @@ class Application:
                     self.window_proxy = WindowProxy(self.origin, channel)
                 channel = dict(channel, transport_base='http://' + self.window_proxy.host, key=self.window_proxy.alias)
         return """window.DESK_CONFIG_OVERRIDE = %s;
-window.__HELENE__ = {shell:'python', platform:%s, minimizeOnClose:%s,
+window.__HELENE__ = {shell:'python', platform:%s, minimizeOnClose:%s, portableProfile:%s,
  invoke: async (command,args={}) => {
   const r = await fetch('/__python__/invoke', {method:'POST',headers:{
    'Content-Type':'application/json','X-Helene-Window':%s},body:JSON.stringify({command,args})});
@@ -521,6 +539,7 @@ window.addEventListener('helene:ui-ready',async()=>{
 } catch(e){console.error(e)} setTimeout(events,500)})();
 """ % (json.dumps(channel, ensure_ascii=False), json.dumps(desktop_identity()['platform']),
        json.dumps(sys.platform.startswith('linux') and not self.browser_mode and self.host is not None),
+       json.dumps(desktop_state(self.root)!=self.root),
        json.dumps(self.token), json.dumps(seen), json.dumps(saved, ensure_ascii=False), json.dumps(self.token))
 
     def _handler(self):
@@ -637,7 +656,6 @@ window.addEventListener('helene:ui-ready',async()=>{
 
     def close(self):
         self.stopping.set()
-        if getattr(self,'cocoa_js_bridge',None):self.cocoa_js_bridge.close()
         failures=[]
         def finish(action):
             try:action()
@@ -648,9 +666,10 @@ window.addEventListener('helene:ui-ready',async()=>{
                 if getattr(self,'session_exit_intent',True):finish(self.host.shutdown)
                 else:finish(lambda:self.host.shutdown(owner_exit=False))
             else:finish(self.host.close)
+        if getattr(self,'cocoa_js_bridge',None):finish(self.cocoa_js_bridge.close)
         if self.voice_keys:finish(self.voice_keys.close)
         if getattr(self,'backup_thread',None):finish(lambda:self.backup_thread.join(5))
-        if getattr(self,'thread',None):finish(self.server.shutdown)
+        if getattr(self,'thread',None) and self.thread.ident is not None:finish(self.server.shutdown)
         finish(self.server.server_close)
         if getattr(self,'thread',None):finish(lambda:self.thread.join(5))
         finish(lambda:self.replace_channel({}))
@@ -804,7 +823,8 @@ def begin_native_drag(app, args):
 
 def linux_window_closing(app):
     """Keep the desktop window in the taskbar until an explicit exit or relaunch."""
-    if app.host is None or app.exiting or app.relaunch:
+    if (app.host is None or app.exiting or app.relaunch
+            or getattr(app.host, 'pending_window', False) is True):
         return True
     app.window.minimize()
     return False  # pywebview cancels the native close event.
@@ -961,6 +981,10 @@ def _main(argv=None):
     parser.add_argument('--setup-source-mode',choices=('clean',),default='clean')
     parser.add_argument('--setup-force-extensions',action='store_true')
     args = parser.parse_args(arguments)
+    from localharness import desktop_layout
+    if os.name != 'nt':
+        if desktop_layout.portable(args.root):
+            os.environ['HELENE_USER_DATA'] = str(desktop_layout.home())
     if args.panic:
         if sys.platform=='win32':
             from localharness.first_start import Places
@@ -978,9 +1002,11 @@ def _main(argv=None):
         configure()
     root = args.root.resolve()
     program = (args.program or root).resolve()
+    config = desktop_state(root) / 'helene.json'
     if sys.platform=='win32' and not args.session_job:
         from localharness import portable_seed
-        if portable_seed.managed(root):
+        from localharness.desktop_layout import portable
+        if portable(root) or portable_seed.managed(root):
             from localharness.first_start import Places
             os.environ['HELENE_USER_DATA']=str(Places.current().data)
     from localharness import owner_stop
@@ -991,7 +1017,9 @@ def _main(argv=None):
         raise NativeValueError('session_admission', 'A selected session tree requires an admitted migration job')
     if not args.session_job and program != root:
         raise NativeValueError('root_mismatch', 'Program and configuration root must currently match; agent data may live elsewhere via absolute tree')
-    pending_entry=root/'python-migration.json'
+    if args.migration_wizard and desktop_layout.portable(root):
+        raise NativeValueError('first_action','Unavailable first-start action')
+    pending_entry=operation_root(root,create=False)/'python-migration.json'
     recovery_entry=(pending_entry.is_file() and json.loads(pending_entry.read_text(encoding='utf-8')).get('state')
                     not in ('completed','new_app_started','retirement_incomplete'))
     from localharness import clean_startup
@@ -1003,14 +1031,23 @@ def _main(argv=None):
             and __import__('localharness.python_platform',fromlist=['target']).target(root) in (('macos-arm64','macos-x86_64') if sys.platform=='darwin' else ('linux-x86_64',))):
         from localharness import posix_first_start as first
         places=first.Places.current(root)
-        if not first.ready(root,places) or not first.agent_exists(places.data):
+        if not first.prepared(root,places) or not first.configured(root,places):
             from first_start_window import main as first_window
             return first_window(root,places=places,flow=first)
         changed=first.handover(root,places=places)
         first.ensure_config(root,places=places,refresh_profile=changed)
-        os.environ['HELENE_USER_DATA']=str(places.data)
+        if not desktop_layout.portable(root):
+            os.environ['HELENE_USER_DATA']=str(places.data)
     if sys.platform=='win32':
         from localharness.first_start import ready as first_start_ready,Places
+        # Direct Python launches need the same non-destructive first setup as
+        # the native entry; never fall back to the old migration installer.
+        if desktop_layout.portable(root) and not (args.session_job or args.migration or args.browser or recovery_entry):
+            from localharness import first_start, first_start_profile
+            places=first_start.places_for(root)
+            if not first_start_profile.prepared(root,places) or not first_start.configured(root,places):
+                from first_start_window import main as first_window
+                return first_window(root,places=places)
         if first_start_ready(root):os.environ['HELENE_USER_DATA']=str(Places.current().data)
         from localharness.program_state import tidy_program
         tidy_program(program)
@@ -1021,9 +1058,9 @@ def _main(argv=None):
         from localharness import portable_start
         from localharness.first_start import ready as first_start_ready
         prepared=first_start_ready(root) if sys.platform=='win32' else False
-        incomplete=root/'python-migration.json'
+        incomplete=pending_entry
         needs_migration=incomplete.exists() and json.loads(incomplete.read_text(encoding='utf-8')).get('state') not in ('completed','new_app_started','retirement_incomplete')
-        if not prepared and (args.migration_wizard or needs_migration or not (root/'helene.json').exists()):
+        if not prepared and desktop_state(root)==root and (args.migration_wizard or needs_migration or not config.exists()):
             from helene_setup import main as migration_window
             setup_args=['--root',str(root),'--source-mode',args.setup_source_mode]
             if args.setup_old:setup_args+=['--old',args.setup_old]
@@ -1034,11 +1071,11 @@ def _main(argv=None):
     ui = program / "app" / "static"
     if not (ui / "index.html").is_file():
         raise NativeFileNotFoundError('window_assets', f"Нет сборки окна: {ui}", path=str(ui))
-    pending=root/'python-migration.json'
+    pending=pending_entry
     interrupted=pending.is_file() and json.loads(pending.read_text(encoding='utf-8')).get('state')=='preserving'
     from localharness.essential_backup import load
-    fresh=(root/'helene.json').is_file() and load(root/'helene.json').get('setup_complete') is False and not pending.exists()
-    if sys.platform.startswith('linux') and (args.migration_wizard or interrupted or (fresh and not args.browser)):
+    fresh=config.is_file() and load(config).get('setup_complete') is False and not pending.exists()
+    if sys.platform.startswith('linux') and desktop_state(root)==root and (args.migration_wizard or interrupted or (fresh and not args.browser)):
         from localharness.migration_wizard import run
         if not run(root):return 0
     elif interrupted:
@@ -1050,7 +1087,7 @@ def _main(argv=None):
     try:
         with (nullcontext(False) if args.session_job else clean_startup.handoff(
                 root, args.migration, automatic=args.launch_intent == 'automatic')) as launch_locked:
-            if (root/'helene.json').is_file() and not args.session_job:
+            if config.is_file() and not args.session_job:
                 from localharness.portable_profile import bind_program
                 bind_program(root)
             if pending.is_file() and not args.migration:
@@ -1081,13 +1118,14 @@ def _main(argv=None):
             host = (attach_migration(root,program,args.session_job,app.event,app.origin,args.agent,
                                     browser_mode=args.browser,tree=args.session_tree) if args.session_job else
                     attach(root, app.event, app.origin, args.agent, browser_mode=args.browser,
-                           _launch_locked=launch_locked))
+                           _launch_locked=launch_locked, window_start=True))
     except clean_startup.Deferred as exc:
         # The existing installation retains work/Stop intent. A prepared folder
         # can be opened again after that boundary without a startup-error modal.
         print(str(exc), file=sys.stderr)
         bootstrap_ready.signal()
         return 0
+    app.host = host
     try:
         if not args.session_job:host.start()
         from localharness import owner_stop
@@ -1099,18 +1137,16 @@ def _main(argv=None):
             # seen by this window, after that repair and before rendering.
             from localharness.app_migration import held_adoption
             app.held_adoption = held_adoption(root, load(pending), *held_window)
-        app.host = host
-    except BaseException:
-        if host:
-            host.close()
-        raise
-    app.serve()
-    print('HELENE_WINDOW_ORIGIN', app.origin, flush=True)
-    try:
+        app.serve()
+        print('HELENE_WINDOW_ORIGIN', app.origin, flush=True)
         if args.browser:
             import webbrowser
             app.publish_control()
             webbrowser.open(app.origin)
+            # A headless --browser session intentionally serves its published
+            # origin even when no local browser or connected tab exists yet.
+            if getattr(host, 'pending_window', False) is True:
+                host.window_ready()
             app.stopping.wait()
         else:
             import webview

@@ -29,7 +29,8 @@ class HostClient:
             argv += ["--agent", agent]
         if python_supervisor:
             argv += ["--python-supervisor"]
-        self._log = open(root / "python-window-host.log", "ab", buffering=0)
+        from .desktop_layout import state
+        self._log = open(state(root) / "python-window-host.log", "ab", buffering=0)
         env = dict(os.environ)
         if window_origin:
             env["HELENE_ORIGINS"] = window_origin

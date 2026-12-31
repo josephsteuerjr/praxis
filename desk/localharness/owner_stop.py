@@ -52,12 +52,35 @@ def present(path):
 
 
 def stopped():
-    return present(seed_file()) or (os.name == 'nt' and present(client_file()))
+    if present(seed_file()):
+        return True
+    client = client_file() if os.name == 'nt' else portable_posix_file()
+    return present(client) or present(imported_stop(client))
+
+
+def portable_posix_file():
+    home = os.environ.get('HOME')
+    selected = os.environ.get('HELENE_USER_DATA')
+    if (home and selected and os.environ.get('HELENE_SUPERVISOR') != 'serverboot'
+            and Path(selected) == Path(home)/'Helene'):
+        # Panic must also work before the desktop roster is first published
+        # by atomic rename. Never create desktop/ on this path.
+        return Path(selected)/'data'/'owner-stop.json'
+    return None
+
+
+def imported_stop(client):
+    """The former program could also carry a Stop in its roster."""
+    if (client is not None and client.parent.name == 'data'
+            and client.parent.parent.name == 'Helene'):
+        return client.parent.parent / 'desktop' / 'owner-stop.json'
+    return None
 
 
 def client_file():
     """Writable user latch; use the same Known Folder as the native client."""
-    if os.name != 'nt': return seed_file()
+    if os.name != 'nt':
+        return portable_posix_file() or seed_file()
     selected=os.environ.get('HELENE_USER_DATA')
     if selected:
         # runner.py imports this module bare, while first_start and its

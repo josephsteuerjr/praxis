@@ -1,6 +1,6 @@
 """Private, program-bound mechanical state; no new sibling litter."""
 from .windows_paths import wide, Path
-import os,re
+import hashlib,os,re
 
 
 def _identity(value):
@@ -68,16 +68,49 @@ def window_controls(program):
 
 
 def root(program,*,create=True):
-    program=_plain(program);base=program/'.helene'
+    from .desktop_layout import state
+    program=_plain(program);base=_plain(state(program))/'.helene'
     if base.is_symlink() or (hasattr(base,'is_junction') and base.is_junction()):raise ValueError('Linked private programme state')
     if create:base.mkdir(parents=True,exist_ok=True);hidden(base)
     return base
 
 
+def legacy_stage(program):
+    """3.10 preflight and its incoming reader still share the old ABI."""
+    from .desktop_layout import home
+    return '.praxis-desktop' in program.parts and program.is_relative_to(home().parent/'.praxis-desktop')
+
+
+def operation_root(program,*,create=False):
+    """Receipts belong to one physical extraction, not to the shared roster.
+
+    Discarding, renaming or replacing the extraction must never attach its
+    migration, helper or recovery journal to another application. No lookup
+    in this directory ever chooses which application should be started.
+    """
+    from .desktop_layout import portable
+    program=_plain(program)
+    if not portable(program):return program
+    if legacy_stage(program):
+        if create:raise ValueError('A legacy update can only start from its visible release')
+        return program
+    key=(os.path.normcase(str(program)),_file_id(program),_file_id(program/'python-app.json'))
+    folder=_plain(root(program,create=create)/'programs'/hashlib.sha256(repr(key).encode()).hexdigest()[:32])
+    if create:folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    return folder
+
+
+def operation_private(program,*,create=False):
+    folder=operation_root(program,create=create)
+    if not create and legacy_stage(folder):return _plain(folder/'.helene')
+    return root(program,create=create) if folder==_plain(program) else folder
+
+
 def directory(program,name,*,create=True):
     if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}',name):
         raise ValueError('Invalid programme-state category')
-    path=root(program,create=create)/name
+    base=operation_private if name in ('portable-stage','progress','recovery','migrations','updates','clean-settings','login-migration') else root
+    path=base(program,create=create)/name
     if path.is_symlink() or (hasattr(path,'is_junction') and path.is_junction()):raise ValueError('Linked programme-state directory')
     if create:path.mkdir(parents=True,exist_ok=True)
     return path
@@ -99,6 +132,8 @@ def progress_belongs(program,path):
 
 def staging(program,identity,*,folder_switch=False):
     identity=_identity(identity)
+    from .desktop_layout import portable
+    if portable(program):folder_switch=True
     if os.name=='nt':
         from .first_start import ready,branded
         if folder_switch or ready(program):
@@ -151,7 +186,9 @@ def _binding(program,stage,operation,*,source=None):
 
 def helper_directory(new):
     """The permanent wrapper contains only Helene/. Old senders keep their ABI."""
+    from .desktop_layout import portable
     new=Path(new)
+    if portable(new):return directory(new,'portable-stage',create=False)
     if new.name=='Helene' and _WRAPPER.fullmatch(new.parent.name):
         folder=directory(new,'portable-stage',create=False)
         if _plain(folder/'binding.json').is_file():return folder
@@ -172,10 +209,13 @@ def release_stage(program,stage,operation,*,owner=None,extraction=None):
     if not isinstance(version,str) or len(version)>96 or not re.fullmatch(_RELEASE,version):return stage
     if tuple(map(int,re.match(r'[0-9]+\.[0-9]+\.[0-9]+',version)[0].split('.')))<(3,7,1):return stage
     parent=_release_parent(program)
-    private=directory(source,'portable-stage',create=False)
-    private.parent.mkdir(exist_ok=True);hidden(private.parent)
-    private.mkdir()
-    if extraction is not None:write(private/'extraction.json',extraction)
+    from .desktop_layout import portable
+    desktop=portable(source)
+    if not desktop:
+        private=directory(source,'portable-stage',create=False)
+        private.parent.mkdir(exist_ok=True);hidden(private.parent)
+        private.mkdir()
+        if extraction is not None:write(private/'extraction.json',extraction)
     number=1
     while True:
         destination=parent/('Helene '+version+('' if number==1 else f' ({number})'))
@@ -184,6 +224,10 @@ def release_stage(program,stage,operation,*,owner=None,extraction=None):
             number+=1;continue
         break
     move={'binding':_binding(program,destination,operation,source=source),'scratch_id':_file_id(stage)}
+    if desktop and extraction is not None:
+        # The target's private state is keyed by its *final* location. Keep
+        # the small recovery pointer outside both the ZIP and the job JSON.
+        write(directory(program,'updates')/(operation+'.json'),extraction)
     job=getattr(owner,'update_job',None)
     if job:
         # The watcher may rejoin 'preparing' after the old producer has exited.
@@ -220,7 +264,12 @@ def resume_release(program,stage,operation,move):
         except OSError:pass  # A foreign entry remains in the old scratch folder.
     if proof!=_binding(program,destination,operation):
         raise ValueError('Durable update staging identity differs')
-    binding=_plain(target/'.helene/portable-stage/binding.json')
+    private=directory(target,'portable-stage')
+    from .desktop_layout import portable
+    if portable(target):
+        saved=_plain(directory(program,'updates',create=False)/(operation+'.json'))
+        if saved.is_file():write(private/'extraction.json',read(saved))
+    binding=_plain(private/'binding.json')
     if binding.exists():
         if read(binding)!=proof:raise ValueError('Durable update staging identity differs')
     else:write(binding,proof)
@@ -235,7 +284,7 @@ def release_operation(program,path):
     if not match or path.parent!=_release_parent(program):return None
     new=_plain(path/'Helene')
     if not new.is_dir() or new==program:return None
-    proof=read(_plain(new/'.helene/portable-stage/binding.json'))
+    proof=read(_plain(directory(new,'portable-stage',create=False)/'binding.json'))
     if not proof.get('operation') or proof!=_binding(program,path,proof['operation']):return None
     if read(_plain(new/'python-app.json')).get('version')!=match[1]:return None
     return proof['operation']
@@ -252,7 +301,7 @@ def release_wrapper_id(program):
     from .package_notice import read
     program=_plain(program)
     if program.name!='Helene' or not _WRAPPER.fullmatch(program.parent.name):return None
-    proof=read(_plain(program/'.helene/portable-stage/binding.json'))
+    proof=read(_plain(directory(program,'portable-stage',create=False)/'binding.json'))
     if (proof.get('format')=='helene-release-stage.v1' and proof.get('stage')==str(program.parent)
             and proof.get('program_id')==_file_id(program) and proof.get('wrapper_id')==_file_id(program.parent)):
         return proof['wrapper_id']

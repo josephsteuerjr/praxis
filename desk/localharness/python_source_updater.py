@@ -152,6 +152,10 @@ def prepared_install_path(new):
 def prepare_install(old, new, *, verified=None, progress=None, attached_data=None, folder_switch=False):
     """Prepare a mechanical overlay unless the caller selects a folder switch."""
     old, new = Path(old).resolve(), Path(new).resolve()
+    from localharness import portable_update
+    if portable_update.selected(old,new):
+        if attached_data is not None:raise ValueError('Desktop update keeps the existing profile')
+        return portable_update.prepare(old,new,progress,mode='clean' if folder_switch else 'preserve')
     from localharness import clean_update
     if folder_switch:return clean_update.prepare(old,new,progress,attached_data=attached_data)
     prepared=json.loads(prepared_install_path(new).read_text(encoding='utf-8')) if prepared_install_path(new).is_file() else {}
@@ -242,6 +246,8 @@ def _prepared_identity(old, new):
     """Bound handoff identity, not an assertion that mutable bytes stayed fresh."""
     old, new = Path(old).resolve(), Path(new).resolve()
     value = json.loads((prepared_install_path(new)).read_text(encoding='utf-8'))
+    from localharness import portable_update
+    if portable_update.selected(old,new):return portable_update.validate(old,new,value)
     from localharness import clean_update
     if value.get('format')==clean_update.FORMAT:return clean_update.identity(old,new,value)
     from localharness import portable_switch
@@ -260,6 +266,8 @@ def validate_prepared(old, new, progress=None):
     from localharness.code_transition import validate
     old, new = Path(old).resolve(), Path(new).resolve()
     value = _prepared_identity(old, new)
+    from localharness import portable_update
+    if value.get('format')==portable_update.FORMAT:return portable_update.validate(old,new,value,final=True)
     from localharness import clean_update
     if value.get('format')==clean_update.FORMAT:return value
     from localharness import portable_switch
@@ -275,6 +283,8 @@ def validate_prepared(old, new, progress=None):
 def install(old, new, *, stopped=lambda:False):
     """Final quiescent check and short switch; direct legacy callers prepare here."""
     old, new = Path(old).resolve(), Path(new).resolve()
+    from localharness.desktop_layout import portable
+    if portable(old) or portable(new):raise ValueError('A shared desktop profile cannot use in-place updates')
     if not (prepared_install_path(new)).is_file():
         recover_interrupted(old)  # this compatibility entry is already quiescent
         prepare_install(old, new)
@@ -324,8 +334,10 @@ def install(old, new, *, stopped=lambda:False):
 
 
 def active_update(old):
-    from localharness.program_state import root
-    old=Path(old).resolve();canonical=root(old,create=False)/'active-update.json'
+    from localharness.program_state import operation_private
+    from localharness.desktop_layout import portable
+    old=Path(old).resolve();canonical=operation_private(old)/'active-update.json'
+    if portable(old):return canonical
     legacy=old.parent/('.helene-update-active-'+hashlib.sha256(str(old).encode()).hexdigest()[:16]+'.json')
     return legacy if not canonical.exists() and legacy.is_file() else canonical
 
@@ -359,7 +371,8 @@ def recover_startup(old, migration_id=''):
     if migration_id:
         # Both first migration and in-place update hold the target lease while
         # their specifically bound new generation proves readiness.
-        note=json.loads((old/'python-migration.json').read_text(encoding='utf-8'))
+        from localharness.program_state import operation_root
+        note=json.loads((operation_root(old)/'python-migration.json').read_text(encoding='utf-8'))
         if note.get('id')!=migration_id or Path(note.get('new_root','')).resolve()!=old:
             raise ValueError('Update startup identity differs')
         if pending.is_file() and json.loads(pending.read_text(encoding='utf-8')).get('migration_id')!=migration_id:
@@ -397,6 +410,18 @@ def main():
         args.old,args.new,args.staging=map(Path,(args.old,args.new,args.staging))
         args.archive=list(map(Path,args.archive))
         if args.job:args.job=Path(args.job)
+    from localharness import desktop_layout,portable_update
+    if (not args.cleanup and desktop_layout.portable(args.new) and not desktop_layout.portable(args.old)
+            and args.old.is_relative_to(desktop_layout.home().parent/'.praxis-desktop')):
+        from localharness import portable_update_bridge
+        portable_update._legacy_stage(args.old,args.new)
+        return portable_update_bridge.enter(args)
+    if portable_update.selected(args.old,args.new):
+        validate_staging(args)
+        try:return perform(args)
+        except BaseException as exc:
+            _job_report(args,'attention',error=f'{type(exc).__name__}: {exc}')
+            raise
     if args.cleanup:return perform(args)
     validate_staging(args)
     if Path(args.admission_name).name != args.admission_name:
@@ -445,6 +470,18 @@ def validate_staging(args):
     old,new,staging=map(_plain,(args.old,args.new,args.staging))
     if new!=staging/'Helene':
         raise ValueError('Unexpected update staging directory')
+    from localharness import portable_update
+    if portable_update.selected(old,new):
+        from localharness.package_notice import read
+        if getattr(args,'cleanup',False):raise ValueError('Desktop updates never delete other extractions')
+        value=portable_update.validate(old,new,read(_plain(prepared_install_path(new))),getattr(args,'source_mode',None))
+        if getattr(args,'job',None):
+            job=read(args.job)
+            operation=('recovery-' if job.get('operation')=='restore_upstream' else '')+args.job_id
+            if (job.get('id')!=args.job_id or operation!=value['operation'] or job.get('source_mode')!=value['note']['source_policy']
+                    or job.get('program')!=str(old) or job.get('staging')!=str(staging)):
+                raise ValueError('Durable desktop update staging identity differs')
+        return
     if not temporary_stage(old,staging):
         from localharness.package_notice import read
         from localharness import clean_update
@@ -482,9 +519,9 @@ def _job_report(args,state,**details):
 def perform(args):
     """Own clean admission/cutover under NEW, including direct legacy callers."""
     if not getattr(args,'cleanup',False):
-        from localharness import clean_update
+        from localharness import clean_update,portable_update
         from localharness.package_notice import read
-        if read(prepared_install_path(args.new)).get('format')==clean_update.FORMAT:
+        if read(prepared_install_path(args.new)).get('format') in (clean_update.FORMAT,portable_update.FORMAT):
             from python_migrate import installation_lock
             with installation_lock(args.new):return _perform(args)
     return _perform(args)
@@ -612,6 +649,8 @@ os.execv(entry,command)
     if not args.cleanup and prepared_path.is_file():
         from localharness import portable_switch
         prepared=json.loads(prepared_path.read_text(encoding='utf-8'))
+        from localharness import portable_update
+        if prepared.get('format')==portable_update.FORMAT:return portable_update.run(args,prepared,stopped)
         from localharness import clean_update
         from localharness import legacy_clean_bridge
         if legacy_clean_bridge.required(old,new,prepared):

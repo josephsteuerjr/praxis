@@ -22,8 +22,10 @@ def path(tree):
 
 
 def program():
+    from .desktop_layout import program_for
     config = Path(os.environ.get('HELENE_CONFIG') or '').resolve()
     base = config.parent.parent.parent if config.parent.parent.name == 'agents' else config.parent
+    base = program_for(base)
     if not (base / 'python-app.json').is_file():
         raise ValueError('Desktop installation is unavailable in this runner')
     return base
@@ -36,8 +38,8 @@ def status(tree):
 
 
 def incoming_reference(new,*,create=False):
-    from .program_state import root
-    new=Path(new).resolve();canonical=root(new,create=create)/'incoming-job.json'
+    from .program_state import operation_private
+    new=Path(new).resolve();canonical=operation_private(new,create=create)/'incoming-job.json'
     legacy=new.parent/('update-job-ref-'+hashlib.sha256(str(new).encode()).hexdigest()[:16]+'.json')
     return legacy if not create and not canonical.exists() and legacy.is_file() else canonical
 
@@ -110,9 +112,48 @@ def download_actions(value):
     return {'can_reset': True, 'can_resume': resume}
 
 
-def producers_pending(value):
+def _legacy_plan(value, program, staging, operation):
+    """After 3.10 retirement only inspect the archived plan, never run it."""
+    from . import desktop_layout, legacy_desktop, program_state
+    from .first_start import plain
+    if value.get('from_version')!='3.10.0' or '.praxis-desktop' not in program.parts:return None
+    home=desktop_layout.home()
+    base=home.parent/'.praxis-desktop'
+    if not program.is_relative_to(base):return None
+    new=staging/'Helene'
+    if base.exists():
+        # A preserve sender creates its binding only on helper entry.
+        proof=read(plain(new/'.helene/portable-stage/binding.json'))
+        if (staging==program_state.staging(program,operation) and new.is_dir()
+                and proof==program_state._binding(program,staging,operation)):
+            return read(plain(new/'code-transition-plan.json'))
+        return None
+    desktop=home/'desktop'
+    receipt=read(plain(desktop/legacy_desktop.RECORD/'receipt.json'))
+    if receipt.get('format')!=legacy_desktop.FORMAT:return None
+    slot=base/receipt['slot']
+    if (slot.parent!=base or program!=slot/receipt['program'] or not new.is_relative_to(slot)
+            or value.get('legacy_tree',value.get('tree')) not in receipt['trees']):return None
+    def archived(name):
+        rel=legacy_desktop.RECORD+'/other/'+(new/legacy_desktop._relative(name)).relative_to(slot).as_posix()
+        if rel not in receipt['saved']:return None
+        path=plain(desktop/rel)
+        legacy_desktop._require(path, receipt['saved'][rel])
+        return read(path)
+    proof=archived('.helene/portable-stage/binding.json')
+    if not proof or proof.get('old')!=str(program) or proof.get('stage')!=str(staging) or proof.get('operation')!=operation:
+        return None
+    return {} if value.get('source_mode')=='clean' else archived('code-transition-plan.json')
+
+
+def producers_pending(value, *, previous_tree=None, current_tree=None):
     """Current-job custody only; a failed observation is never terminal."""
     from .session_host import process_state
+    def moved(raw):
+        path=Path(raw)
+        if previous_tree and path.is_relative_to(previous_tree):
+            return current_tree/path.relative_to(previous_tree)
+        return path
     observations={}
     if download_only(value):
         prior = _foreign_downloader(value)
@@ -123,15 +164,19 @@ def producers_pending(value):
         if observations['helper'] not in ('absent','changed'):return True,observations
     if value.get('staging'):
         staging=Path(value['staging']);program=Path(value['program'])
-        from .program_state import staging_belongs
+        from .program_state import staging_belongs,operation_root
         incoming_owned=_incoming_stage_owned(value,staging)
         operation=('recovery-' if value.get('operation')=='restore_upstream' else '')+str(value.get('id') or '')
-        if not incoming_owned and not staging_belongs(program,staging,operation=operation):
-            return True,{**observations,'staging':'identity-unknown'}
+        retired=(value.get('from_version')=='3.10.0' and '.praxis-desktop' in program.parts and not program.exists())
+        if retired or (not incoming_owned and not staging_belongs(program,staging,operation=operation)):
+            record=_legacy_plan(value,program,staging,operation)
+            if record is None:return True,{**observations,'staging':'identity-unknown'}
+        else:
+            record=read(operation_root(staging/'Helene')/'code-transition-plan.json')
         if incoming_owned:observations['staging']='admitted-incoming-owner'
-        record=read(staging/'Helene/code-transition-plan.json')
         for row in record.get('plans',[]):
-            directory=Path(row['directory']);operation=read(directory/'pipeline.json')
+            directory=moved(row['directory'])
+            operation=read(directory/'pipeline.json')
             producer=read(directory/'coordinator-process.json')
             if producer:
                 observed=process_state(producer);observations[directory.name]=observed
@@ -140,7 +185,7 @@ def producers_pending(value):
             try:launcher=reference(operation,directory)
             except (OSError,ValueError,KeyError,RuntimeError):return True,{**observations,'test-launcher':'linkage-unknown'}
             if launcher:
-                try:terminal=_observe(Path(launcher['root']))[1]
+                try:terminal=_observe(moved(launcher['root']))[1]
                 except (OSError,ValueError,RuntimeError):terminal=None
                 observations['test-launcher']='settled' if terminal is not None else 'live-or-unknown'
                 if terminal is None:return True,observations
@@ -148,11 +193,60 @@ def producers_pending(value):
             if operation.get('task_id'):return True,{**observations,'merger':'settlement-unknown'}
             if operation.get('review_id'):
                 store='.source-update-reviews' if (operation.get('coordinator') or {}).get('review_store')=='isolated-v1' else '.self-review'
-                review=read(Path(operation['tree'])/'memory'/store/operation['review_id']/'request.json')
+                review=read(moved(operation['tree'])/'memory'/store/operation['review_id']/'request.json')
                 terminal={'done','error','cancelled'}
                 if review.get('execution') not in terminal or any(c.get('execution') not in terminal for c in review.get('critics',[])):
                     return True,{**observations,'review':'settlement-unknown'}
     return False,observations
+
+
+def _legacy_observation(value, tree, previous_tree=None, *, sender=None):
+    from . import session_host
+    observed={key:session_host.process_state(value[key]) for key in ('admission','execution_owner','helper')
+              if value.get(key)}
+    if not observed:return None
+    for key,state in observed.items():
+        if state in ('absent','changed'):continue
+        if (state!='alive' or not sender or key=='helper'
+                or any(sender.get(k)!=value[key].get(k) for k in ('pid','birth'))):return None
+    if value.get('superseded_phase',value.get('phase'))=='unpacking' and not value.get('helper'):
+        return observed  # no incoming process or coordinator yet; ZIP can be partial
+    pending,others=producers_pending(value,previous_tree=previous_tree,current_tree=tree)
+    return None if pending else {**observed,**others}
+
+
+def supersede_inactive_legacy(tree, *, previous_tree=None):
+    """Close abandoned 3.10 admissions, not the bridge currently importing.
+
+    A manual 4.0 launch can follow a crashed handoff. A stale active pointer
+    would block a peer relocation and all later updates of this profile.
+    The caller supplies previous_tree only for a verified peer rename.
+    """
+    from . import desktop_layout, profile_move
+    tree=Path(tree).resolve()
+    prior=status(tree)
+    if prior.get('state') not in ACTIVE or prior.get('from_version')!='3.10.0':return
+    program=Path(prior.get('program') or '.')
+    base=desktop_layout.home().parent/'.praxis-desktop'
+    if prior.get('legacy_tree'):
+        source=Path(prior['legacy_tree'])
+        folder=desktop_layout.home()/'desktop'
+        returned=profile_move.return_destination(folder,source)
+        if (previous_tree and previous_tree!=source) or prior.get('tree')!=str(tree):return
+        peer=profile_move.peer_destination(folder,source)
+        if (not peer or tree!=peer/'data') and (not returned or tree!=returned/'roots/data'):return
+        previous_tree=source
+    elif prior.get('tree')!=str(previous_tree or tree):return
+    if (not program.is_relative_to(base)
+            or prior.get('format')!='helene-desktop-update-request.v2'
+            or not re.fullmatch('[0-9a-f]{32}',prior.get('id',''))):return
+    with transaction(path(tree)):
+        if status(tree)!=prior:return
+        observed=_legacy_observation(prior,tree,previous_tree)
+        if not observed or status(tree)!=prior:return
+        _save(tree,dict(prior,state='superseded',phase='superseded',superseded_phase=prior.get('phase'),
+              superseded_reason='Previous desktop retired; no result or review accepted',
+              producer_states=observed))
 
 
 def _settling(tree, value):
@@ -238,6 +332,7 @@ def request(tree, action, *, source_mode=None, version='latest', reason='', owne
     target = Path(root).resolve() if root is not None else program()
     if source_mode is not None and source_mode not in ('preserve', 'clean'):
         raise ValueError('Expected preserve or clean source mode')
+    if action=='plan':supersede_inactive_legacy(tree)
     with transaction(path(tree)):
         previous = status(tree)
         if action in ('cancel', 'resume', 'reset') and (not identity or previous.get('id') != identity):
@@ -377,6 +472,7 @@ def admit_install(owner, path, forceExtensions=False, sourceMode=None, browser_m
     tree = owner.current().tree
     with archive.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    supersede_inactive_legacy(tree)
     with transaction(globals()['path'](tree)):
         previous = settle_cancel(tree,status(tree))
         if previous.get('state')=='cancelled':_save(tree,previous)
@@ -416,6 +512,7 @@ def admit_download(owner, url, sha256=None, sourceMode=None, browser_mode=None):
     if not getattr(owner,'session_host',False) or descriptor.get('pid')!=os.getpid() or process_state(descriptor)!='alive':
         raise RuntimeError('Update requires a confirmed persistent session owner')
     tree=owner.current().tree
+    supersede_inactive_legacy(tree)
     with transaction(path(tree)):
         previous=settle_cancel(tree,status(tree))
         if previous.get('state')=='cancelled':_save(tree,previous)
@@ -452,6 +549,7 @@ def admit_restore(owner, confirmed=False, browser_mode=None):
     if not getattr(agent,'enabled',True) or getattr(agent,'conflict',None):
         raise ValueError('Selected agent is not available for update work')
     root=str(Path(owner.root).resolve());installed=version(owner.root)
+    supersede_inactive_legacy(tree)
     with transaction(path(tree)):
         previous=settle_cancel(tree,status(tree))
         if previous.get('state')=='cancelled':_save(tree,previous)
@@ -558,6 +656,9 @@ def consume(owner):
         if not agent.enabled or agent.conflict:
             continue
         value = status(agent.tree)
+        if value.get('from_version')=='3.10.0' and value.get('state') in ACTIVE:
+            supersede_inactive_legacy(agent.tree)
+            value=status(agent.tree)
         if _settling(agent.tree, value):
             with transaction(path(agent.tree)):
                 value = status(agent.tree)

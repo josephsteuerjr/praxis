@@ -3,6 +3,7 @@ from pathlib import Path
 import copy
 import json,os,shutil,tempfile,tarfile,zipfile
 from .python_platform import runtime_target
+from . import desktop_layout
 
 PIN=json.loads(Path(__file__).with_name('relay-release.json').read_text(encoding='utf-8'))
 PROJECT=PIN['project']
@@ -13,9 +14,24 @@ def audio_enabled(config):
             voice.get("enabled") is True and voice.get("recognition") in ("auto", "astra"))))
 
 
+def _product(program):
+    binary='praxis-relay-headless.exe' if os.name=='nt' else 'praxis-relay-headless'
+    bundled=program/'relay-product'/binary
+    if not desktop_layout.portable(program) or bundled.is_file():
+        return bundled
+    # A separately fetched optional transport belongs to this exact asset,
+    # not to every extraction the owner may launch (including rollbacks).
+    asset=PIN['platforms'].get(runtime_target())
+    if not asset:
+        return bundled
+    from .component_store import _plain
+    return _plain(desktop_layout.state(program)/'relay-product'/asset['sha256']/binary)
+
+
 def executable(program,config=None):
+    program=desktop_layout.program_for(program)
     pinned=os.environ.get('HELENE_PINNED_RELAY')
-    if pinned and Path(pinned).is_absolute() and Path(pinned).is_file():
+    if pinned and not desktop_layout.portable(program) and Path(pinned).is_absolute() and Path(pinned).is_file():
         # Docker keeps its verified generation outside mutable mounts. A
         # transferred desktop path is not a Linux binary; retain it for return.
         return Path(pinned)
@@ -24,9 +40,8 @@ def executable(program,config=None):
         path=Path(relay['executable']).expanduser()
         if not path.is_absolute():path=Path(program)/path
         return path.resolve()
-    home=Path(program)/'relay-product'
-    current=home/('praxis-relay-headless.exe' if os.name=='nt' else 'praxis-relay-headless')
-    if current.is_file():return current
+    current=_product(program)
+    if current.is_file() or desktop_layout.portable(program):return current
     # Preserve already installed owner bytes across upgrades; no re-download.
     legacy=Path(program)/('helene-relay.exe' if os.name=='nt' else 'helene-relay')
     return legacy if legacy.is_file() else current
@@ -81,23 +96,28 @@ def unpack(archive,destination,binary):
     (destination/binary).chmod(0o755)
 
 def install(program,progress=None):
+    program=desktop_layout.program_for(program)
+    target=_product(program)
+    if desktop_layout.portable(program) and target.is_file():
+        return {'installed':True,'path':str(target),'restart_required':True}
     asset=PIN['platforms'].get(runtime_target())
     if asset is None:raise RuntimeError(status(program)['error'])
     from .python_updates import _download
-    program=Path(program);home=program/'relay-product';binary='praxis-relay-headless.exe' if os.name=='nt' else 'praxis-relay-headless';target=home/binary
+    base=desktop_layout.state(program);home=target.parent;binary=target.name
     from .config_transaction import transaction
-    with transaction(program/'relay-product-install'):
+    with transaction(base/'relay-product-install'):
         if target.is_file():
             from .program_state import hidden
             hidden(home)
             return {'installed':True,'path':str(target),'restart_required':True}
-        with tempfile.TemporaryDirectory(prefix='.relay-install-',dir=program) as temporary:
+        base.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.relay-install-',dir=base) as temporary:
             stage=Path(temporary);archive=stage/asset['name']
             result=_download(asset['url'],archive,asset['sha256'],progress)
             if result['bytes']!=asset['size']:raise ValueError('Standalone relay size differs from the release')
             payload=stage/'product';payload.mkdir();unpack(archive,payload,binary)
             (payload/'provenance.json').write_text(json.dumps({'product':'praxis-relay','version':PIN['version'],'license':'MIT','source_commit':PIN['source_commit'],'release':PROJECT,**asset},indent=2),encoding='utf-8')
-            home.mkdir(exist_ok=True)
+            home.mkdir(parents=True,exist_ok=True)
             from .program_state import hidden
             hidden(home)
             for path in payload.iterdir():os.replace(path,home/path.name)
@@ -146,6 +166,7 @@ def prepare_migration(previous,current,configurations,progress=None,cancelled=No
 
 def preserve(previous,current):
     previous,current=Path(previous),Path(current)
+    if desktop_layout.portable(current):return
     source=previous/'relay-product';target=current/'relay-product'
     if source.is_dir() and not target.exists():shutil.copytree(source,target)
     for name in ('helene-relay.exe','helene-relay'):

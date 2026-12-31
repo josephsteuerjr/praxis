@@ -45,9 +45,14 @@ def load(data):
 
 def restore(program,data,progress=None):
     program,data=Path(program).resolve(),Path(data).resolve()
+    from .desktop_layout import state
+    folder=state(program)
+    if folder != program:
+        from .portable_profile import desktop_tree
+        desktop_tree(folder, data)
     saved=load(data)
     if saved is None:return False
-    target=program/'helene.json'
+    target=folder/'helene.json'
     if target.exists():raise ValueError('Действующие настройки программы не перезаписываются')
     value=copy.deepcopy(saved['config'])
     from .standalone_relay import prepare_migration
@@ -70,5 +75,5 @@ def restore(program,data,progress=None):
     # Apply the same private writer as llm.json, before any model keys enter temp.
     _write(target,_document(relative_config(value,target,program)),private=True)
     for name,body in decoded.items():
-        if not (program/name).exists():_write(program/name,body,private=True)
+        if not (folder/name).exists():_write(folder/name,body,private=True)
     return True

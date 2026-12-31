@@ -36,6 +36,38 @@ export function recognitionFields(voice: Voice, enabled: () => boolean, changed:
   return { box, check };
 }
 
+type RecognitionState = { recognition?: string; enabled?: boolean; ready?: boolean };
+
+/** /api/voice checks the saved local route, not login, audio or the TTS bridge. */
+export function codexRecognitionStatus(voice: Voice, refresh: () => void) {
+  const active = (v: Voice) => v.recognition === 'codex' && v.enabled === true && v.codex_enabled === true;
+  let saved = active(voice);
+  let state: RecognitionState | null | undefined;
+  const box = el('div', 'media-options');
+  const note = el('p', 'field-hint');
+  note.setAttribute('role', 'status');
+  note.dataset.codexStt = '';
+  const retry = button(t('ui.ui.kit.phone.dc7dbeb809'), 'quiet', () => { update(undefined); refresh(); });
+  box.append(note, retry);
+  function paint() {
+    const checked = state?.recognition === 'codex' && state.enabled === true;
+    const failed = active(voice) && saved && state !== undefined && (!checked || state?.ready !== true);
+    const text = voice.recognition !== 'codex' || !voice.enabled ? ''
+      : !voice.codex_enabled ? t('voice.codex.off')
+      : !saved ? t('voice.codex.stt_save')
+      : state === undefined ? t('ui.app.src.voicecard.61bd6769dc')
+      : !checked || typeof state?.ready !== 'boolean' ? t('voice.codex.stt_unknown')
+      : state.ready ? t('voice.codex.stt_local') : t('voice.codex.stt_unavailable');
+    box.hidden = !text;
+    retry.hidden = !failed;
+    note.className = failed ? 'receipt err' : 'field-hint';
+    if (note.textContent !== text) note.textContent = text;
+  }
+  function update(value: RecognitionState | null | undefined) { state = value; paint(); }
+  paint();
+  return { box, paint, update, didSave(value: Voice) { saved = active(value); update(undefined); } };
+}
+
 function explain(error: unknown, fallback: string) {
   switch (error instanceof Error ? error.message : '') {
     case 'voice_conflict': case 'voice_unavailable': case 'voice_not_selected': return t('voice.codex.required');

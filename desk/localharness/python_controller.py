@@ -12,6 +12,7 @@ import contextvars
 from contextlib import contextmanager
 
 from . import agents, config_cli
+from .desktop_layout import state
 from .essential_backup import load
 
 
@@ -64,7 +65,7 @@ class Controller:
 
     def _default(self):
         try:
-            value = json.loads((self.root/'agent-default.json').read_text(encoding='utf-8'))
+            value = json.loads((state(self.root)/'agent-default.json').read_text(encoding='utf-8'))
             found = agents.find(self.root, value['id'])
             if found and found.enabled:
                 return found.id
@@ -210,10 +211,11 @@ class Controller:
                     if getattr(self,'bootstrap',False) and job.get('kind')=='migration':
                         environment.update(HELENE_MIGRATION_SESSION_TREE=str(Path(job['tree']).resolve()),
                                            HELENE_MIGRATION_SESSION_JOB=job['id'])
-                    desktop_supervisor.run(self.root/'helene.json', stop=self.stop,
+                    desktop_supervisor.run(state(self.root)/'helene.json', stop=self.stop,
                         desktop_roster=True, status_nonce=self.nonce, commands=self.commands,
                         runtime_program=getattr(self,'runtime_program',None),environ=environment,
-                        status_observer=observe, memory_upgrade=ordinary and not job)
+                        status_observer=observe, memory_upgrade=ordinary and not job,
+                        window_ready=getattr(self, 'window_ready', None))
                 except BaseException as exc:
                     # Transfer the same uncertain handles, not just their text.
                     # Do not take self.lock: close() may be joining this thread.
@@ -288,7 +290,7 @@ class Controller:
                 child.stop();self.helpers.remove(child);del self.publishers[identity]
         for identity,agent in desired.items():
             if identity in self.publishers:continue
-            argv=[sys.executable,str(self.root/'app/localharness/remote_computer_client.py'),
+            argv=[sys.executable,'-B',str(self.root/'app/localharness/remote_computer_client.py'),
                   'run','--config',str(agent.config),'--data',str(agent.tree)]
             # This helper serves exactly the remote profile. An unscoped POSIX
             # guardian inherits every held local lease and can keep a disabled
@@ -342,11 +344,13 @@ class Controller:
                     if state.get('problems',{}).get('runner'):
                         raise ValueError(state['problems']['runner'])
                     reader=load(target.tree/'memory/.control/desk_inbox/.reader.json')
-                    code=Path(str(cfg.get('code') or '../../live'))
-                    code=(code if code.is_absolute() else target.config.parent/code).resolve()
+                    # Deep Windows scripts may report an extended __file__,
+                    # while the profile always records the logical DOS path.
+                    from .windows_paths import Path as FilePath
+                    code=FilePath(target.config.parent, str(cfg.get('code') or '../../live')).resolve()
                     if reader.get('pid')!=state.get('pids',{}).get('runner') or not 0 <= time.time()-reader.get('at',0)<15:
                         raise RuntimeError('Runner ownership heartbeat unconfirmed')
-                    if Path(reader.get('code','')).resolve()!=code:
+                    if FilePath(reader.get('code','')).resolve()!=code:
                         raise ValueError('Runner did not import the preserved source')
                     proof.update(runner_pid=reader['pid'],code=str(code))
                 return proof
@@ -409,7 +413,9 @@ class Controller:
                    for c in self.helpers):
                 raise CustodyFault('Earlier helper admission remains unconfirmed')
             try:
-                child=JobChild.spawn(argv,cwd=self.root,env=env or dict(os.environ),log=log,
+                from .update_process import python_launch
+                argv, cwd = python_launch(argv, self.root)
+                child=JobChild.spawn(argv,cwd=cwd,env=env or dict(os.environ),log=log,
                                      stopped=lambda:self.stop.is_set() or owner_stop.stopped())
             except CustodyFault as exc:
                 for child in getattr(exc, 'children', ()):

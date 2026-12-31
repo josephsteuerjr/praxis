@@ -72,8 +72,48 @@ def authentication(raw):
 
 
 def root():
-    from .component_store import root as components,_plain
-    return _plain(components().parent/'server-connections-v1')
+    from . import component_store, desktop_layout
+    folder = component_store._plain(component_store.root().parent / 'server-connections-v1')
+    if (folder.parent.name == 'desktop' and folder.parent == desktop_layout.home() / 'desktop'
+            and not folder.exists()):
+        legacy = component_store._plain(component_store.legacy_root().parent / folder.name)
+        if legacy != folder and legacy.is_dir():
+            _import_saved(legacy, folder)
+    return folder
+
+
+def _import_saved(source, destination):
+    """Publish the old private records once. A removal must stay removed.
+
+    Keep the old set for rollback. Never migrate process locks or unrelated
+    files, and never expose an incomplete set to a concurrent first reader.
+    """
+    import tempfile
+    from .component_store import _plain
+    from .config_transaction import transaction
+    from .private_files import write_private
+    with transaction(destination):
+        if destination.exists():
+            return
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+            staged = Path(temp) / destination.name
+            staged.mkdir(mode=0o700)
+            for name in ('', 'bridges', 'bridge-operations'):
+                directory = _plain(source / name)
+                if not directory.exists():
+                    continue
+                for item in directory.iterdir():
+                    if not (re.fullmatch(r'[a-f0-9]{32}\.json', item.name)
+                            or (not name and item.name == 'bridge-component.json')):
+                        continue
+                    if not _plain(item).is_file():
+                        raise ValueError('Некорректная запись подключения к серверу.')
+                    target = staged / name / item.name
+                    write_private(target, item.read_bytes())
+                    if target.read_bytes() != item.read_bytes():
+                        raise ValueError('Настройки подключения изменились во время переноса.')
+            staged.rename(destination)
 
 
 def _path(identity):

@@ -59,8 +59,13 @@ def admit(root,data,choice,*,configured,has_agent):
             or set(created['soul_sha256'])-set('0123456789abcdef')
             or not isinstance(value.get('gaps',[]),list) or any(not isinstance(item,str) for item in value.get('gaps',[]))):
         raise ValueError('Прежняя запись рождения не разрешает повторное создание этого агента')
-    if (data/'memory/.control/profile-identity.json').exists():
-        raise ValueError('В этой папке уже есть созданный агент')
+    identity=plain(data/'memory/.control/profile-identity.json')
+    if identity.exists():
+        # A desktop Create publishes its configuration after the identity.
+        # Only the very same interrupted birth can finish that publication.
+        previous,_=_read(identity)
+        if (configured or previous.get('id')!=created['id'] or value.get('state') not in ('complete','partial')):
+            raise ValueError('В этой папке уже есть созданный агент')
     state=value.get('state');soul=_soul(data)
     if state=='prepared':
         claim=path.with_name(path.name+'.claim')

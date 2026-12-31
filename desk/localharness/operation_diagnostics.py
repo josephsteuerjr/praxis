@@ -5,6 +5,7 @@ import re,threading,traceback
 from .essential_backup import load
 from .package_notice import read
 from .first_start import _write
+from .desktop_layout import state
 
 _lock=threading.RLock()
 
@@ -13,10 +14,10 @@ def location(data):return Path(data)/'memory/.state/operation-errors.json'
 
 
 def record(root,operation,error,*,values=None,data=None):
-    root=Path(root);config=load(root/'helene.json')
+    root=Path(root);folder=state(root);config=load(folder/'helene.json')
     if data is None:
         chosen=Path(config.get('tree') or 'data')
-        data=chosen if chosen.is_absolute() else root/chosen
+        data=chosen if chosen.is_absolute() else folder/chosen
     from .python_support import redactor
     request=dict(values or {})
     # Login OTPs and PINs are request secrets; a configuration's 'code' is a

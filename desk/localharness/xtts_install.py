@@ -17,9 +17,14 @@ else:
 
 
 def runtime_for(program):
+    from localharness import desktop_layout
     from localharness.component_store import path
-    legacy=path(program,'voice-xtts')
+    program=desktop_layout.program_for(program)
     executable='python.exe' if os.name=='nt' else 'bin/python3'
+    bundled=program/'components/xtts/runtime'
+    if desktop_layout.portable(program) and (bundled/executable).is_file():
+        return bundled
+    legacy=path(program,'voice-xtts')
     return legacy if (legacy/executable).is_file() else path(program,'components/xtts')/'runtime'
 
 
@@ -39,7 +44,7 @@ def install(tree: Path, bundle: Path | None = None, *, program: Path | None = No
         if not source.is_relative_to(bundle.resolve()) or not source.is_file() or digest(source)!=expected:
             raise ValueError('XTTS bundle changed: '+relative)
     existing = store.model_path(tree,'xtts')
-    prior_ref=store._pins(tree)['pins'].get('models/xtts')
+    prior_ref=store._pins(tree, model=True)['pins'].get('models/xtts')
     prior_files=(json.loads((existing.parent/'receipt.json').read_text())['files'] if prior_ref else {})
     for relative, expected in note['files'].items():
         rel=Path(relative)
@@ -57,7 +62,7 @@ def install(tree: Path, bundle: Path | None = None, *, program: Path | None = No
     runtime_ref, runtime_report = store.import_directory(store._reference(reference)/'runtime', program=program)
     # Retain personal sample files alongside unchanged weights. Assemble a new
     # immutable view; never add metadata into a model held by a running worker.
-    with tempfile.TemporaryDirectory(prefix='.model-view-',dir=store.root()) as temporary:
+    with tempfile.TemporaryDirectory(prefix='.model-view-',dir=store.root(program)) as temporary:
         assembled=Path(temporary)/'model';assembled.mkdir()
         def link_or_copy(src,dst):
             try:os.link(Path(src).resolve(),dst)
@@ -71,11 +76,11 @@ def install(tree: Path, bundle: Path | None = None, *, program: Path | None = No
             if path.is_file():
                 destination=assembled/path.relative_to(model_source)
                 if not destination.exists():destination.parent.mkdir(parents=True,exist_ok=True);link_or_copy(path,destination)
-        model_ref, model_report = store.import_directory(assembled)
+        model_ref, model_report = store.import_directory(assembled, store=store.root(program))
     store.pin(program, 'components/xtts', reference)
     store.pin(program, 'voice-xtts', runtime_ref)
     store.pin(tree, 'models/xtts', model_ref)
-    runtime=store.path(program,'voice-xtts')
+    runtime=runtime_for(program)
     return {'ok':True,'state':'done','backend':'xtts',
         'python':str(runtime/('python.exe' if os.name=='nt' else 'bin/python3')),
         'restart_required':True,'copied_bytes':report['copied_bytes']+model_report['copied_bytes']+runtime_report['copied_bytes']}

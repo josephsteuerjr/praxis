@@ -13,7 +13,7 @@ import { t as uiText, locale, UiError } from "../../lang/lang";
 import { perception, voices, previewGallery } from './media-settings';
 import { voiceOwnedText } from "../../ui-kit/window/voice-owned";
 import { voicePreferencesFields } from "../../ui-kit/window/voice-preferences";
-import { codexSpeech } from "../../ui-kit/window/codex-speech";
+import { codexRecognitionStatus, codexSpeech } from "../../ui-kit/window/codex-speech";
 import { api, shell, channelURL } from "../../ui-kit/window/api";
 import { el, humanError } from "../../ui-kit/window/lib";
 import { button, card, choice, toggle } from "../../ui-kit/dom";
@@ -143,10 +143,10 @@ export function voiceCard(draft: Config): VoiceCard {
   actions.append(fetchBtn, note);
 
   const whisper = el('div');
-  const off = el('p','field-hint',uiText('voice.codex.off'));
+  const codexInput = codexRecognitionStatus(voice, () => void refresh());
   const syncInput = () => {
     whisper.hidden = voice.recognition === 'codex';
-    off.hidden = !(enabled && voice.recognition === 'codex' && voice.codex_enabled !== true);
+    codexInput.paint();
   };
   const inputOptions = perception(voice,()=>enabled,()=>{syncInput();void refresh()});
   const codex = codexSpeech(voice,()=>{syncInput();syncProvider()});
@@ -241,7 +241,10 @@ export function voiceCard(draft: Config): VoiceCard {
     refreshing = true;
     try {
       const state = await api<VoiceState>("/api/voice");
-      if (!box.isConnected) return;
+      // The next read may follow a save or a different provider. Never briefly
+      // re-enable the old worker's controls while waiting for that read.
+      if (!box.isConnected || refreshAgain) return;
+      codexInput.update(state);
       // Выбор владельца в черновике главнее того, что лежит в файле: он мог
       // переключить модель и ещё не нажать «Сохранить».
       const shown = { ...state, model, enabled };
@@ -256,7 +259,9 @@ export function voiceCard(draft: Config): VoiceCard {
         if (speech.worker_phase === 'paused' && speakVoice !== 'codex') cancelPreview();
         const mine = { ...speech, voice: speakVoice, enabled: speak };
         if (!speechPicker.el.childElementCount) drawVoices(mine);
-        const changingToLocal = speech.voice === 'codex' && speakVoice === 'xtts';
+        // Fish's ready flag (like Codex's) says nothing about the local XTTS worker.
+        const changingToLocal = speech.voice !== 'xtts' && speakVoice === 'xtts';
+        speakerLabel.hidden = changingToLocal;
         if (changingToLocal) {
           speechStatus.textContent = uiText('voice.codex.save_local');
           speechBtn.disabled = true;
@@ -283,7 +288,7 @@ export function voiceCard(draft: Config): VoiceCard {
         if (!previewing && speakVoice === 'xtts') previewNote.textContent = changingToLocal || speech.worker_ready === true ? '' : speechStatusText(mine);
       } else {
         speechStatus.textContent = uiText("ui.app.src.voicecard.cf8c7ba38b");
-        speechBtn.disabled = true;
+        speechBtn.disabled = previewBtn.disabled = true;
       }
       const down = state.download;
       const dv = speech?.download;
@@ -293,7 +298,13 @@ export function voiceCard(draft: Config): VoiceCard {
         timer = setTimeout(() => void refresh(), 2000);
       }
     } catch (e) {
-      if (box.isConnected) status.textContent = uiText("ui.app.src.voicecard.3142a17025") + humanError(e).text;
+      if (box.isConnected && !refreshAgain) {
+        codexInput.update(null);
+        const failure = uiText("ui.app.src.voicecard.3142a17025") + humanError(e).text;
+        status.textContent = failure;
+        speechBtn.disabled = previewBtn.disabled = true;
+        speechStatus.textContent = failure;
+      }
     } finally {
       refreshing = false;
       const again = refreshAgain;
@@ -549,7 +560,7 @@ export function voiceCard(draft: Config): VoiceCard {
     el("p", "field-hint",
       uiText("ui.app.src.voicecard.193c1e810e")));
   const sampleField=voiceField(uiText("ui.app.src.voicecard.7e6a2f61ab"));sampleField.append(sample);
-  box.append(voicePreferencesFields(), codex.permission, onOff, inputOptions.box, off, whisper,
+  box.append(voicePreferencesFields(), codex.permission, onOff, inputOptions.box, codexInput.box, whisper,
     inputOptions.clip, el("hr", "card-split"),
     speakOff, speechPickBox, speechStatus, speechFields, fishFields, codex.box, favorites.row,
     sampleField, audio, speechActions, gallery.box,
@@ -565,6 +576,11 @@ export function voiceCard(draft: Config): VoiceCard {
   }
   const showProvider=()=>{
     favorites.update();syncProvider();
+    // Do not carry the previous provider's actions through an in-flight status read.
+    previewBtn.disabled = speechBtn.disabled = true;
+    speakerLabel.hidden = true;
+    speechStatus.textContent = uiText('ui.app.src.voicecard.61bd6769dc');
+    previewNote.textContent = '';
     sampleField.hidden=speechActions.hidden=speechStatus.hidden=speakVoice==='codex';
     recover.hidden=speakVoice!=='fish'||!localStorage.getItem(lastKey);
     speechFields.hidden=speechBtn.hidden=speechNote.hidden=speakVoice!=='xtts';fishFields.hidden=speakVoice!=='fish';
@@ -597,6 +613,9 @@ export function voiceCard(draft: Config): VoiceCard {
     speak: () => speak,
     speakVoice: () => speakVoice,
     validate: codex.validate,
-    didSave: saved => {codex.didSave(saved.voice || {});syncProvider();void refresh()},
+    didSave: saved => {
+      codex.didSave(saved.voice || {}); codexInput.didSave(saved.voice || {});
+      syncProvider(); void refresh();
+    },
   };
 }

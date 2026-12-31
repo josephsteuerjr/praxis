@@ -326,6 +326,8 @@ def lease(program,identity,*,timeout_ms=20000):
 
 def start(program,host=None,*,owner=None):
     """The authenticated session owns this helper's Job, including on Exit."""
+    from .desktop_layout import portable
+    if portable(program):return {'started':False}
     from . import clean_update
     clean=read(Path(program)/'python-migration.json')
     if clean.get('clean_switch')==clean_update.FORMAT:
@@ -356,6 +358,8 @@ def start(program,host=None,*,owner=None):
 
 
 def run(program,identity,expected):
+    from .desktop_layout import portable
+    if portable(program):raise ValueError('Desktop extractions have no retirement batch')
     from .first_start import Places,_write
     from .portable_switch import HealthWindow,health,trial_paused,TrialPaused,TrialRestart,TRIAL_SECONDS
     from . import owner_stop,session_exit

@@ -16,9 +16,9 @@ import package_notice as notice
 import update_inspection
 
 # Independent release expectations: bumping the version alone is not enough.
-RELEASE = '3.10.0'
-CURRENT_GOALS = ['runtime', 'life_upgrade', 'working_copy', 'server_transfer',
-                 'relay_speech', 'compatibility']
+RELEASE = '4.0.0'
+CURRENT_GOALS = ['runtime', 'life_upgrade', 'portable_profile', 'legacy_directory', 'compatibility']
+DOWNLOADS = {'ru': 'Загрузок', 'en': 'Downloads', 'fr': 'Téléchargements', 'zh': '下载'}
 
 
 def programme(path, version):
@@ -81,7 +81,7 @@ class Letter(unittest.TestCase):
 
     def test_fresh_upgrade_assigns_this_releases_checks_in_each_frame_language(self):
         # A previous valid request would be reused even if this manifest were stale.
-        receipt = dict(id='upgrade', from_version='3.9.0', to_version=RELEASE, platform='windows-x86_64')
+        receipt = dict(id='upgrade', from_version='3.10.0', to_version=RELEASE, platform='windows-x86_64')
         for language in ('en', 'ru', 'fr', 'zh'):
             with self.subTest(language=language):
                 tree = self.tree/language
@@ -95,9 +95,8 @@ class Letter(unittest.TestCase):
                 titles = {g['id']: g['title'] for g in request['goals']}
                 for goal, markers in [
                     ('life_upgrade', ('Life', 'SQLite', 'life-before-sql*.zip')),
-                    ('working_copy', ('ZIP',)),
-                    ('server_transfer', ('helene.carry.v2', 'VPS', 'Stop')),
-                    ('relay_speech', ('Relay 1.6.0', 'Codex', 'STT', 'TTS', 'Mini App')),
+                    ('portable_profile', ('ZIP', '~/Helene/desktop')),
+                    ('legacy_directory', ('.praxis-desktop', '3.10', DOWNLOADS[language], 'Stop')),
                 ]:
                     for marker in (*markers, 'unverified'):
                         self.assertIn(marker, titles[goal], (goal, language))
@@ -120,7 +119,9 @@ class Letter(unittest.TestCase):
                                   ('activity_sql', ('Activity 5', 'activity_sql', 'SQL', groups[language])),
                                   ('archive_search', ('model_input', 'run_file', 'original(', 'coverage')),
                                   ('window_return', ('reply', 'commitment', 'report_required', 'report_text')),
-                                  ('forge_return', ('Forge', 'linked_task_id', 'linked_window'))]:
+                                  ('forge_return', ('Forge', 'linked_task_id', 'linked_window')),
+                                  ('server_transfer', ('helene.carry.v2', 'VPS', 'Stop')),
+                                  ('relay_speech', ('Relay 1.6.0', 'Codex', 'STT', 'TTS', 'Mini App'))]:
                 definition = definitions[goal]
                 title = definition['title'] if language == 'ru' else definition['titles'][language]
                 for marker in (*markers, 'unverified'):
@@ -134,10 +135,14 @@ class Letter(unittest.TestCase):
             for text in (ui['update.changes.'+version], frame['native.updates.changes.'+version]):
                 self.assertEqual([line.split(' · ')[0]+' · ' for line in text.splitlines()
                                   if ' · ' in line and line[0].isdigit()], labels)
-                for marker in ('Life', 'SQLite', 'ZIP', 'VPS', 'Relay 1.6.0', 'Codex CLI', 'Mini App'):
+                for marker in ('ZIP', '~/Helene', '.praxis-desktop', '3.10', 'Загрузках' if language == 'ru' else DOWNLOADS[language]):
                     self.assertIn(marker, text, language)
-            for marker in ('{previous}', '{version}', 'activity_sql', 'helene.carry.v2', 'Stop'):
+            for marker in ('{previous}', '{version}', '~/Helene/desktop', 'Life', 'SQLite', 'Stop', 'unverified'):
                 self.assertIn(marker, frame['native.updates.changes.'+version], language)
+            for old in (ui['update.changes.3.10.0'], frame['native.updates.changes.3.10.0']):
+                for marker in ('3.10.0 · ', 'Life', 'SQLite', 'ZIP', 'VPS', 'Relay 1.6.0', 'Codex CLI', 'Mini App'):
+                    self.assertIn(marker, old, language)
+                self.assertNotIn(RELEASE, old, language)
             for old in (ui['update.changes.3.9.0'], frame['native.updates.changes.3.9.0']):
                 for marker in ('3.9.0 · ', 'Life', 'Activity 5', 'SQL', 'Forge'):
                     self.assertIn(marker, old, language)

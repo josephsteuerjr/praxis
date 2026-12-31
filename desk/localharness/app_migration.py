@@ -130,7 +130,9 @@ def retain_attempt_configs(new, note):
 
 
 def discover(root: Path, *, path_aliases=None):
+    from .desktop_layout import state
     root = root.resolve()
+    settings = state(root)
     agents = []
     for config in configs(root):
         if config.is_file():
@@ -139,7 +141,7 @@ def discover(root: Path, *, path_aliases=None):
                 from .profile_paths import relocate_config
                 value = relocate_config(value, path_aliases)
             tree = tree_path(config, value)
-            agents.append({"config": str(config), "relative": config.relative_to(root).as_posix(),
+            agents.append({"config": str(config), "relative": config.relative_to(settings).as_posix(),
                            "tree": str(tree), "inside_old_install": tree.is_relative_to(root),
                            "value": value, 'code':code_path(config,value)})
     if not agents:
@@ -148,7 +150,8 @@ def discover(root: Path, *, path_aliases=None):
 
 
 def write_note(root, note):
-    path=Path(root)/'python-migration.json'
+    from .program_state import operation_root
+    path=operation_root(root,create=True)/'python-migration.json'
     temporary=path.with_suffix('.tmp')
     with temporary.open('w',encoding='utf-8') as stream:
         stream.write(json.dumps(note,indent=2));stream.flush();os.fsync(stream.fileno())
@@ -473,7 +476,9 @@ def held_adoption(root, note, selected, held):
 
 def confirm_started(new_root: Path, operation: str, *, proof):
     """Confirm a startup or a non-retiring private control window, never both."""
-    path = new_root / "python-migration.json"
+    from .desktop_layout import state
+    from .program_state import operation_root
+    path = operation_root(new_root) / "python-migration.json"
     note = load(path)
     if note["id"] != operation or Path(note["new_root"]).resolve() != new_root.resolve():
         raise ValueError("migration startup identity differs")
@@ -482,7 +487,7 @@ def confirm_started(new_root: Path, operation: str, *, proof):
     for data in note["data_paths"]:
         if not Path(data).is_dir():
             raise FileNotFoundError(data)
-    config=load(new_root/'helene.json')
+    config=load(state(new_root)/'helene.json')
     if not isinstance(proof,dict):raise ValueError('Channel identity proof is absent')
     if proof.get('control_only') is True:
         from . import agents, clean_startup, clean_update
@@ -527,6 +532,17 @@ def confirm_started(new_root: Path, operation: str, *, proof):
         from .clean_update import finish_adoption
         return finish_adoption(new_root,note)
     note["state"] = "new_app_started"
+    from . import portable_update
+    if note.get('installation_flow') == portable_update.FORMAT:
+        from . import login_migration, source_materials
+        if state(new_root) == new_root or note.get('remove_old') is not False:
+            raise ValueError('Desktop update cannot retire another extraction')
+        note.update(state='completed', retirement={'old_folder_removed':bool(note.get('legacy_desktop_retired'))}, cleanup_errors=[])
+        try:
+            if note['source_policy']=='preserve':source_materials.commit(new_root,note)
+            note['login_migration']=login_migration.commit(new_root)
+        except (OSError,ValueError,RuntimeError,KeyError) as error:
+            note['cleanup_errors'].append(str(error))
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(note, indent=2), encoding="utf-8")
     temporary.replace(path)

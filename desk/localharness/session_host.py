@@ -25,7 +25,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = 'localharness'
 
-from . import agents, owner_stop
+from . import agents, desktop_layout, owner_stop
 from .package_notice import read, write
 from .python_controller import Controller
 
@@ -36,6 +36,10 @@ def control_path(root):
     primary = agents.find(Path(root), agents.BASE_ID)
     if primary is None:
         raise ValueError('Select an existing installation/profile before starting its host')
+    portable = desktop_layout.portable(root)
+    if portable:
+        from .portable_profile import desktop_tree
+        desktop_tree(primary.config.parent, primary.tree)
     current = primary.tree.resolve() / 'memory/.control/desktop-session.json'
     from .program_state import directory
     hint = read(directory(root, 'desktop-supervisor', create=False) / 'session-location.json')
@@ -43,16 +47,53 @@ def control_path(root):
         # A server return may rebind main.tree while this installation still
         # owns other runners. Rejoin only the exact observed host generation.
         tree = Path(hint['tree'])
+        if portable:
+            tree = desktop_tree(primary.config.parent, tree)
         previous = tree / 'memory/.control/desktop-session.json'
         descriptor = read(previous)
         if (tree.is_absolute() and descriptor.get('format') == FORMAT
-                and descriptor.get('program') == str(Path(root).resolve())
+                # Another extraction shares this profile: surface its live
+                # owner to admission even after a return moved the main tree.
+                and (descriptor.get('program') == str(Path(root).resolve()) or portable)
                 and descriptor.get('tree') == str(tree)
                 and all(descriptor.get(key) == hint.get(key) for key in ('pid', 'birth', 'generation'))
                 and descriptor.get('state') in ('starting', 'running', 'owner-stopped')
                 and process_state(descriptor) in ('alive', 'unknown')):
             return previous
     return current
+
+
+def _extraction(program):
+    """The same path may now hold a freshly extracted, different release."""
+    import hashlib
+    folder = program.stat()
+    metadata = program / 'python-app.json'
+    return [folder.st_dev, folder.st_ino, metadata.stat().st_ino,
+            hashlib.sha256(metadata.read_bytes()).hexdigest()]
+
+
+def _same_program(program, descriptor):
+    return (descriptor.get('program') == str(program)
+            and (not desktop_layout.portable(program) or descriptor.get('extraction') == _extraction(program)))
+
+
+def ensure_available(program):
+    """Check before changing a shared roster. True means rejoin, do not rebind."""
+    program = Path(program).resolve()
+    target = control_path(program)
+    try:
+        value = json.loads(target.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return False
+    if not isinstance(value, dict):
+        raise ValueError('Unreadable desktop session descriptor')
+    observed = process_state(value)
+    if observed in ('absent', 'changed'):
+        return False
+    if (observed != 'alive' or value.get('format') != FORMAT
+            or value.get('tree') != str(target.parents[2]) or not _same_program(program, value)):
+        raise RuntimeError('This profile may still be open in another copy of Hélène. Exit it before switching versions.')
+    return True
 
 
 def process_state(value):
@@ -95,6 +136,7 @@ def configured_origin(config, origin):
         return False
     config = Path(config).resolve()
     root = config.parent.parent.parent if config.parent.parent.name == 'agents' else config.parent
+    root = desktop_layout.program_for(root)
     primary = agents.find(root, agents.BASE_ID)
     if primary is None or config not in {row.config.resolve() for row in agents.roster(root)}:
         return False
@@ -111,7 +153,7 @@ def configured_origin(config, origin):
         return _registered_origin(descriptor,selected,origin)
     path = control_path(root)
     value = read(path)
-    return value.get('program') == str(root) and _registered_origin(value, path.parents[2], origin)
+    return _same_program(root, value) and _registered_origin(value, path.parents[2], origin)
 
 
 def _rpc(descriptor, action, args=None, *, timeout=30):
@@ -178,6 +220,7 @@ class SessionClient(Controller):
         # This window reads a fresh channel. Never replay a previous window's
         # replace-window (e.g. the local channel from before a server move).
         self._cursor = attached['cursor']
+        self.pending_window = attached.get('pending_window', False)
         self._events = threading.Thread(target=self._observe, name='helene-session-observer', daemon=True)
         self._events.start()
 
@@ -205,6 +248,11 @@ class SessionClient(Controller):
 
     def start(self):
         return self._request('start')
+
+    def window_ready(self):
+        if self.pending_window:
+            self._request('window_ready', {'observer': self.observer})
+            self.pending_window = False
 
     def status(self):
         return self._request('status')
@@ -234,12 +282,15 @@ class SessionClient(Controller):
         if self._detached.is_set():
             return
         self._detached.set()
+        result = None
         try:
-            self._request('detach', {'observer': self.observer}, timeout=3)
+            result = self._request('detach', {'observer': self.observer}, timeout=3)
         except (OSError, ValueError, RuntimeError):
             pass  # disposal made no claim about process exit
         if threading.current_thread() is not self._events:
             self._events.join(4)
+        if result and result.get('startup_rollback') is True:
+            self._wait_exit()
 
     def shutdown(self,*,owner_exit=True):
         try:
@@ -254,6 +305,12 @@ class SessionClient(Controller):
                 if process_state(self.descriptor)=='unknown' or time.monotonic()>=deadline:raise
                 time.sleep(.05)
             result={'session_exited':True,'already_exited':True}
+        self._wait_exit()
+        self.close()
+        result['session_exited']=True
+        return result
+
+    def _wait_exit(self):
         deadline=time.monotonic()+15
         while True:
             state=process_state(self.descriptor)
@@ -261,9 +318,6 @@ class SessionClient(Controller):
             if state=='unknown' or time.monotonic()>=deadline:
                 raise RuntimeError('Session shutdown is not confirmed; the exact owner is still live or unknown')
             time.sleep(.05)
-        self.close()
-        result['session_exited']=True
-        return result
 
     def retirement(self):return self._request('retirement_start')
 
@@ -275,11 +329,12 @@ def attach_migration(root, package, identity, event, origin='', agent='', browse
     return SessionClient(root,descriptor,event,origin,agent,browser_mode,session_job=identity)
 
 
-def attach(root, event, origin='', agent='', browser_mode=False, *, timeout=30, _launch_locked=False):
+def attach(root, event, origin='', agent='', browser_mode=False, *, timeout=30, _launch_locked=False,
+           window_start=False):
     """Rejoin exact owner or start once after proving the former birth absent."""
     from .config_transaction import transaction
     from .desktop_supervisor import JobChild
-    from .update_process import interpreter_for
+    from .update_process import interpreter_for, python_launch
     from . import session_exit
     root = Path(root).resolve()
     if os.environ.get('HELENE_RECOVERY_AUTOMATIC')=='1' and session_exit.requested(root):
@@ -288,30 +343,50 @@ def attach(root, event, origin='', agent='', browser_mode=False, *, timeout=30, 
     # A prepared clean startup keeps this exact fence from old-owner exit
     # through profile binding and admission. Kernel file locks are not recursive.
     with (nullcontext() if _launch_locked else transaction(target.with_name('desktop-session-launch'))):
+        if desktop_layout.portable(root):
+            # Two launchers can both finish setup before either one starts
+            # the owner. Bind the winner again under the actual launch lock.
+            from .portable_profile import bind_program
+            if target != control_path(root):
+                raise RuntimeError('Session location changed; reopen Hélène')
+            bind_program(root, launch_locked=True)
+            if target != control_path(root):
+                raise RuntimeError('Profile moved during session launch; reopen Hélène')
         descriptor = read(target)
         state = process_state(descriptor) if descriptor else 'absent'
         if state == 'unknown':
             raise RuntimeError('Earlier session owner identity is unknown; inspect it before starting another')
         if state == 'alive':
-            if Path(descriptor.get('program', '')).resolve() != root:
+            if not _same_program(root, descriptor):
                 raise RuntimeError('This data is still owned from another program folder; stop that owner before moving it')
             _rpc(descriptor, 'status', timeout=5)
         else:
             # Keep the former descriptor as evidence, not an authorization token.
             if descriptor:
                 write(target.with_name('desktop-session-previous.json'), descriptor)
-            child = JobChild.spawn([str(interpreter_for(root)), '-B', '-s',
-                str(root / 'app/localharness/session_host.py'), '--root', str(root)],
-                cwd=root, env=dict(os.environ), log=target.with_name('desktop-session.log'),
+            command = [str(interpreter_for(root)), '-B', '-s',
+                       str(root / 'app/localharness/session_host.py'), '--root', str(root)]
+            if window_start and desktop_layout.portable(root):
+                command.append('--window-start')
+            command, cwd = python_launch(command, root)
+            child = JobChild.spawn(command,
+                cwd=cwd, env=dict(os.environ), log=target.with_name('desktop-session.log'),
                 stopped=lambda:False)  # control endpoint may open under Stop; Controller cannot admit workers
             try:
                 deadline = time.monotonic() + timeout
                 while True:
                     descriptor = read(target)
-                    if descriptor.get('pid') == child.pid and process_state(descriptor) == 'alive':
+                    if (descriptor.get('pid') == child.pid and process_state(descriptor) == 'alive'
+                            and _same_program(root, descriptor)):
                         _rpc(descriptor, 'status', timeout=3)
-                        child.release()  # installation host now owns its own internal Jobs
-                        break
+                        if '--window-start' not in command:
+                            child.release()  # independent CLI or legacy host
+                            break
+                        # Keep the crash fuse through registration. A failed
+                        # first attach cannot leave an unattached new owner.
+                        client = SessionClient(root, descriptor, event, origin, agent, browser_mode)
+                        child.release()
+                        return client
                     if child.poll() is not None:
                         raise RuntimeError('Session host did not admit ownership; inspect desktop-session.log')
                     if time.monotonic() >= deadline:
@@ -325,11 +400,13 @@ def attach(root, event, origin='', agent='', browser_mode=False, *, timeout=30, 
 
 
 class Host:
-    def __init__(self, root, *, controller_factory=Controller, control_tree=None, migration_request=None):
+    def __init__(self, root, *, controller_factory=Controller, control_tree=None, migration_request=None,
+                 window_start=False):
         from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
         from socketserver import TCPServer
         import psutil
         self.root = Path(root).resolve()
+        extraction = _extraction(self.root) if desktop_layout.portable(self.root) else None
         self.path = (Path(control_tree).resolve()/'memory/.control/desktop-session.json'
                      if control_tree is not None else control_path(self.root))
         self.control_tree = Path(control_tree).resolve() if control_tree is not None else agents.find(self.root,agents.BASE_ID).tree.resolve()
@@ -343,6 +420,11 @@ class Host:
         self.events = deque(maxlen=512)
         self.sequence = 0
         self.owner = controller_factory(self.root, self.event)
+        self.window_gate = None
+        if window_start and extraction is not None and self.migration_request is None:
+            self.window_gate = self.owner.window_ready = threading.Event()
+            self.window_attached = False
+            self.startup_calls = 0
         self.owner.session_host = True
         self.owner.shutdown_session = self.request_exit
         self.owner.session_resuming = self._resuming
@@ -358,6 +440,8 @@ class Host:
             'generation': secrets.token_hex(24), 'token': secrets.token_urlsafe(32),
             'origin': f'http://127.0.0.1:{self.server.server_port}', 'observer_origins': [],
             'state': 'starting', 'started': time.time()}
+        if extraction is not None:
+            self.descriptor['extraction'] = extraction
 
     def publish(self, state=None):
         with self.lock:
@@ -457,9 +541,61 @@ class Host:
             pending=pending or active;observations[value['id']]=facts
         return pending,observations
 
+    def _rollback_window(self):
+        """Only a new, unconfirmed, unobserved, idle desktop can retire itself.
+
+        Called under the observer lock; latch admissions only. Host.run owns
+        actual teardown outside this lock. No Exit marker, no job cancellation.
+        """
+        gate = getattr(self, 'window_gate', None)
+        if (gate is None or gate.is_set() or not self.window_attached or self.startup_calls
+                or self.stop.is_set() or self.owner.transfer_lock.locked() or self.owner.resume_lock.locked()
+                or getattr(self.owner, 'update_job', None)
+                or (owner_stop.stopped() and self.descriptor['state'] != 'owner-stopped')
+                or any(process_state(row) not in ('absent', 'changed') for row in self.observers.values())):
+            return False
+        if not self.owner.update_watch_lock.acquire(blocking=False):
+            return False
+        try:
+            from . import desktop_update_request as jobs
+            for tree in {self.control_tree, *(row.tree for row in agents.roster(self.root))}:
+                job = jobs.status(tree)
+                if job.get('program') == str(self.root) and job.get('state') in jobs.ACTIVE | {'admitting'}:
+                    return False
+            self.stop.set()
+            self.owner.stop.set()  # the watcher cannot pick up work after this decision
+            return True
+        finally:
+            self.owner.update_watch_lock.release()
+
     def dispatch(self, action, args):
+        gate = getattr(self, 'window_gate', None)
+        if gate is not None and not gate.is_set() and action in (
+                'start', 'refresh', 'invoke', 'program_channel', 'resume_job', 'retirement_start'):
+            with self.lock:
+                self.startup_calls += 1
+            try:
+                return self._dispatch(action, args)
+            finally:
+                with self.lock:
+                    self.startup_calls -= 1
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         # Authenticated installation Exit must survive a deleted agent/stale job.
         if action=='exit':return self.exit(owner_exit=args.get('owner_exit') is not False)
+        if action == 'detach':
+            with self.lock:
+                self.observers.pop(args.get('observer'), None)
+                rollback = self._rollback_window()
+                if not rollback:self.publish()
+            return {'detached': True, 'owner_continues': not rollback, 'startup_rollback': rollback}
+        if action == 'window_ready':
+            with self.lock:
+                if self.window_gate is None or self.stop.is_set() or args.get('observer') not in self.observers:
+                    raise RuntimeError('Programme Exit is already in progress')
+                self.window_gate.set()
+            return {'ready': True}
         if self.stop.is_set() and action not in ('status','job_status','events','detach'):
             raise RuntimeError('Programme Exit is already in progress')
         if args.get('session_job'):
@@ -518,20 +654,19 @@ class Host:
                 if not identity.isalnum() or len(identity) > 64:
                     raise ValueError('Invalid observer identity')
                 with self.lock:
+                    if self.stop.is_set():
+                        raise RuntimeError('Programme Exit is already in progress')
                     if process_state(args) != 'alive':
                         raise ValueError('Observer process birth is not current')
                     self.observers[identity] = {'origin': origin, 'agent': selected,
                         'pid': args['pid'], 'birth': args['birth'],
                         'browser_mode': args.get('browser_mode') is True}
                     self.publish()
+                    self.window_attached = True
                     # Registration and subscription share the event producer's lock.
                     return {'generation': self.descriptor['generation'], 'pid': os.getpid(),
-                            'cursor': self.sequence}
-            if action == 'detach':
-                with self.lock:
-                    self.observers.pop(args.get('observer'), None)
-                    self.publish()
-                return {'detached': True, 'owner_continues': True}
+                            'cursor': self.sequence,
+                            'pending_window': self.window_gate is not None and not self.window_gate.is_set()}
             if action == 'events':
                 with self.lock:
                     return {'events': [row for row in self.events if row['seq'] > int(args.get('after') or 0)]}
@@ -669,7 +804,7 @@ class Host:
                 if session_exit.requested(self.root):raise InterruptedError('Owner exited the programme')
             else:
                 session_exit.clear_for_manual_start(self.root)
-            if self.migration_request is None:
+            if self.migration_request is None and self.window_gate is None:
                 self.owner.start()
             self.publish('running')
             if self.migration_request is None:
@@ -700,6 +835,9 @@ class Host:
                     self.owner.close()
                     self.publish('owner-stopped')
                     # Keep a control endpoint so explicit Resume can still act.
+                if self.window_gate is not None and not self.window_gate.is_set():
+                    with self.lock:
+                        self._rollback_window()  # lost detach or an actual window crash
         finally:
             original=sys.exc_info()[1]
             failures=[]
@@ -729,11 +867,15 @@ def main(argv=None):
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--control-tree',type=Path)
     parser.add_argument('--migration-request',type=Path)
+    parser.add_argument('--window-start', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--runtime-root',type=Path)
     parser.add_argument('--control',choices=('status','stop','pause','resume','exit'))
     args = parser.parse_args(argv)
     os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
     os.environ['HELENE_ROOT'] = str(args.root.resolve())
+    if desktop_layout.portable(args.root):
+        home = desktop_layout.home()
+        os.environ['HELENE_USER_DATA'] = str(home / 'data' if os.name == 'nt' else home)
     if args.control:
         descriptor=read(args.control_tree/'memory/.control/desktop-session.json') if args.control_tree else read(control_path(args.root))
         if descriptor.get('program')!=str(args.root.resolve()):raise ValueError('Selected host belongs to another program')
@@ -753,7 +895,8 @@ def main(argv=None):
     if args.runtime_root:
         from .source_admission import activate
         activate(args.runtime_root)
-    Host(args.root,control_tree=args.control_tree,migration_request=args.migration_request).run()
+    Host(args.root,control_tree=args.control_tree,migration_request=args.migration_request,
+         window_start=args.window_start).run()
     return 0
 
 

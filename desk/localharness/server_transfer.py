@@ -129,12 +129,16 @@ def status(config_path):
 
 def transfer_scope(config_path):
     """Read-only review before the move: what travels, external projects, what stays."""
-    from localharness.carry_scope import discover
+    from localharness.carry_scope import discover, home_exclusions
     found=discover(config_path)
     for item in found['roots']:
         item['links']=[{'path':link['path'],'target':link['target'],'error':link['error']} for link in item['links']]
         item['empty_directories']=len(item['empty_directories'])
     host=[{'path':path.rstrip('/'),'reason':'принадлежит этому компьютеру'} for path in carry.SKIP_PATHS]
+    for item in found['roots']:
+        if item['kind'] == 'data':
+            host.extend({'path':name.rstrip('/'),'reason':'настройки программы и другие агенты'}
+                        for name in home_exclusions(item['path']))
     host.append({'path':'*.log в корне данных','reason':'журналы процессов этого компьютера'})
     return {'ok':True,'scope':found,'host_exclusions':host}
 
@@ -535,6 +539,11 @@ def _run(raw,config_path:Path,program:Path):
             archive_root=receipt.parent/'server-transfer-archives'/secrets.token_hex(12)
             archive_root.mkdir(parents=True,mode=0o700)
             projects=chosen_projects(config_path,raw.get('projects') or [])
+            # A peer can leave before the next desktop restart. Establish its
+            # identity under the same writer leases as the outgoing snapshot.
+            from localharness import desktop_layout, portable_profile
+            if desktop_layout.portable(program):
+                portable_profile._identity(carry.tree_of(config_path,config), None, {}, strict=True)
             archive=Path(carry.export(config_path,archive_root/('agent-'+secrets.token_hex(12)+'.zip'),preserve_phone_lease=True,projects=projects,program=program)['archive'])
             # carry.export already recovered the database under both writer leases.
             _check_importer(roots)

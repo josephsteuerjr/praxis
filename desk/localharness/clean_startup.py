@@ -63,6 +63,8 @@ def _adopt_previous(program):
 
 def pending(program, operation=''):
     program = clean_update.plain(program)
+    from .desktop_layout import portable
+    if portable(program):return None  # Shared profiles never adopt or retire another extraction.
     path = clean_update.plain(program/'python-migration.json')
     if not operation and not path.exists():
         _adopt_previous(program)

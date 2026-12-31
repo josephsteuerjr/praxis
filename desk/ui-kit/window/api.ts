@@ -63,6 +63,7 @@ export interface ElectronBridge {
   presentation?: "miniapp";
   platform: string;
   minimizeOnClose?: boolean;
+  portableProfile?: boolean;
   invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
   win(action: "minimize" | "maximize" | "close"): void;
   /** Тон бумаги — оболочке, чтобы окно открывалось уже нужного цвета (look.ts). */

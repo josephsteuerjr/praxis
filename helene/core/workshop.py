@@ -40,6 +40,7 @@ import uuid
 from pathlib import Path
 
 import hands
+import hands_search
 import frame_language
 import rails
 import tool_report
@@ -87,8 +88,13 @@ def _slug(name: str) -> str:
     return re.sub(r"[\s-]+", "-", s) or "project"
 
 
-def _is_secret(p: Path) -> bool:
-    return False
+def _is_private(p: Path, private: tuple[Path, ...]) -> bool:
+    if not private:
+        return False
+    try:
+        return hands_search.private_path(p.resolve(), private)
+    except (OSError, RuntimeError):
+        return True
 
 
 def _resolve_read(path: str) -> Path | None:
@@ -130,7 +136,7 @@ def _resolve_read(path: str) -> Path | None:
             continue
     else:
         return None
-    return cand
+    return None if _is_private(cand, hands_search.private_roots(BASE)) else cand
 
 
 @frame_language.pinned
@@ -679,8 +685,10 @@ def _search_roots(base: Path) -> list[str]:
     if memory.is_dir() and not memory.is_symlink():
         order += sorted(f"memory/{c.name}" for c in memory.iterdir()
                         if c.is_dir() and not c.is_symlink() and not c.name.startswith(".") and c.name != "runs")
+    private = hands_search.private_roots(base)
     for c in sorted(base.iterdir(), key=lambda x: x.name):
-        if (c.is_dir() and not c.is_symlink() and c.name not in _SEARCH_FIRST and c.name != "memory"
+        if (not _is_private(c, private) and c.is_dir() and not c.is_symlink()
+                and c.name not in _SEARCH_FIRST and c.name != "memory"
                 and not c.name.startswith(".") and c.name not in _SKIP_DIRS):
             order.append(c.name)
     return list(dict.fromkeys(order))
@@ -837,8 +845,9 @@ def fs_ls(path: str = "") -> str:
         return frame_language.text('workshop.execute.85')
     tool_report.note(outcome="ok", target=str(p))
     out = []
+    private = hands_search.private_roots(BASE)
     for c in sorted(p.iterdir()):
-        if _is_secret(c):
+        if _is_private(c, private):
             continue
         mark = "/" if c.is_dir() else ""
         size = "" if c.is_dir() else frame_language.text('workshop.execute.86', v1=f'{c.stat().st_size}')
@@ -1007,13 +1016,11 @@ def send_file(path: str, caption: str = "", to: str = "") -> str:
 _MAP_CACHE: dict = {"key": None, "text": None}
 
 
-def _map_fingerprint(root: Path) -> str:
+def _map_fingerprint(root: Path, files: list[Path]) -> str:
     parts = [str(root)]
-    for p in sorted(root.rglob("*.py")):
-        if any(part in _SKIP_DIRS for part in p.parts):
-            continue
+    for p in files:
         try:
-            parts.append(f"{p.name}:{p.stat().st_mtime_ns}")
+            parts.append(f"{p.relative_to(root)}:{p.stat().st_mtime_ns}")
         except OSError:
             pass
     return "|".join(parts)
@@ -1035,13 +1042,14 @@ def code_map(scope: str = "self") -> str:
 
 @frame_language.pinned
 def _map_for_root(root: Path) -> str:
-    fp = (frame_language.language(), _map_fingerprint(root))
+    private = hands_search.private_roots(BASE)
+    files = sorted(p for p in hands_search.public_glob(root, '**/*.py', private)
+                   if not _SKIP_DIRS.intersection(p.parts) and not _is_private(p, private))
+    fp = (frame_language.language(), _map_fingerprint(root, files))
     if _MAP_CACHE["key"] == fp and _MAP_CACHE["text"]:
         return _MAP_CACHE["text"]
     out = []
-    for p in sorted(root.rglob("*.py")):
-        if any(part in _SKIP_DIRS for part in p.parts):
-            continue
+    for p in files:
         rel = p.relative_to(root)
         try:
             tree = ast.parse(p.read_text(encoding="utf-8", errors="ignore"))

@@ -15,12 +15,16 @@ import stat
 import sys
 import uuid
 
-from . import speech_protocol as ipc
+from . import desktop_layout, speech_protocol as ipc
 
 FORMAT = 'helene-component-pins.v1'
 PINS = '.helene-component-pins.json'
 ROOTS = ('components/xtts', 'components/whisper', 'voice', 'voice-xtts', 'components/windows-mcp')
 MODELS = ('xtts', 'whisper')
+
+
+class ComponentUnavailable(ValueError):
+    """The owner selection is intact, but its optional payload is missing."""
 
 
 def _plain(path):
@@ -31,8 +35,8 @@ def _plain(path):
     return path
 
 
-def root():
-    # Deliberate install-independent home, including for portable releases.
+def legacy_root():
+    # Non-desktop installs, including the shared server mount, stay here.
     if os.name == 'nt':
         base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local') / 'Helene'
     elif sys.platform == 'darwin':
@@ -42,15 +46,30 @@ def root():
     return _plain(base / 'component-store-v1')
 
 
-def pin_file(owner):
+def root(program=None):
+    # Model downloads and server connections have no explicit programme.
+    # Their package identity comes from the running code, not a saved path.
+    if program is None:
+        program = Path(__file__).resolve().parents[2]
+    if desktop_layout.portable(program):
+        return _plain(desktop_layout.state(program) / 'component-store-v1')
+    return legacy_root()
+
+
+def pin_file(owner, *, model=False):
+    if model:
+        return _plain(Path(owner) / PINS)
+    base = desktop_layout.state(owner)
+    if base != Path(owner):
+        return _plain(base / PINS)
     selected = os.environ.get('HELENE_COMPONENT_PROGRAM')
     if selected and Path(owner).absolute() == Path(selected).absolute():
         return _plain(Path(selected) / 'component-state' / PINS)
     return _plain(Path(owner) / PINS)
 
 
-def _pins(owner):
-    file = pin_file(owner)
+def _pins(owner, *, model=False):
+    file = pin_file(owner, model=model)
     if not file.exists(): return {'format': FORMAT, 'pins': {}}
     value = ipc.read(file)
     if value.get('format') != FORMAT or not isinstance(value.get('pins'), dict):
@@ -58,17 +77,22 @@ def _pins(owner):
     return value
 
 
-def _reference(ref):
+def _payload(ref):
     if not isinstance(ref, dict) or not isinstance(ref.get('identity'), str) or len(ref['identity']) != 64:
         raise ValueError('Invalid component reference')
     if any(c not in '0123456789abcdef' for c in ref['identity']):
         raise ValueError('Invalid component identity')
     store = _plain(Path(ref['store']))
-    selected = _plain(store / 'objects' / ref['identity'] / 'payload')
+    return _plain(store / 'objects' / ref['identity'] / 'payload')
+
+
+def _reference(ref):
+    selected = _payload(ref)
+    if not selected.is_dir() or not (selected.parent / 'receipt.json').is_file():
+        raise ComponentUnavailable('Pinned component unavailable')
     receipt = ipc.read(selected.parent / 'receipt.json')
-    if (receipt.get('identity') != ref['identity'] or receipt.get('compatibility') != ref.get('compatibility')
-            or not selected.is_dir()):
-        raise ValueError('Pinned component unavailable')
+    if receipt.get('identity') != ref['identity'] or receipt.get('compatibility') != ref.get('compatibility'):
+        raise ValueError('Pinned component unavailable: invalid receipt')
     return selected
 
 
@@ -82,8 +106,11 @@ def export_references(owner):
 
 
 def path(program, relative):
+    program = desktop_layout.program_for(program)
     relative = str(relative)
     if relative not in ROOTS: raise ValueError('Unknown component root')
+    if desktop_layout.portable(program) and (program / relative).is_dir():
+        return program / relative
     ref = _pins(program)['pins'].get(relative)
     if not ref:return Path(program)/relative
     expected=compatibility(program);actual=ref.get('compatibility') or {}
@@ -96,7 +123,7 @@ def path(program, relative):
 
 def model_path(tree, name):
     if name not in MODELS: raise ValueError('Unknown voice model')
-    ref = _pins(tree)['pins'].get('models/' + name)
+    ref = _pins(tree, model=True)['pins'].get('models/' + name)
     return _reference(ref) if ref else Path(tree) / 'models' / name
 
 
@@ -130,7 +157,9 @@ def compatibility(program=None):
 
 def _inventory(source):
     rows = {}
-    for directory, dirs, files in os.walk(source, followlinks=False):
+    def failed(error):
+        raise error
+    for directory, dirs, files in os.walk(source, followlinks=False, onerror=failed):
         base = Path(directory)
         for name in dirs:
             item = base / name
@@ -150,17 +179,24 @@ def _inventory(source):
     return rows
 
 
-def import_directory(source, *, program=None, store=None):
+def import_directory(source, *, program=None, store=None, original=None):
     """Import once, preserving source names; return reference + actual copy bytes.
 
     Same-volume hardlinks are solely the one-time import optimization. All
     subsequent consumers resolve the persistent directory without per-file work.
     """
-    source = _plain(source); store = _plain(store or root())
+    source = _plain(source); store = _plain(store or root(program))
     if not source.is_dir(): raise FileNotFoundError(source)
     if store.is_relative_to(source): raise ValueError('Component store overlaps source')
-    metadata = {'compatibility': compatibility(program), 'files': _inventory(source)}
-    installed=ipc.read(source/'installed.json')
+    detached = original is not None or (program is not None and source.is_relative_to(_plain(program))
+                                       and desktop_layout.portable(program))
+    # A store move must preserve the *original* runtime/ABI, not silently
+    # bless an old binary for the interpreter doing the migration.
+    if original is not None and _reference(original) != source:
+        raise ValueError('Component source changed during migration')
+    metadata = {'compatibility': original['compatibility'] if original is not None else compatibility(program),
+                'files': _inventory(source)}
+    installed=ipc.read(source/'installed.json') if original is None else {}
     recorded=installed.get('python')
     if isinstance(recorded,str):
         parts=recorded.split('.')
@@ -206,7 +242,11 @@ def import_directory(source, *, program=None, store=None):
                         valid_blob=(blob.stat().st_size==size and hashlib.file_digest(stream,'sha256').hexdigest()==expected
                             and (os.name!='posix' or blob.stat().st_mode & 0o111 == executable))
                     if not valid_blob:blob=blobs/(expected+'-'+uuid.uuid4().hex)
-                if not blob.exists():
+                if not blob.exists() and detached:
+                    # In-place extraction or a later write through the old
+                    # store must not mutate bytes in the new profile.
+                    shutil.copy2(src,blob);copied+=size
+                elif not blob.exists():
                     try:os.link(src.resolve(),blob)
                     except OSError:shutil.copy2(src,blob);copied+=size
                 try:os.link(blob,dst)
@@ -226,17 +266,100 @@ def pin(owner, relative, ref):
     if relative not in ROOTS and relative not in ('models/xtts', 'models/whisper'):
         raise ValueError('Unknown pin')
     _reference(ref)
-    owner = _plain(owner); owner.mkdir(parents=True, exist_ok=True)
-    selected = pin_file(owner)
+    owner = _plain(owner)
+    model = relative.startswith('models/')
+    selected = pin_file(owner, model=model)
     selected.parent.mkdir(parents=True, exist_ok=True)
     with ipc._queue_lock(selected.parent):
-        value = _pins(owner)
+        value = _pins(owner, model=model)
         previous = value['pins'].get(relative)
         if previous and previous != ref:
             # Keep rollback dependency identities even after an explicit install.
             value.setdefault('retained', []).append({'root': relative, 'reference': previous})
         value['pins'][relative] = ref
-        ipc.write(pin_file(owner), value)
+        ipc.write(selected, value)
+
+
+def _move_pins(owner, destination, moved, *, model=False):
+    file = pin_file(owner, model=model)
+    if not file.is_file():
+        return
+    with ipc._queue_lock(file.parent):
+        document = _pins(owner, model=model)
+        changes = False
+        for name, old in list(document['pins'].items()):
+            if not isinstance(old, dict) or not isinstance(old.get('store'), str):
+                raise ValueError('Invalid component reference')
+            current = Path(old['store']) == destination
+            if current:
+                # Large inventories belong to the component's own check,
+                # not to each ordinary startup of an already moved profile.
+                source = _payload(old)
+                if source.is_dir() and (source.parent / 'receipt.json').is_file():
+                    continue
+            if not current and Path(old['store']) != legacy_root():
+                raise ValueError('Unrecognized component store; keep the original profile for recovery')
+            try:
+                source = _reference(old)
+            except ComponentUnavailable as exc:
+                # An optional cache may already have been removed. Keep its
+                # receipt for recovery without blocking the rest of the app.
+                document.setdefault('retained', []).append(
+                    {'root': name, 'reference': old, 'unavailable': str(exc)})
+                del document['pins'][name]
+            else:
+                if current:
+                    continue
+                key = old['identity']
+                if key not in moved:
+                    moved[key], _ = import_directory(source, store=destination, original=old)
+                document['pins'][name] = moved[key]
+            changes = True
+        if changes:
+            ipc.write(file, document)
+
+
+def migrate_pins(program):
+    """Rehome selected dependencies at idle bind; no cache scan on later starts.
+
+    Each pin document is replaced atomically only after verified import. Old
+    objects and historical rollback records are untouched. A restart can pick
+    up between agents or after the import but before publishing its new pin.
+    """
+    if not desktop_layout.portable(program):
+        return
+    from .agents import _write_config
+    from .carry_voice import retain_sample
+    from .config_transaction import transaction
+    from .essential_backup import configs, load, tree_path
+    destination = root(program)
+    moved = {}
+    _move_pins(program, destination, moved)
+    for config in configs(program):
+        if not config.is_file():
+            continue
+        value = load(config)
+        if value.get('mode') == 'remote' or not value.get('tree'):
+            continue
+        tree = tree_path(config, value)
+        if not tree.is_dir() or not tree.is_relative_to(desktop_layout.home()):
+            continue
+        _move_pins(tree, destination, moved, model=True)
+        # A previous release may have expanded a model-relative personal
+        # sample into the old store, even a generation no longer selected.
+        voice = value.get('voice')
+        raw = voice.get('tts_reference') if isinstance(voice, dict) else None
+        if not raw or not Path(raw).is_absolute() or not Path(raw).is_relative_to(legacy_root()):
+            continue
+        source = _plain(raw)
+        if not source.is_file():
+            continue  # Keep a missing owner selection recoverable as configured.
+        sample = retain_sample(tree, source)
+        with transaction(config):
+            if load(config) != value:
+                raise ValueError('Voice settings changed during component migration')
+            voice['tts_reference'] = str(sample)
+            _write_config(config, value)
 
 
 def preserve(previous, current):
@@ -300,7 +423,7 @@ def preserve_models(previous, current):
     results = []
     for name in MODELS:
         relative = 'models/' + name
-        ref = _pins(previous)['pins'].get(relative)
+        ref = _pins(previous, model=True)['pins'].get(relative)
         if ref:
             _reference(ref); result = {'copied_bytes': 0, 'reused': True}
         else:
@@ -313,8 +436,8 @@ def preserve_models(previous, current):
     return results
 
 
-def cache():
-    destination = _plain(root() / 'archives')
+def cache(program=None):
+    destination = _plain(root(program) / 'archives')
     destination.mkdir(parents=True, exist_ok=True)
     return destination
 

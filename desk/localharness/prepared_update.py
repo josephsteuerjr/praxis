@@ -86,6 +86,16 @@ def _prepare(root, row, previous):
             if row['cancel'].is_set():
                 raise InterruptedError('Automatic update preparation was disabled')
         download = updates.update_download(SimpleNamespace(root=root, prefetch_only=True, prefetch_progress=still_wanted), url, digest)
+        from .desktop_layout import portable
+        if portable(root):
+            # The cache contains downloads only, never a hidden executable
+            # copy. Extraction goes straight to the visible release volume,
+            # including when the profile lives on a different drive.
+            still_wanted()
+            with _guard:
+                row.update(state='ready', latest=latest, sha256=digest, url=url,
+                           cache=Path(download['path']), generation=None, archives=[], proofs={})
+            return
         cache = program_state.directory(root, 'prefetch') / 'incoming'
         archives = [download, *download['components']]
         generation = uuid.uuid4().hex
@@ -117,6 +127,7 @@ def _prepare(root, row, previous):
 
 
 def _owns_cache(row):
+    if row['generation'] is None:return row['cache'].is_file()
     return package_notice.read(row['cache']/'generation.json').get('generation')==row['generation'] and (row['cache']/'Helene').is_dir()
 
 

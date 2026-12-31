@@ -9,6 +9,7 @@ import zipfile
 
 from . import source_merge as merge
 from .package_notice import read, write
+from .program_state import operation_root
 
 
 def seal(program):
@@ -82,22 +83,20 @@ def preflight(old, new, *, notify=True):
     from .app_migration import discover
     from . import source_update
     old, new = Path(old).resolve(), Path(new).resolve()
-    carrier=new/'code-transition-plan.json'
+    carrier=operation_root(new)/'code-transition-plan.json'
     if carrier.exists():
         import json
         previous=json.loads(carrier.read_text(encoding='utf8'))
         if not isinstance(previous,dict) or previous.get('format')!='helene-code-plan.v1':raise ValueError('Existing update protocol is unreadable or incompatible')
     else:previous={}
     found = discover(old)
-    sources = list(dict.fromkeys(str(Path(row['code']).resolve()) for row in found['agents']
-                                if row['value'].get('mode') != 'remote'))
+    local = [row for row in found['agents'] if row['value'].get('mode') != 'remote']
+    sources = list(dict.fromkeys(str(Path(row['code']).resolve()) for row in local))
     incoming = merge.inventory(new / 'tree')
     from . import update_source
     source_choice=update_source.selected(old,new)
     exe = merge.executable(new, old)
     # Work/evidence belong to persistent selected data, never replaceable app/UI.
-    root = Path(found['agents'][0]['tree']).resolve() / 'memory/.source-updates'
-    root.mkdir(parents=True, exist_ok=True)
     plans = []
     from . import update_composition
     shared_repair = update_composition.shared(new)['changed']
@@ -108,11 +107,13 @@ def preflight(old, new, *, notify=True):
         if (source_choice or {}).get('require_review'):raise ValueError('Для ревью сохранённых правок нужен локальный профиль')
         if app_source is not None:raise ValueError('Сохранение правок оболочки требует локального агента для совмещения и проверки')
         return {'state': 'ready', 'plans': []}
+    root = Path(local[0]['tree']).resolve() / 'memory/.source-updates'
+    root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='baseline-', dir=root) as temporary:
         base = baseline(old, Path(temporary), sources)
         base_files = merge.inventory(base)
         for source in sources:
-            agent = next(row for row in found['agents'] if str(Path(row['code']).resolve()) == source)
+            agent = next(row for row in local if str(Path(row['code']).resolve()) == source)
             plan_root = Path(agent['tree']).resolve() / 'memory/.source-updates'
             plan_root.mkdir(parents=True, exist_ok=True)
             local_files = merge.inventory(source)
@@ -162,7 +163,7 @@ def preflight(old, new, *, notify=True):
         'require_review':bool((source_choice or {}).get('require_review')),'choice':source_choice,
         'sources':sources,'incoming':incoming,'plans':plans}
     if direct:record['direct_update']=direct_update.FORMAT
-    write(new/'code-transition-plan.json',record)
+    write(operation_root(new)/'code-transition-plan.json',record)
     if not direct:
         shared=update_composition.shared(new,plans)
         if not shared['consistent']:
@@ -173,7 +174,7 @@ def preflight(old, new, *, notify=True):
                     request_path=source_update.path(operation['tree']);request=read(request_path)
                     if request.get('id')==operation['id'] and request.get('state')=='ready':
                         request.update(state='pending',tries=0,retry_at=0);write(request_path,request)
-            write(new/'code-transition-plan.json',record)
+            write(operation_root(new)/'code-transition-plan.json',record)
     pending = [row for row in plans if row['state'] != 'ready']
     blocked = [row for row in pending if row['state'] in {'needs_attention', 'cancelled'}]
     message = ('Панель обновления требует внимания; старая версия сохранена. ' +
@@ -205,7 +206,7 @@ def validate(new):
     checkpoint()
     from .app_migration import discover
     from . import source_update
-    record = read(Path(new) / 'code-transition-plan.json')
+    record = read(operation_root(new) / 'code-transition-plan.json')
     if not record:
         return
     if record.get('format')=='helene-clean-code-plan.v1':
@@ -244,7 +245,7 @@ def validate(new):
             raise ValueError('Local code changed before applying the update; retry')
         if source_update.requires_gate(plan, row['directory']):
             source_update.validate_ready(row['directory'])
-    if (Path(new).parent / 'compound-overlay.json').exists():
+    if (update_composition.overlay_path(new)).exists():
         update_composition.selected_files(new)
 
 
@@ -307,7 +308,9 @@ def prepare(old, new, note, *, progress=None):
         receipts.append({'source': str(original), 'selected':str(target), 'directory': str(directory),
                          'commits': plan['commits'], 'merged_commit': plan['merged_commit'],
                          'previous_files':plan['files']['local'],'git_signature':git_signature(original/'.git')})
-    for config in configs(new):
+    from .desktop_layout import portable as shared_profile
+    # Only the application which actually starts may rebind a shared roster.
+    for config in (() if shared_profile(new) else configs(new)):
         if not config.is_file():
             continue
         value = load(config)
@@ -320,9 +323,9 @@ def prepare(old, new, note, *, progress=None):
                 check_transition(data, data, new, selected[prior])
         write(config, value)
     if portable:
-        record=read(new/'code-transition-plan.json')
+        record=read(operation_root(new)/'code-transition-plan.json')
         record['selected_upstream']={path.relative_to(new).as_posix():merge.inventory(path) for path in selected.values()}
-        write(new/'code-transition-plan.json',record)
+        write(operation_root(new)/'code-transition-plan.json',record)
     else:_keep_upstream(new)
-    write(new / 'code-transition.json', {'format': 'helene-code-transition.v2', 'merges': receipts})
-    note['code_transition'] = str(new / 'code-transition.json')
+    write(operation_root(new) / 'code-transition.json', {'format': 'helene-code-transition.v2', 'merges': receipts})
+    note['code_transition'] = str(operation_root(new) / 'code-transition.json')

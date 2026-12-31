@@ -86,10 +86,10 @@ def status(program):
                 progress=job_status(program, 'windows-mcp'), restart_required=False)
 
 
-def fetch(row, progress=None):
+def fetch(row, progress=None, *, program=None):
     from .component_store import cache
     from .python_updates import _download
-    target = cache() / (row['sha256'][:12] + '-' + row['name'])
+    target = cache(program) / (row['sha256'][:12] + '-' + row['name'])
     if target.is_file():
         with target.open('rb') as source:
             valid = target.stat().st_size == row['size'] and hashlib.file_digest(source, 'sha256').hexdigest() == row['sha256']
@@ -145,12 +145,13 @@ def install(program, progress=None):
     def report(**value):
         if progress:
             progress(value)
-    with transaction(Path(program) / '.helene/windows-mcp-install'):
+    from .program_state import root as state_root
+    with transaction(state_root(program, create=False) / 'windows-mcp-install'):
         archives = []
         for index, row in enumerate(rows):
             report(stage='downloading', asset=row['name'], files_done=index, total_files=len(rows))
-            archives.append(fetch(row, progress))
-        parent = root() / 'staging'
+            archives.append(fetch(row, progress, program=program))
+        parent = root(program) / 'staging'
         parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='windows-mcp-', dir=parent) as temporary:
             home = Path(temporary)

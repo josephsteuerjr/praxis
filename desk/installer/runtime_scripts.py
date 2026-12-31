@@ -17,7 +17,7 @@ def make_portable(runtime):
         if not separator or not re.fullmatch(rb'#![^\r\n]+/python(?:[0-9.]+)?\r?',line):continue
         # This standard shell/Python polyglot always chooses its sibling Python.
         # The program's no-symlink distribution policy keeps dirname sufficient.
-        prefix=b'#!/bin/sh\n\'\'\'exec\' "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/python3" -s "$0" "$@"\n\' \'\'\'\n'
+        prefix=b'#!/bin/sh\n\'\'\'exec\' "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/python3" -B -s "$0" "$@"\n\' \'\'\'\n'
         rewritten=prefix+body
         compile(rewritten,str(script),'exec',dont_inherit=True)
         script.write_bytes(rewritten)

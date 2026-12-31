@@ -1,3 +1,10 @@
+# 4.0.0
+
+- Desktop ZIPs once again run the code you opened. Quit Hélène completely, extract a compatible ZIP outside `~/Helene` and start it there. No second installation decides which build runs. Replacing the program does not undo changes to the profile or merge edits to the old code.
+- Desktop settings and agent registrations now live in `~/Helene/desktop`, alongside the rest of the profile under `~/Helene` (`%USERPROFILE%\Helene` on Windows). Back up the whole profile while Hélène is stopped. Save source edits separately before discarding any edited program folder.
+- **Upgrading from 3.10:** if the old updater places 4.0 inside the hidden installation, Hélène shows transfer status before starting the agent, creates a program folder in Downloads and restarts from there. Use that folder for later launches. A manually extracted ZIP runs where you open it. First launch checks for `~/.praxis-desktop`, preserves and verifies local data before removing the old installation, and stops if it cannot establish a safe migration. Do not remove that folder manually if migration fails. Do not unpack over an older installation.
+- Life compatibility still matters: use only builds that support the profile’s storage format. The [3.10 notes](docs/SQL-AND-RETURNS.md) describe Life indexing, Activity and transfers. The working-copy instructions **below** describe 3.10 only.
+
 # 3.10.0
 
 - On the first eligible desktop start, Life builds and verifies a persistent SQLite index before handling messages. The red progress bar shows work done, not time remaining. An update trial defers the switch. If preparation fails before activation and the file reader is still valid, you can request a retry for the next start. A damaged active database does not silently revert to older files. Normal reopens can reuse verified work. The separate Activity index remains temporary.

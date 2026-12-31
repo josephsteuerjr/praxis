@@ -173,7 +173,10 @@ def install(app):
             native.Close()
 
         def closing(sender, event):
-            if event.CloseReason == CloseReason.UserClosing and not app.exiting and not app.relaunch:
+            # A broken renderer cannot offer Exit. Let Alt+F4 actually close
+            # an unconfirmed window and release its provisional session.
+            if (event.CloseReason == CloseReason.UserClosing and not app.exiting and not app.relaunch
+                    and getattr(getattr(app,'host',None),'pending_window',False) is not True):
                 native.Hide()
                 event.Cancel = True
 

@@ -9,36 +9,97 @@ import json
 import os
 import sys
 import time
+from pathlib import Path, PurePath
 
 
 def valid_glob(mask):
     # A glob is a selector *within* its root, never a second path resolver.
-    import pathlib
-    return (bool(mask) and not pathlib.PurePath(mask).is_absolute()
+    return (bool(mask) and not PurePath(mask).is_absolute()
             and ".." not in mask.split("/") and "\\" not in mask)
 
 
-def scoped_file(name, root):
+def private_roots(base):
+    """The runner supplies HELENE_CONFIG; contained scripts get only a file policy.
+
+    Only legacy POSIX main shares a home with the desktop and peers. The fixed
+    stop latch is under data/ even for the new, split profile.
+    """
+    config = os.environ.get('HELENE_CONFIG')
+    if config:
+        home = Path(config).parent.parent
+        if Path(config) == home / 'desktop' / 'helene.json':
+            latch = home / 'data' / 'owner-stop.json'
+            if base.resolve() == home:
+                return (home / 'desktop', home / 'agents', home / '.desktop-download.json', latch)
+            if base.resolve() == home / 'data':
+                return (latch,)
+    policy = os.environ.get('PRAXIS_HAND_FILE_POLICY')
+    return tuple(map(Path, json.loads(policy).get('private', ()))) if policy else ()
+
+
+def private_path(path, private):
+    """Absolute directory boundaries, not names to suppress in every project."""
+    for root in private:
+        if path.is_relative_to(root):
+            return True
+        # On case-insensitive APFS, resolve() preserves the caller's spelling.
+        if sys.platform == 'darwin' and len(path.parts) >= len(root.parts):
+            prefix = Path(*path.parts[:len(root.parts)])
+            if str(prefix).casefold() == str(root).casefold():
+                try:
+                    if prefix.samefile(root):
+                        return True
+                except FileNotFoundError:
+                    continue
+    return False
+
+
+def public_glob(base, pattern, private):
+    """Prune the private top level before glob descends into other profiles."""
+    if private_path(base, private):
+        return
+    if not any(root.parent == base and root.name in ('desktop', 'agents') for root in private):
+        yield from base.glob(pattern)
+        return
+    parts = Path(pattern).parts
+    if not parts or pattern.endswith('/'):
+        return  # Only files are consumed.
+    first, *rest = parts
+    while first == '**' and rest and rest[0] == '**':
+        rest.pop(0)
+    if first == '**' and rest:
+        # ** can match zero directories, or consume one visible directory.
+        yield from public_glob(base, '/'.join(rest), private)
+    for child in base.glob('*' if first == '**' else first):
+        if private_path(child, private):
+            continue
+        if not rest:
+            yield child
+        if (rest or first == '**') and not child.is_symlink() and child.is_dir():
+            yield from child.glob(pattern if first == '**' else '/'.join(rest))
+
+
+def scoped_file(name, root, private=()):
     """Allow file links only to this resolved root; never traverse directory links.
 
     Explicit root links were resolved by the caller. Implicit directory links (even
     in-root ones) are excluded to avoid cycles/duplicate subtrees in every route.
     This is a stable-tree scope contract, not a race-proof OS sandbox.
     """
-    import pathlib
-    path, base = pathlib.Path(name), pathlib.Path(root).resolve()
+    path, base = Path(name), Path(root).resolve()
     try:
         path.relative_to(base)
         if any(parent.is_symlink() for parent in path.parents if parent != base
                and base in parent.parents):
             return False
-        path.resolve().relative_to(base)
-        return path.is_file()
+        target = path.resolve()
+        target.relative_to(base)
+        return not private_path(target, private) and path.is_file()
     except (OSError, ValueError, RuntimeError):
         return False
 
 
-def collect(start, recursive, mask, skip_dirs, budget, deadline, scope_root=None):
+def collect(start, recursive, mask, skip_dirs, budget, deadline, scope_root=None, private=()):
     """Файлы под маску, предсказуемым порядком. -> (пути, упёрлись ли в срок)."""
     found = []
     stack = [start]
@@ -47,6 +108,8 @@ def collect(start, recursive, mask, skip_dirs, budget, deadline, scope_root=None
             return found, True
         folder = stack.pop()
         try:
+            if private and private_path(Path(folder), private):
+                continue
             with os.scandir(folder) as listing:
                 entries = sorted(listing, key=lambda entry: entry.name)
         except OSError:
@@ -57,7 +120,7 @@ def collect(start, recursive, mask, skip_dirs, budget, deadline, scope_root=None
                 if entry.is_dir(follow_symlinks=False):
                     if recursive and entry.name not in skip_dirs:
                         nested.append(entry.path)
-                elif scoped_file(entry.path, scope_root or start) and fnmatch.fnmatchcase(entry.name, mask):
+                elif scoped_file(entry.path, scope_root or start, private) and fnmatch.fnmatchcase(entry.name, mask):
                     found.append(entry.path)
                     if len(found) >= budget:
                         return found, False
@@ -87,7 +150,8 @@ def search(request):
                 "hits": [f"{p}:{n}: {text}" for p, n, text in result["rows"]],
                 "out_of_time": result["stop"] == "time", "too_large": result["too_large"]}
     files, out_of_time = collect(root, glob.startswith("**/"), glob.rsplit("/", 1)[-1],
-                                 frozenset(request["skip_dirs"]), int(request["budget"]), deadline, request.get("scope_root", root))
+                                 frozenset(request["skip_dirs"]), int(request["budget"]), deadline,
+                                 request.get("scope_root", root), tuple(map(Path, request.get('private', ()))))
     files.sort()
     needle = literal.encode("utf-8")
     hits = []
@@ -124,14 +188,13 @@ def search(request):
 def walk(request):
     """Регулярка или составная маска: ленивый обход с потолками мастерской и потолком размера.
 
-    `re` и `pathlib` подключаются только здесь: литерал запускают десятками за один обход дома."""
-    import pathlib
+    `re` подключается только здесь: литерал запускают десятками за один обход дома."""
     import re
 
     if not valid_glob(request["glob"]):
         return {"ok": False, "msg": "плохая маска: только относительная внутри корня, без .."}
-    base = pathlib.Path(request["root"]).resolve()
-    scope = pathlib.Path(request.get("scope_root", base)).resolve()
+    base = Path(request["root"]).resolve()
+    scope = Path(request.get("scope_root", base)).resolve()
     rx = re.compile(request["pattern"])
     cap, scan_cap, limit = int(request["cap"]), int(request["scan_cap"]), int(request["max_bytes"])
     seconds = float(request["seconds"])
@@ -139,7 +202,8 @@ def walk(request):
     skip_dirs = frozenset(request["skip_dirs"])
     rows, files_seen, scanned, too_large, stop = [], 0, 0, 0, ""
     try:
-        for path in base.glob(request["glob"]):
+        private = tuple(map(Path, request.get('private', ())))
+        for path in public_glob(base, request["glob"], private):
             scanned += 1
             if scan_cap > 0 and scanned > scan_cap:
                 stop = "scan"
@@ -152,7 +216,7 @@ def walk(request):
                 rel = path.relative_to(base)
                 # Exclusions apply within this traversal, not to its ancestors
                 # (nor to the filename). Scope can span home budget partitions.
-                if not scoped_file(path, scope) or skip_dirs.intersection(rel.parts[:-1]):
+                if not scoped_file(path, scope, private) or skip_dirs.intersection(rel.parts[:-1]):
                     continue
                 if request["skip_runs"] and rel.parts[:2] == ("memory", "runs"):
                     continue

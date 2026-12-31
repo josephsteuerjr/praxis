@@ -12,7 +12,7 @@ from . import source_merge as merge, update_composition as composition
 
 
 def _marker(new):
-    return Path(new).parent/'portable-app-publication.json'
+    return composition.overlay_path(new).with_name('portable-app-publication.json')
 
 
 def _copy(source, destination, expected, *, temporary_root):
@@ -74,7 +74,7 @@ def recover(new):
         if marker.exists():
             raise ValueError('Unreadable app publication intent; incoming folder retained')
         return False
-    overlay = read(new.parent/'compound-overlay.json')
+    overlay = read(composition.overlay_path(new))
     if (intent.get('format') != 'helene-portable-app-publication.v1'
             or intent.get('program') != str(new) or intent.get('overlay') != overlay):
         raise ValueError('App publication intent identity changed')
@@ -105,7 +105,7 @@ def publish(new):
     files = composition.selected_files(new)
     if not files:
         return
-    overlay = read(new.parent/'compound-overlay.json')
+    overlay = read(composition.overlay_path(new))
     base, desired, _ = _inputs(new, overlay)
     actual = composition.app_inventory(new/'app')
     if actual == desired:

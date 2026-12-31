@@ -43,7 +43,7 @@ from pathlib import Path
 # Desktop and server supervisors launch this file directly, from the profile directory.
 _harness_dir = Path(__file__).resolve().parent
 sys.path[:0] = [str(_harness_dir), str(_harness_dir.parent)]
-from localharness import boot, machine_words, product_notices
+from localharness import boot, desktop_layout, machine_words, product_notices
 import body
 import botapi
 import telegram_inputs
@@ -89,7 +89,7 @@ _speaker = "владелец"
 _title = "Hélène"
 _agent_name = "Агент"
 _tree: Path | None = None
-#: Корень установки (где helene.json) — сторож испытания обновления живёт там (1.2.5).
+#: The selected agent's config home (incl. kit-birth.json), NOT the program.
 _install_root: Path | None = None
 #: Старт процесса — её `sleep.due` не будит сон раньше десяти минут после него.
 _STARTED_AT = time.time()
@@ -4098,6 +4098,16 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
     return replayed
 
 
+def _agent_code(program: Path, config_path: Path, cfg: dict, default="../../live") -> Path:
+    # An external config can have last been saved by a different extraction.
+    # The desktop always runs the core accompanying this runner. Server and
+    # development installs retain their configured source selection.
+    if desktop_layout.portable(program):
+        return program / 'tree'
+    code = Path(cfg.get('code') or default)
+    return code if code.is_absolute() else (config_path.parent / code).resolve()
+
+
 def main() -> None:
     global _desk, _desks, _bot, _speaker, _title, _agent_name, _tree, _deliver_unspoken, _mode, _continuity, _alarms, _forge_events, _install_root
     from localharness import runner_startup
@@ -4117,22 +4127,28 @@ def main() -> None:
     # `app/localharness`), потом уже паспорт рядом с конфигом.
     parser.add_argument("--host-version", default="")
     args = parser.parse_args()
+    # A Win32 long-path launch may spell the script with an extended prefix;
+    # configuration and runtime identity use the same logical program path.
+    program = desktop_layout.Path(__file__).resolve().parents[2]
     if args.check_extensions:
         import contextlib
         import extensions
-        data_dir = Path(args.data or (Path(args.config).resolve().parent / "data" if args.config else "data"))
+        if not args.data and not args.config and desktop_layout.portable(program):
+            args.config = str(desktop_layout.state(program) / 'helene.json')
+        data_dir = Path(args.data or "data")
         passport = (args.host_version.strip()
                     or _read_passport(Path(__file__).resolve().parents[2])
                     or _read_passport(Path(args.config).resolve().parent if args.config else data_dir.parent))
         # 25.09 (ревью V3 F4): та же среда, что при живой загрузке — дерево движка в sys.path
         # (расширение вправе `import memory_life`), иначе совместимое расширение = отказ.
-        tree_dir = Path(__file__).resolve().parents[2] / "tree"
+        tree_dir = program / "tree"
         if args.config:
             from essential_backup import load
-            configured = load(Path(args.config))
-            tree_dir = Path(configured.get('code') or tree_dir)
-            if not tree_dir.is_absolute():
-                tree_dir = Path(args.config).resolve().parent / tree_dir
+            config = Path(args.config).resolve()
+            configured = load(config)
+            if not args.data:
+                data_dir = config.parent / (configured.get('tree') or 'data')
+            tree_dir = _agent_code(program, config, configured, tree_dir)
         if tree_dir.is_dir():
             sys.path.insert(0, str(tree_dir))
         # Код расширений печатает в stdout что хочет (отладочный print на импорте —
@@ -4250,10 +4266,8 @@ def main() -> None:
         log.error("папка данных не готова: %s", exc)
         raise SystemExit(3)
 
-    code_raw = str(cfg.get("code") or "../../live")
-    code_dir = Path(code_raw)
-    if not code_dir.is_absolute():
-        code_dir = (config_path.parent / code_dir).resolve()
+    code_dir = _agent_code(program, config_path, cfg)
+    runtime_root = program if desktop_layout.portable(program) else config_path.parent
     runner_startup.phase(tree, 'code', selected_code=code_dir)
     if not (code_dir / "agent.py").is_file():
         # Дерево — это и есть харнесс. Без него нечего запускать, и подменять её ход
@@ -4311,7 +4325,7 @@ def main() -> None:
     # (`computer.enabled`); выключена — только строка в журнал. Токены живут
     # в памяти этого процесса, в среду не кладутся (шапка body.py).
     try:
-        body.launch(config_path.parent, tree, cfg)
+        body.launch(runtime_root, tree, cfg)
     except Exception:
         log.exception("тело не поднялось — рука окон откажет словами")
     # Голос — ДО импорта дерева: `media_audio` читает `PRAXIS_STT_*` из среды,
@@ -4384,7 +4398,6 @@ def main() -> None:
         _desk_control()
         from localharness.self_review_integration import Integration
         global _self_review
-        program = Path(__file__).resolve().parents[2]
         _self_review = Integration(tree, code_dir, program, forge, config_path, agent).install()
     except Exception:
         log.exception("self-review unavailable; application startup remains independent")
@@ -4404,8 +4417,7 @@ def main() -> None:
     try:
         import fence
         runner_startup.phase(tree, 'sandbox')
-        fence.install(agent, tree, cfg, config_path=config_path,
-                      program_root=Path(__file__).resolve().parents[2])
+        fence.install(agent, tree, cfg, config_path=config_path, program_root=program)
     except Exception:
         log.exception("песочница не поднялась — руки без ограды")
     # Рука окон — ПОСЛЕ ограды: тело живёт снаружи контейнера, а разрешение
@@ -4417,14 +4429,14 @@ def main() -> None:
         log.exception("рука computer не подключена к телу")
     try:
         from localharness import windows_mcp_access
-        windows_mcp_access.install(agent, tree, cfg, config_path, Path(__file__).resolve().parents[2],body_module=body)
+        windows_mcp_access.install(agent, tree, cfg, config_path, program,body_module=body)
     except Exception:
         log.exception("Windows MCP не подключён к сеансу приложения")
     # Рука shell — словами этого компьютера (1.2.3): описание дерева говорит «контейнер,
     # /app», и агент на чистой установке решил, что живёт в Linux.
     try:
         import shell_words
-        shell_words.install(agent, tree, config_path.parent)
+        shell_words.install(agent, tree, runtime_root)
     except Exception:
         log.exception("описание руки shell осталось серверным")
     # Руки серверного издания (host_ctl, server_*, restart_mailbot…) — снимаются (1.2.5):
@@ -4470,7 +4482,7 @@ def main() -> None:
     # агент. Сбой одного — причина в журнал и в снимок, остальное живёт.
     try:
         import extensions
-        extensions.install(agent, tree, cfg, host_version=_read_passport(config_path.parent))
+        extensions.install(agent, tree, cfg, host_version=_read_passport(runtime_root))
     except Exception:
         log.exception("расширения не поднялись — агент без своих тулов владельца")
     # Рука брокера — ПОСЛЕ ограды: она закрывает свои файлы обмена от контейнера,
@@ -4618,11 +4630,10 @@ def main() -> None:
     threading.Thread(target=warm_local_history, name="history-prefetch", daemon=True).start()
     _start_supervisor(tree)
     observing_package = not updates.on_server()
+    package = program if (program/'helene-build.json').is_file() else runtime_root
     if observing_package:
         try:
-            program=Path(__file__).resolve().parents[2]
-            if not (program/'helene-build.json').is_file(): program=config_path.parent
-            observing_package = updates.package_notice.observe(tree,program,cfg) is False
+            observing_package = updates.package_notice.observe(tree,package,cfg) is False
         except Exception:
             log.exception('версия пакета не записалась — проверка обновления пока не назначена')
     _warm_voice_models(cfg)
@@ -4716,7 +4727,7 @@ def main() -> None:
                 log.exception("изменение контекста пока не показано владельцу")
             try:
                 if observing_package:
-                    observing_package = updates.package_notice.observe(tree,program,cfg) is False
+                    observing_package = updates.package_notice.observe(tree,package,cfg) is False
                 if not observing_package:
                     _update_report_due()
             except Exception:

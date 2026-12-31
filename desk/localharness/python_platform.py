@@ -84,4 +84,6 @@ def desktop_argv(program, arguments=()):
     if sys.platform=='darwin' and '--browser' not in arguments and bundle.is_file():
         return [str(bundle),*arguments]
     python=program/('runtime/pythonw.exe' if sys.platform=='win32' else 'runtime/bin/python3')
-    return [str(python),str(program/'app/python_app.py'),*arguments]
+    from localharness.desktop_layout import portable
+    flags = ['-B'] if portable(program) else []
+    return [str(python),*flags,str(program/'app/python_app.py'),*arguments]

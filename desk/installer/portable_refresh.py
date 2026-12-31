@@ -24,6 +24,7 @@ from portable_zip import (PREFIX, Entry, Package, copy_records, digest, encoded,
 from portable_sources import (FRONTS, application, build_frontends, compose_core,
                               checked, identities, public, scan, sealed, verify_frontends)
 from windows_archive_entry import bootstrap_matches
+from release_guide import DESKTOP_DELIVERY
 
 PLATFORMS = ('windows', 'macos', 'debian', 'fedora')
 
@@ -280,7 +281,10 @@ def _metadata(p, source, core, origins, version, platform, donor_sha, front, bun
             raise ValueError('Missing distribution carrier: ' + name)
         value.update(version=version, local_candidate=re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version) is None)
         if name == 'python-app.json':
-            value.update(delivery='portable', portable_seed='helene-desktop-seed.v1', verification_bundle_sha256=bundle_sha)
+            if value.get('server'):
+                raise ValueError('A server cannot be a desktop donor')
+            value.pop('portable_seed', None)  # 3.10 donors must not redirect a 4.x launch.
+            value.update(DESKTOP_DELIVERY, verification_bundle_sha256=bundle_sha)
         p.put_value(name, value)
     downloads = p.value('app/component-downloads.json')
     if not isinstance(downloads, dict):
@@ -390,7 +394,7 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
             rel = name[len(PREFIX):]
             top = rel.split('/')[0].casefold()
             if (top in {'data', 'agents', 'backups', 'logs', 'downloads', '.git', 'profile', 'memory', 'code', 'workspace'}
-                    or top in {'.helene', 'bootstrap-seed.json', 'portable-program.json', 'data-relocation.json',
+                    or top in {'.helene', '.praxis-desktop', 'desktop', 'bootstrap-seed.json', 'portable-program.json', 'data-relocation.json',
                                'kit-birth.json', 'agent-default.json', 'window-preferences.json'}
                     or top in {'auth.json', 'credentials.json', '.env', 'local_auth'}
                     or top.startswith('.env.') and top != '.env.example'):
@@ -481,8 +485,7 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
         if platform=='macos':
             _macos_bootstrap(p, source, version)
         if platform in ('debian','fedora') and p.value('python-app.json').get('target')=='linux-x86_64':
-            # The donor predates the disposable launcher. Disable bytecode
-            # creation before even importing the seed's standard library.
+            # Use this extraction and suppress bytecode before Python starts.
             from python_posix_bundle import launcher
             p.put(PREFIX+'helene',Entry(launcher('linux-x86_64').encode(), '100755'))
         if (source / "release/README.md").is_file():
@@ -524,6 +527,10 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
 def verify_archive(path, report):
     with zipfile.ZipFile(path) as reader:
         p = Package(reader)
+        metadata = p.value('python-app.json', {})
+        if (metadata.get('server') or 'portable_seed' in metadata or
+                any(metadata.get(key) != value for key, value in DESKTOP_DELIVERY.items())):
+            raise ValueError('Desktop archive does not select the portable profile')
         if any(name[len(PREFIX):].split('/')[0].casefold() in {
                 'helene.json', 'source-admission-state.json', 'python-migration.json', 'owner-stop.json'}
                 for name in p.names()):

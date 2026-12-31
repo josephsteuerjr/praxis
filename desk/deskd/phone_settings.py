@@ -224,13 +224,18 @@ def prepare(config,changes):
         modes.apply(result,installed=False)
     return result
 
+def _installation(path):
+    from localharness.desktop_layout import program_for
+    peer = path.parent.parent.name == 'agents'
+    return program_for(path.parents[2] if peer else path.parent), (path.parent.name if peer else None)
+
 def _owner(path,tree):
     from localharness import session_host,agents
-    root=path.parent.parent.parent if path.parent.parent.name=='agents' else path.parent
+    root,peer=_installation(path)
     descriptor=session_host.read(session_host.control_path(root))
     if descriptor.get('program')!=str(root) or session_host.process_state(descriptor)!='alive':
         raise SettingsError('Действующий сеанс программы не подтвердился. Обнови подключение.',503)
-    identity=agents.BASE_ID if path.parent==root else path.parent.name
+    identity=peer or agents.BASE_ID
     agent=agents.find(root,identity)
     if agent is None or agent.config.resolve()!=path or agent.tree.resolve()!=tree.resolve():raise SettingsError('Настройки относятся к другому агенту',409)
     return descriptor,identity
@@ -247,7 +252,7 @@ def subscription(body=None):
     path=readers.config_path()
     if path is None:raise SettingsError('Настройки агента недоступны',503)
     path=Path(path).resolve();config,_=read_snapshot(path)
-    root=path.parent.parent.parent if path.parent.parent.name=='agents' else path.parent
+    root,_=_installation(path)
     tree=readers.tree();agent=SimpleNamespace(config=path,tree=tree)
     installed=standalone_relay.executable(root,config).is_file()
     if os.environ.get('HELENE_SUPERVISOR') == 'serverboot':

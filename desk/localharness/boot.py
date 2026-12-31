@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Подача конфига продукта её дереву: раскладка, ручки среды, мозг.
 
-Один принцип владельца — ПОЛНАЯ КОНФИГУРИРУЕМОСТЬ — и один файл настроек рядом с exe
+Один принцип владельца — ПОЛНАЯ КОНФИГУРИРУЕМОСТЬ — и один файл настроек на агента
 (`helene.json`). Дерево агента конфигурируется 321 env-ручкой и своим `memory/llm.json`;
 здесь ровно шов между ними: продукт кладёт значения ТУДА, где дерево их и читает,
 вместо второй реализации тех же решений.
@@ -36,8 +36,10 @@ from pathlib import Path
 
 # Both packaged first-start and the transplanted runner use this module.
 if __package__:
+    from . import desktop_layout
     from .language_settings import frame_language as _frame_language
 else:
+    import desktop_layout
     from language_settings import frame_language as _frame_language
 
 log = logging.getLogger("frame.boot")
@@ -243,6 +245,18 @@ def soul_text(cfg: dict) -> str:
                     _SOUL_CANON)
         canon = _SOUL_FALLBACKS.get(_frame_language(cfg), _SOUL_FALLBACK)
     return _names(canon, cfg)
+
+
+def config_for_tree(tree: Path) -> Path:
+    """Direct CLI helpers without --config: never guess a portable peer's settings."""
+    program = _RESOURCES.parent.parent
+    if not desktop_layout.portable(program):
+        return tree.parent / 'helene.json'
+    from localharness import agents
+    matches = [a.config for a in agents.roster(program) if a.tree.resolve() == tree.resolve() and a.config.is_file()]
+    if len(matches) != 1:
+        raise LayoutError('No unique desktop profile for this data tree; pass --config explicitly')
+    return matches[0]
 
 
 def read_config_text(path: Path) -> str:
@@ -521,11 +535,23 @@ def _import_self_model():
     ложилась, кадр жил с дырой. Кандидаты: код рядом с папкой программы (поставка:
     `<корень>/tree`), дерево разработки (`../live`), и явный HELENE_CODE.
     """
+    root = _RESOURCES.parent.parent
+    packaged = desktop_layout.portable(root)
+    if packaged:
+        # Birth runs before runner._load_tree. In a portable package neither
+        # HELENE_CODE nor a sibling live/ may choose an older self model.
+        source = root / 'tree'
+        if not (source / 'self_model.py').is_file():
+            return None
+        if sys.path[:1] != [str(source)]:
+            sys.path.insert(0, str(source))
     try:
         import self_model  # noqa: WPS433 — из tree/
         return self_model
-    except ImportError:
-        root = _RESOURCES.parent.parent
+    except ImportError as exc:
+        if packaged:
+            log.warning("запись о себе: self_model не импортируется (%s)", exc)
+            return None
         for cand in (os.environ.get("HELENE_CODE") or "", root / "tree", root.parent / "live"):
             cand = Path(cand) if cand else None
             if cand and (cand / "self_model.py").is_file():
@@ -640,7 +666,7 @@ _IGNORE_MUST = ("memory/", "relay/", "telegram/", "body/", "models/", ".desktop-
                 "retained-assets/", "backups/")
 
 
-def _top_up_ignore(path: Path) -> list[str]:
+def _top_up_ignore(path: Path, required=_IGNORE_MUST) -> list[str]:
     """Дописать в существующий `.gitignore` то, чего в нём не хватает.
 
     Файл не переписывается целиком намеренно: агент дописывает в него своё, и
@@ -651,7 +677,7 @@ def _top_up_ignore(path: Path) -> list[str]:
     except OSError:
         return []
     have = {line.strip() for line in text.splitlines()}
-    missing = [item for item in _IGNORE_MUST if item not in have]
+    missing = [item for item in required if item not in have]
     if not missing:
         return []
     head = ("\n# Дописано продуктом: этих строк не было, а без них в снимки правок\n"
@@ -738,6 +764,56 @@ def _agent_email(cfg: dict) -> str:
     return f"{slug or 'agent'}@helene.local"
 
 
+def _profile_ignore(tree: Path, program: Path | None = None) -> tuple[str, ...]:
+    if not desktop_layout.portable(program or _RESOURCES.parent.parent):
+        return ()
+    profile = desktop_layout.home().resolve()
+    # Panic can precede a first launch. Its local latch always lives under
+    # ~/Helene/data, including for a pre-4.0 POSIX primary at ~/Helene.
+    stop = ('owner-stop.json', 'owner-stop.json.resume-*', '.private-*')
+    if tree.resolve() == profile:
+        return ('/desktop/', '/agents/', '/.desktop-download.json', *('/data/' + name for name in stop))
+    if tree.resolve() == profile / 'data':
+        return tuple('/' + name for name in stop)
+    return ()
+
+
+def _verify_profile_git(tree: Path, exe: Path, rules: tuple[str, ...]) -> None:
+    # Ignore rules cannot protect tracked files and a later user-supplied
+    # negation could override an earlier exclusion. Don't drop their index.
+    import subprocess
+    names = [entry.strip('/') for entry in rules]
+    try:
+        exposed = subprocess.run([str(exe), '-C', str(tree), 'ls-files', '--cached', '--others',
+                                  '--exclude-standard', '--', *names], capture_output=True,
+                                 timeout=120, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LayoutError(f'Cannot verify profile exclusions in {tree}: {exc}') from exc
+    if exposed.returncode or exposed.stdout:
+        raise LayoutError(f'Private desktop or agent folders not excluded from Git in {tree}')
+
+
+def protect_profile_git(tree: Path, program: Path | None = None) -> tuple[str, ...]:
+    """Apply desktop-only exclusions before publishing settings or taking snapshots."""
+    rules = _profile_ignore(tree, program)
+    if not rules:
+        return ()
+    path = tree / '.gitignore'
+    try:
+        if path.is_symlink():
+            raise ValueError('linked .gitignore')
+        if not path.exists():
+            path.write_text(_GIT_IGNORE, encoding='utf-8', newline='\n')
+        _top_up_ignore(path, rules)
+        if not set(rules).issubset(path.read_text(encoding='utf-8').splitlines()):
+            raise ValueError('missing profile exclusions')
+    except (OSError, ValueError) as exc:
+        raise LayoutError(f'Cannot exclude private desktop settings from {path}: {exc}') from exc
+    if (tree / '.git').exists() and (exe := git_ready()) is not None:
+        _verify_profile_git(tree, exe, rules)
+    return rules
+
+
 def seed_git(tree: Path, cfg: dict) -> bool:
     """Личный репозиторий агента в дереве данных — один раз, при рождении дома.
 
@@ -756,17 +832,19 @@ def seed_git(tree: Path, cfg: dict) -> bool:
     """
     import shutil
     import subprocess
+    profile_rules = protect_profile_git(tree)
     existing = (tree / ".git").exists()
     # Тот же ответ, что у `arm_git`: заглушка Apple без Command Line Tools —
     # это не git, и звать её отсюда значило бы открыть диалог посреди раскладки.
-    if git_ready() is None:
+    exe = git_ready()
+    if exe is None:
         log.warning("личный git агента не заведён: git не найден ни в поставке "
                     "(runtime/git), ни в системе")
         return False
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(tree), *args], capture_output=True,
+        return subprocess.run([str(exe), "-C", str(tree), *args], capture_output=True,
                               text=True, encoding="utf-8", errors="replace",
                               timeout=120, creationflags=flags)
 
@@ -825,13 +903,17 @@ def seed_git(tree: Path, cfg: dict) -> bool:
             ("commit", "-q", "--no-verify", "-m", "день ноль: дом собран"),
         )
         for step in steps:
+            if profile_rules and step[0] == 'add':
+                _verify_profile_git(tree, exe, profile_rules)
             done = git(*step)
             if done.returncode != 0:
                 said = (done.stderr or done.stdout or "").strip()[:300]
                 raise OSError(f"git {' '.join(step[:2])}: {said}")
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, LayoutError) as exc:
         log.warning("личный git агента не заведён: %s", exc)
         shutil.rmtree(tree / ".git", ignore_errors=True)
+        if isinstance(exc, LayoutError):
+            raise
         return False
     return True
 

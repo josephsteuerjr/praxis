@@ -143,8 +143,10 @@ def _producer(command, new, directory, cancel, log):
         'cancel':str(cancel),'log':str(log),'command_sha256':hashlib.sha256(json.dumps(command).encode()).hexdigest()}
     write(directory/'coordinator-process.json',intent)
     command=[*command,'--invocation',invocation,'--producer-log',str(log)]
+    from localharness.update_process import python_launch
+    command,cwd=python_launch(command,new)
     with log.open('ab') as output:
-        process=subprocess.Popen(command,cwd=new,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT,
+        process=subprocess.Popen(command,executable=command[0],cwd=cwd,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),start_new_session=os.name!='nt')
     import psutil
     descriptor={**intent,'pid':process.pid,'birth':psutil.Process(process.pid).create_time(),'state':'running'}
@@ -314,7 +316,8 @@ def _shared_batch_ready(directory, operation, observation=None):
         direct_update.require_ready(directory)
         return True
     new = Path(operation['coordinator']['program'])
-    plans = read(new / 'code-transition-plan.json').get('plans', [])
+    from localharness.program_state import operation_root
+    plans = read(operation_root(new) / 'code-transition-plan.json').get('plans', [])
     # Waiting is reconciliation, not approval. Compare actual editable app bytes
     # only; full frozen/runtime/receipt validation still runs at every gate.
     candidates = [Path(row['directory']) / 'compound/app' for row in plans]
@@ -413,7 +416,7 @@ def review(old, new, plans, progress=None, cancelled=None):
         log = new.parent / ('source-review-' + token + '.log')
         if progress:
             progress.phase('code', message='Подготавливаю совмещение кода')
-        command = [str(interpreter_for(new)), '-s', str(new / 'app/localharness/source_update_host.py'),
+        command = [str(interpreter_for(new)), '-B', '-s', str(new / 'app/localharness/source_update_host.py'),
                    '--old', str(old), '--new', str(new), '--directory', str(directory), '--cancel', str(cancel)]
         process, cancel, log = _producer(command, new, directory, cancel, log)
         producers.append({'process': process, 'directory': directory, 'cancel': cancel,

@@ -1502,7 +1502,7 @@ function backupCard(draft: Config): HTMLElement {
 
 function transferCard(draft: Config, posix = false): HTMLElement {
   const box = el("div");
-  if (electron?.shell === 'python' && platformOf(electron) === 'linux') {
+  if (electron?.shell === 'python' && electron.portableProfile === false && platformOf(electron) === 'linux') {
     const migrate = button(uiText("ui.ui.kit.window.views.settings.frame.2131646a7a"), 'quiet', () => {
       const dialog = paperDialog(uiText("ui.ui.kit.window.views.settings.frame.9aae280ba1"));
       dialog.body.append(el('p', '', uiText("ui.ui.kit.window.views.settings.frame.b4d49323aa")));
@@ -1516,9 +1516,12 @@ function transferCard(draft: Config, posix = false): HTMLElement {
   // Команда обратного импорта — путём питона ЭТОЙ системы (runtime/python.exe
   // против runtime/bin/python3): подсказка, которую копируют в консоль, обязана
   // работать как есть.
+  // Resolve the main settings on the destination, not the exporting computer.
+  const config = electron?.portableProfile
+    ? '"$HOME/Helene/desktop/helene.json"' : 'helene.json';
   const importCmd = posix
-    ? uiText("ui.ui.kit.window.views.settings.frame.0438fd0ca1")
-    : uiText("ui.ui.kit.window.views.settings.frame.e801cd084c");
+    ? uiText("ui.ui.kit.window.views.settings.frame.0438fd0ca1", {config})
+    : uiText("ui.ui.kit.window.views.settings.frame.e801cd084c", {config});
   const exportOut = el("span", "receipt");
   const exportBtn = button(uiText("ui.ui.kit.window.views.settings.frame.a340373cb7"), "quiet", async () => {
     exportBtn.disabled = true;
@@ -1545,7 +1548,8 @@ function transferCard(draft: Config, posix = false): HTMLElement {
   const details = el("details");
   details.append(el("summary", "field-label", uiText("ui.ui.kit.window.views.settings.frame.709c03fe68")),
     el("p", "field-hint", uiText("ui.ui.kit.window.views.settings.frame.c7ce599cdd")),
-    el("p", "field-hint", uiText("ui.ui.kit.window.views.settings.frame.5e8dfa0906", {p0: String(importCmd)})));
+    el("p", "field-hint", uiText("ui.ui.kit.window.views.settings.frame.5e8dfa0906")),
+    el("code", "mono", importCmd));
   box.append(steps, exportRow, details);
 
   // --- окно к харнессу на сервере

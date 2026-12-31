@@ -330,6 +330,7 @@ def other_rooms_digest(exclude_chat_id=None, max_rooms=6, per_room_lines=3, budg
     return "\n".join(out).strip()
 
 import workshop
+import hands_search
 import catalog_families
 import windows_mcp_tools
 from catalog_families import PROPOSAL_TOOL, PROJECT_TOOL, MEMORY_GRAPH_TOOL, PYTHON_TOOL, RUN_COMMAND_TOOL, CODE_QUERY_TOOL
@@ -6244,6 +6245,11 @@ def tool_computer(action: str, path: str = "", caption: str = "", command: str =
 
 def tool_code_query(op: str, root: str = "home", path: str = "", name: str = "",
                     module: str = "", limit: int = 40, cursor: str = "") -> str:
+    private = hands_search.private_roots(BASE)
+    if private and isinstance(root, str) and isinstance(path, str) and not root.startswith('task:'):
+        folder = BASE if root == 'home' else Path(root)
+        if (workshop._is_private(folder, private) or workshop._is_private(folder / path, private)):
+            return json.dumps({'error': 'path_outside_root', 'complete': False})
     return json.dumps(forge.forge_intelligence.code_query(
         op, root, path, name, module, limit, cursor, home=BASE), ensure_ascii=False)
 
@@ -7636,6 +7642,7 @@ def tool_clear_owner_marks(action: str = "list", path: str = "") -> str:
     марок не переписывается вовсе.
     """
     roots = []
+    private = hands_search.private_roots(BASE)
     if str(path or "").strip():
         rel = str(path).strip().replace("\\", "/").lstrip("/")
         if ".." in rel.split("/"):
@@ -7645,14 +7652,16 @@ def tool_clear_owner_marks(action: str = "list", path: str = "") -> str:
             base.resolve().relative_to(BASE.resolve())
         except ValueError:
             return frame_language.text('run.result.mark_outside')
+        if workshop._is_private(base, private):
+            return frame_language.text('run.result.mark_outside')
         if not str(base).endswith(".md") or not base.is_file():
             return frame_language.text('run.result.mark_file', path=rel)
         roots = [base]
     else:
         for group in _OWNER_MARK_GROUPS:
             folder = BASE / group
-            if folder.is_dir():
-                roots.extend(sorted(folder.rglob("*.md")))
+            if folder.is_dir() and not workshop._is_private(folder, private):
+                roots.extend(sorted(p for p in folder.rglob("*.md") if not workshop._is_private(p, private)))
     found: list[tuple[Path, list[str]]] = []
     for file in roots:
         try:

@@ -71,7 +71,7 @@ class FirstStartWindow(Application):
             self.publish({'stage':'ready','label':'Открываем агента'});return result
         if command=='first_open':
             if self.opening:return {'opening':True}
-            if not self.flow.ready(self.root,self.places) or not self.flow.agent_exists(self.places.data):
+            if not self.flow.ready(self.root,self.places) or not self.flow.configured(self.root,self.places):
                 raise NativeValueError('first_ready','Сначала заверши создание агента')
             self.opening=True
             if sys.platform!='win32':
@@ -81,7 +81,9 @@ class FirstStartWindow(Application):
             try:
                 # A fresh launcher owns normal window readiness. No migration
                 # job, observation receipt or previous supervisor participates.
-                process=subprocess.Popen([str(self.root/'helene.exe')],cwd=self.root,
+                from localharness.update_process import python_launch
+                command,cwd=python_launch([str(self.root/'helene.exe')],self.root)
+                process=subprocess.Popen(command,executable=command[0],cwd=cwd,
                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                     creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 if process.wait(timeout=100):raise NativeRuntimeError('first_start_unconfirmed','Обычное окно не подтвердило запуск')
@@ -113,7 +115,9 @@ class FirstStartWindow(Application):
 
 def main(root,*,places=None,flow=first_start):
     import webview
-    root=Path(root).resolve();app=FirstStartWindow(root,places or flow.Places.current(),flow);app.serve()
+    root=Path(root).resolve()
+    if places is None:places=first_start.places_for(root) if flow is first_start else flow.Places.current(root)
+    app=FirstStartWindow(root,places,flow);app.serve()
     try:
         webview.settings['DRAG_REGION_SELECTOR']='.brand'
         webview.settings['DRAG_REGION_DIRECT_TARGET_ONLY']=True

@@ -10,6 +10,8 @@ def run_check(command, staged, log):
     if os.name != 'nt':
         return subprocess.run(command, cwd=staged, capture_output=True, timeout=90)
     from .desktop_process import JobChild
+    from .update_process import python_launch
+    command, staged = python_launch(command, staged)
     log.write_bytes(b'')
     child = JobChild.spawn(command, cwd=staged, env=dict(os.environ, PYTHONIOENCODING='utf-8'),
                            log=log, stopped=lambda: False)
@@ -39,7 +41,7 @@ def check(previous, staged, *, force=False):
     for agent in agents:
         report_path = staged.parent / ('extensions-check-' + str(len(reports)) + '.json')
         report_path.unlink(missing_ok=True)
-        result = run_check([str(runtime), '-X', 'utf8', '-s', str(runner), '--check-extensions',
+        result = run_check([str(runtime), '-B', '-X', 'utf8', '-s', str(runner), '--check-extensions',
             '--config', agent['config'], '--data', agent['tree'], '--host-version', version,
             '--extension-report', str(report_path)],
             staged, staged.parent / ('extensions-check-' + str(len(reports)) + '.log'))

@@ -562,7 +562,7 @@ def check(data_dir: Path, *, host_version: str = "", config_path=None) -> dict:
     _HOOKS.clear()
     # 25.09 (ревью V3 F4): репетиция гоняла код без `tree()` и `config()` — совместимое по
     # документации расширение (`api.tree() / "memory"`, `api.config()["telegram"]`) получало
-    # отказ в обновлении. Папка данных известна (data_dir), конфиг лежит рядом с ней;
+    # отказ в обновлении. Папка данных известна (data_dir), конфиг выбираем по агенту;
     # scrub — внутри PluginAPI. Агента на репетиции по-прежнему нет.
     data_dir = Path(data_dir)
     cfg: dict = {}
@@ -574,7 +574,7 @@ def check(data_dir: Path, *, host_version: str = "", config_path=None) -> dict:
             import boot as _boot           # движок: localharness на sys.path
         except ImportError:
             from . import boot as _boot    # стенды: пакет localharness
-        raw = json.loads(_boot.read_config_text(Path(config_path) if config_path else data_dir.parent / "helene.json"))
+        raw = json.loads(_boot.read_config_text(Path(config_path) if config_path else _boot.config_for_tree(data_dir)))
         cfg = raw if isinstance(raw, dict) else {}
     except (OSError, ValueError, ImportError):
         cfg = {}

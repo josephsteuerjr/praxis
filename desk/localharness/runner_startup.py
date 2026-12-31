@@ -38,12 +38,13 @@ def take_memory_upgrade():
 def committed_program(program):
     """Neither a data move nor first enrollment may invalidate rollback."""
     # new_app_started is a window acknowledgement, still subject to rollback.
-    note = _receipt(program/'python-migration.json')
+    from .program_state import operation_root, operation_private
+    note = _receipt(operation_root(program)/'python-migration.json')
     if note is not None and (not note.get('startup_proof') or
                              note.get('state') not in ('completed', 'retirement_incomplete')):
         return False
     # A Windows archive can have a five-minute trial *without* a migration note.
-    trial = _receipt(program/'.helene/retirement.json')
+    trial = _receipt(operation_private(program)/'retirement.json')
     if trial is None:
         return True
     if trial.get('state') != 'completed':

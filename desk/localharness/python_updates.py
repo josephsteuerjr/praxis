@@ -423,6 +423,12 @@ def await_admission(child, staging, target, timeout=15, *, receipt_name=None):
 def _update_install(owner,path,forceExtensions=False,sourceMode=None):
     archive=Path(path).resolve(strict=True)
     from . import program_state
+    from .desktop_layout import portable
+    desktop=portable(owner.root)
+    if desktop:
+        from .authored_baseline import mode
+        sourceMode=mode(owner.root,sourceMode)
+    folder_switch=sourceMode=='clean' or desktop
     folder=program_state.directory(owner.root,'downloads')
     if archive.suffix.lower()!='.zip' or not archive.is_file():
         raise ValueError('Choose a Hélène update ZIP')
@@ -432,17 +438,17 @@ def _update_install(owner,path,forceExtensions=False,sourceMode=None):
         destination=Path(job['staging'])
     else:
         destination=(program_state.staging(owner.root,operation,folder_switch=True)
-                     if sourceMode=='clean' else program_state.staging(owner.root,operation))
+                     if folder_switch else program_state.staging(owner.root,operation))
     if job and job.get('release_move') is not None:
-        if sourceMode!='clean' or not job.get('staging'):
+        if not folder_switch or not job.get('staging'):
             raise ValueError('Durable update staging identity differs')
         destination=program_state.resume_release(owner.root,destination,operation,job['release_move'])
     if program_state.temporary_stage(owner.root,destination):
         if destination.name not in ('.helene-update-'+operation,'Helene-update-'+operation):
             raise ValueError('Durable update staging identity differs')
-    elif sourceMode!='clean' or program_state.release_operation(owner.root,destination)!=operation:
+    elif not folder_switch or program_state.release_operation(owner.root,destination)!=operation:
         raise ValueError('Durable update staging identity differs')
-    if sourceMode=='clean':
+    if folder_switch:
         from .clean_update import roots
         roots(owner.root,destination/'Helene')
     receipt_path=program_state.helper_directory(destination/'Helene')/'extraction.json'
@@ -509,9 +515,12 @@ def _update_install(owner,path,forceExtensions=False,sourceMode=None):
                 verified.update(_extract(item,destination,progress,verify=sourceMode!='clean'))
         extraction={'archive_sha256':job['archive_sha256'],'verified':verified} if job else None
         scratch=destination
-        if sourceMode=='clean':
+        if folder_switch:
             from .python_platform import require_runtime
             require_runtime(destination/'Helene',owner.root)
+            if desktop != portable(destination/'Helene'):
+                from .portable_update import MANUAL
+                raise ValueError(MANUAL)
             destination=program_state.release_stage(owner.root,destination,operation,owner=owner,extraction=extraction)
         if job:
             if destination==scratch:
@@ -526,6 +535,8 @@ def _update_install(owner,path,forceExtensions=False,sourceMode=None):
 
 def _prepare_handoff(owner,destination,verified,progress,forceExtensions,sourceMode=None):
     new_root=destination/'Helene'
+    from . import portable_update
+    desktop=portable_update.selected(owner.root,new_root)
     _wait_pause(owner,progress,source_mode=sourceMode)
     if sourceMode=='clean':
         if forceExtensions:raise ValueError('Incompatible-extension override is obsolete')
@@ -541,7 +552,8 @@ def _prepare_handoff(owner,destination,verified,progress,forceExtensions,sourceM
             bind_incoming(job,new_root);checkpoint(owner,job,phase='preparing',staging=str(destination))
         with installation_lock(owner.root):
             clean_update.choose(owner.root,new_root)
-            prepare_install(owner.root,new_root,progress=progress,
+            if desktop:portable_update.prepare(owner.root,new_root,progress,mode='clean')
+            else:prepare_install(owner.root,new_root,progress=progress,
                 attached_data=getattr(owner,'migration_data',None),folder_switch=True)
         _wait_pause(owner,progress,source_mode='clean')
         return _launch_handoff(owner,destination,new_root,interpreter_for(new_root),progress)
@@ -568,11 +580,13 @@ def _prepare_handoff(owner,destination,verified,progress,forceExtensions,sourceM
     from python_migrate import installation_lock
     from .python_source_updater import prepare_install
     with installation_lock(owner.root):
-        prepare_install(owner.root,new_root,verified=verified,progress=progress,
+        if desktop:portable_update.prepare(owner.root,new_root,progress,mode='preserve')
+        else:prepare_install(owner.root,new_root,verified=verified,progress=progress,
                         attached_data=getattr(owner,'migration_data',None))
         if review_binding is not None:
             from .package_notice import read
-            final = read(new_root / 'code-transition-plan.json')
+            from .program_state import operation_root
+            final = read(operation_root(new_root) / 'code-transition-plan.json')
             if [(row['source'], row['directory']) for row in final['plans']] != review_binding:
                 raise ValueError('Состав обновления изменился после ревью. Старая версия остаётся открытой.')
     return _launch_handoff(owner, destination, new_root, interpreter, progress)
@@ -643,7 +657,7 @@ def prepare_code(old,new_root,progress,sourceMode=None,forceExtensions=False,can
             with provide(old,new_root):
                 return _prepare_code(old,new_root,progress,sourceMode,forceExtensions,cancelled,require_review,resolution_owner)
     except AgentResolutionUnavailable:
-        write(Path(new_root)/'source-resolution-unavailable.json',update_source.identity(old,new_root))
+        write(update_source.unavailable(new_root),update_source.identity(old,new_root))
         raise
 
 
@@ -679,7 +693,7 @@ def _prepare_code(old,new_root,progress,sourceMode=None,forceExtensions=False,ca
                        else preflight(old, new_root, notify=False))
     except AgentResolutionUnavailable:
         from .package_notice import write
-        write(new_root/'source-resolution-unavailable.json',update_source.identity(old,new_root))
+        write(update_source.unavailable(new_root),update_source.identity(old,new_root))
         raise
     review_binding = None
     if source_plan['state'] != 'ready':
@@ -769,10 +783,12 @@ def _launch_handoff(owner, destination, new_root, interpreter, progress):
     from .program_state import helper_directory
     # The clean switch keeps the new programme, unlike the disposable overlay.
     scratch = helper_directory(new_root)
-    helper = scratch / 'python_source_updater.py'
-    shutil.copy2(new_root/'app/localharness/python_source_updater.py',helper)
+    from .desktop_layout import portable
+    helper = new_root/'app/localharness/python_source_updater.py'
+    if not portable(new_root):
+        helper = Path(shutil.copy2(helper,scratch/'python_source_updater.py'))
     admission_name='updater-admitted-'+uuid.uuid4().hex+'.json'
-    argv=[str(interpreter),str(helper),'--old',str(owner.root),'--new',str(new_root),
+    argv=[str(interpreter),*(['-B'] if portable(new_root) else []),str(helper),'--old',str(owner.root),'--new',str(new_root),
           '--pid',str(os.getpid()),'--staging',str(destination),
           '--admission-name',admission_name]
     job = getattr(owner, 'update_job', None)

@@ -64,10 +64,11 @@ int main(int argc,char **argv){
         /* App Translocation: macOS ran a read-only copy of the bundle alone. The original
            folder was resolved above when the OS could map it; this is the fallback. */
         if(strstr(folder,"/AppTranslocation/"))
-            return fail("macOS открыл Hélène из временной копии без соседних папок runtime и app. Перемести всю папку Helene из «Загрузок» (например, в свою папку пользователя) и открой Helene.app оттуда.");
+            return fail("macOS открыл Hélène из временной копии без соседних папок runtime и app. Перемести всю папку Helene из «Загрузок» в отдельную папку вне ~/Helene и открой Helene.app оттуда.");
         return fail("Не найден код программы рядом с Hélène. Распакуй всю папку Helene вместе с runtime и app. Если они уже рядом, перемести полную папку из Загрузок и открой Start Helene.command.");
     }
     setenv("PYTHONHOME",runtime,1);unsetenv("PYTHONPATH");
+    setenv("PYTHONDONTWRITEBYTECODE","1",1);
     void *handle=dlopen(library,RTLD_NOW|RTLD_GLOBAL);if(!handle)return fail(dlerror());
     int (*run)(int,char **)=dlsym(handle,"Py_BytesMain");if(!run)return fail("В комплекте нет совместимого Python.");
     char *code="import os,runpy,sys;os.environ.pop('PYTHONHOME',None);entry=sys.argv.pop(1);sys.path.insert(0,os.path.dirname(entry));runpy.run_path(entry,run_name='__main__')";

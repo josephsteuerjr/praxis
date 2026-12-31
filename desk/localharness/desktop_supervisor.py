@@ -278,6 +278,16 @@ def _specs(config: Path, *, session_host: bool = False,
         raise ValueError("opt-in Python supervisor needs local mode and session-host for a service installation")
     base = config.parent
     tree = _resolve(base, str(cfg.get("tree") or "data"))
+    from localharness.desktop_layout import program_for
+    roster = base if agent_id == BASE_ID else base.parent.parent
+    install_base = program_for(roster)
+    if install_base != roster:
+        # A stale full Settings save must not switch a running supervisor back
+        # to an old extraction on its next refresh, even if it still exists.
+        from localharness.portable_profile import desktop_tree, rebase_program
+        if cfg != rebase_program(cfg, install_base):
+            raise ValueError('Program paths changed; reopen Hélène from the selected extraction')
+        tree = desktop_tree(roster, cfg.get('tree'), peer=agent_id != BASE_ID)
     tree.mkdir(parents=True, exist_ok=True)
     # The native loader's literal "python" means PATH, not <config>/python.
     # Once this Python supervisor is running, its own executable is the
@@ -300,7 +310,7 @@ def _specs(config: Path, *, session_host: bool = False,
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("invalid channel port")
     token = _token(tree)
-    common = dict(ambient, HELENE_TREE=str(tree), PYTHONUTF8="1", PYTHONUNBUFFERED="1",
+    common = dict(ambient, HELENE_TREE=str(tree), PYTHONUTF8="1", PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1",
                   HELENE_TOKEN=token, HELENE_CONFIG=str(config), HELENE_BROKER_DISABLED='1')
     session_keys=('HELENE_MIGRATION_SESSION_TREE','HELENE_MIGRATION_SESSION_JOB')
     for key in session_keys:common.pop(key,None)
@@ -317,16 +327,15 @@ def _specs(config: Path, *, session_host: bool = False,
     if runtime_program is not None and any(ambient.get(key) for key in session_keys):
         if not all(ambient.get(key) for key in session_keys):raise ValueError('Incomplete migration session binding')
         channel_env.update({key:ambient[key] for key in session_keys})
-    specs = {f"{agent_id}:channel": Spec("channel", (str(python), "-u", str(app), str(port)),
+    specs = {f"{agent_id}:channel": Spec("channel", (str(python), "-Bu", str(app), str(port)),
                                   app.parent, channel_env, tree / "deskapp.log", port)}
     if runner:
         # A neighboring agent without a configured model may expose its channel
         # but not silently start a model process (the native roster contract).
         if runner_required(cfg, agent_id):
-            specs[f"{agent_id}:runner"] = Spec("runner", (str(runner_python), "-u", str(runner),
+            specs[f"{agent_id}:runner"] = Spec("runner", (str(runner_python), "-Bu", str(runner),
                                                 "--config", str(config)), runner.parent,
                                     dict(common, HELENE_HOST="127.0.0.1", HELENE_SUPERVISOR="python-owner"), tree / "runner.log", port)
-    install_base = base if agent_id == BASE_ID else base.parent.parent
     selected_relay = relay_spec(config, cfg, tree, python, install_base=install_base, environ=ambient,
                                 allow_missing=True)
     if selected_relay is not None:
@@ -350,7 +359,6 @@ def _specs(config: Path, *, session_host: bool = False,
     voice_cfg = cfg.get("voice") or {}
     if (isinstance(voice_cfg, dict) and voice_cfg.get("speak") is True
             and str(voice_cfg.get('voice') or 'xtts') == 'xtts'):
-        install_base = base if agent_id == BASE_ID else base.parent.parent
         speech_python = runtime_for(install_base) / ("python.exe" if os.name == "nt" else "bin/python3")
         from localharness.component_store import model_path
         model_home = model_path(tree, 'xtts')
@@ -359,12 +367,12 @@ def _specs(config: Path, *, session_host: bool = False,
         worker = Path(__file__).resolve().with_name('speech_worker.py')
         if speech_python.is_file() and worker.is_file() and (model_home / "model.pth").is_file():
             home = tree / "memory/.state/xtts"
-            specs[f"{agent_id}:xtts"] = Spec("xtts", (str(speech_python), "-u", str(worker),
+            specs[f"{agent_id}:xtts"] = Spec("xtts", (str(speech_python), "-Bu", str(worker),
                 "--home", str(home), "--model", str(model_home), "--tree", str(tree), "--device",
                 str(voice_cfg.get("tts_device") or "cpu")), tree,
                 {**{key:ambient[key] for key in ('PATH', 'SYSTEMROOT', 'HOME', 'USERPROFILE',
                     'LOCALAPPDATA', 'PROGRAMDATA') if key in ambient},
-                 "PYTHONUTF8":"1", "PYTHONUNBUFFERED":"1"}, tree / "xtts.log", 0,
+                 "PYTHONUTF8":"1", "PYTHONUNBUFFERED":"1", "PYTHONDONTWRITEBYTECODE":"1"}, tree / "xtts.log", 0,
                 speech_selection={'speaker':str(voice_cfg.get('tts_speaker') or 'Ana Florence'),
                     'language':str(voice_cfg.get('tts_language') or 'ru'),
                     'reference':str(voice_cfg.get('tts_reference') or '')})
@@ -380,7 +388,8 @@ def _plans(config: Path, *, session_host: bool,
     channel ports. Bad neighbor input refuses that neighbor, not the base.
     """
     base = config.parent
-    window_root=base if desktop_roster else None
+    from localharness.desktop_layout import program_for
+    window_root=program_for(base) if desktop_roster else None
     main = _config(config)
     plans = {}
     if not desktop_roster or (main.get('mode', 'local') == 'local' and not main.get('return_pending')):
@@ -565,7 +574,7 @@ def _desktop_status(tree: Path, nonce: str, seq: int, ack: str | None,
 def run(config: Path, *, stop=None, session_host: bool = False,
         desktop_roster: bool = False, status_nonce: str | None = None,
         commands: Queue | None = None, runtime_program=None, environ=None,
-        status_observer=None, memory_upgrade=False) -> int:
+        status_observer=None, memory_upgrade=False, window_ready=None) -> int:
     """Run one owner generation; errors never fall back to another spawner."""
     if os.name != 'nt' and not (sys.platform.startswith('linux') or sys.platform == 'darwin'):
         raise RuntimeError('Desktop child custody has no qualified adapter for this OS')
@@ -590,7 +599,8 @@ def run(config: Path, *, stop=None, session_host: bool = False,
     if desktop_roster:
         from localharness.program_state import directory
         # An installation outlives changes of the main profile's mode and data path.
-        owner_tree = directory(config.parent, 'desktop-supervisor')
+        from localharness.desktop_layout import program_for
+        owner_tree = directory(program_for(config.parent), 'desktop-supervisor')
         specs = {}
     else:
         owner_tree, specs = desired[BASE_ID]
@@ -773,6 +783,11 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                         policy.children[key].halted = True
                         continue  # config/component refresh admits a fresh role
                     if stopped(): break
+                    # A fresh portable window needs its channel for readiness,
+                    # never a runner. Don't let a broken UI strand an owner or
+                    # interrupt an already-started turn during startup rollback.
+                    if spec.role != 'channel' and window_ready is not None and not window_ready.is_set():
+                        continue
                     # A rival channel on this port means its runner owns the
                     # tree. A relay port belongs to a separate local service.
                     own_channel = key.split(":", 1)[0] + ":channel"
@@ -797,7 +812,11 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                                 upgrades[key] = spec
                         if upgrades.get(key) == spec:
                             env = dict(env, HELENE_MEMORY_UPGRADE='1')
-                        active[key] = JobChild.spawn(argv, cwd=spec.cwd, env=env,
+                        cwd = spec.cwd
+                        if os.name == 'nt' and spec.role != 'relay':
+                            from localharness.update_process import python_launch
+                            argv, cwd = python_launch(argv, cwd)
+                        active[key] = JobChild.spawn(argv, cwd=cwd, env=env,
                                                      log=spec.log, stopped=stopped)
                         if spec.role == 'relay':
                             from localharness.voice_bridge import bind_relay

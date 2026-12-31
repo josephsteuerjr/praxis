@@ -32,7 +32,7 @@ def launcher(target):
                '    done\n'
                '    export LD_LIBRARY_PATH="$helene_libraries${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
                'fi\n') if target.startswith('linux-') else ''
-    return '#!/bin/sh\nset -eu\nexport PYTHONDONTWRITEBYTECODE=1\nhere=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'+libraries+'exec "$here/runtime/bin/python3" -s "$here/app/python_app.py" --root "$here" "$@"\n'
+    return '#!/bin/sh\nset -eu\nexport PYTHONDONTWRITEBYTECODE=1\nhere=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'+libraries+'exec "$here/runtime/bin/python3" -B -s "$here/app/python_app.py" --root "$here" "$@"\n'
 
 
 def prepare_qt_process(output):
@@ -116,7 +116,7 @@ def assemble(runtime, edition, relay, relay_source, output, *, version, target, 
     prepare_qt_process(output)
     python=output/'runtime/bin/python3'
     gui='from PySide6 import QtCore,QtGui,QtWidgets,QtWebEngineWidgets' if target.startswith('linux-') else 'import Cocoa,WebKit'
-    subprocess.run([str(python),'-I','-c','import psutil,socks,yaml,webview,aiohttp,telethon,paramiko; '+gui],check=True)
+    subprocess.run([str(python),'-B','-I','-c','import psutil,socks,yaml,webview,aiohttp,telethon,paramiko; '+gui],check=True)
     app=output/'app';app.mkdir()
     for entry in DESK.glob('*.py'):
         if not entry.name.startswith(('test_','scratch_')) and entry.name not in ('deskpkg.py','layout.py'):
@@ -164,15 +164,14 @@ def assemble(runtime, edition, relay, relay_source, output, *, version, target, 
     for binary,name in ((body,'helene-body'),(bridge,'helene-bridge')):
         if binary:
             shutil.copy2(binary,output/name);(output/name).chmod(0o755)
-    (output/'python-app.json').write_text(json.dumps({'format':'helene-python-app.v1','version':version,
+    from release_guide import DESKTOP_DELIVERY, stage_desktop_catalogs, write_stage
+    stage_desktop_catalogs(DESK, app)
+    (output/'python-app.json').write_text(json.dumps({**DESKTOP_DELIVERY,'format':'helene-python-app.v1','version':version,
         'entry':'app/python_app.py','window':'pywebview','target':target,'local_candidate':re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version) is None,
         'native_inputs':{'relay':bool(relay),'body':bool(body),'bridge':bool(bridge)},
         'qualification':'Native GUI/custody/update require platform consumer evidence',
         'extensions':{n:{'default':False,'available':n not in manifest.get('unavailable',{})} for n in sorted(component_downloads.EXTENSIONS)}},indent=2),encoding='utf-8')
     (output/'helene-build.json').write_text(json.dumps({'format':'helene-python-version.v1','product':'Hélène','version':version,'platform':target,'version_source':'python-app.json'}),encoding='utf-8')
-    cfg={'mode':'local','tree':'data','code':'tree','python':'runtime/bin/python3','app':'app/deskapp.py',
-         'runner':'app/localharness/runner.py','setup_complete':False,'port':8094,'relay':{'enabled':False},'voice':{'speak':False}}
-    (output/'helene.json').write_text(json.dumps(cfg,indent=2),encoding='utf-8')
     (output/'helene').write_text(launcher(target),encoding='utf-8');(output/'helene').chmod(0o755)
     shutil.copy2(DESK.parent/'LICENSE',output/'LICENSE')
     shutil.copy2(DESK.parent/'NOTICE',output/'NOTICE')
@@ -221,7 +220,6 @@ def assemble(runtime, edition, relay, relay_source, output, *, version, target, 
     seal_code(output);seal_authored_baseline(output)
     # Use the same byte inventory the updater preserves. Mutable configuration,
     # user data, component overlays and this inventory itself are not retired.
-    from release_guide import write_stage
     write_stage(DESK.parent, output, version, "macos" if target.startswith("macos-") else "linux", target)
     files={p.relative_to(output).as_posix():app_components.digest(p) for p in output.rglob('*')
            if p.is_file() and p.relative_to(output).parts[0] not in ('tree','components','data','downloads')

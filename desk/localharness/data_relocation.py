@@ -74,9 +74,22 @@ def check_profiles(aliases,program):
         check_transition(before,after,program,Path(program)/'tree')
 
 
+def require_legacy_layout(*programs, trees=()):
+    """The old whole-directory mover must never retire a desktop roster."""
+    from .desktop_layout import portable
+    profile = (Path.home() / 'Helene').resolve()
+    if any(portable(p) for p in programs) or (
+            any(Path(p).resolve().is_relative_to(profile) for p in (*programs, *trees))
+            and (profile / 'desktop').exists()):
+        raise ValueError('Эта версия хранит профили отдельно от программы. Останови агента, '
+                         'сделай «Экспорт агента» и перенеси архив через carry.py import '
+                         '--config <путь к helene.json> --archive <путь к архиву>.')
+
+
 def plan(rows,source,destination,program,old,receipt):
     """Read-only path admission, before the uninstaller; no old tree traversal."""
     source,destination,program,old=map(_regular_path,(source,destination,program,old))
+    require_legacy_layout(program, old, trees=(source, destination))
     if not source.is_dir():raise ValueError('Existing data folder is missing')
     if source==destination:raise ValueError('Choose a different destination to transfer data')
     selected=[];aliases={}
@@ -130,6 +143,7 @@ def remap(path,transfer):
 def prepare(transfer,receipt,progress,cancelled=None):
     """Copy and independently hash every selected byte before rebinding config."""
     _check(cancelled)
+    require_legacy_layout(Path(receipt).parent, trees=transfer['aliases'])
     check_profiles(transfer['aliases'],Path(receipt).parent)
     write(receipt,transfer)
     inventories=[];total=0;total_bytes=0
@@ -239,6 +253,7 @@ def retire_sources(transfer,*,startup_proof):
     # enrolled agent. Keep the original set together, even after rollback.
     from .life_storage import enrolled
     profiles=dict.fromkeys([*(transfer.get('aliases') or {}),*(row['source'] for row in transfer['roots'])])
+    require_legacy_layout(trees=profiles)
     retained=[str(path) for path in profiles if enrolled(path)]
     if retained:
         return dict(transfer,state='source_retained',removed_sources=[],errors=retained)

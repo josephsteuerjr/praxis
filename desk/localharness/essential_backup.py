@@ -15,8 +15,10 @@ import tempfile
 import zipfile
 if __package__:
     from .windows_paths import Path, walk
+    from .desktop_layout import state, program_for
 else:
     from windows_paths import Path, walk
+    from desktop_layout import state, program_for
 
 ESSENTIAL = ("soul", "memory", "dossiers", "graph", "state", "workspace/inbox")
 SKIP = {"__pycache__", "node_modules", ".git", ".venv", ".cache", "cache",
@@ -24,7 +26,7 @@ SKIP = {"__pycache__", "node_modules", ".git", ".venv", ".cache", "cache",
 
 
 def configs(root: Path):
-    root=Path(root)
+    root = state(root)
     yield root / "helene.json"
     directory = root / "agents"
     if directory.is_dir():
@@ -147,6 +149,7 @@ def inventory(root: Path, *, resolved_trees=None):
 
 
 def _entries(root, resolved_trees, *, snapshot_stop):
+    root = state(root)
     for config in configs(root):
         if not config.is_file():
             continue
@@ -173,10 +176,30 @@ def _entries(root, resolved_trees, *, snapshot_stop):
                     yield path, prefix + "/" + path.relative_to(tree).as_posix()
 
 
+def _desktop_destination(folder, requested):
+    """All agents share this ZIP. Never write it into a transferable profile.
+
+    Old settings can name a retained asset inside data, or even a retired
+    installation. Keep those files intact and use the desktop default instead.
+    """
+    from .first_start import plain
+    target = folder / requested
+    if target.is_relative_to(folder) and '..' not in target.parts:
+        target = plain(target)
+        options = target.relative_to(plain(folder)).parts
+        if options and options[0].casefold() not in ('agents', 'imports', 'returns'):
+            return target
+    return plain(folder / 'backups')
+
+
 def destination(root: Path) -> Path:
+    program = program_for(root)
+    root = state(program)
     config = root / 'helene.json'
     value = load(config)
     setting = (value.get('backup') or {}).get('dir')
+    if root != program:
+        return _desktop_destination(root, setting or 'backups')
     if setting:
         return (root / setting).resolve()
     # Keep snapshots outside both programme replacements and profile exports.
@@ -195,7 +218,7 @@ def listing(root: Path):
 
 
 def due(root: Path) -> bool:
-    days = float((load(root / "helene.json").get("backup") or {}).get("every_days", 7))
+    days = float((load(state(root) / "helene.json").get("backup") or {}).get("every_days", 7))
     if days <= 0:
         return False
     import time
@@ -205,6 +228,10 @@ def due(root: Path) -> bool:
 
 def snapshot(root: Path, destination: Path, reason="manual", stopped=lambda: False, *, resolved_trees=None):
     root = root.resolve()
+    program = program_for(root)
+    folder = state(program)
+    if folder != program:
+        destination = _desktop_destination(folder, destination)
     destination.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     label = "".join(c if c.isalnum() or c in "-_" else "-" for c in reason)
