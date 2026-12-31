@@ -28,7 +28,8 @@ RUN python server/check_target.py /opt/helene
 COPY requirements.txt server/requirements-server.txt ./
 COPY server/prepare_requirements.py ./server/
 RUN python server/prepare_requirements.py requirements.txt requirements-runtime.txt \
-    && pip install --no-cache-dir --only-binary=av -r requirements-runtime.txt -r requirements-server.txt
+    && pip install --no-cache-dir --only-binary=av,psutil -r requirements-runtime.txt -r requirements-server.txt \
+    && python -I -c 'import psutil, socks, yaml; assert psutil.Process().create_time() > 0'
 
 # Код в образе — запасной: compose монтирует поверх `app/` и `tree/` с диска сервера
 # (там их правит агент, и правки переживают пересборку). Здесь он нужен, чтобы образ

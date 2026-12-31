@@ -119,7 +119,9 @@ def profile(action, epoch=''):
         assert json.loads((root / 'helene.json').read_bytes())['agent']['name'] == 'Smoke'
     os.environ.update(PRAXIS_BASE=str(data), PRAXIS_ACTIVITY_RAM='0', PYTHON_DOTENV_DISABLED='1')
     sys.path[:0] = [str(root / name) for name in ('app', 'app/localharness', 'tree')]
-    from localharness import carry, life_storage
+    from localharness import carry, life_storage, runtime_identity
+    identity = runtime_identity.capture(root, root / 'tree')
+    assert identity['pid'] == os.getpid() and identity['birth'] > 0
     import forks_service as fs
     import memory_life as life
     assert life.MEM_DIR.resolve() == data / 'memory'

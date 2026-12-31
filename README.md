@@ -19,8 +19,7 @@ The first window helps you create an agent or connect your existing data. A new
 agent can start with the Hélène constitution or your own editable text or file.
 Extract the ZIP into a **new, empty folder**, not over a configured installation.
 Choose your model provider in setup. Voice is optional.
-Files named `SHA256SUMS` and `release-evidence` are verification
-material; download the application archive for your system.
+`SHA256SUMS` lists checksums; download the application archive for your system.
 
 Hélène is a desktop home for agents with their own character, lasting memory,
 settings and working files. Talk in the desktop window, connect Telegram, or use
