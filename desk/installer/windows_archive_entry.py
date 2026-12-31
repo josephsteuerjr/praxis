@@ -119,8 +119,12 @@ def instructions():
     return '''# Hélène for Windows
 
 For manual installation, choose the ZIP starting with `Portable-`.
-Extract it into a new folder, then open **helene.exe** inside the versioned `Helene` folder.
+Extract it to a new folder. Inside the versioned `Helene` folder, open **helene.exe**.
 Python and the complete runtime are included.
+
+The launcher shows the startup steps, including the check for older installations.
+Connecting an existing local agent's memory is separate from upgrading it.
+If an upgrade is needed, follow its progress in the main window.
 
 The desktop ZIP runs directly from the folder you open. Keep it outside
 `%USERPROFILE%\\Helene`: that is your profile. The `desktop` folder there

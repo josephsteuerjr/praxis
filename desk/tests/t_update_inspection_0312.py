@@ -209,7 +209,7 @@ class TechnicalMessage(unittest.TestCase):
         data = manifest()
         goals = data['goals']
         current = [goal for goal in goals if goal['id'] in data['current_goals']]
-        for previous in ('0.0.0', '3.4.0', '3.7.1', '3.8.0'):
+        for previous in ('0.0.0', '3.4.0', '3.7.1', '3.8.0', '4.0.1'):
             with self.subTest(previous=previous):
                 self.check_note(previous, data['version'], goals if previous == '0.0.0' else current)
 

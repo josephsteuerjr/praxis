@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Сборка Hélène для macOS (Apple Silicon).
 
-Идёт НА macOS — раннер GitHub `macos-15` (`.github/workflows/macos.yml`). Чистые
+Идёт НА macOS — раннер GitHub `macos-26` (`.github/workflows/macos.yml`). Чистые
 части — разбор тега, имена активов, Info.plist, шаблон конфига, паспорт, отбор
 записей архива, распознавание Mach-O, минимум macOS по тегам колёс — импортируются
 и на Windows; их держит стенд `tests/t_build_mac.py`.

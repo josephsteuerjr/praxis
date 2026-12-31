@@ -1,5 +1,5 @@
 {
-  "version": "4.0.1",
+  "version": "4.0.2",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -318,11 +318,20 @@
     },
     {
       "id": "desktop_recovery",
-      "title": "По описанию запуска проверь этапы подключения памяти и папку Helene 4.0.1 в ZIP с префиксом Portable-. Отличи повтор до включения SQLite от отката. Старая личная переписка Telegram Bot API без метки аккаунта не подтверждает доставку текущему боту. Не открывай переписку и не запускай повтор. Без доказательств укажи `unverified` и причину.",
+      "title": "По описанию запуска проверь этапы подключения памяти и папку Helene 4.0.2 в ZIP с префиксом Portable-. Отличи повтор до включения SQLite от отката. Старая личная переписка Telegram Bot API без метки аккаунта не подтверждает доставку текущему боту. Не открывай переписку и не запускай повтор. Без доказательств укажи `unverified` и причину.",
       "titles": {
-        "en": "Check the documented memory connection steps and the Helene 4.0.1 folder in the ZIP with the Portable- prefix. Distinguish a retry before SQLite activation from rollback. Old Telegram Bot API direct messages without an account stamp do not prove delivery to the current bot. Do not read messages or trigger a retry. Without evidence, report `unverified` and explain why.",
-        "fr": "Vérifie dans la documentation les étapes de connexion de la mémoire et le dossier Helene 4.0.1 du ZIP préfixé par Portable-. Distingue une nouvelle tentative avant l’activation de SQLite d’un retour en arrière. Les anciens messages privés de la Bot API de Telegram sans identifiant de compte ne prouvent pas la réception par le bot actuel. Ne lis aucun message et ne relance pas la mise à jour. Sans preuve, indique `unverified` et précise pourquoi.",
-        "zh": "根据启动说明，检查连接记忆的步骤和以 Portable- 开头的 ZIP 中的 Helene 4.0.1 文件夹。区分启用 SQLite 前的重试和回滚。未标记账号的旧版 Telegram Bot API 私聊消息不能证明当前机器人已收到这些消息。不要读取消息或触发重试。没有证据时请标为 `unverified` 并说明原因。"
+        "en": "Check the documented memory connection steps and the Helene 4.0.2 folder in the ZIP with the Portable- prefix. Distinguish a retry before SQLite activation from rollback. Old Telegram Bot API direct messages without an account stamp do not prove delivery to the current bot. Do not read messages or trigger a retry. Without evidence, report `unverified` and explain why.",
+        "fr": "Vérifie dans la documentation les étapes de connexion de la mémoire et le dossier Helene 4.0.2 du ZIP préfixé par Portable-. Distingue une nouvelle tentative avant l’activation de SQLite d’un retour en arrière. Les anciens messages privés de la Bot API de Telegram sans identifiant de compte ne prouvent pas la réception par le bot actuel. Ne lis aucun message et ne relance pas la mise à jour. Sans preuve, indique `unverified` et précise pourquoi.",
+        "zh": "根据启动说明，检查连接记忆的步骤和以 Portable- 开头的 ZIP 中的 Helene 4.0.2 文件夹。区分启用 SQLite 前的重试和回滚。未标记账号的旧版 Telegram Bot API 私聊消息不能证明当前机器人已收到这些消息。不要读取消息或触发重试。没有证据时请标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "desktop_launcher",
+      "title": "По доступным локальным материалам проверь, что видит пользователь, когда открывает Элен на компьютере: привычное окно запуска, проверку прежних установок и подключение памяти локального агента. Подключение памяти не доказывает активацию SQLite. Не перезапускай Элен. Если нет подтверждения того, что видно на экране, укажи `unverified` и причину.",
+      "titles": {
+        "en": "Use available local evidence to check that on interactive startup the launcher has its previous appearance and shows the check for previous installations and the connection to local agent memory. Connecting memory does not prove SQLite is active. Do not restart Hélène. Without evidence of what appeared on screen, report `unverified` and explain why.",
+        "fr": "À partir des éléments locaux disponibles, vérifie qu’au démarrage interactif le lanceur retrouve son apparence habituelle et affiche la vérification des installations précédentes et la connexion à la mémoire de l’agent local. Cette connexion ne prouve pas l’activation de SQLite. Ne redémarre pas Hélène. Sans preuve de l’affichage à l’écran, indique `unverified` et précise pourquoi.",
+        "zh": "根据已有的本地资料，检查交互式启动时启动窗口是否恢复了原来的样式，并显示检查旧安装和连接本地智能体记忆的步骤。连接记忆并不能证明已启用 SQLite。不要重启 Hélène。若无法证实屏幕上的实际显示内容，请标为 `unverified` 并说明原因。"
       }
     },
     {
@@ -341,6 +350,7 @@
     "portable_profile",
     "legacy_directory",
     "desktop_recovery",
+    "desktop_launcher",
     "compatibility"
   ]
 }

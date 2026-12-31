@@ -54,7 +54,6 @@ class Bridge(unittest.TestCase):
         self.home = self.profile / 'Helene'
         self.tree = self.home/'data' if os.name == 'nt' else self.home
         self.downloads = self.profile / 'Downloads'
-        self.visible = self.downloads/'Helene 4.0.1/Helene'
         self.private = self.profile / '.praxis-desktop'
         self.enterContext(patch.dict(os.environ, HOME=str(self.profile), USERPROFILE=str(self.profile),
                                      LOCALAPPDATA=str(base/'local'), HELENE_USER_DATA=str(self.tree)))
@@ -85,7 +84,11 @@ class Bridge(unittest.TestCase):
         put(self.tree/'memory/groups/1/archive.jsonl', b'private')
         self.identity = 'b'*32
 
-    def prepare(self, mode='clean', *, peer=False):
+    def prepare(self, mode='clean', *, peer=False, version=None):
+        if version is None:
+            version = read(LocalPath(__file__).resolve().parents[1]/'app/package.json')['version']
+        wrapper = 'Helene ' + version
+        self.visible = self.downloads/wrapper/'Helene'
         self.before = [str(self.tree)]
         self.after = [str(self.tree)]
         actor = self.tree
@@ -96,9 +99,9 @@ class Bridge(unittest.TestCase):
             write(self.old/'agents/other/helene.json', {'tree':str(actor), 'code':str(self.old/'tree')})
             self.before.append(str(actor))
             self.after.append(str(self.peer))
-        stage = self.slot/'Helene 4.0.1' if mode=='clean' else program_state.staging(self.old, self.identity)
+        stage = self.slot/wrapper if mode=='clean' else program_state.staging(self.old, self.identity)
         self.new = stage / 'Helene'
-        package(self.new, '4.0.1')
+        package(self.new, version)
         self.expected = hashes(self.new)
         write(self.new/'.helene/portable-stage/binding.json', program_state._binding(self.old, stage, self.identity))
         choice = {'format':'helene-source-choice.v1', 'mode':mode, 'old':str(self.old), 'new':str(self.new)}
@@ -195,6 +198,22 @@ class Bridge(unittest.TestCase):
         self.assertEqual((self.tree/'memory/groups/1/archive.jsonl').read_bytes(), b'private')
         self.assertEqual(read(self.args.job)['state'], 'completed')
         self.assertEqual(read(self.args.job)['result']['installed_root'], str(self.visible))
+
+    def test_previous_patch_can_still_complete_a_handoff(self):
+        self.prepare(version='4.0.1')
+        self.publish()
+        self.spawn.side_effect = self.started
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(read(self.visible/'python-app.json')['version'], '4.0.1')
+
+    def test_unqualified_incoming_version_cannot_retire_the_slot(self):
+        self.prepare(version='99.0.0')
+        with self.assertRaises(ValueError):
+            bridge.enter(self.args)
+        self.wait.assert_not_called()
+        self.spawn.assert_not_called()
+        self.assertFalse(self.downloads.exists())
+        self.assertTrue((self.old/'helene.json').is_file())
 
     def test_published_but_corrupt_cannot_retire(self):
         self.prepare()

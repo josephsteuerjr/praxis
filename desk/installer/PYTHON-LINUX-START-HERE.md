@@ -8,6 +8,10 @@ Use a desktop Linux installation with its normal graphics driver and base
 C++ runtime (`libstdc++6`/`libgcc-s1` on Debian). The archive keeps that driver
 paired with the operating system's libraries.
 
+The launcher shows the startup steps, including the check for older installations.
+Connecting an existing local agent's memory is separate from upgrading it.
+If an upgrade is needed, follow its progress in the main window.
+
 The desktop ZIP runs directly from the folder you open. Keep it outside
 `~/Helene`: that is your profile, including settings in `~/Helene/desktop`.
 To switch builds, quit Hélène completely, extract a compatible ZIP into a new

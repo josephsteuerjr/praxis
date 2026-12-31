@@ -840,7 +840,7 @@ class Workflow(unittest.TestCase):
         self.text = WORKFLOW.read_text(encoding="utf-8")
 
     def test_static(self):
-        for needle in ("workflow_dispatch", "macos-15", "build_mac.py", "--from-release",
+        for needle in ("workflow_dispatch", "macos-26", "build_mac.py", "--from-release",
                        "dtolnay/rust-toolchain@stable", "Swatinem/rust-cache@v2", "actions/setup-node@v4",
                        "actions/upload-artifact@v4", "gh release upload", "--clobber",
                        "cargo test --features custom-protocol", "t_fence_macos.py",
@@ -945,7 +945,13 @@ class Workflow(unittest.TestCase):
         self.assertEqual(inputs["upload"]["type"], "boolean")
         self.assertIs(inputs["upload"]["default"], False)
         job = doc["jobs"]["build"]
-        self.assertEqual(job["runs-on"], "macos-15")
+        self.assertEqual(job["runs-on"], "macos-26")
+        # The portable release uses a separate matrix, not this stand-alone job.
+        matrix = yaml.safe_load(WORKFLOW.with_name('helene-release-kit.yml').read_text(encoding='utf-8'))
+        selector = matrix['jobs']['build']['runs-on']
+        runners = json.loads(re.search(r"fromJSON\('(.+?)'\)\[matrix.target\]", selector)[1])
+        self.assertEqual(runners['macos-arm64'], job['runs-on'])
+        self.assertEqual(runners['macos-x86_64'], 'macos-26-intel')
         self.assertEqual(job["env"]["TAG"], "${{ inputs.tag || '%s' }}" % build_mac.RELEASE_TAG_DEFAULT)
         names = [s.get("name") or s.get("uses") for s in job["steps"]]
         self.assertEqual(names[0], "actions/checkout@v4")

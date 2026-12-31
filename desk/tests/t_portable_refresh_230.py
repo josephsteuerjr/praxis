@@ -190,6 +190,9 @@ class PortableRefreshTests(unittest.TestCase):
             with self.subTest(platform=platform, target=target):
                 guide = desktop_start(INSTALLER.parents[1], platform, target)
                 self.assertIn('runs directly from the folder you open', guide)
+                self.assertIn('`Portable-`', guide)
+                self.assertIn('launcher shows the startup steps', guide)
+                self.assertIn('progress in the main window', guide)
                 self.assertIn('Downloads', guide)
                 self.assertIn('.praxis-desktop', guide)
                 self.assertNotIn('active.json', guide)

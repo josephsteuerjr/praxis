@@ -1,6 +1,5 @@
 """Start a disposable profile only up to the session boundary. No native UI or agent."""
 from contextlib import contextmanager, nullcontext
-from io import BytesIO
 import os
 from pathlib import Path
 import sys
@@ -26,17 +25,16 @@ class Presentation(unittest.TestCase):
         os.environ.pop('HELENE_FIRST_WINDOW_VISIBLE', None)
         self.enterContext(patch.object(status, '_wizard_owns', False))
         self.enterContext(patch.object(ui_language, 'system_tags', return_value=('ru',)))
-        for backend in ('_windows', '_posix'):
-            self.enterContext(patch.object(status, backend, self.presenter))
+        self.enterContext(patch.object(status, '_present', self.presenter))
         self.addCleanup(status.close)
 
     @contextmanager
-    def presenter(self, title, detail, *, startup=False):
+    def presenter(self, title, detail, *, language, startup=False):
         self.assertTrue(startup, 'must reuse, not nest the preparation window')
         self.assertFalse(self.frames, 'second bootstrap must not reopen the presenter')
         self.frames.append((title, detail))
         try:
-            yield lambda *frame:self.frames.append(frame)
+            yield lambda *frame, language:self.frames.append(frame)
         finally:
             self.closed += 1
 
@@ -201,20 +199,6 @@ class Presentation(unittest.TestCase):
         status.begin([])
         self.assertNotIn('HELENE_FIRST_WINDOW_VISIBLE', os.environ)
         self.assertEqual(self.frames, [])
-
-
-class PosixStatus(unittest.TestCase):
-    def test_qt_and_cocoa_show_rapid_updates_and_exit_on_eof(self):
-        widgets, cocoa = MagicMock(), MagicMock()
-        modules = {'PySide6':MagicMock(), 'PySide6.QtCore':MagicMock(), 'PySide6.QtWidgets':widgets,
-                   'Cocoa':cocoa, 'objc':MagicMock()}
-        for render in (status._qt, status._cocoa):
-            with patch.dict(sys.modules, modules), patch.dict(os.environ), patch.object(os, 'write'), \
-                 patch.object(sys, 'stdin') as stdin, patch.object(status.select, 'select', return_value=([0],[],[])):
-                stdin.buffer.raw = BytesIO('["memory","checked"]\n["open","checked\\nconnected"]\n'.encode())
-                render('initial', 'automatic', True)
-        widgets.QLabel.return_value.setText.assert_called_with('checked\nconnected')
-        cocoa.NSTextField.wrappingLabelWithString_.return_value.setStringValue_.assert_called_with('checked\nconnected')
 
 
 if __name__ == '__main__':

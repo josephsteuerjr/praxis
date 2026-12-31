@@ -6,6 +6,10 @@ Keep Helene.app in its folder. The `Portable-` ZIP includes the version in the
 folder name; the updater ZIP uses `Helene` without a version. No system service,
 administrator installation, Tauri shell or global Python installation is used.
 
+The launcher shows the startup steps, including the check for older installations.
+Connecting an existing local agent's memory is separate from upgrading it.
+If an upgrade is needed, follow its progress in the main window.
+
 The desktop ZIP runs directly from the folder you open. Keep it outside
 `~/Helene`: that is your profile, including settings in `~/Helene/desktop`.
 To switch builds, quit Hélène completely, extract a compatible ZIP into a new

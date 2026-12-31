@@ -1,3 +1,7 @@
+# 4.0.2
+
+- **Launcher:** the preparation screen uses the original Hélène lettering, colours and progress line again. It shows the results of startup checks and the current step, including the move from a recognized 3.10 installation. The setup form still appears only when needed. This change does not repeat a completed memory upgrade.
+
 # 4.0.1
 
 - **Memory upgrade:** older private Telegram Bot API messages without an account identifier could block the switch to SQLite. Hélène keeps these records separate rather than assigning them to the current bot. The original files stay in place. If 4.0.0 failed before the switch, Hélène can recognize a checked, unfinished import and retry it once automatically. Conflicting account records still stop the switch. [Memory upgrade details](docs/SQL-AND-RETURNS.md#first-normal-desktop-start).
