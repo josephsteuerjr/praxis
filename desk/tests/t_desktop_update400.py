@@ -154,7 +154,7 @@ class DesktopUpdates(unittest.TestCase):
         write(settings/'agents/peer/helene.json', {'mode':'local','tree':str(self.peer),'code':str(self.old/'tree')})
         (self.old/'tree/author.py').write_bytes(b'# authored\n')
         delivery=self.base/'delivery'
-        self.package(delivery, '4.0.0' if legacy else '4.0.1')
+        self.package(delivery, '4.0.1')
         archive=self.base/'incoming.zip'
         with zipfile.ZipFile(archive,'w') as z:
             for p in delivery.rglob('*'):
@@ -292,14 +292,14 @@ class DesktopUpdates(unittest.TestCase):
         self.fixture('clean',legacy=True)
         current=jobs.status(self.data)
         scratch=program_state.staging(self.old,current['id'],folder_switch=True)
-        wrapper=self.old.parent/'Helene 4.0.0';wrapper.mkdir()
-        child=scratch/'Helene';self.package(child,'4.0.0')
+        wrapper=self.old.parent/'Helene 4.0.1 (2)';wrapper.mkdir()
+        child=scratch/'Helene';self.package(child,'4.0.1')
         (child/'mine.txt').write_bytes(b'unknown and precious')
         proof=program_state._binding(self.old,wrapper,current['id'],source=child)
         move={'binding':proof,'scratch_id':program_state._file_id(scratch)}
         job=dict(current,staging=str(scratch),phase='preparing',confirmed_by='window',
                  release_move=move,execution_owner={'pid':100,'birth':1})
-        visible=self.downloads/'Helene 4.0.0/Helene';self.package(visible,'4.0.0')
+        visible=self.downloads/'Helene 4.0.1/Helene';self.package(visible,'4.0.1')
         with patch('localharness.session_host.process_state',return_value='absent'):
             write(jobs.path(self.data),job)
             self.assertEqual(list(legacy_desktop._identify(self.old.parent)[1]),[self.old])
@@ -343,7 +343,7 @@ class DesktopUpdates(unittest.TestCase):
                     self.assertEqual(helper.main(),0)
             finally:
                 if child.poll() is None:child.kill()
-        visible=self.downloads/'Helene 4.0.0/Helene'
+        visible=self.downloads/'Helene 4.0.1/Helene'
         self.assertFalse(self.desktop.exists())
         self.assertTrue(self.old.exists())
         with patch.object(bridge,'__file__',str(visible/'app/localharness/portable_update_bridge.py')), \

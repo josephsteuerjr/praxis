@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 DESK=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(DESK))
+sys.path[:0]=[str(DESK/'installer'),str(DESK)]  # release_guide also when imported as installer.python_app_bundle
 from localharness import app_components
 
 

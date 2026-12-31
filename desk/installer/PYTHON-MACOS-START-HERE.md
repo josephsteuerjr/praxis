@@ -2,7 +2,8 @@
 
 Unpack the complete archive into a new folder and open
 **Helene.app** inside it. Python, the interface and the agent code are included.
-Do not move Helene.app out of the surrounding Helene folder. No system service,
+Keep Helene.app in its folder. The `Portable-` ZIP includes the version in the
+folder name; the updater ZIP uses `Helene` without a version. No system service,
 administrator installation, Tauri shell or global Python installation is used.
 
 The desktop ZIP runs directly from the folder you open. Keep it outside

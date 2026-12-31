@@ -4108,10 +4108,34 @@ def _agent_code(program: Path, config_path: Path, cfg: dict, default="../../live
     return code if code.is_absolute() else (config_path.parent / code).resolve()
 
 
+def _start_window_reader(tree, agent, startup_run_ids):
+    import threading
+    from localharness import runner_startup
+    try:
+        # Здесь только структурное восстановление WAL. Модель и доставка
+        # продолжаются ниже, отдельным шагом того же последовательного цикла.
+        runner_startup.phase(tree, 'recovery')
+        held = _forge_events.excluded_runs()
+        recovered = agent.recover_durable_state(run_ids=tuple(rid for rid in startup_run_ids if rid not in held))
+        if recovered:
+            log.warning("восстановлено прерванных ходов: %d", len(recovered))
+    except Exception:
+        log.exception("восстановление прерванных ходов не прошло (работаю дальше)")
+
+    inbox = tree / "memory" / ".control" / "desk_inbox"
+    processed = inbox / "processed"
+    processed.mkdir(parents=True, exist_ok=True)
+    _sweep_processed(processed)
+    _adopt_stale_processed(processed)
+    threading.Thread(target=_heartbeat_forever, args=(inbox,), name="heartbeat",
+                     daemon=True).start()
+    return inbox, processed
+
+
 def main() -> None:
     global _desk, _desks, _bot, _speaker, _title, _agent_name, _tree, _deliver_unspoken, _mode, _continuity, _alarms, _forge_events, _install_root
     from localharness import runner_startup
-    upgrade = runner_startup.take_memory_upgrade()
+    upgrade, pending_update = runner_startup.take_memory_launch()
     parser = argparse.ArgumentParser()
     parser.add_argument("--config")
     # Репетиция обновления (25.09, K): `--check-extensions --data <папка данных>` —
@@ -4520,6 +4544,11 @@ def main() -> None:
     # admission below can create new runs while the startup scan is in flight.
     startup_run_ids=tuple(agent._runs().run_ids())
     _desk_control()  # Ensure the shared deskd package is importable before Telegram starts.
+    if pending_update:
+        # Prove the actual file reader, but do not admit a turn, a poller or
+        # background work before the update can release this runner.
+        inbox, processed = _start_window_reader(tree, agent, startup_run_ids)
+        runner_startup.finish_memory_launch(pending_update, owner_stop)
     global _status_message
     _status_message = bool(tg.get("status_message", False))
     from localharness import life_storage
@@ -4564,28 +4593,12 @@ def main() -> None:
     except Exception:
         log.exception("мозг не опросился")
     _write_anatomy(tree, cfg)
-    try:
-        # Здесь только структурное восстановление WAL. Модель и доставка
-        # продолжаются ниже, отдельным шагом того же последовательного цикла.
-        runner_startup.phase(tree, 'recovery')
-        held = _forge_events.excluded_runs()
-        recovered = agent.recover_durable_state(run_ids=tuple(rid for rid in startup_run_ids if rid not in held))
-        if recovered:
-            log.warning("восстановлено прерванных ходов: %d", len(recovered))
-    except Exception:
-        log.exception("восстановление прерванных ходов не прошло (работаю дальше)")
-
-    inbox = tree / "memory" / ".control" / "desk_inbox"
-    processed = inbox / "processed"
-    processed.mkdir(parents=True, exist_ok=True)
-    _sweep_processed(processed)
-    _adopt_stale_processed(processed)
+    if not pending_update:
+        inbox, processed = _start_window_reader(tree, agent, startup_run_ids)
     swept_at = time.time()
     log.info("локальный код агента: дерево данных %s · код %s · транспорты: окно%s",
              tree, code_dir, "" if _bot is None else " + бот @" + _bot.username)
     import threading
-    threading.Thread(target=_heartbeat_forever, args=(inbox,), name="heartbeat",
-                     daemon=True).start()
     threading.Thread(target=_retention_forever, name="retention", daemon=True).start()
     threading.Thread(target=_keat_care_forever, name="keat-care", daemon=True).start()
     threading.Thread(target=_recall_care_forever, name="recall-care", daemon=True).start()

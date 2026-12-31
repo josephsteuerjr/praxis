@@ -15,9 +15,14 @@ label{display:block;font-size:12px;margin:12px 0 4px}input,select,textarea{width
 .language-prose{display:flex;align-items:center;gap:8px}.language-prose input[type=checkbox]{width:18px;min-height:18px;height:18px;padding:0;margin:0;accent-color:var(--accent)}
 .soul-file-row{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:12px}.soul-file-row button{flex:none;max-width:65%;font:inherit;color:inherit;border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--paper);min-height:40px}.soul-file-row span{overflow-wrap:anywhere;min-width:0}
 .interface-language{margin-bottom:20px}.interface-language label{margin-top:0}
+#steps{white-space:pre-line;line-height:1.75;overflow-wrap:anywhere}
+@media(max-height:480px){main{padding-top:12px}.interface-language{margin-bottom:12px}#preparing .mark{display:none}.stage{margin-top:12px}}
 </style></head><body>
 <header class="bar"><span class="brand pywebview-drag-region">Hélène</span><button id="minimize" aria-label="Minimize" data-i18n-aria-label="native.first.36c25d9ffc">−</button><button id="close" aria-label="Close" data-i18n-aria-label="native.first.a7a4033657">×</button></header>
-<main><div class="interface-language"><div><label for="ui-language"><span data-i18n="language.interface">Interface language</span></label><select id="ui-language"><option value="" data-i18n="language.automatic">System language</option><option value="ru">Русский</option><option value="en">English</option><option value="fr">Français</option><option value="zh">中文（简体）</option></select></div></div><section id="preparing"><div class="mark" aria-hidden="true">é</div><h1><span data-i18n="native.first.b38b23d5de">Preparing Hélène</span></h1><p><span data-i18n="native.first.2b191a8882">Connecting data and checking startup.</span></p><div id="stage" class="stage" role="status" aria-live="polite"><span data-i18n="native.first.5ea5c68f20">Preparing</span></div><progress id="progress" aria-label="Preparing Hélène" data-i18n-aria-label="native.first.b38b23d5de"></progress></section>
+<main><div class="interface-language"><div><label for="ui-language"><span data-i18n="language.interface">Interface language</span></label><select id="ui-language"><option value="" data-i18n="language.automatic">System language</option><option value="ru">Русский</option><option value="en">English</option><option value="fr">Français</option><option value="zh">中文（简体）</option></select></div></div><section id="preparing"><div class="mark" aria-hidden="true">é</div><h1><span data-i18n="native.first.b38b23d5de">Preparing Hélène</span></h1>
+<p id="startup-note"><span data-i18n="native.first.2b191a8882">Connecting data and checking startup.</span></p>
+<p id="steps" hidden></p>
+<div id="stage" class="stage" role="status" aria-live="polite"><span data-i18n="native.first.5ea5c68f20">Preparing</span></div><progress id="progress" aria-label="Preparing Hélène" data-i18n-aria-label="native.first.b38b23d5de"></progress></section>
 <form id="form" hidden autocomplete="off"><div class="mark" aria-hidden="true">é</div><h1><span data-i18n="native.first.6b23dd4600">New agent</span></h1>
 <div class="row"><div><label for="name"><span data-i18n="native.first.ba527ef131">Agent name</span></label><input id="name" name="agent-name" required maxlength="100" placeholder="For example, Alex or Mira" data-i18n-placeholder="native.first.ba462cd983"></div><div><label for="owner"><span data-i18n="native.first.1a399e1b3a">Your name</span></label><input id="owner" name="owner-name" maxlength="100" placeholder="How to address you" data-i18n-placeholder="native.first.78a1586d59"></div></div>
 <fieldset class="soul-choice language-choice"><legend><span data-i18n="language.agent_section">Language and expression</span></legend><div><div><label for="frame-language"><span data-i18n="language.frame">Agent context language</span></label><select id="frame-language"><option value="ru">Русский</option><option value="en">English</option><option value="fr">Français</option><option value="zh">中文（简体）</option></select></div></div><p class="note" data-i18n="language.frame_hint">The context language is independent of the interface.</p><label class="language-prose" for="living-prose"><input id="living-prose" type="checkbox" checked><span data-i18n="language.living_prose">Natural expression</span></label><p class="note" data-i18n="language.living_prose_hint">A persistent guide to clear expression.</p></fieldset>
@@ -40,11 +45,16 @@ $('soul-canonical').onclick=()=>chooseSoul('canonical');$('soul-custom').onclick
 $('soul-browse').onclick=()=>$('soul-file').click();
 $('soul-file').onchange=async()=>{const file=$('soul-file').files?.[0];if(!file)return;try{$('soul-text').value=await file.text();$('soul-file-name').removeAttribute('data-i18n');$('soul-file-name').textContent=file.name;chooseSoul('text')}catch{error(I18N.ownedError("native.first.7e3c1df8b8"))}};
 function error(value){lastError=value;$('error').textContent=I18N.errorText(value);$('error').hidden=false;$('progress').hidden=true;}
-async function open(){if(opening)return;opening=true;$('form').hidden=true;$('preparing').hidden=false;$('stage').textContent=I18N.text("native.first.9f67948724");try{await invoke('first_open')}catch(e){opening=false;error(e)}}
+function renderSteps(){
+  const steps=lastProgress?.steps||[];
+  $('steps').textContent=steps.map(key=>I18N.text(key)).join('\n');
+  $('steps').hidden=!steps.length;$('startup-note').hidden=!!steps.length;
+}
+async function open(){if(opening)return;opening=true;$('form').hidden=true;$('preparing').hidden=false;$('stage').textContent=I18N.text("native.first.9f67948724");$('progress').removeAttribute('value');$('progress').hidden=false;try{await invoke('first_open')}catch(e){opening=false;error(e)}}
 let leftoversSeen=false;
 function leftovers(value){const rows=Array.isArray(value.cleanup_errors)?value.cleanup_errors:[];if(!rows.length)return false;
   $('leftovers-list').replaceChildren(...rows.map(text=>{const li=document.createElement('li');li.textContent=String(text);return li}));$('leftovers').hidden=false;return true;}
-function show(value){lastProgress=value;
+function show(value){lastProgress=value;renderSteps();
   if(value.stage==='error'){error(Object.assign(new Error(value.error),value.native_error?{native_error:value.native_error}:{}));$('stage').textContent=I18N.progress(value);return false;}
   if(value.stage==='create'){leftovers(value);$('preparing').hidden=true;$('form').hidden=false;$('name').focus();return false;}
   if(value.stage==='ready'){if(!leftoversSeen&&leftovers(value)){$('preparing').hidden=true;$('leftovers-open').hidden=false;$('leftovers-open').focus();return false;}open();return false;}
@@ -60,10 +70,10 @@ function localBase(value){let host='';try{host=new URL(String(value||'').trim())
 function providerChanged(){const subscription=$('provider').value==='chatgpt';const keyless=$('provider').value==='openai'&&localBase($('base').value);$('api-key').hidden=subscription;$('api-address').hidden=subscription;$('subscription-note').hidden=!subscription;$('local-key-note').hidden=!keyless;$('key').required=!subscription&&!keyless;$('key').disabled=subscription;$('base').disabled=subscription;$('base').placeholder=$('provider').value==='anthropic'?'https://api.anthropic.com':'https://api.openai.com/v1';$('create').textContent=subscription?I18N.text("native.first.171c31b01a"):I18N.text("native.first.8386941308");}
 
 $('ui-language').value=I18N.preference();$('frame-language').value=window.HELENE_UI.frame_language||I18N.current();
-$('ui-language').onchange=()=>{I18N.setLanguage($('ui-language').value);I18N.apply(document);providerChanged();if(lastError)$('error').textContent=I18N.errorText(lastError);if(lastProgress)$('stage').textContent=I18N.progress(lastProgress);};
+$('ui-language').onchange=()=>{I18N.setLanguage($('ui-language').value);I18N.apply(document);providerChanged();renderSteps();if(lastError)$('error').textContent=I18N.errorText(lastError);if(opening)$('stage').textContent=I18N.text("native.first.9f67948724");else if(lastProgress)$('stage').textContent=I18N.progress(lastProgress);};
 $('provider').onchange=providerChanged;$('base').oninput=providerChanged;providerChanged();
 if(window.__HELENE__.platform!=='windows')$('connect-data').hidden=false;
-$('connect').onclick=async()=>{try{await invoke('first_connect',{path:$('data-path').value});await open()}catch(e){error(e)}};
+$('connect').onclick=async()=>{try{await invoke('first_connect',{path:$('data-path').value});lastProgress=await invoke('first_status');renderSteps();await open()}catch(e){error(e)}};
 async function creationProgress(){if(!creating)return;try{const value=await invoke('first_status');if(creating&&value.stage!=='create'&&value.stage!=='ready'&&value.stage!=='error')show(value)}catch{}if(creating)setTimeout(creationProgress,500)}
 $('form').onsubmit=async event=>{event.preventDefault();$('error').hidden=true;if(soulKind==='text'&&!$('soul-text').value.trim()){error(I18N.ownedError("native.first.18c2748aac"));return;}$('create').disabled=true;const soul=soulKind==='text'?{kind:'text',text:$('soul-text').value}:{kind:'canonical'};const subscription=$('provider').value==='chatgpt';creating=true;
   if(subscription){$('form').hidden=true;$('preparing').hidden=false;$('progress').hidden=false;$('stage').textContent=I18N.text("native.first.cd2f292b2e");setTimeout(creationProgress,500)}

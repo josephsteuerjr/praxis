@@ -59,7 +59,7 @@ class SpeechAssemblyServer(unittest.TestCase):
         for language in ('ru', 'en', 'fr', 'zh'):
             name = 'lang/' + language + '.json'
             put(self.desk, name, (DESK / name).read_bytes())
-        for name in ('kit.py','build.py','source_archive.py','privacy.py','ci.py','ci_worker.py','README.md','inputs.json'):
+        for name in ('kit.py','build.py','source_archive.py','privacy.py','ci.py','ci_worker.py','portable_folder.py','README.md','inputs.json'):
             put(self.desk.parent, 'release/' + name, (DESK.parent / 'release' / name).read_bytes())
         for name in ('speech_worker.py', 'speech_protocol.py', 'speech_encode.py'):
             put(self.desk, 'localharness/' + name, (DESK / 'localharness' / name).read_bytes())

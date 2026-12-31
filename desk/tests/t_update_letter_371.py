@@ -16,8 +16,8 @@ import package_notice as notice
 import update_inspection
 
 # Independent release expectations: bumping the version alone is not enough.
-RELEASE = '4.0.0'
-CURRENT_GOALS = ['runtime', 'life_upgrade', 'portable_profile', 'legacy_directory', 'compatibility']
+RELEASE = '4.0.1'
+CURRENT_GOALS = ['runtime', 'life_upgrade', 'portable_profile', 'legacy_directory', 'desktop_recovery', 'compatibility']
 DOWNLOADS = {'ru': 'Загрузок', 'en': 'Downloads', 'fr': 'Téléchargements', 'zh': '下载'}
 
 
@@ -97,6 +97,7 @@ class Letter(unittest.TestCase):
                     ('life_upgrade', ('Life', 'SQLite', 'life-before-sql*.zip')),
                     ('portable_profile', ('ZIP', '~/Helene/desktop')),
                     ('legacy_directory', ('.praxis-desktop', '3.10', DOWNLOADS[language], 'Stop')),
+                    ('desktop_recovery', ('Portable-', 'Helene 4.0.1', 'Telegram', 'Bot API', 'SQLite')),
                 ]:
                     for marker in (*markers, 'unverified'):
                         self.assertIn(marker, titles[goal], (goal, language))
@@ -132,7 +133,13 @@ class Letter(unittest.TestCase):
             # for a one-patch upgrade. Never rewrite an earlier letter in place.
             series, patch_number = version.rsplit('.', 1)
             labels = [f'{series}.{n} · ' for n in range(int(patch_number) + 1)]
-            for text in (ui['update.changes.'+version], frame['native.updates.changes.'+version]):
+            for catalog, prefix in ((ui, 'update.changes.'), (frame, 'native.updates.changes.')):
+                text = catalog[prefix+version]
+                previous = catalog[prefix+'4.0.0']
+                self.assertNotIn(RELEASE, previous, language)
+                self.assertTrue(text.startswith(previous+'\n4.0.1 · '), language)
+                for marker in ('Portable-', 'Helene 4.0.1', 'Telegram'):
+                    self.assertIn(marker, text[len(previous):], language)
                 self.assertEqual([line.split(' · ')[0]+' · ' for line in text.splitlines()
                                   if ' · ' in line and line[0].isdigit()], labels)
                 for marker in ('ZIP', '~/Helene', '.praxis-desktop', '3.10', 'Загрузках' if language == 'ru' else DOWNLOADS[language]):

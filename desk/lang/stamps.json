@@ -23693,5 +23693,45 @@
     "en": "f742e622",
     "fr": "f742e622",
     "zh": "f742e622"
+  },
+  "update.changes.4.0.1": {
+    "en": "f857ad8b",
+    "fr": "f857ad8b",
+    "zh": "f857ad8b"
+  },
+  "native.desktop.checking": {
+    "en": "e9f74d0b",
+    "fr": "e9f74d0b",
+    "zh": "e9f74d0b"
+  },
+  "native.desktop.checked": {
+    "en": "2d0b3812",
+    "fr": "2d0b3812",
+    "zh": "2d0b3812"
+  },
+  "native.desktop.cleanup": {
+    "en": "7a5f8437",
+    "fr": "7a5f8437",
+    "zh": "7a5f8437"
+  },
+  "native.desktop.cleaned": {
+    "en": "a29f147c",
+    "fr": "a29f147c",
+    "zh": "a29f147c"
+  },
+  "native.desktop.memory": {
+    "en": "99d4493e",
+    "fr": "99d4493e",
+    "zh": "99d4493e"
+  },
+  "native.desktop.connected": {
+    "en": "62bb0403",
+    "fr": "62bb0403",
+    "zh": "62bb0403"
+  },
+  "native.desktop.configured": {
+    "en": "bec67224",
+    "fr": "bec67224",
+    "zh": "bec67224"
   }
 }

@@ -21,7 +21,7 @@ try{
  const messages=Object.entries(fields).map(([kind,keys])=>({system:true,text:raw,display_notice:{schema:'helene.product-notice.v1',kind,values:Object.fromEntries(keys.map(key=>[key,raw]))}})),before=JSON.stringify(messages),byUI=new Map();
  for(const ui of ['ru','en','fr','zh'])for(const frame of ['ru','en','fr','zh']){
   globalThis.DESK_CONFIG_OVERRIDE={agent:{frame_language:frame}};language.setLocale(ui);
-  for(const version of ['3.9.0','3.10.0',release]){
+  for(const version of ['3.9.0','3.10.0','4.0.0',release]){
    const values={previous:'3.8.1',version},changes=catalogs[ui]['update.changes.'+version];
    assert.ok(changes?.split('\n').some(line=>line.startsWith(version+' · ')));
    const update={system:true,text:raw,display_notice:{schema:'helene.product-notice.v1',kind:'update',values}};

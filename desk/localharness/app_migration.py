@@ -543,9 +543,8 @@ def confirm_started(new_root: Path, operation: str, *, proof):
             note['login_migration']=login_migration.commit(new_root)
         except (OSError,ValueError,RuntimeError,KeyError) as error:
             note['cleanup_errors'].append(str(error))
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(note, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    # The updater and each runner may be reading this on Windows.
+    write_note(new_root, note)
     return note
 
 

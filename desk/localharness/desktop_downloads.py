@@ -76,7 +76,10 @@ def _plan(program, home, overlay):
         payload[name] = (program/name, digest)
     passport = plain(program/legacy.INVENTORY)
     raw = passport.read_bytes()
-    if json.loads(raw).get('files') != files:
+    inventory = json.loads(raw)
+    version = inventory.get('version')
+    if (inventory.get('files') != files or version not in legacy.BRIDGE_VERSIONS
+            or version != legacy.load(plain(program/'python-app.json')).get('version')):
         raise ValueError('Hidden package inventory changed')
     payload[legacy.INVENTORY] = (passport, hashlib.sha256(raw).hexdigest())
     for name, change in (overlay or {}).items():
@@ -102,12 +105,12 @@ def _plan(program, home, overlay):
         plain(folder)
     hashes = {name: digest for name, (_, digest) in payload.items()}
     fingerprint = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
-    key = {'format': FORMAT, 'source_id': legacy._id(program), 'payload': fingerprint}
+    key = {'format': FORMAT, 'source_id': legacy._id(program), 'payload': fingerprint, 'version': version}
     return key, payload
 
 
-def _wrapper(downloads, number):
-    return downloads / ('Helene 4.0.0' + ('' if number == 1 else f' ({number})'))
+def _wrapper(downloads, version, number):
+    return downloads / ('Helene ' + version + ('' if number == 1 else f' ({number})'))
 
 
 def _bound(intent, key, downloads):
@@ -115,9 +118,10 @@ def _bound(intent, key, downloads):
     number = intent.get('number')
     if intent.get('format') != FORMAT or type(number) is not int or number < 1:
         raise ValueError('Unknown desktop download receipt')
-    if any(intent.get(k) != v for k, v in key.items()):
+    # A 4.0.0 receipt predates the version field, but still binds exact bytes.
+    if any(intent.get(k, '4.0.0' if k == 'version' else None) != v for k, v in key.items()):
         return None
-    wrapper = plain(_wrapper(downloads, number))
+    wrapper = plain(_wrapper(downloads, key['version'], number))
     if not wrapper.is_dir() or legacy._id(wrapper) != intent.get('wrapper_id'):
         return None
     final = plain(wrapper/'Helene')
@@ -135,7 +139,7 @@ def _reserve(receipt, key, downloads):
     downloads.mkdir(mode=0o700, parents=True, exist_ok=True)
     number = 1
     while True:
-        wrapper = _wrapper(downloads, number)
+        wrapper = _wrapper(downloads, key['version'], number)
         try:
             wrapper.mkdir(mode=0o700)
             break
@@ -262,7 +266,7 @@ def redirect(program, arguments):
     program = plain(program)
     home = plain(desktop_layout.home())
     base = home.parent/'.praxis-desktop'
-    if program.name == PARTIAL and program.parent.name.startswith('Helene 4.0.0'):
+    if program.name == PARTIAL:
         raise ValueError('The desktop copy is not ready; restart the original update')
     if not program.is_relative_to(base):
         return None

@@ -57,6 +57,7 @@ def program_for(root):
 def prepare(program, *, stopped=None):
     """Run before the first-start wizard or host, never in the Stop path."""
     from .config_transaction import transaction
+    from . import desktop_status
     from .first_start import plain
     from .legacy_desktop import migrate
     from .portable_profile import bind_program
@@ -81,7 +82,9 @@ def prepare(program, *, stopped=None):
             adopt(program, profile, stopped=stopped)
         folder.mkdir(mode=0o700, exist_ok=True)
         config = plain(folder / 'helene.json')
-        if config.is_file():
+        has_settings = config.is_file()
+        desktop_status.checked(program, has_settings)
+        if has_settings:
             bind_program(program)
         elif (folder / 'portable-program.json').exists():
             raise ValueError('Existing profile configuration is missing; restore it before launching')

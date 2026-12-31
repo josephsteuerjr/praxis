@@ -30,6 +30,21 @@ test('one automatic preparation leads to either progress, creation, or the exist
   assert.equal(view.elements.form.hidden,true);
 });
 
+test('a fast recovery retains completed checks during open, including after a language change',async()=>{
+  for(const removed of [false,true]){
+    const view=fixture();await Promise.resolve();
+    const steps=['native.desktop.checked',...(removed?['native.desktop.cleaned']:[]),'native.desktop.connected'];
+    view.show({stage:'ready',label:'Готово',steps});
+    for(const lang of ['ru','fr','zh','en']){
+      view.elements['ui-language'].value=lang;view.elements['ui-language'].onchange();
+      assert.equal(view.elements.steps.textContent,steps.map(key=>catalogs[lang][key]).join('\n'));
+      assert.equal(view.elements.steps.hidden,false);
+      assert.equal(view.elements.stage.textContent,catalogs[lang]['native.first.9f67948724']);
+    }
+    assert.equal(view.calls.filter(c=>c.command==='first_open').length,1);
+  }
+});
+
 test('minimal credential form sends only its values and clears the key before opening',async()=>{
   const view=fixture();await Promise.resolve();view.show({stage:'create'});
   for(const [id,value] of Object.entries({name:'Вера',owner:'Марк',provider:'openai',model:'fixture',key:'private-fixture',base:''})){

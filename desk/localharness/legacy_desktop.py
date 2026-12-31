@@ -35,6 +35,9 @@ RECORD = '.helene/legacy-3.10'
 PENDING = RECORD + '/pending.json'
 INVENTORY = 'python-package-files.json'
 MARKER = '.helene/seed.json'
+# Only generations qualified for this one-way bridge can be retired. Apply
+# the same list to named releases, active pointers and interrupted renames.
+BRIDGE_VERSIONS = ('4.0.0', '4.0.1')
 LIVE = {'helene.json', 'agent-default.json', 'window-preferences.json', 'owner-stop.json',
         'kit-birth.json', 'kit-birth.json.claim', 'soul-seed.md', 'portable-program.json',
         '.helene-component-pins.json', '.helene/first-start.json',
@@ -87,8 +90,15 @@ def _slot(program, base):
     return plain(base / (target + ('-' + flavor if flavor else '')))
 
 
+def _wrapper_version(name):
+    from .program_state import _WRAPPER
+    match = _WRAPPER.fullmatch(name)
+    return match[1] if match else None
+
+
 def _generation(slot, name):
-    if not isinstance(name, str) or not re.fullmatch(r'program|Helene (?:3\.10|4\.0)\.0(?: \([0-9]+\))?/Helene', name):
+    if name != 'program' and not (isinstance(name, str) and name.endswith('/Helene')
+            and _wrapper_version(name.removesuffix('/Helene')) in ('3.10.0', *BRIDGE_VERSIONS)):
         raise ValueError('Unknown legacy desktop generation')
     return plain(slot / name)
 
@@ -97,11 +107,13 @@ def _stock(root, slot, version):
     meta = load(plain(root / 'python-app.json'))
     passport = load(plain(root / INVENTORY))
     files = passport.get('files')
-    if (version not in ('3.10.0', '4.0.0') or meta.get('format') != 'helene-python-app.v1' or meta.get('server')
+    wrapper = _wrapper_version(root.parent.name)
+    if (version not in ('3.10.0', *BRIDGE_VERSIONS) or meta.get('format') != 'helene-python-app.v1' or meta.get('server')
+            or (wrapper is not None and wrapper != version)
             or meta.get('delivery') != 'portable' or meta.get('version') != version
             or _slot(root, slot.parent) != slot
             or (version == '3.10.0' and meta.get('portable_seed') != SEED)
-            or (version == '4.0.0' and meta.get('desktop_profile') != 'helene-desktop-profile.v1')
+            or (version in BRIDGE_VERSIONS and meta.get('desktop_profile') != 'helene-desktop-profile.v1')
             or passport.get('format') != 'helene-python-program-files.v1'
             or passport.get('version') != version or not isinstance(files, dict)
             or not {'python-app.json', 'tree/agent.py', 'app/python_app.py'} <= files.keys()):
@@ -125,15 +137,16 @@ def _unbound_move(old, stage, job):
     proof=move.get('binding') or {}
     if not isinstance(proof.get('stage'),str):return False
     wrapper=plain(proof['stage'])
+    version=_wrapper_version(wrapper.name)
     if (job.get('staging')!=str(scratch) or stage not in (scratch,wrapper)
             or wrapper.parent!=program_state._release_parent(old) or not wrapper.is_dir()
-            or not re.fullmatch(r'Helene 4\.0\.0(?: \([0-9]+\))?',wrapper.name)
+            or version not in BRIDGE_VERSIONS
             or not move.get('scratch_id')):return False
     source,target=plain(scratch/'Helene'),plain(wrapper/'Helene')
     if source.is_dir()==target.is_dir():return False
     if scratch.exists() and _id(scratch)!=move['scratch_id']:return False
     child=source if source.is_dir() else target
-    return (load(plain(child/'python-app.json')).get('version')=='4.0.0'
+    return (load(plain(child/'python-app.json')).get('version')==version
             and proof==program_state._binding(old,wrapper,identity,source=child))
 
 
@@ -218,7 +231,7 @@ def _identify(slot, *, sender=None):
             continue
         if item.is_file() and item.name.startswith(('.helene-install-', '.helene-update-', 'update-job-ref-')):
             continue  # Retain this legacy job record as non-shipping state.
-        if item.name == 'program' and version == '4.0.0':
+        if item.name == 'program' and version in BRIDGE_VERSIONS:
             previous = plain(item)
             binding = load(plain(old / '.helene/portable-stage/binding.json'))
             if (binding.get('format') != 'helene-release-stage.v1' or binding.get('old') != str(previous)
@@ -230,7 +243,8 @@ def _identify(slot, *, sender=None):
             continue
         # A 3.10 update can leave an unselected sibling after the new helper
         # publishes to Downloads. Its settings must never become the roster.
-        if not re.fullmatch(r'Helene 4\.0\.0(?: \([0-9]+\))?|(?:Helene|\.helene)-update-[\w.-]+', item.name):
+        if (_wrapper_version(item.name) not in BRIDGE_VERSIONS
+                and not re.fullmatch(r'(?:Helene|\.helene)-update-[\w.-]+', item.name)):
             raise ValueError('Unrecognized desktop contents; keep this folder: ' + str(item))
         other = plain(item / 'Helene')
         path = plain(other / '.helene/portable-stage/binding.json')
@@ -241,7 +255,10 @@ def _identify(slot, *, sender=None):
                 or binding.get('stage') != str(item) or binding.get('wrapper_id') != _id(item)
                 or binding.get('program_id') != _id(other)):
             raise ValueError('Unconfirmed desktop update folder: ' + str(item))
-        stock[other] = _stock(other, slot, '4.0.0')
+        incoming = load(plain(other/'python-app.json')).get('version')
+        if incoming not in BRIDGE_VERSIONS:
+            raise ValueError('Unknown desktop update version')
+        stock[other] = _stock(other, slot, incoming)
     # A rejected preserve stage may be inside the active generation.
     return old, dict(sorted(stock.items(), key=lambda pair: -len(pair[0].parts)))
 
@@ -528,6 +545,8 @@ def _import_locked(slot, desktop, program, stopped):
                 _verify(desktop, receipt)
         if stopped is not None and stopped():
             raise InterruptedError('Desktop migration stopped before retirement')
+        from . import desktop_status
+        desktop_status.cleanup()
         _retire(slot, old, files, receipt)
     if roster.exists():
         _remove_lock(roster)
@@ -550,7 +569,8 @@ def migrate(program, home, *, stopped=None):
     if base.exists():
         if not base.is_dir() or any(p != slot for p in base.iterdir()):
             raise ValueError('Ambiguous former desktop folder: ' + str(base))
-        if slot.exists():
+        retiring = slot.exists()
+        if retiring:
             if not slot.is_dir():
                 raise ValueError('Unknown legacy desktop target')
             with _lock(slot/'seed.lock'):
@@ -561,6 +581,9 @@ def migrate(program, home, *, stopped=None):
             raise ValueError('Unknown former desktop directory: ' + str(base))
         base.rmdir()
         fsync_directory(base.parent)
+        if retiring:
+            from . import desktop_status
+            desktop_status.cleaned()
     receipt = load(pending)
     if receipt.get('format') != FORMAT or receipt.get('slot') != slot.name:
         raise ValueError('Unknown desktop import receipt')

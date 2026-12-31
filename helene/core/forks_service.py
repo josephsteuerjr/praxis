@@ -50,6 +50,22 @@ def bind_account(account):
         _BOUND_ACCOUNT = account
 
 
+def _legacy_dm(db, place, scope):
+    # Before account stamps, the edition wrote a bare message number and
+    # an unqualified dedupe key. Keep these originals in the legacy namespace;
+    # they are not evidence of delivery to any identified account.
+    if scope != 'botapi:legacy:' + place:
+        return False
+    for raw, mid in db.execute('SELECT body,mid FROM ev WHERE place=? AND peer=?', (place, scope)):
+        row = json.loads(raw)
+        if (row['source'] != 'botapi' or row['meta'].get('is_dm') is not True
+                or 'telegram_account' in row['meta'] or not mid or row['source_id'] != str(mid)
+                or row['direction'] not in ('in', 'out')
+                or row.get('dedupe_key') != f"botapi:{place}:{mid}:{row['direction']}"):
+            return False
+    return True
+
+
 def _check_accounts(store, account):
     """The DM hot ring and historical recaps predate account partitions.
 
@@ -64,10 +80,11 @@ def _check_accounts(store, account):
         if not place or not place.isdecimal():
             continue
         ident = scope.split(':', 2)[1]
-        if not re.fullmatch(r'[1-9][0-9]{0,19}', ident):
+        if re.fullmatch(r'[1-9][0-9]{0,19}', ident) and scope == f'botapi:{ident}:{place}':
+            accounts.add(ident)
+        elif not _legacy_dm(db, place, scope):
             raise RuntimeError('unidentified Bot API DM; reconcile the profile offline')
-        accounts.add(ident)
-        if (len(accounts) > 1 or account and account != ident
+        if (len(accounts) > 1 or account and accounts and account not in accounts
                 or db.execute('SELECT 1 FROM ev WHERE peer=? AND mid IS NOT NULL LIMIT 1',
                               (place,)).fetchone()):
             raise RuntimeError('mixed Telegram DM identities; reconcile the profile offline')

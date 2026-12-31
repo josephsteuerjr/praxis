@@ -96,6 +96,41 @@ class DesktopDownloads(unittest.TestCase):
             downloads.publish(self.program)
         self.assertEqual(surprise.read_bytes(), b'foreign')
 
+    def test_receipt_from_400_still_resumes_without_a_version_field(self):
+        target = downloads.publish(self.program)
+        path = self.home/downloads.RECEIPT
+        intent = json.loads(path.read_bytes())
+        intent.pop('version')
+        put(path, intent)
+        self.assertEqual(downloads.publish(self.program), target)
+        downloads.verify(self.program, target)
+
+    def test_versioned_private_generation_binds_name_and_download_collision(self):
+        version = json.loads((Path(__file__).resolve().parents[1]/'app/package.json').read_bytes())['version']
+        self.assertIn(version, legacy_desktop.BRIDGE_VERSIONS,
+                      'Qualify the new desktop release for the 3.10 handoff before publication')
+        meta = self.program/'python-app.json'
+        put(meta, dict(json.loads(meta.read_bytes()), version=version))
+        inventory = json.loads(self.inventory.read_bytes())
+        inventory['files']['python-app.json'] = hashlib.sha256(meta.read_bytes()).hexdigest()
+        put(self.inventory, dict(inventory, version=version))
+        with self.assertRaises(ValueError):
+            downloads.publish(self.program)  # a 4.0.0 wrapper cannot claim another generation
+        wrapper = 'Helene ' + version
+        self.program.parent.rename(self.slot/wrapper)
+        program = self.slot/wrapper/'Helene'
+        put(self.slot/'active.json', dict(json.loads((self.slot/'active.json').read_bytes()), program=wrapper+'/Helene'))
+        marker = put(self.downloads/wrapper/'keep', b'mine')
+        destination = self.downloads/(wrapper+' (2)')/'Helene'
+        with self.assertRaises(InterruptedError):
+            downloads.publish(program, stopped=lambda: True)
+        with self.assertRaises(ValueError):
+            downloads.redirect(destination.parent/downloads.PARTIAL, [])
+        self.assertEqual(downloads.publish(program), destination)
+        downloads.verify(program, destination)
+        self.assertEqual(marker.read_bytes(), b'mine')
+        self.assertEqual(json.loads((destination/'python-app.json').read_bytes())['version'], version)
+
     def test_failed_or_interrupted_copy_retries_without_overwriting(self):
         copy = downloads._copy
         def interrupted(source, target, digest):

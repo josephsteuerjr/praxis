@@ -80,6 +80,13 @@ def prepare_before_imports(argv):
         activate(known.root)
 
 
+def close_startup_status():
+    # Recovery can be repairing the very modules under localharness. Do not
+    # introduce a new import on error paths, including Emergency Stop.
+    if presenter := sys.modules.get('localharness.desktop_status'):
+        presenter.close()
+
+
 def seed_before_imports(argv):
     if '--panic' in argv:return None
     parser=argparse.ArgumentParser(add_help=False,allow_abbrev=False)
@@ -93,7 +100,7 @@ def seed_before_imports(argv):
         from localharness.desktop_layout import portable
         if not portable(root):return None
     from localharness import portable_seed
-    return portable_seed.bootstrap(root,arguments)
+    return portable_seed.bootstrap(root,arguments,interactive=__name__=='__main__')
 
 
 if __name__=='__main__':
@@ -102,6 +109,7 @@ if __name__=='__main__':
         if status is not None:raise SystemExit(status)
     except Exception as exc:
         # This can still be a read-only ZIP. Do not write a startup log there.
+        close_startup_status()
         message=_ui_error(Path(__file__).resolve().parents[1],exc)
         print(message,file=sys.stderr)
         if sys.platform=='darwin' and '--prepare-only' not in sys.argv:
@@ -112,6 +120,7 @@ if __name__=='__main__':
         recover_before_imports(sys.argv[1:])
         prepare_before_imports(sys.argv[1:])
     except Exception as exc:
+        close_startup_status()
         import traceback
         detail=traceback.format_exc()
         root=Path(__file__).resolve().parents[1]
@@ -841,6 +850,7 @@ def linux_window_closing(app):
 
 def bind_window_state(app):
     def shown():
+        close_startup_status()
         if sys.platform == "win32":
             try:
                 fit_maximized_bounds(app)
@@ -1136,11 +1146,15 @@ def _main(argv=None):
         return 0
     app.host = host
     try:
+        from localharness import desktop_status
+        desktop_status.connecting(host)
         if not args.session_job:host.start()
         from localharness import owner_stop
-        if not owner_stop.stopped() and not args.session_job:
+        check_channel = not owner_stop.stopped() and not args.session_job
+        if check_channel:
             host.readiness(timeout=30, window=True)
         app.channel = host.channel()
+        desktop_status.opening(app.channel, check_channel)
         if held_window is not None:
             # Host startup may repair a reserved port. Bind the exact config
             # seen by this window, after that repair and before rendering.
@@ -1220,6 +1234,7 @@ def main(argv=None):
     try:
         return _main(arguments)
     except Exception as exc:
+        close_startup_status()
         import traceback
         root = Path(__file__).resolve().parents[1]
         if "--root" in arguments:

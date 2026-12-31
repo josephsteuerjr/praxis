@@ -402,7 +402,7 @@ def launch(root, arguments):
     os.execv(str(entry), [str(entry), *arguments])
 
 
-def bootstrap(root, arguments):
+def bootstrap(root, arguments, *, interactive=False):
     """None means continue this entry; an integer is the final exit code."""
     if any(arg.split('=', 1)[0] in ('--panic', '--session-job') for arg in arguments):
         return None
@@ -412,6 +412,9 @@ def bootstrap(root, arguments):
         result = redirect(root, arguments)
         if result is not None:
             return result
+        if interactive:
+            from . import desktop_status
+            desktop_status.begin(arguments)
         legacy = desktop_layout.home().parent / '.praxis-desktop'
         if os.path.lexists(legacy) and arguments != ['--prepare-only']:
             from . import desktop_status

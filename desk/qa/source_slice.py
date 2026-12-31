@@ -28,7 +28,7 @@ FILES = ('.gitattributes', '.gitignore', 'LICENSE', 'NOTICE', 'README.md', 'STAR
          'helene/EDITION.md', 'helene/PLATFORM-SOURCE.json', 'helene/AGENTS.md',
          'release/README.md', 'release/inputs.json', 'release/build.py', 'release/ci.py',
          'release/ci_worker.py', 'release/embedded.py', 'release/kit.py', 'release/privacy.py',
-         'release/source_archive.py')
+         'release/source_archive.py', 'release/portable_folder.py')
 REQUIRED = {*FILES, 'praxis/agent.py', 'praxis/praxis_test.py', 'helene/core/agent.py',
             'helene/core/requirements.txt', 'release/embedded-relay/Cargo.lock',
             '.github/workflows/helene-release-kit.yml', '.github/workflows/server-arm-native.yml',

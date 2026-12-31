@@ -1,5 +1,5 @@
 {
-  "version": "4.0.0",
+  "version": "4.0.1",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -317,6 +317,15 @@
       }
     },
     {
+      "id": "desktop_recovery",
+      "title": "По описанию запуска проверь этапы подключения памяти и папку Helene 4.0.1 в ZIP с префиксом Portable-. Отличи повтор до включения SQLite от отката. Старая личная переписка Telegram Bot API без метки аккаунта не подтверждает доставку текущему боту. Не открывай переписку и не запускай повтор. Без доказательств укажи `unverified` и причину.",
+      "titles": {
+        "en": "Check the documented memory connection steps and the Helene 4.0.1 folder in the ZIP with the Portable- prefix. Distinguish a retry before SQLite activation from rollback. Old Telegram Bot API direct messages without an account stamp do not prove delivery to the current bot. Do not read messages or trigger a retry. Without evidence, report `unverified` and explain why.",
+        "fr": "Vérifie dans la documentation les étapes de connexion de la mémoire et le dossier Helene 4.0.1 du ZIP préfixé par Portable-. Distingue une nouvelle tentative avant l’activation de SQLite d’un retour en arrière. Les anciens messages privés de la Bot API de Telegram sans identifiant de compte ne prouvent pas la réception par le bot actuel. Ne lis aucun message et ne relance pas la mise à jour. Sans preuve, indique `unverified` et précise pourquoi.",
+        "zh": "根据启动说明，检查连接记忆的步骤和以 Portable- 开头的 ZIP 中的 Helene 4.0.1 文件夹。区分启用 SQLite 前的重试和回滚。未标记账号的旧版 Telegram Bot API 私聊消息不能证明当前机器人已收到这些消息。不要读取消息或触发重试。没有证据时请标为 `unverified` 并说明原因。"
+      }
+    },
+    {
       "id": "compatibility",
       "title": "Проверь совместимость с местными правками и навыками. При чистой замене кода правки не переносятся автоматически.",
       "titles": {
@@ -331,6 +340,7 @@
     "life_upgrade",
     "portable_profile",
     "legacy_directory",
+    "desktop_recovery",
     "compatibility"
   ]
 }

@@ -105,6 +105,8 @@ def prepare(program, places, progress, *, windows=False, connect=False):
         if connect or not path.exists():
             if setup.programme_marker(tree):
                 raise NativeValueError('first_mixed_programs','The data folder contains other applications',path=str(tree))
+            if progress and (tree/'memory').is_dir():
+                progress({'stage':'preparing','label':'Подключаем память агента','label_key':'native.desktop.memory'})
             _recover(program,folder,tree)
         if not receipt.exists() or connect:
             _complete(receipt,tree)

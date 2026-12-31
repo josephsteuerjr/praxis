@@ -1,7 +1,8 @@
 # Hélène for Intel Mac
 
 Unpack the complete archive into a new folder and open **Helene.app**
-inside it. Keep the app, runtime and other files together in the Helene folder.
+inside it. Keep the app, runtime and other files together. The `Portable-` ZIP
+includes the version in the folder name; the updater ZIP uses `Helene` without a version.
 Python and the interface are included. No system Python or administrator
 installation is needed. This package targets **macOS 14 or later, Intel x86_64**.
 

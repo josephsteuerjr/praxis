@@ -113,6 +113,13 @@ def probe(tree):
                     check.assertEqual(sent, [('22', 'Accepted answer')])
             check.assertIsNone(agent._TURN_ADDRESSED_INBOUND.get())
 
+    # Older installs could have the same native number in a pre-account DM.
+    # The originals must survive but neither a current DM nor the owner
+    # companion may inherit them on the first request after the upgrade.
+    for chat, mid in [('22', '1'), ('11', '40')]:
+        life.record_message(chat, 'unassigned-old-message', actor='Earlier', source='botapi',
+                            source_id=mid, is_dm=True, ts=1797000000,
+                            dedupe_key=f'botapi:{chat}:{mid}:in')
     forks_service.maintain('enable')
     with forks_service.service() as store:
         turns([('22', 'on', False, ''), ('23', 'off', True, ''),
@@ -126,6 +133,7 @@ def probe(tree):
         runner.handle_desk('window asks', ingress_id='note:one')
         check.assertGreater(len(seen), before)
         check.assertIn('owner companion', seen[before][0])
+        check.assertNotIn('unassigned-old-message', repr(seen))
         check.assertFalse(seen[before][1])
         before = len(seen)
         def revoke_companion(name, *args):

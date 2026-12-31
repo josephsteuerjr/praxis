@@ -4737,5 +4737,13 @@
   "voice.codex.stt_save": "Save your settings to check Codex transcription.",
   "voice.codex.stt_unavailable": "Codex transcription is unavailable. Check the primary model and the connection to Relay. Whisper is not used.",
   "voice.codex.stt_unknown": "Could not check the Codex transcription settings.",
-  "voice.codex.stt_local": "Codex settings checked on the agent’s computer. ChatGPT sign-in and transcription were not tested."
+  "voice.codex.stt_local": "Codex settings checked on the agent’s computer. ChatGPT sign-in and transcription were not tested.",
+  "update.changes.4.0.1": "4.0.0 · Hélène runs directly from the extracted ZIP again. Settings and agent data stay in ~/Helene. To switch versions, quit completely and open a compatible build in a new folder outside your profile. Replacing the program does not roll back profile changes or carry over source edits.\nIf the 3.10 updater installs 4.0 in the hidden folder, Hélène creates a program folder in Downloads and restarts from there. At first launch Hélène checks for the .praxis-desktop folder from 3.10. It removes that folder only after verifying that the data is safe. If verification fails, keep the folder for recovery.\n4.0.1 · At startup Hélène shows when it checks previous installations and connects your agent’s memory. Older Telegram direct messages could prevent the memory upgrade. This is fixed, and the original files are kept. If Hélène recognizes an unfinished 4.0.0 memory upgrade, it retries once on a normal start. For manual installation, choose the ZIP starting with Portable-: it contains the Helene 4.0.1 folder.",
+  "native.desktop.checking": "Checking previous installations",
+  "native.desktop.checked": "Previous installations checked",
+  "native.desktop.cleanup": "Removing the previous installation",
+  "native.desktop.cleaned": "Previous installation removed",
+  "native.desktop.memory": "Connecting the agent’s memory",
+  "native.desktop.connected": "Agent memory connected",
+  "native.desktop.configured": "Profile connected"
 }

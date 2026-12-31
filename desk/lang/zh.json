@@ -4737,5 +4737,13 @@
   "voice.codex.stt_save": "请先保存设置，再检查 Codex 转写。",
   "voice.codex.stt_unavailable": "Codex 转写不可用。请检查主模型和 Relay 连接。不会改用 Whisper。",
   "voice.codex.stt_unknown": "无法检查 Codex 转写设置。",
-  "voice.codex.stt_local": "已在智能体所在的设备上检查 Codex 设置。未测试 ChatGPT 登录或转写功能。"
+  "voice.codex.stt_local": "已在智能体所在的设备上检查 Codex 设置。未测试 ChatGPT 登录或转写功能。",
+  "update.changes.4.0.1": "4.0.0 · Hélène 恢复从 ZIP 解压目录直接运行。设置和智能体数据保存在 ~/Helene 中。如需切换版本，请完全退出程序，再从配置目录之外的新文件夹打开兼容版本。更换程序不会回滚数据，也不会自动保留对代码的修改。\n如果 3.10 版更新程序将 4.0 版安装到隐藏文件夹，Hélène 会在“下载”目录中新建程序文件夹，并从那里重新启动。首次启动时，Hélène 会检查 3.10 版的 .praxis-desktop 文件夹。只有确认数据已妥善保存后，才会删除该文件夹。若验证失败，请保留它以便恢复。\n4.0.1 · 启动时，Hélène 会显示检查旧安装和连接智能体记忆的进度。已修复旧版 Telegram 私聊消息可能导致记忆更新失败的问题，原始文件会保留。如果 Hélène 识别出 4.0.0 版未完成的记忆更新，会在正常启动时自动重试一次。手动安装时，请选择文件名以 Portable- 开头的 ZIP，其中包含 Helene 4.0.1 文件夹。",
+  "native.desktop.checking": "正在检查旧安装",
+  "native.desktop.checked": "旧安装检查完成",
+  "native.desktop.cleanup": "正在移除旧安装",
+  "native.desktop.cleaned": "旧安装已移除",
+  "native.desktop.memory": "正在连接智能体记忆",
+  "native.desktop.connected": "智能体记忆已连接",
+  "native.desktop.configured": "用户配置已连接"
 }

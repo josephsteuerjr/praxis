@@ -245,7 +245,7 @@ class DeliveryTests(unittest.TestCase):
                 name='lang/'+language+'.json'
                 put(desk,name,(python_app_bundle.DESK/name).read_bytes())
             put(desk,'resources/HELENE-MAP.md',b'test map')
-            for doc in ('kit.py','build.py','source_archive.py','privacy.py','ci.py','ci_worker.py','README.md','inputs.json'):
+            for doc in ('kit.py','build.py','source_archive.py','privacy.py','ci.py','ci_worker.py','portable_folder.py','README.md','inputs.json'):
                 put(root,'release/'+doc)
             downloads=(python_app_bundle.DESK/'component-downloads.json').read_bytes()
             put(desk,'component-downloads.json',downloads)
