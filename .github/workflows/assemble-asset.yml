@@ -1,0 +1,20 @@
+name: Check and stage Helene 4.0.0 draft
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency: helene-draft-505409413
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/codex/stage-h400-5892408ac' && github.repository == 'josephsteuerjr/praxis'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify frozen archives and fill existing draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 upload.py
