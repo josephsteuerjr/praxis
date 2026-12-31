@@ -54,7 +54,7 @@ class Bridge(unittest.TestCase):
         self.home = self.profile / 'Helene'
         self.tree = self.home/'data' if os.name == 'nt' else self.home
         self.downloads = self.profile / 'Downloads'
-        self.visible = self.downloads/'Helene 4.0.0/Helene'
+        self.visible = self.downloads/'Helene 4.0.1/Helene'
         self.private = self.profile / '.praxis-desktop'
         self.enterContext(patch.dict(os.environ, HOME=str(self.profile), USERPROFILE=str(self.profile),
                                      LOCALAPPDATA=str(base/'local'), HELENE_USER_DATA=str(self.tree)))
@@ -69,7 +69,7 @@ class Bridge(unittest.TestCase):
         self.enterContext(patch.object(login_migration, 'capture'))
         self.wait = self.enterContext(patch.object(bridge.updater, 'wait_owner'))
         self.stages = []
-        self.enterContext(patch('localharness.desktop_status.show', side_effect=lambda s:self.stages.append(s) or nullcontext()))
+        self.enterContext(patch('localharness.desktop_status.show', side_effect=lambda s, **options:self.stages.append(s) or nullcontext()))
         target = python_platform.runtime_target()  # platform.machine() can itself run Windows ver.exe
         self.spawn = self.enterContext(patch.object(bridge.subprocess, 'Popen'))
         self.enterContext(patch.object(python_updates, 'await_admission', side_effect=self.admitted))
@@ -96,9 +96,9 @@ class Bridge(unittest.TestCase):
             write(self.old/'agents/other/helene.json', {'tree':str(actor), 'code':str(self.old/'tree')})
             self.before.append(str(actor))
             self.after.append(str(self.peer))
-        stage = self.slot/'Helene 4.0.0' if mode=='clean' else program_state.staging(self.old, self.identity)
+        stage = self.slot/'Helene 4.0.1' if mode=='clean' else program_state.staging(self.old, self.identity)
         self.new = stage / 'Helene'
-        package(self.new, '4.0.0')
+        package(self.new, '4.0.1')
         self.expected = hashes(self.new)
         write(self.new/'.helene/portable-stage/binding.json', program_state._binding(self.old, stage, self.identity))
         choice = {'format':'helene-source-choice.v1', 'mode':mode, 'old':str(self.old), 'new':str(self.new)}

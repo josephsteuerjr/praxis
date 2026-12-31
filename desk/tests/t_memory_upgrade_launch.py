@@ -24,13 +24,18 @@ class MemoryLaunch(unittest.TestCase):
         self.env = dict(HELENE_MEMORY_UPGRADE='1', HELENE_WINDOW_ROOT=str(self.root),
                         HELENE_SUPERVISOR='python-owner', HELENE_TREE=str(self.data))
 
-    def allowed(self, env=None):
+    def launch(self, env=None):
         child = (self.env if env is None else env).copy()
         with patch.object(runner_startup, 'os', Mock(wraps=os, environ=child, getenv=child.get)):
-            value = runner_startup.take_memory_upgrade()
+            value = runner_startup.take_memory_launch()
             self.assertNotIn('HELENE_MEMORY_UPGRADE', child)
-            self.assertFalse(runner_startup.take_memory_upgrade())
+            self.assertEqual(runner_startup.take_memory_launch(), (False, None))
             return value
+
+    def allowed(self, env=None):
+        now, pending = self.launch(env)
+        self.assertIsNone(pending)
+        return now
 
     def test_trial_and_acceptance_defer_until_relaunch(self):
         self.assertTrue(self.allowed())
@@ -57,6 +62,68 @@ class MemoryLaunch(unittest.TestCase):
                     dict(self.env, HELENE_TREE=str(self.root/'data')),
                     dict(self.env, HELENE_SUPERVISOR='serverboot'), dict(self.env, HELENE_TEST_SOURCE_ROOT='test')):
             self.assertFalse(self.allowed(env))
+
+    def prepared_update(self):
+        from localharness import desktop_layout, portable_update, program_state
+        home = self.root.parent/'Helene'
+        self.enterContext(patch.object(desktop_layout, 'home', return_value=home))
+        write(self.root/'python-app.json', dict(delivery='portable', desktop_profile=desktop_layout.FORMAT))
+        write(home/'desktop/helene.json', dict(mode='local', tree=str(self.data), runner='runner.py'))
+        path = program_state.operation_root(self.root, create=True)/'python-migration.json'
+        note = dict(id='a'*32, state='prepared', installation_flow=portable_update.FORMAT,
+                    source_policy='clean', remove_old=False, new_root=str(self.root),
+                    data_paths=[str(self.data)], source_paths=[{'selected':str(self.root/'tree')}])
+        write(path, note)
+        return path, note
+
+    def test_update_commit_restarts_only_file_runner_and_rechecks_enrollment(self):
+        from localharness import app_migration
+        path, note = self.prepared_update()
+        failed = self.data/'memory/.state/life-upgrade.json'
+        write(failed, dict(state='failed', pid=1, percent=0, stage='deferred'))
+        now, pending = self.launch()
+        self.assertFalse(now)
+        self.assertEqual(pending, (path, note['id']))
+        proof = dict(id='main', tree=str(self.data), channel_pid=41, runner_pid=42, code=str(self.root/'tree'))
+        def commit(_):
+            self.assertTrue(failed.exists())
+            app_migration.confirm_started(self.root, note['id'], proof=proof)
+        stop = Mock(stopped=Mock(return_value=False))
+        with (patch('localharness.login_migration.commit', return_value={}), patch.object(runner_startup, 'time') as clock,
+              self.assertRaises(SystemExit) as caught):
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = commit
+            runner_startup.finish_memory_launch(pending, stop)
+        self.assertEqual(caught.exception.code, runner_startup.UPDATE_RESTART)
+        roles = {'main:runner':'runner', 'main:channel':'channel', 'peer:runner':'runner'}
+        policy = supervisor.Coordinator(roles)
+        observed = {key:dict(state='alive') for key in roles}
+        observed['main:runner'] = dict(state='exited', code=caught.exception.code)
+        self.assertEqual(policy.tick(dict(seq=1, now_ms=0, children=observed)),
+                         [{'id':'main:runner', 'action':'spawn'}])
+        self.assertTrue(self.allowed())
+        self.assertTrue(failed.exists())  # the ordinary storage gate owns this decision
+
+    def test_no_update_restart_on_stop_or_unconfirmed_handoff_or_active_sql(self):
+        path, note = self.prepared_update()
+        _, pending = self.launch()
+        with self.assertRaises(SystemExit) as caught:
+            runner_startup.finish_memory_launch(pending, Mock(stopped=lambda: True, OWNER_STOP_EXIT=5))
+        self.assertEqual(caught.exception.code, 5)
+        stop = Mock(stopped=lambda: False)
+        with patch.object(runner_startup, 'time') as clock:
+            clock.monotonic.side_effect = [0, 121]
+            runner_startup.finish_memory_launch(pending, stop)
+        for change in (dict(id='other', state='completed', startup_proof={'pid':2}),
+                       dict(state='failed_before_retirement'), dict(state='completed')):
+            write(path, dict(note, **change))
+            runner_startup.finish_memory_launch(pending, stop)
+        write(path, note)
+        marker = self.data/'memory/.state/forks.mode'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        for mode in ('active', 'legacy'):
+            marker.write_bytes((mode+'\n').encode())
+            self.assertFalse(self.allowed())
 
     def test_session_owner_opens_channel_before_runner_and_skips_late_returns(self):
         # Real Host, controller thread and refresh loop. Only the children are stand-ins.

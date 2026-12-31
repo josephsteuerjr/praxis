@@ -9,11 +9,15 @@ need Git, a compiler or a separate Python installation to start.
 
 | Platform | Archive | Open after extracting |
 | --- | --- | --- |
-| Windows x64 | `Helene-…zip` | `helene.exe` |
-| macOS on Apple silicon | `Helene-…-macos-arm64.zip` | `Helene.app` |
-| macOS on Intel | `Helene-…-macos-x86_64.zip` | `Helene.app` |
-| Debian/Ubuntu x86_64 | `Helene-…-linux-x86_64.zip` | `./helene` |
-| Fedora x86_64 | `Helene-…-fedora-x86_64.zip` | `./helene` |
+| Windows x64 | `Portable-Helene-4.0.1.zip` | `helene.exe` |
+| macOS on Apple silicon | `Portable-Helene-4.0.1-macos-arm64.zip` | `Helene.app` |
+| macOS on Intel | `Portable-Helene-4.0.1-macos-x86_64.zip` | `Helene.app` |
+| Debian/Ubuntu x86_64 | `Portable-Helene-4.0.1-linux-x86_64.zip` | `./helene` |
+| Fedora x86_64 | `Portable-Helene-4.0.1-fedora-x86_64.zip` | `./helene` |
+
+For a manual download, choose **one** `Portable-` ZIP. Extract it and open the
+launcher in `Helene 4.0.1`. The matching desktop ZIP without `Portable-` is for
+the built-in updater. It contains the same program in a folder named `Helene`.
 
 The first window helps you create an agent or connect your existing data. A new
 agent can start with the Hélène constitution or your own editable text or file.
@@ -40,6 +44,10 @@ a paired phone and web interface while the host is online. Powered by Praxis.
   startup, outside an update trial. A red bar shows progress before the agent
   handles messages. Originals are retained. The automatic Life backup is not
   a full profile backup. After migration, use compatible versions only.
+  Version 4.0.1 fixes a failed upgrade with older Telegram private messages.
+  Leave the memory files in place. Hélène can retry a recognized incomplete
+  upgrade automatically. The launcher's memory connection step does not by
+  itself mean the upgrade has finished.
 - **Moving to a VPS and back:** transfers check the profile before switching
   sides. The server coordinates installation, updates and return. Before
   bringing an agent back, make sure your desktop version is at least as new as
@@ -57,10 +65,10 @@ See the [changelog](desk/CHANGELOG.md) and [memory and transfer guide](desk/docs
 
 ## Reading the source
 
-This branch combines Hélène 4.0.0 with the Praxis cloud snapshot from
+This branch combines Hélène 4.0.1 with the Praxis cloud snapshot from
 31 December 2026 UTC. For the exact sources of the published packages, use
-[the v4.0.0 tag](https://github.com/josephsteuerjr/praxis/tree/v4.0.0) or
-[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v4.0.0/Helene-4.0.0-source.zip).
+[the v4.0.1 tag](https://github.com/josephsteuerjr/praxis/tree/v4.0.1) or
+[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v4.0.1/Helene-4.0.1-source.zip).
 
 | Path | Source |
 | --- | --- |

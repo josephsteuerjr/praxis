@@ -275,3 +275,101 @@ telegram_revisions.complete(tree,'100','101',2,1)
     run('assert start() is None')
     assert memory_upgrade.retry(tree)
     run('assert start() is not None')
+
+
+def _failed_desktop_import(profile, stage='deferred'):
+    tree, run = profile
+    run('''record('before')
+from unittest.mock import patch
+with patch.object(svc, '_check_accounts', side_effect=RuntimeError('unidentified Bot API DM; reconcile the profile offline')):
+    assert start() is None
+assert svc._mode(tree/'memory') == 'off'
+record('during')
+''')
+    state = tree/'memory/.state'
+    path = state/'life-upgrade.json'
+    note = json.loads(path.read_bytes())
+    assert note['state'] == 'failed' and note['stage'] == 'deferred'
+    # 4.0.0 stored only these four fields; the next boot rewrote the stage.
+    path.write_text(json.dumps(dict(pid=note['pid'], state='failed', percent=0, stage=stage)))
+    return state
+
+
+@pytest.mark.parametrize('stage', ['deferred', 'interrupted'])
+def test_upgrade_retries_old_checked_desktop_failure(profile, stage):
+    tree, run = profile
+    state = _failed_desktop_import(profile, stage)
+    db = (state/'forks2.sqlite3').read_bytes()
+    run('''assert start() is not None
+assert [r['line'] for r in ml.hot_records('window')] == ['before', 'during']
+assert memory_upgrade.status(tree,os.getpid()) is None
+''')
+    retired, = state.glob('forks-retired-*/forks2.sqlite3')
+    assert retired.read_bytes() == db
+    assert len(list(state.glob('life-before-sql*.zip'))) == 2
+    run("assert svc.maintain('rollback')['mode']=='legacy'")
+    (state/'life-upgrade.json').write_text(json.dumps(dict(pid=42, state='failed', percent=0, stage=stage)))
+    run('assert start() is None')
+    assert (state/'forks.mode').read_bytes() == b'legacy\n'
+
+
+@pytest.mark.parametrize('crash', [False, True])
+def test_old_desktop_retry_is_consumed_before_work(profile, crash):
+    tree, run = profile
+    state = _failed_desktop_import(profile)
+    if crash:
+        run('svc.maintain=lambda *a, **k: os._exit(22)\nstart()', 22)
+    else:
+        run('''from unittest.mock import patch
+with patch.object(svc, '_check_accounts', side_effect=RuntimeError('still incompatible')):
+    assert start() is None
+''')
+    for _ in range(2):
+        run('''from unittest.mock import patch
+with patch.object(svc, 'maintain', side_effect=AssertionError('unexpected retry')):
+    assert start() is None
+assert memory_upgrade.status(tree,os.getpid())['state'] == 'failed'
+''')
+    assert len(list(state.glob('life-before-sql*.zip'))) == (1 if crash else 2)
+    assert memory_upgrade.retry(tree)
+    run('assert start() is not None')
+
+
+@pytest.mark.parametrize('manual', ['db', 'sidecar', 'no-backup', 'no-note'])
+def test_never_auto_retry_independent_projection(profile, manual):
+    tree, run = profile
+    state = _failed_desktop_import(profile)
+    db = state/'forks2.sqlite3'
+    if manual == 'db':
+        db.write_bytes(b'manually staged')
+        os.utime(db, (1, 1))
+    elif manual == 'sidecar':
+        (state/'forks2.sqlite3-wal').write_bytes(b'manually staged')
+    elif manual == 'no-backup':
+        (state/'life-before-sql.zip').unlink()
+    else:
+        (state/'life-upgrade.json').unlink()
+    snapshot = {p.name: p.read_bytes() for p in state.glob('forks2.sqlite3*')}
+    run('''from unittest.mock import patch
+with patch.object(svc, 'maintain', side_effect=AssertionError('not ours')):
+    assert start() is None
+''')
+    assert {p.name: p.read_bytes() for p in state.glob('forks2.sqlite3*')} == snapshot
+
+
+def test_upgrade_diagnostics_do_not_log_private_detail(profile):
+    tree, run = profile
+    run('''from unittest.mock import patch
+from unittest import TestCase
+record('private text')
+assert not boot.claim_tree(tree)
+with TestCase().assertLogs(memory_upgrade.log, level='WARNING') as logs:
+    with patch.object(memory_upgrade, '_check_window', side_effect=RuntimeError('Window reply missing from Life: private room')):
+        memory_upgrade.prepare(tree,svc)
+    assert memory_upgrade.retry(tree)
+    with patch.object(svc, '_check_accounts', side_effect=RuntimeError('mixed Telegram DM identities; reconcile the profile offline')):
+        memory_upgrade.prepare(tree,svc)
+assert 'stage=window reason=missing-window-reply' in logs.output[0]
+assert 'stage=verify reason=mixed-dm-identities' in logs.output[1]
+assert 'private' not in str(logs.output) and str(tree) not in str(logs.output)
+''')

@@ -4737,5 +4737,13 @@
   "voice.codex.stt_save": "Enregistrez les réglages pour vérifier la transcription via Codex.",
   "voice.codex.stt_unavailable": "La transcription via Codex est indisponible. Vérifiez le modèle principal et la connexion à Relay. Whisper n’est pas utilisé.",
   "voice.codex.stt_unknown": "Impossible de vérifier les réglages de transcription via Codex.",
-  "voice.codex.stt_local": "Réglages de Codex vérifiés sur la machine de l’agent. La connexion à ChatGPT et la transcription n’ont pas été testées."
+  "voice.codex.stt_local": "Réglages de Codex vérifiés sur la machine de l’agent. La connexion à ChatGPT et la transcription n’ont pas été testées.",
+  "update.changes.4.0.1": "4.0.0 · Hélène se lance de nouveau directement depuis le dossier extrait du ZIP. Les réglages et les données des agents restent dans ~/Helene. Pour changer de version, quittez complètement Hélène et ouvrez une version compatible dans un nouveau dossier hors du profil. Remplacer le programme ne restaure pas l’état précédent des données et ne reprend pas les modifications du code.\nSi le programme de mise à jour 3.10 installe la version 4.0 dans le dossier caché, Hélène crée un dossier dans Téléchargements et redémarre depuis ce dossier. Au premier lancement, Hélène recherche le dossier .praxis-desktop de la version 3.10. Elle ne le supprime qu’après avoir vérifié que les données sont préservées. En cas d’échec, conservez le dossier pour la récupération.\n4.0.1 · Au démarrage, Hélène indique quand elle vérifie les installations précédentes et connecte la mémoire de l’agent. D’anciens messages privés Telegram pouvaient bloquer la mise à jour de la mémoire. Ce problème est corrigé et les fichiers d’origine sont conservés. Si Hélène reconnaît une mise à jour de la mémoire inachevée en 4.0.0, elle réessaie une fois au démarrage normal. Pour une installation manuelle, choisissez le ZIP dont le nom commence par Portable- : il contient le dossier Helene 4.0.1.",
+  "native.desktop.checking": "Vérification des installations précédentes",
+  "native.desktop.checked": "Installations précédentes vérifiées",
+  "native.desktop.cleanup": "Suppression de l’installation précédente",
+  "native.desktop.cleaned": "Installation précédente supprimée",
+  "native.desktop.memory": "Connexion de la mémoire de l’agent",
+  "native.desktop.connected": "Mémoire de l’agent connectée",
+  "native.desktop.configured": "Profil connecté"
 }

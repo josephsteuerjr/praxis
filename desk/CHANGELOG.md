@@ -1,3 +1,9 @@
+# 4.0.1
+
+- **Memory upgrade:** older private Telegram Bot API messages without an account identifier could block the switch to SQLite. Hélène keeps these records separate rather than assigning them to the current bot. The original files stay in place. If 4.0.0 failed before the switch, Hélène can recognize a checked, unfinished import and retry it once automatically. Conflicting account records still stop the switch. [Memory upgrade details](docs/SQL-AND-RETURNS.md#first-normal-desktop-start).
+- **Launcher:** startup now shows the check for previous installations and the connection to agent memory. Removal is shown only when Hélène actually retires the verified old installation. It does not delete your other ZIP extractions.
+- **Manual downloads:** choose the `Portable-` ZIP for your desktop. It extracts to `Helene 4.0.1/`. The matching ZIP without that prefix keeps the `Helene/` layout for existing updaters. The 3.10 updater can now hand off to 4.0.1 in Downloads.
+
 # 4.0.0
 
 - Desktop ZIPs once again run the code you opened. Quit Hélène completely, extract a compatible ZIP outside `~/Helene` and start it there. No second installation decides which build runs. Replacing the program does not undo changes to the profile or merge edits to the old code.

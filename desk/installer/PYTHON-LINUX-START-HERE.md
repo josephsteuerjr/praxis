@@ -1,6 +1,8 @@
 # Hélène for Linux
 
 Extract the complete archive to a new folder, then run `./helene` there.
+The `Portable-` ZIP includes the version in the folder name; the updater ZIP
+uses `Helene` without a version.
 Python is included. Keep the executable permissions when extracting.
 Use a desktop Linux installation with its normal graphics driver and base
 C++ runtime (`libstdc++6`/`libgcc-s1` on Debian). The archive keeps that driver

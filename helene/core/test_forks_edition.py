@@ -205,6 +205,64 @@ class Edition(Base):
         svc.bind_account('')
         self.assertTrue(svc.maintain('verify')['verified'])
 
+    def legacy_dm(self, **kw):
+        args = dict(actor='A', source='botapi', source_id='1', is_dm=True,
+                    dedupe_key='botapi:11:1:in', ts=70)
+        return life.record_message('11', 'topic unassigned', **dict(args, **kw))
+
+    def test_pre_account_dm_retained_but_not_adopted(self):
+        old = self.legacy_dm()
+        modern = self.say(1, 'topic modern', chat='11')
+        self.say(2, 'topic next', chat='11')
+        self.say(3, 'topic tail', chat='11')
+        for _ in range(2):
+            svc.maintain('enable')
+            svc.maintain('verify')
+            with svc.service() as store:
+                self.assertEqual({tuple(r) for r in store.db.execute(
+                    'SELECT peer,id FROM ev WHERE mid=1 AND current=1')},
+                    {('botapi:legacy:11', old['id']), ('botapi:99:11', modern['id'])})
+                self.assertEqual(life.get_event(old['id']), old)
+                for corpus in ('history', 'places'):
+                    hits = self.read('11', corpus=corpus, edition_private=True)['results']
+                    self.assertEqual({r['text'] for r in hits}, {'topic modern','topic next','topic tail'})
+                draft = life.prepare_authored_fold('11', source_kind='hot')
+                self.assertEqual([r['line'] for r in draft['sources']], ['topic modern', 'topic next'])
+            self.assertEqual(svc.maintain('rollback')['mode'], 'legacy')
+        svc.maintain('enable')
+        with svc.service():
+            self.say(1, '[deleted]', chat='11', rev=-1)
+            self.assertEqual({r['text'] for r in self.read('11')['results']}, {'topic next','topic tail'})
+            self.assertEqual(life.get_event(old['id']), old)
+            with self.assertRaises(RuntimeError):
+                self.legacy_dm(source_id='9', dedupe_key='botapi:11:9:in')
+
+    def test_journal_only_legacy_dm_does_not_restore_flat_recap(self):
+        import agent
+        self.legacy_dm()
+        life._state_path('11').unlink(missing_ok=True)
+        path = self.tmp / 'old.md'
+        path.write_text('unscoped recap', encoding='utf8')
+        svc.maintain('enable')
+        with svc.service(), patch.object(agent, '_summary_path', return_value=path):
+            self.assertEqual(agent.read_summary('11'), '')
+
+    def test_unqualified_dm_rejects_mixed_transport(self):
+        self.legacy_dm()
+        life.record_message('11', 'other', actor='A', source='telegram', source_id='1', is_dm=True)
+        with self.assertRaisesRegex(RuntimeError, 'mixed Telegram DM'):
+            svc.maintain('enable')
+
+    def test_legacy_is_not_a_valid_account_stamp(self):
+        self.legacy_dm(telegram_account='legacy')
+        with self.assertRaisesRegex(RuntimeError, 'unidentified Bot API DM'):
+            svc.maintain('enable')
+
+    def test_unqualified_dm_requires_old_key(self):
+        self.legacy_dm(dedupe_key='botapi:11:1:in:99')
+        with self.assertRaisesRegex(RuntimeError, 'unidentified Bot API DM'):
+            svc.maintain('enable')
+
     def test_mixed_account_dm_preflight_is_not_a_cutover(self):
         self.say(1, 'a', chat='11')
         self.say(1, 'b', chat='11', account='98')

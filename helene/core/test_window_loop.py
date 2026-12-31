@@ -522,11 +522,21 @@ class TestFocusTellsTheTruth(Base):
 class TestTheHonestTruthAboutRuns(Base):
     def test_a_timezone_aware_deadline_does_not_kill_the_turn(self):
         """`parse_when` пропускает смещение из ISO как есть, и голое сравнение падало."""
+        from datetime import datetime, timedelta, timezone
+        # A due window inside another window intentionally becomes a wake.
+        deadline = (datetime.now(timezone(timedelta(hours=3))) + timedelta(days=1)).isoformat(timespec='minutes')
         with self.in_window(), self.inside():
-            out = self.remind("window", "разобрать память", when="2026-12-31T18:00+03:00")
+            out = self.remind("window", "разобрать память", when=deadline)
         self.assertIn("Намечено #", out)
-        self.assertEqual(self.only_task()["kind"], "window",
-                         "не знаем срок — не подменяем вид, который она назвала")
+        self.assertEqual(self.only_task()["when"], deadline)
+        self.assertEqual(self.only_task()["kind"], "window")
+
+    def test_past_aware_deadline_counts_as_immediate(self):
+        from datetime import datetime, timedelta, timezone
+        past = (datetime.now(timezone(timedelta(hours=3))) - timedelta(days=1)).isoformat(timespec='minutes')
+        with self.in_window(), self.inside():
+            self.remind("window", "разобрать память", when=past)
+        self.assertEqual(self.only_task()["kind"], "wake")
 
     """Правда о сроке говорится, но ничего не отнимает."""
 

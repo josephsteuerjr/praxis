@@ -10,7 +10,7 @@ import sys
 from urllib.parse import urlsplit
 
 from python_app import Application,window_geometry,set_window_icon
-from localharness import first_start
+from localharness import desktop_status, first_start
 from localharness.ui_language import native_error,NativeValueError,NativeRuntimeError
 
 
@@ -19,11 +19,17 @@ class FirstStartWindow(Application):
         super().__init__(root,root/'app/resources',None,root)
         self.flow=flow
         self.places=places;self.worker=None;self.opening=False
-        self.value={'stage':'starting','label':'Подготовка'}
+        self.value={'stage':'starting','label':'Подготовка','steps':desktop_status.steps()}
         self.value_lock=threading.Lock()
 
     def publish(self,value):
-        with self.value_lock:self.value=dict(value)
+        # A local recovery often finishes before the renderer polls even once.
+        # Keep the completed checks with the latest phase, including on errors.
+        with self.value_lock:
+            steps=list(self.value.get('steps', ()))
+            self.value=dict(value,steps=steps)
+            step=self.value.pop('completed_step',None)
+            if step and step not in steps:steps.append(step)
 
     def status(self):
         with self.value_lock:return copy.deepcopy(self.value)
@@ -32,11 +38,17 @@ class FirstStartWindow(Application):
         from localharness.ui_language import bootstrap_script
         return super().bridge()+'\n'+bootstrap_script(self.root)
 
+    def profile_step(self,config):
+        from localharness.desktop_layout import state
+        local = desktop_status.local_memory(config) and not (state(self.root)/'agent-default.json').exists()
+        return 'native.desktop.connected' if local else 'native.desktop.configured'
+
     def prepare(self):
         try:
             result=self.flow.prepare(self.root,places=self.places,progress=self.publish)
             config=self.flow.ensure_config(self.root,places=self.places)
             if result['agent']:
+                self.publish({'stage':'completed','label':'Готово','completed_step':self.profile_step(config)})
                 from localharness.standalone_relay import ensure_configured
                 ensure_configured(self.root,config,self.publish)
             # Leftovers Windows protected from a non-administrator stay visible here.
@@ -62,9 +74,12 @@ class FirstStartWindow(Application):
             self.places=self.flow.connect(self.root,str(args.get('path') or ''),places=self.places,progress=self.publish)
             from localharness import owner_stop
             from localharness.standalone_relay import ensure_configured
+            if not self.flow.ready(self.root,self.places) or not self.flow.configured(self.root,self.places):
+                raise NativeValueError('first_ready','Сначала заверши создание агента')
+            config=self.flow.ensure_config(self.root,places=self.places)
             if not owner_stop.stopped():
-                ensure_configured(self.root,self.flow.ensure_config(self.root,places=self.places),self.publish)
-            self.publish({'stage':'ready','label':'Открываем агента'})
+                ensure_configured(self.root,config,self.publish)
+            self.publish({'stage':'ready','label':'Открываем агента','completed_step':self.profile_step(config)})
             return {'connected':True}
         if command=='first_create':
             result=self.flow.create_agent(self.root,args,places=self.places,progress=self.publish)
@@ -84,6 +99,7 @@ class FirstStartWindow(Application):
                 from localharness.update_process import python_launch
                 command,cwd=python_launch([str(self.root/'helene.exe')],self.root)
                 process=subprocess.Popen(command,executable=command[0],cwd=cwd,
+                    env=dict(os.environ,HELENE_FIRST_WINDOW_VISIBLE='1'),
                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                     creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 if process.wait(timeout=100):raise NativeRuntimeError('first_start_unconfirmed','Обычное окно не подтвердило запуск')
@@ -131,7 +147,10 @@ def main(root,*,places=None,flow=first_start):
         def loaded():
             app.ui_ready=True;app.publish_control();signal()
         app.window.events.loaded+=loaded
-        app.window.events.shown+=lambda:set_window_icon(app)
+        def shown():
+            desktop_status.close()
+            set_window_icon(app)
+        app.window.events.shown+=shown
         with tempfile.TemporaryDirectory(prefix='agent-view-',ignore_cleanup_errors=True) as storage:
             webview.start(gui='qt' if sys.platform.startswith('linux') else None,private_mode=True,storage_path=storage)
     finally:

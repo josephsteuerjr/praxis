@@ -27,6 +27,17 @@ def version(root):
     return value
 
 
+def _bump_lockfile(path, old, new):
+    # A dependency may share the app version (path-exists 4.0.0). Only npm's
+    # two root entries describe this release, regardless of package order.
+    lock = json.loads(path.read_bytes())
+    package = lock.get("packages", {}).get("", {})
+    if lock.get("version") != old or package.get("version") != old:
+        raise ValueError(f"Review version carrier: {path}")
+    lock["version"] = package["version"] = new
+    return (json.dumps(lock, ensure_ascii=False, indent=2) + "\n").encode()
+
+
 def prepare(root, new):
     if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", new):
         raise ValueError("Use a three-part release version")
@@ -44,7 +55,8 @@ def prepare(root, new):
         changes[target] = raw.replace(before, after)
     for project in FRONTS:
         replace(f"desk/{project}/package.json", '"version": "{v}"', 1)
-        replace(f"desk/{project}/package-lock.json", '"version": "{v}"', 2)
+        lockfile = root / f"desk/{project}/package-lock.json"
+        changes[lockfile] = _bump_lockfile(lockfile, old, new)
     for crate in ("setup", "shell", "svc"):
         replace(f"desk/{crate}/Cargo.toml", 'version = "{v}"', 1)
         # A dependency may have the same version as the app (proc-macro-crate 3.5.0).
@@ -143,6 +155,7 @@ def publish(root, out, targets, dest, repo, channel):
     v = version(root)
     source, commit = output_source(root, out)
     files = [source]
+    desktops = []
     for target in targets:
         row = json.loads((out / (target + ".json")).read_bytes())
         file = out / path_name(row["asset"])
@@ -150,9 +163,22 @@ def publish(root, out, targets, dest, repo, channel):
                 or digest(file) != row["sha256"] or file.stat().st_size != row["size"]):
             raise ValueError("Invalid build receipt: " + target)
         files.append(file)
+        if not target.startswith('server-'):
+            desktops.append(file)
     targets_unique = {file.name for file in files}
     if len(targets_unique) != len(files):
         raise ValueError("Select each target once")
+    # Older updaters require an exact filename and Helene/ root. A second
+    # representation is for manual extraction, never the updater's input.
+    from portable_folder import repack
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        for desktop in desktops:
+            files.append(repack(desktop, Path(tmp) / ('Portable-' + desktop.name), v))
+        _publish(files, v, commit, dest, repo, channel)
+
+
+def _publish(files, v, commit, dest, repo, channel):
+    targets_unique = {file.name for file in files}
     sums = "".join(digest(f) + "  " + f.name + "\n" for f in files)
     name = "v" + v
     parsed = urlsplit(channel)

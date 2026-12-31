@@ -118,7 +118,8 @@ def write(root,*,launcher_binary=None):
 def instructions():
     return '''# Hélène for Windows
 
-Extract the complete archive into a new folder, then open **helene.exe**.
+For manual installation, choose the ZIP starting with `Portable-`.
+Extract it into a new folder, then open **helene.exe** inside the versioned `Helene` folder.
 Python and the complete runtime are included.
 
 The desktop ZIP runs directly from the folder you open. Keep it outside

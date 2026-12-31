@@ -135,11 +135,9 @@ def staging(program,identity,*,folder_switch=False):
     from .desktop_layout import portable
     if portable(program):folder_switch=True
     if os.name=='nt':
-        from .first_start import ready,branded
+        from .first_start import ready
         if folder_switch or ready(program):
-            parent=Path(program).resolve().parent
-            if Path(program).name.casefold()=='helene' and branded(parent.name):parent=parent.parent
-            return parent/('Helene-update-'+identity)
+            return _release_parent(Path(program).resolve())/('Helene-update-'+identity)
     if folder_switch:
         return Path(program).resolve().parent/('.helene-update-'+identity)
     return directory(program,'updates')/('.helene-update-'+identity)
@@ -159,12 +157,18 @@ def temporary_stage(program,path):
 
 _RELEASE = r'[0-9]+\.[0-9]+\.[0-9]+(?:[-.+][A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?'
 _WRAPPER = re.compile(r'Helene ('+_RELEASE+r')(?: \((?:[2-9]|[1-9][0-9]+)\))?')
+_EXPLORER = re.compile(r'portable-helene-([0-9]+\.[0-9]+\.[0-9]+)(?: \([1-9][0-9]*\))?')
 
 
 def _release_parent(program):
     """Escape previous wrappers, including nested POSIX updates from old senders."""
     from .first_start import branded
     parent=program.parent
+    if os.name=='nt':
+        # Extract All wraps the versioned ZIP root in the archive stem.
+        # A similarly named user directory is not an extraction wrapper.
+        outer=_EXPLORER.fullmatch(parent.name.casefold())
+        if outer and program.name.casefold()=='helene '+outer[1]:return parent.parent
     if program.name.casefold()=='helene':
         if os.name=='nt' and branded(parent.name):return parent.parent
         while parent.name.startswith(('.helene-update-','Helene-update-')):

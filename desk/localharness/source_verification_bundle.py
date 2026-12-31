@@ -26,6 +26,8 @@ PRIVATE = {'.env', 'helene.json', 'auth.json', 'credentials.json', 'local-build.
 TREES = ('praxis', 'helene/core', 'desk')
 CONTEXT_TREES = ('.github',)
 CONTEXT_FILES = ('release/build.py', 'release/source_archive.py', 'release/privacy.py',
+                 'release/kit.py', 'release/portable_folder.py', 'release/ci.py',
+                 'release/ci_worker.py', 'release/inputs.json', 'release/README.md',
                  'LICENSE', 'NOTICE', 'README.md', 'CORE-SOURCE.json', 'HELENE-SOURCE.json',
                  'RELAY-SOURCE.json', 'SOURCE-SNAPSHOTS.md', 'helene/EDITION.md', 'helene/PLATFORM-SOURCE.json')
 RUNNERS = ('source_verification_runner.py',)

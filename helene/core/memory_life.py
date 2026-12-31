@@ -3665,6 +3665,15 @@ def has_life_memory(chat_id: str | int) -> bool:
     """
     if _state_path(chat_id).exists():
         return True
+    # A journal-only Bot API import may have no old cursor. An empty
+    # account-scoped summary must not revive the pre-account flat recap.
+    store = forks_runtime.active()
+    if store is not None:
+        import forks_botapi
+        with store.lock:
+            store.check(chat_id)
+            if forks_botapi.present(store.db, store.resolve(chat_id)):
+                return True
     return any(_compact_dir(member).exists() for member in _member_keys(chat_id))
 
 

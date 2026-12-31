@@ -14,6 +14,19 @@ as a rollback for 4.x: it doesn't know this desktop layout. Don't run two
 versions against the same profile at once. A session continuing in the
 background still owns its profile even if the window isn't visible.
 
+## Which ZIP to use
+
+For manual installation, download the `Portable-` ZIP for your platform. For
+example, `Portable-Helene-4.0.1.zip` on Windows contains
+`Helene 4.0.1/helene.exe`. The matching `Helene-4.0.1.zip` is the same build
+with the folder name `Helene/` required by older updaters. You need only one.
+The built-in updater can put the program in `Helene 4.0.1/Helene/` instead.
+
+The launcher shows the check for previous installations and the connection
+to the selected agent's memory. It does not scan your downloads to erase other
+versions. Removal refers to the verified old private installation described
+below. The memory upgrade has its own progress indicator in the main window.
+
 ## What to keep
 
 Back up the whole `Helene` folder in your user profile, not just its SQLite

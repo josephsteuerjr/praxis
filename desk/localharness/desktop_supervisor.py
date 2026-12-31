@@ -52,6 +52,8 @@ else:
     from relay_network import environment as relay_environment
     from xtts_install import runtime_for
 
+from localharness.runner_startup import UPDATE_RESTART
+
 
 def stop_children(children):
     """Fan out requests first; retain every uncertain handle in the raised fault.
@@ -128,11 +130,12 @@ class Coordinator:
                 lived = state.started_at is not None and now - state.started_at > 120000
                 state.started_at = None
                 code = data.get("code") if status == "exited" else None
-                if state.role == "runner" and code == 42:
+                if state.role == "runner" and code in (42, UPDATE_RESTART):
                     state.falls.clear()
                     state.busy_tries = 0
                     state.retry_at = now
-                    restart_agents.add(key.split(":", 1)[0])
+                    if code == 42:
+                        restart_agents.add(key.split(":", 1)[0])
                 elif state.role == "runner" and code in (2, 3):
                     state.halted = True
                 elif state.role == "runner" and code == 4:

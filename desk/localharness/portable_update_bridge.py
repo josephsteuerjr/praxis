@@ -314,7 +314,7 @@ def _resume(packet):
         helper = read(_scratch(source) / args.admission_name)
         if args.job and read(args.job).get('helper') != helper:
             raise ValueError('Desktop update helper handoff was not confirmed')
-        with desktop_status.show('profile'):
+        with desktop_status.show('profile', startup=not args.browser):
             migration_lifecycle.quiescent(args.old)
             desktop_downloads.verify(source, visible, overlay=overlay(source))
             if _validate(args) != binding:raise ValueError('Previous desktop changed during handoff')

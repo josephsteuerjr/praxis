@@ -17,6 +17,7 @@ import tempfile
 import time
 
 from .package_notice import read, write
+from .runner_startup import UPDATE_RESTART
 
 _COMMIT = re.compile('[a-f0-9]{40}(?:[a-f0-9]{24})?')
 _CORE_IMPORTS = ('logsink', 'agent', 'memory_life')
@@ -90,7 +91,7 @@ def observe_code(tree, name, config, *, selected_code=None):
 
 
 def _exit_event(tree, config, pid, code):
-    if type(pid) is not int or pid <= 0 or type(code) is not int or code in (0, 3, 4, 42):
+    if type(pid) is not int or pid <= 0 or type(code) is not int or code in (0, 3, 4, 42, UPDATE_RESTART):
         return None
     folder = Path(tree) / 'memory/.state'
     startup = read(folder / 'runner-startup.json')

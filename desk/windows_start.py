@@ -20,7 +20,7 @@ def main(argv=None,*,places=None):
     if any(flag in arguments for flag in ('--panic','--session-job')):
         return ordinary(root,arguments)
     from localharness import portable_seed
-    result=portable_seed.bootstrap(root,arguments)
+    result=portable_seed.bootstrap(root,arguments,interactive=__name__=='__main__')
     if result is not None:return result
     from localharness.desktop_layout import portable
     private=portable(root) or portable_seed.managed(root)
@@ -57,6 +57,8 @@ def main(argv=None,*,places=None):
 if __name__=='__main__':
     try:raise SystemExit(main())
     except Exception as error:
+        if presenter := sys.modules.get('localharness.desktop_status'):
+            presenter.close()
         from localharness.bootstrap_ready import signal
         signal(failed=True)
         if os.name=='nt' and '--prepare-only' not in sys.argv:
