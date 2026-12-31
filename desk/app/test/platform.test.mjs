@@ -128,7 +128,10 @@ assert.ok(
 // обязана говорить это, а не посылать снимать службу.
 assert.match(frame, /Модель и ключ движок применит сам/, "расписка «Сохранено» снова требует перезапуск ради мозга");
 assert.ok(!/сними и поставь её заново/.test(frame), "расписка «Сохранено» снова посылает снимать службу ради настроек");
-assert.match(frame, /runtime\/bin\/python3 app\/localharness\/carry\.py import/, "подсказка импорта на Mac зовёт python.exe");
+const importHint = frame.match(/const importCmd = posix\s*\? uiText\("([^"]+)", \{config\}\)/);
+assert.ok(importHint, "путь импорта должен зависеть от системы");
+const config = '"$HOME/Helene/desktop/helene.json"';
+assert.ok(globalThis.uiText(importHint[1], {config}).startsWith(`runtime/bin/python3 -B app/localharness/carry.py import --config ${config} --archive `), "подсказка импорта на Mac должна использовать Python без записи байткода и внешний профиль");
 
 // Издание Элен: секция службы — только не на Mac; карточка тела — везде, и ей
 // идёт система хоста (имена без `.exe`, строки про разрешения).

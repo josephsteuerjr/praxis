@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import hashlib,json,os,shutil,struct,sys,tempfile,tomllib
 
-OBSOLETE_ENTRIES=('Start Helene.vbs','Helene setup and recovery.vbs','Migrate Helene.vbs')
+OBSOLETE_ENTRIES=('Start Helene.vbs','Helene setup and recovery.vbs','Migrate Helene.vbs','Start Hélène.cmd')
 INSTRUCTION_FILES=('START-HERE.md',)
 OBSOLETE_INSTRUCTIONS=('FIRST-RUN.md','ПЕРВЫЙ-ЗАПУСК.md')
 
@@ -121,29 +121,23 @@ def instructions():
 Extract the complete archive into a new folder, then open **helene.exe**.
 Python and the complete runtime are included.
 
-For fresh ZIPs from 3.10, the first launch makes a full working copy in
-`%USERPROFILE%\\.praxis-desktop\\windows-x86_64`. Allow space for that copy.
-Keep this directory: it contains settings, drafts, agent registrations and edits.
-`active.json` names the working folder inside it. Once the program has opened,
-the new extraction can be discarded. Another fresh ZIP opens the same working
-copy. Use Update in the app to change versions.
+The desktop ZIP runs directly from the folder you open. Keep it outside
+`%USERPROFILE%\\Helene`: that is your profile. The `desktop` folder there
+holds settings; the main agent's memory lives in `data`.
 
-Earlier configured folders are not disposable. For a first handoff from such a
-folder, the fresh archive uses upstream code, not a merge. Save your changes
-or use the old application's Preserve edits update before opening the archive.
-After switching, do not start the old copy, including from pinned shortcuts.
+To switch builds, quit Hélène completely, extract a compatible ZIP into a new
+folder and start it there. No hidden installation chooses the version. Replacing
+code does not roll back profile changes or carry over your source edits.
+Back up the stopped profile and save any edits before discarding old code.
 
-The usual data home is:
-
-    %USERPROFILE%\\Helene\\data
-
-Memory and conversations live in the data profile. Back up the profiles as
-well as the working copy. Pinned Whisper and XTTS stay in their permanent store;
-the updater reuses their small references instead of copying the weights.
-
-If there is no recognised Python owner, the first-start window connects existing
-data or creates an agent. Legacy native installations use their migration flow.
-Later launches open the ordinary application directly.
+If the 3.10 updater puts 4.0 inside the old hidden installation, Hélène
+shows its progress before starting the agent, creates a program folder in
+Downloads and restarts from there. Use that folder for later launches, not
+an old shortcut. If you extract 4.0 yourself, Hélène
+runs where you opened it. On first launch Hélène checks for
+`%USERPROFILE%\\.praxis-desktop` and removes the old installation only after
+verifying that its data is safe. If the check fails, keep the old folder for
+recovery. Never unpack a ZIP over an older installation or your profile.
 
 Update inside Hélène offers two explicit choices. Clean code uses the new
 programme directly. Preserve edits reconciles the selected changes and retains

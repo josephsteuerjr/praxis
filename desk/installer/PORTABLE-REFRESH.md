@@ -100,15 +100,21 @@ this source-only refresh cannot supply that evidence.
 
 ## Consumer checks
 
-Release ZIPs from 3.10 carry `portable_seed` in `python-app.json`. Their first
-launch uses the full `python-package-files.json` inventory to populate a private
-working copy (see [Portable lifecycle](../PORTABLE-UPDATE.md)). The donor must
-not include private `.helene` receipts or agent registrations. On a disposable
-native runner, invoke the packaged launcher with `--prepare-only` to execute both
-launcher stages without opening a window. This writes the private installation,
-not an agent. Compare the extraction before/after, then re-open from a separate
-extraction to check the original working generation remains selected. This
-check cannot establish UI readiness, profile migration or update behavior.
+Desktop ZIPs use `delivery: portable` and `desktop_profile: helene-desktop-profile.v1`
+in `python-app.json`. Refresh drops the former `portable_seed` field even when
+present in the donor. No `helene.json` or agent registrations belong in the ZIP.
+See [Portable lifecycle](../PORTABLE-UPDATE.md).
+
+On an isolated native runner, use `--prepare-only` to exercise profile preparation
+without opening a window. Verify the extraction remains unchanged and that no
+private installation was created. Start a second compatible build from another
+folder and check the executing code belongs to that folder with the same profile
+under `~/Helene`. Repeat after removing the first program. Check upgrades from a
+synthetic 3.10 installation separately, including interrupted recovery. When a
+3.10 updater places the new program under `~/.praxis-desktop`, verify that it
+shows the transfer status before the core starts, restarts from a new program
+folder in Downloads and safely retires the old one. Package
+inventory checks alone do not prove any of these behaviours or UI readiness.
 
 ```text
 python -m unittest discover -s desk/tests -p t_portable_refresh_230.py -v

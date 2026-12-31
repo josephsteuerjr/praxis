@@ -2310,14 +2310,14 @@
     "zh": "9b126710"
   },
   "ui.ui.kit.window.views.settings.frame.0438fd0ca1": {
-    "en": "0438fd0c",
-    "fr": "0438fd0c",
-    "zh": "0438fd0c"
+    "en": "d3a2be32",
+    "fr": "d3a2be32",
+    "zh": "d3a2be32"
   },
   "ui.ui.kit.window.views.settings.frame.e801cd084c": {
-    "en": "e801cd08",
-    "fr": "e801cd08",
-    "zh": "e801cd08"
+    "en": "b335fce7",
+    "fr": "b335fce7",
+    "zh": "b335fce7"
   },
   "ui.ui.kit.window.views.settings.frame.a340373cb7": {
     "en": "a340373c",
@@ -2365,9 +2365,9 @@
     "zh": "c7ce599c"
   },
   "ui.ui.kit.window.views.settings.frame.5e8dfa0906": {
-    "en": "92d53b2e",
-    "fr": "92d53b2e",
-    "zh": "92d53b2e"
+    "en": "c026b863",
+    "fr": "c026b863",
+    "zh": "c026b863"
   },
   "ui.ui.kit.window.views.settings.frame.52ae75e074": {
     "en": "52ae75e0",
@@ -22050,9 +22050,9 @@
     "zh": "4a47432b"
   },
   "server.return.private_ready": {
-    "en": "5cb4c23b",
-    "fr": "5cb4c23b",
-    "zh": "5cb4c23b"
+    "en": "7446d617",
+    "fr": "7446d617",
+    "zh": "7446d617"
   },
   "server.return.global_stop": {
     "en": "f7c8c585",
@@ -22060,9 +22060,9 @@
     "zh": "f7c8c585"
   },
   "server.return.private_choice": {
-    "en": "764551ae",
-    "fr": "764551ae",
-    "zh": "764551ae"
+    "en": "0abdce7c",
+    "fr": "0abdce7c",
+    "zh": "0abdce7c"
   },
   "server.return.shared_choice": {
     "en": "f06e922b",
@@ -23648,5 +23648,50 @@
     "en": "2dcd5956",
     "fr": "2dcd5956",
     "zh": "2dcd5956"
+  },
+  "update.changes.4.0.0": {
+    "en": "da57c77f",
+    "fr": "da57c77f",
+    "zh": "da57c77f"
+  },
+  "server.return.private_legacy_ready": {
+    "en": "5cb4c23b",
+    "fr": "5cb4c23b",
+    "zh": "5cb4c23b"
+  },
+  "native.desktop.downloads": {
+    "en": "3ece8880",
+    "fr": "3ece8880",
+    "zh": "3ece8880"
+  },
+  "native.desktop.profile": {
+    "en": "350767aa",
+    "fr": "350767aa",
+    "zh": "350767aa"
+  },
+  "native.desktop.automatic": {
+    "en": "c90110db",
+    "fr": "c90110db",
+    "zh": "c90110db"
+  },
+  "voice.codex.stt_save": {
+    "en": "b51ec7d5",
+    "fr": "b51ec7d5",
+    "zh": "b51ec7d5"
+  },
+  "voice.codex.stt_unavailable": {
+    "en": "97b024ba",
+    "fr": "97b024ba",
+    "zh": "97b024ba"
+  },
+  "voice.codex.stt_unknown": {
+    "en": "720f140e",
+    "fr": "720f140e",
+    "zh": "720f140e"
+  },
+  "voice.codex.stt_local": {
+    "en": "f742e622",
+    "fr": "f742e622",
+    "zh": "f742e622"
   }
 }

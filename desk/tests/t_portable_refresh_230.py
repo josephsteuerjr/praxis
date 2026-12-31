@@ -151,7 +151,8 @@ class Fixture:
             'app/mobile/index.html': Entry(b'old mobile'),
             'app/miniapp/index.html': Entry(b'old miniapp'),
             'app/component-downloads.json': Entry(encoded({'app_version':'2.2.17','artifacts': {'voice': {'sha256':'pinned','url':'https://example.invalid/immutable'}}})),
-            'python-app.json': Entry(encoded({'format':'helene-python-app.v1','version':'2.2.17'})),
+            'python-app.json': Entry(encoded({'format':'helene-python-app.v1','version':'2.2.17',
+                'delivery':'portable', 'portable_seed':'helene-desktop-seed.v1'})),
             'helene-build.json': Entry(encoded({'version':'2.2.17'})),
             'tree/agent.py': Entry(b'LEGACY\n'),
             'helene.json': Entry(b'{"setup_complete":false}'),
@@ -180,6 +181,19 @@ class PortableRefreshTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='helene-zip-test-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+
+    def test_desktop_start_guides_distinguish_selected_zip_and_old_updater(self):
+        from release_guide import desktop_start
+        for platform, target in [('windows', 'windows-x86_64'), ('macos', 'macos-arm64'),
+                                 ('macos', 'macos-x86_64'), ('debian', 'linux-x86_64'),
+                                 ('fedora', 'linux-x86_64')]:
+            with self.subTest(platform=platform, target=target):
+                guide = desktop_start(INSTALLER.parents[1], platform, target)
+                self.assertIn('runs directly from the folder you open', guide)
+                self.assertIn('Downloads', guide)
+                self.assertIn('.praxis-desktop', guide)
+                self.assertNotIn('active.json', guide)
+                self.assertIn('%USERPROFILE%\\Helene' if platform == 'windows' else '~/Helene', guide)
 
     def test_refresh_binds_the_active_relay_upstream_in_both_passports(self):
         f = Fixture(self.root, relay=True)
@@ -254,6 +268,10 @@ class PortableRefreshTests(unittest.TestCase):
                     self.assertNotIn(PREFIX+'app/localharness/deleted.py',z.namelist())
                     self.assertNotIn(PREFIX+'app/static/assets/old.js',z.namelist())
                     self.assertNotIn(PREFIX+'helene.json',z.namelist())
+                    meta = json.loads(z.read(PREFIX+'python-app.json'))
+                    self.assertEqual(meta['delivery'], 'portable')
+                    self.assertEqual(meta['desktop_profile'], 'helene-desktop-profile.v1')
+                    self.assertNotIn('portable_seed', meta)
                     self.assertEqual(z.read(PREFIX+'app/resources/soul/skills/review.md'),b'Optional critic')
                     for language in ('ru','en','fr','zh'):
                         name='app/lang/'+language+'.json'
@@ -447,7 +465,8 @@ class PortableRefreshTests(unittest.TestCase):
 
     def test_malicious_zip_paths_links_duplicates_and_profile_are_refused(self):
         f=Fixture(self.root)
-        for name in ('Helene/../escape','Helene/data/private.txt'):
+        for name in ('Helene/../escape','Helene/data/private.txt','Helene/desktop/helene.json',
+                     'Helene/.praxis-desktop/active.json'):
             donor=self.root/(sha(name.encode())[:8]+'.zip')
             with zipfile.ZipFile(donor,'w') as z:
                 z.writestr(name,b'private')

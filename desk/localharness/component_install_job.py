@@ -11,7 +11,8 @@ NAMES={'xtts','whisper','windows-mcp'}
 
 def path(program,name):
     if name not in NAMES:raise ValueError('Unknown optional component')
-    return Path(program)/'.helene/component-jobs'/(name+'.json')
+    from .program_state import directory
+    return directory(program,'component-jobs',create=False)/(name+'.json')
 
 
 def identity(pid=None):

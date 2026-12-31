@@ -41,6 +41,7 @@ class ApplicationExit(unittest.TestCase):
         app.migration_wizard = False;app.stopping = threading.Event()
         app.lock = threading.Lock();app.confirm_lock = threading.Lock()
         app.voice_keys = None;app.window = Mock();app.tray = None
+        app.window_proxy = None
         app.backup_thread = Mock();app.backup_thread.is_alive.return_value = False
         app.thread = Mock();app.thread.is_alive.return_value = False
         app.server = Mock();app.control_file = Mock();app.event = Mock()

@@ -61,7 +61,8 @@ def version(value):
 
 def clean_handoff(program, note, current):
     """Match the durable completed relocation, not a window ACK or folder name."""
-    receipt = read(program/'.helene/first-start.json')
+    from localharness.desktop_layout import state
+    receipt = read(state(program)/'.helene/first-start.json')
     binding = receipt.get('clean_handoff')
     stat = program.stat()
     return (bool(current) and receipt.get('clean_version') == current
@@ -83,7 +84,8 @@ def _predecessor(tree, program, scope, current):
     Only its selected profile and precisely that former installation can cross
     the scope boundary; no paths from the receipt need to be opened.
     """
-    path = program/'python-migration.json'
+    from localharness.program_state import operation_root
+    path = operation_root(program,create=False)/'python-migration.json'
     if not path.is_file():
         return scope
     note = read(path)
@@ -103,6 +105,23 @@ def _predecessor(tree, program, scope, current):
             return None
     return hashlib.sha256(str(note.get('old_root') or '').encode()).hexdigest()
 
+def _imported_scope(tree, program, previous):
+    # A clean ZIP can adopt 3.10 without going through the old updater. The
+    # final import receipt binds the previous program to these profiles only.
+    from localharness import desktop_layout
+    if previous.get('version') != '3.10.0' or not desktop_layout.portable(program):
+        return False
+    from localharness.legacy_desktop import FORMAT, RECORD
+    desktop = desktop_layout.state(program)
+    record = read(desktop / RECORD / 'receipt.json')
+    if (record.get('format') != FORMAT or not isinstance(record.get('trees'), list)
+            or str(Path(tree).resolve()) not in record['trees']
+            or not all(isinstance(record.get(k), str) for k in ('slot','program'))):
+        return False
+    old = desktop.parent.parent / '.praxis-desktop' / record['slot'] / record['program']
+    return previous.get('scope') == hashlib.sha256(str(old).encode()).hexdigest()
+
+
 def observe(tree: Path, program: Path, config: dict):
     """False: no definitive version yet; retry without consuming the old receipt."""
     program = Path(program)
@@ -119,13 +138,14 @@ def observe(tree: Path, program: Path, config: dict):
     current=version(passport.get('version'))
     if not current: return
     state=Path(tree)/'memory/.state'
-    scope=hashlib.sha256(str(program.resolve()).encode()).hexdigest()
+    from localharness.desktop_layout import state as desktop_state
+    scope=hashlib.sha256(str(desktop_state(program).resolve()).encode()).hexdigest()
     previous=read(state/'package-version.json')
     installed=read(program/'helene-install.json')
     predecessor = _predecessor(tree, program, scope, current)
     if predecessor is None:
         return False
-    if previous and previous.get('scope') not in (scope, predecessor):
+    if previous and previous.get('scope') not in (scope, predecessor) and not _imported_scope(tree, program, previous):
         old=''  # a carried home is not an upgrade of its former machine
     else:
         installed_previous = version(installed.get('previous_version')) if installed.get('version') == current else ''

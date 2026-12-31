@@ -24,6 +24,8 @@ def main(argv=None):
         if not args.confirmed:parser.error('Confirm restoring upstream code; existing data stays connected')
         from localharness.upstream_recovery import restore
         return restore(args.root,operation=args.operation)
+    from localharness.windows_installation import require_installer
+    require_installer(args.root,args.old,args.target)
     if args.old and args.target and Path(args.old).resolve()==Path(args.target).resolve():
         old=Path(args.old).resolve();root=args.root.resolve()
         from localharness.program_state import temporary_stage

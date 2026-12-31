@@ -66,18 +66,26 @@ def _config(config_path):
 
 
 def _data(config_path):
-    return carry_scope.configured_roots(config_path, _config(config_path))['data']
+    return transfer.carry.tree_of(Path(config_path), _config(config_path)).resolve()
 
 
 def places(config_path, identity, attempt=1):
-    """Beside the retained data: the download folder and the new permanent home."""
+    """On desktop keep downloads and returns under the Hélène profile."""
     if not re.fullmatch('[0-9a-f]{16}', str(identity)):
         raise ReturnError('Проверь номер незавершённого возврата.')
     data = _data(config_path)
+    if carry_scope.desktop_program(config_path):
+        # A POSIX main may occupy ~/Helene itself. Its sibling would be
+        # outside the profile; a subsequent return must not nest in the last.
+        folder = carry_scope.roster_root(config_path) / 'returns'
+        layout = _beside(folder / ('data-' + identity[8:]), identity, attempt)
+        if any(path.resolve() != path for path in layout.values()):
+            raise ReturnError('Папка возврата не должна быть ссылкой.')
+        return layout
     # A legacy, already remote profile may still point inside the old ZIP.
     # A new return (including its secret archive) must outlive the programme.
     config = Path(config_path).resolve()
-    program = config.parents[2] if config.parent.parent.name == 'agents' else config.parent
+    program = carry_scope.roster_root(config)
     if data.is_relative_to(program):
         from .portable_profile import peer_root
         data = peer_root().resolve() / ('data-' + identity[8:])
@@ -423,6 +431,9 @@ def code_scope(config_path, program):
             cfg = _config(peer.config)
         except FileNotFoundError:
             cfg = {}  # The roster includes the main profile before its initial setup.
+            if carry_scope.desktop_program(peer.config, program):
+                shared[peer.id] = [str(path) for path in targets]
+                continue
         roots = carry_scope.program_roots(peer.config, cfg, program, for_copy=False)
         if any(a.is_relative_to(b) or b.is_relative_to(a) for a in targets for b in roots.values()):
             shared[peer.id] = [str(path) for path in roots.values()]
@@ -566,6 +577,10 @@ def activate(config_path, program, row, state, home, meta):
     if not new_data.is_dir():
         raise ReturnError('В подготовленной копии нет данных агента. Ничего не переключено.')
     local = _config(config_path)
+    selected = carry_scope.desktop_program(config_path, program)
+    if selected:
+        from .portable_profile import rebase_program
+        local = rebase_program(local, selected)
     roots = carry_scope.program_roots(config_path, local, program)
     _check_profile(roots['data'], new_data, config_path, program)
     # A stopped deployment can be returned even after an interrupted install.
@@ -613,6 +628,10 @@ def activate(config_path, program, row, state, home, meta):
     code = merge_code(config_path, program, row, home, meta, new_data, folder, destinations=private)
     code['shared_agents'] = scope['agents']
     code['private'] = private is not None
+    if private and selected:
+        # Shared code was not approved for modification. Keep the three-way
+        # merge for review, never make its backup another launch target.
+        code['review_copy'] = {key: str(path) for key, path in private.items()}
     before = folder / 'config-before.json'
     if not before.exists():
         _record(before, local)
@@ -624,17 +643,9 @@ def activate(config_path, program, row, state, home, meta):
     fresh = {key: value for key, value in row.items() if key != 'return'}
     fresh.update(phase='server-stopped', returned=returned)
     _record(new_data / 'memory/.state/server-transfer.json', fresh)
-    merged = transfer.carry.merge_config(local, meta.get('config') or {})
-    # Only the local installation selects its executable, never the Linux
-    # path embedded in the server's relay settings. Keep the agent's options.
-    if isinstance(merged.get('relay'), dict):
-        relay = dict(merged['relay'])
-        relay.pop('executable', None)
-        if (local.get('relay') or {}).get('executable'):
-            relay['executable'] = local['relay']['executable']
-        merged['relay'] = relay
+    merged = transfer.carry.merge_config(local, meta.get('config') or {}, local_relay=True)
     merged['tree'] = str(new_data)
-    if private:
+    if private and not selected:
         merged['code'] = str(private['code'])
         app = (Path(config_path).parent / (local.get('app') or 'app/deskapp.py')).resolve()
         merged['app'] = str(private['application'] / app.name)
@@ -656,7 +667,8 @@ def activate(config_path, program, row, state, home, meta):
     retire(old_receipt, row, state)
     return {'ok': True, 'phase': 'done', 'home': str(home), 'data': str(new_data), 'code': code,
             'previous_data': returned['previous_data'], 'restart': 'profile' if merged.get('return_pending') else 'application',
-            'message': _caption(program, 'private_ready') if merged.get('return_pending') else
+            'message': _caption(program, 'private_ready' if selected else 'private_legacy_ready')
+                       if merged.get('return_pending') or (selected and private) else
                        'Агент вернулся: память, код и проекты с сервера на месте. Прежняя копия и архив '
                        'сохранены. Перезапусти программу и возобнови агента, когда проверишь.'}
 

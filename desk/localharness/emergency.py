@@ -23,9 +23,11 @@ def installation(config_path: Path) -> Path:
 
 def request(config_path: Path, *, via: str, reason: str = '') -> dict:
     via = via if via in {'agent', 'telegram', 'phone', 'window', 'cli'} else 'cli'
-    if not WINDOWS and owner_stop.stopped():
+    if not WINDOWS and owner_stop.portable_posix_file():
+        owner_stop.latch_client(via, reason)
+    elif not WINDOWS and owner_stop.stopped():
         return {'ok': True, 'latched': True, 'note': 'Стоп уже включён; автоматического запуска не будет.'}
-    if not WINDOWS:
+    elif not WINDOWS:
         path = owner_stop.seed_file()
         if path is None:
             raise RuntimeError('Не определён дом владельца для стоп-крана.')
@@ -56,12 +58,18 @@ def request(config_path: Path, *, via: str, reason: str = '') -> dict:
         except FileExistsError:
             pass
     else:
-        import broker
         # The client must stop even if config parsing or service discovery fails.
         owner_stop.latch_client(via, reason)
-        root = installation(Path(config_path))
-        cfg = json.loads((root / 'helene.json').read_text(encoding='utf-8-sig'))
-        installed = (cfg.get('installed') or {}).get('service') is True
+        # A Python desktop runner has no native installation beside its
+        # external config and never delegates process custody to a service.
+        installed = False
+        python_desktop = (os.environ.get('HELENE_BROKER_DISABLED') == '1'
+                          and (os.environ.get('HELENE_SUPERVISOR') == 'python-owner'
+                               or os.environ.get('HELENE_WINDOW_ROOT')))
+        if not python_desktop:
+            root = installation(Path(config_path))
+            cfg = json.loads((root / 'helene.json').read_text(encoding='utf-8-sig'))
+            installed = (cfg.get('installed') or {}).get('service') is True
         if not installed:
             if not owner_stop.stopped(): raise RuntimeError('Стоп-флаг клиента не подтверждён.')
             return {'ok': True, 'latched': True, 'scope': 'client',
@@ -69,6 +77,7 @@ def request(config_path: Path, *, via: str, reason: str = '') -> dict:
         if owner_stop.present(owner_stop.seed_file()):
             return {'ok': True, 'latched': True, 'scope': 'installation',
                     'note': 'Стоп службы уже сохранён; надзор завершает процессы и не возобновит их сам.'}
+        import broker
         tree = Path(cfg.get('tree') or 'data')
         if not tree.is_absolute():
             tree = root / tree

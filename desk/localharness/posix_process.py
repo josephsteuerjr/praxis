@@ -102,7 +102,7 @@ class PosixChild:
             key = env.get('HELENE_TREE')
             leases = (_LEASES.get(str(Path(key).resolve())),) if key else tuple(_LEASES.values())
             leases = tuple(fd for fd in leases if fd is not None)
-            process = subprocess.Popen([sys.executable, '-I', '-u', str(Path(__file__).resolve()), '--guardian'],
+            process = subprocess.Popen([sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve()), '--guardian'],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 start_new_session=True, close_fds=True, pass_fds=leases)
         child = cls(process)

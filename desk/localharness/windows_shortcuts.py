@@ -61,3 +61,60 @@ def write(path,target,cwd,arguments='',icon=None):
         if icon:_check(_method(link,17,w.LPCWSTR,c.c_int)(link,str(icon),0),'set icon')
         _check(_method(link,7,w.LPCWSTR)(link,'Hélène portable application'),'set description')
         _check(_method(persist,6,w.LPCWSTR,w.BOOL)(persist,str(path),True),'save')
+
+
+def _retarget(old, program):
+    """Only the per-user names our old installer created, never a link scan."""
+    from . import python_windows as windows
+    from .first_start import linked
+    from .migration_windows import shortcut_folders
+    import re
+    desktop, menu = shortcut_folders()[:2]
+    menu = menu/'Helene'
+    links = [menu/'Helene.lnk', menu/'Stop Helene.lnk']
+    if desktop.is_dir():
+        links.extend(p for p in desktop.glob('Helene*.lnk')
+                     if re.fullmatch(r'Helene(?: \([0-9]+\))?\.lnk', p.name, re.IGNORECASE))
+    changed = []
+    for link in links:
+        if linked(link.parent) or linked(link) or not link.is_file():continue
+        prior = windows.shortcut_binding(link)
+        if not prior or prior['arguments'] not in ('', '--panic --notify'):continue
+        if not windows.shortcut_matches(prior,old/'helene.exe',old,prior['arguments']):continue
+        if prior != windows.shortcut_binding(link):continue
+        windows.shortcut(link,program/'helene.exe',program,prior['arguments'])
+        changed.append(str(link))
+    return changed
+
+
+def after_import(program):
+    """One visible UI confirmation after verified retirement, including the updater."""
+    from . import desktop_layout, legacy_desktop, login_migration
+    from .config_transaction import transaction
+    from .first_start import plain, load, _write
+    if not desktop_layout.portable(program):return
+    program = plain(program)
+    folder = plain(desktop_layout.state(program)/legacy_desktop.RECORD)
+    receipt = plain(folder/'receipt.json')
+    done = plain(folder/'shortcuts.json')
+    if not receipt.is_file() or done.exists():return
+    with transaction(done):
+        if done.exists():return
+        value = load(receipt)
+        base = desktop_layout.home().parent/'.praxis-desktop'
+        slot = legacy_desktop._slot(program,base)
+        if (value.get('format') != legacy_desktop.FORMAT or value.get('slot') != slot.name
+                or value.get('visible') != str(program) or base.exists()
+                or not (program/'helene.exe').is_file()):return
+        roots = [legacy_desktop._generation(slot,value['program'])]
+        # If the updater had already selected its private successor, the
+        # original program can still own the links. Require its saved marker.
+        previous = legacy_desktop.RECORD+'/other/program/'+legacy_desktop.MARKER
+        if previous in value.get('saved',{}):
+            legacy_desktop._require(plain(folder.parent.parent/previous),value['saved'][previous])
+            roots.append(slot/'program')
+        # A previous login choice is separate from launch/Stop shortcuts.
+        # Its existing capture/commit protocol preserves disabled registrations.
+        login_migration.capture(program,roots)
+        changed = [link for old in roots for link in _retarget(old,program)]
+        _write(done,{'program':str(program),'updated':changed},private=True)

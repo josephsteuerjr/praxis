@@ -22,22 +22,25 @@ def main(argv=None,*,places=None):
     from localharness import portable_seed
     result=portable_seed.bootstrap(root,arguments)
     if result is not None:return result
-    private=portable_seed.managed(root)
+    from localharness.desktop_layout import portable
+    private=portable(root) or portable_seed.managed(root)
     if private:
         from localharness.first_start import Places
         os.environ['HELENE_USER_DATA']=str((places or Places.current()).data)
     from localharness import clean_update,clean_startup
     if clean_update.ready(root) or ('--migration' not in arguments and clean_startup.pending(root) is not None):
         from localharness.package_notice import read
-        note=read(root/'python-migration.json')
+        from localharness.program_state import operation_root
+        note=read(operation_root(root,create=False)/'python-migration.json')
         if not private:os.environ['HELENE_USER_DATA']=note['data_paths'][0]
         if not note.get('startup_proof') and '--migration' not in arguments:
             arguments=[*arguments,'--migration',note['id']]
         return ordinary(root,arguments)
     from localharness import first_start
-    selected=places or first_start.Places.current()
-    completed=first_start.ready(root,selected)
-    if completed:os.environ['HELENE_USER_DATA']=str(selected.data)
+    from localharness.first_start_profile import prepared
+    selected=first_start.places_for(root,places)
+    completed=prepared(root,selected)
+    if completed and not private:os.environ['HELENE_USER_DATA']=str(selected.data)
     # Existing authenticated update/startup consumers retain their own custody.
     # Emergency Stop must never trigger installation work.
     if any(flag in arguments for flag in ('--panic','--migration','--session-job')):
@@ -45,7 +48,7 @@ def main(argv=None,*,places=None):
     if completed:
         changed=first_start.handover(root,places=selected)
         first_start.ensure_config(root,places=selected,refresh_profile=changed)
-        if first_start.agent_exists(selected.data):
+        if first_start.configured(root,selected):
             return ordinary(root,arguments)
     from first_start_window import main as window
     return window(root,places=selected)

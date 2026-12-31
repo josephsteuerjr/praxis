@@ -14,9 +14,9 @@ const factory=new Function('api','box','say','sayVoice','setTimeout','clearTimeo
   const picker={el:{childElementCount:1}},speechPicker={el:{childElementCount:1}};
   const model='draft-model',enabled=true,speakVoice='draft-voice',speak=true;
   const status={},speechStatus={},speechBtn={};
-  const cudaOption={},deviceNote={},speakerSelect={dataset:{},append(){},replaceChildren(){}},speakerCount={};
+  const cudaOption={},deviceNote={},speakerLabel={},speakerSelect={dataset:{},append(){},replaceChildren(){}},speakerCount={};
   const voice={},previewBtn={},previewNote={},previewing=false,fishKeyNote={};
-  const cancelPreview=()=>{};
+  const cancelPreview=()=>{},codexInput={update(){}};
   const Option=function(text,value){this.text=text;this.value=value};
   const speechStatusText=()=> 'worker status';
   const humanError=e=>({text:String(e)});
@@ -41,9 +41,12 @@ for(const pair of [[true,false],[false,true],[true,true]]){
   const h=harness(),p=h.refresh();await h.refresh();await h.refresh();
   assert.equal(h.calls.length,1,'concurrent refresh is coalesced');
   h.calls[0](state(true,true));await p;
+  assert.equal(h.paint.length,0,'superseded recognition status is not shown');
+  assert.equal(h.speechPaint.length,0,'superseded worker readiness is not shown');
   assert.equal(h.timers.size,1);const t=[...h.timers.values()][0];assert.equal(t.ms,0);
   h.timers.clear();const p2=t.fn();assert.equal(h.calls.length,2);h.calls[1](state(false,false));await p2;
   await Promise.resolve();assert.equal(h.timers.size,0);
+  assert.equal(h.speechPaint.length,1,'the fresh response updates speech once');
 }
 {
   const h=harness(),p=h.refresh();await h.refresh();h.box.isConnected=false;

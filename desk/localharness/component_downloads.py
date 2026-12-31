@@ -127,7 +127,7 @@ def cache_name(row):
 
 def cache_dir(program):
     from .component_store import cache
-    return cache()
+    return cache(program)
 
 
 def fetch(program, manifest, extensions, progress=None):
@@ -223,6 +223,11 @@ def preserve_installed(previous, current):
     from .component_store import preserve as preserve_components
     previous,current=Path(previous),Path(current)
     from .standalone_relay import preserve
+    from .desktop_layout import portable
+    if portable(current):
+        # Never copy a previous transport, toolchain or other executable into
+        # the chosen extraction. Desktop dependency pins live in the profile.
+        return []
     preserve(previous,current)
     results = preserve_components(previous, current)
     for relative in ('components/toolchain',):
@@ -233,12 +238,15 @@ def preserve_installed(previous, current):
 
 
 def _overlay(program, rows, progress=None, *, xtts_tree=None):
-    """Apply validated optional roots to the exact program, regardless of its name."""
+    """Stage optional roots by the pin file, never inside a portable extraction."""
     if not rows:
         return  # Base-only migration deliberately selects no optional payload.
     import tempfile
     from .python_updates import _extract
-    with tempfile.TemporaryDirectory(prefix='.component-stage-', dir=program) as temporary:
+    from .component_store import ROOTS, import_directory, pin, pin_file, _pins
+    pins = pin_file(program)
+    pins.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.component-stage-', dir=pins.parent) as temporary:
         stage = Path(temporary)
         verified = {}
         for row in rows:
@@ -249,23 +257,37 @@ def _overlay(program, rows, progress=None, *, xtts_tree=None):
         for entry in payload.iterdir():
             if entry.name not in {'components', 'voice'} or not entry.is_dir():
                 raise ValueError('Unexpected optional payload root: ' + entry.name)
-        from .component_store import ROOTS, import_directory, pin, PINS
         if progress:progress({'stage':'installing'})
-        prior = (program/PINS).read_bytes() if (program/PINS).exists() else None
+        prior = _pins(program) if pins.exists() else None
+        changed = set()
         try:
-            # Publish a NEW immutable object then change only this release's
-            # pin. Never overlay an environment held by an active process.
+            # Never overlay an environment held by an active process.
             for relative in ROOTS:
                 source = payload/relative
                 if source.is_dir():
                     reference, _ = import_directory(source, program=program)
                     pin(program, relative, reference)
+                    changed.add(relative)
             if xtts_tree is not None:
                 from .xtts_install import install as install_xtts
+                changed.update(('components/xtts', 'voice-xtts'))
                 install_xtts(Path(xtts_tree),program=program)
         except BaseException:
-            if prior is None: (program/PINS).unlink(missing_ok=True)
-            else: (program/PINS).write_bytes(prior)
+            # A different component job may have succeeded in the meantime.
+            # Roll back only our own selections, under the pin writer's lock.
+            if changed:
+                from . import speech_protocol as ipc
+                with ipc._queue_lock(pins.parent):
+                    current = _pins(program)
+                    for name in changed:
+                        if prior and name in prior['pins']:
+                            current['pins'][name] = prior['pins'][name]
+                        else:
+                            current['pins'].pop(name, None)
+                    if prior is None and not current['pins']:
+                        ipc.unlink(pins)
+                    else:
+                        ipc.write(pins, current)
             raise
 
 

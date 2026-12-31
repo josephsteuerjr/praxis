@@ -220,9 +220,9 @@ class Publisher:
             if self.body is None:
                 raise ConnectionError('Local desktop is not running')
             if kind == 'broker':
-                from localharness import broker
+                from localharness import broker, desktop_layout
                 cfg = json.loads(self.config.read_text(encoding='utf-8-sig'))
-                root = broker.install_root()
+                root = desktop_layout.state(broker.install_root())
                 service_cfg = json.loads((root / 'helene.json').read_text(encoding='utf-8-sig'))
                 broker_tree = Path(service_cfg.get('tree') or 'data')
                 if not broker_tree.is_absolute():
@@ -477,7 +477,11 @@ def main():
         return
     import boot
     boot.watch_parent('remote desktop publisher')
-    data = Path(args.data).resolve() if args.data else config.parent / 'data'
+    if args.data:
+        data = Path(args.data).resolve()
+    else:
+        configured = json.loads(config.read_text(encoding='utf-8-sig'))
+        data = (config.parent / (configured.get('tree') or 'data')).resolve()
     data.mkdir(parents=True, exist_ok=True)
     # OS lock, not stale-PID guessing: the service and window cannot export this
     # agent's desktop twice. The lock is released even on abrupt process death.

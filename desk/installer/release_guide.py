@@ -6,6 +6,19 @@ import re
 import subprocess
 
 
+# Desktop ZIPs run their own code; a profile never selects another launcher.
+DESKTOP_DELIVERY = {'delivery': 'portable', 'desktop_profile': 'helene-desktop-profile.v1'}
+
+
+def stage_desktop_catalogs(desk, app):
+    """Native startup notices run before the bundled web interface loads."""
+    folder = app / 'lang'
+    folder.mkdir(exist_ok=True)
+    for language in ('ru', 'en', 'fr', 'zh'):
+        name = language + '.json'
+        (folder / name).write_bytes((desk / 'lang' / name).read_bytes())
+
+
 def documents(source, version, target, start):
     source = Path(source).resolve()
     if not re.fullmatch(r"[\w.-]+", version):

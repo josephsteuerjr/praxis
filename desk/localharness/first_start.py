@@ -1,4 +1,4 @@
-"""One Windows first launch: retire old programmes, move data, open the app.
+"""Primary creation and first launch. Retirement is for legacy packages only.
 
 The portable folder remains the programme. Only the owner data has a fixed home.
 No old interpreter, agent, update job or migration scheduler is started here.
@@ -6,6 +6,7 @@ No old interpreter, agent, update job or migration scheduler is started here.
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from . import desktop_layout
 from .ui_language import NativeValueError,NativeRuntimeError
 import base64
 import copy
@@ -80,7 +81,24 @@ def load(path):
     return read(Path(path))
 
 
-def receipt(root):return Path(root)/'.helene/first-start.json'
+def receipt(root):return desktop_layout.state(root)/'.helene/first-start.json'
+
+
+def places_for(root, places=None):
+    """The Windows Stop latch stays fixed; the active data tree can change."""
+    if not desktop_layout.portable(root):return places or Places.current()
+    from .first_start_profile import selected
+    from types import SimpleNamespace
+    return SimpleNamespace(data=selected(root))
+
+
+def configured(root, places):
+    if not desktop_layout.portable(root):return agent_exists(places.data)
+    from .first_start_profile import configuration
+    value=configuration(root,places.data)
+    # An interrupted Create may already have written SOUL, but is not yet a
+    # configured agent. A remote-only roster needs no local SOUL at all.
+    return value.get('setup_complete') is not False and (value.get('mode')=='remote' or agent_exists(places.data))
 
 
 def _write(path,value,*,private=False):
@@ -90,15 +108,22 @@ def _write(path,value,*,private=False):
 
 def ready(root,places=None):
     root=plain(root)
-    if not receipt(root).is_file():return False
+    path=plain(receipt(root))
+    if not path.is_file():return False
     try:
-        value=load(receipt(root))
+        value=load(path)
         stamp=dt.datetime.fromisoformat(value['completed_at'])
+        if value.get('format')!=FORMAT or value.get('state')!='completed' or stamp.tzinfo is None:return False
+        if desktop_layout.portable(root):
+            # A VPS return or Carry import legitimately changes the tree, not
+            # the fact of first setup. Only the roster can select today's data.
+            from .first_start_profile import configuration
+            configuration(root,(places or places_for(root)).data)
+            return bool(value.get('data'))
         places=places or Places.current()
         data=normalized(places.data)
         if root==data or root.is_relative_to(data) or data.is_relative_to(root):return False
-        return (value.get('format')==FORMAT and value.get('state')=='completed'
-                and stamp.tzinfo is not None and normalized(value['data'])==normalized(places.data))
+        return normalized(value['data'])==data
     except (OSError,ValueError,KeyError,TypeError):return False
 
 
@@ -514,6 +539,9 @@ def _from_brain(data,root):
 
 
 def ensure_config(root,*,places=None,refresh_profile=False):
+    if desktop_layout.portable(root):
+        from .first_start_profile import configuration
+        return configuration(root,(places or places_for(root)).data)
     places=places or Places.current();root=plain(root);data=plain(places.data)
     data.mkdir(parents=True,exist_ok=True)
     if refresh_profile or not (root/'helene.json').is_file():
@@ -903,6 +931,7 @@ def sweep_legacy(root,*,places=None,backend=None,progress=None):
     The prepared programme/configuration and canonical execution state stay
     authoritative. Only unreceipted legacy programmes and their state move.
     """
+    if desktop_layout.portable(root):raise NativeValueError('first_action','Unavailable first-start action')
     places=places or Places.current();root=plain(root);target=plain(places.data)
     if not ready(root,places):raise NativeValueError('first_preparation_receipt', 'Для обновления нужна квитанция подготовки программы')
     if backend is None:
@@ -972,6 +1001,9 @@ def sweep_legacy(root,*,places=None,backend=None,progress=None):
 
 
 def prepare(root,*,places=None,backend=None,progress=None):
+    if desktop_layout.portable(root):
+        from .first_start_profile import prepare as prepare_profile
+        return prepare_profile(root,places or places_for(root),progress,windows=True)
     places=places or Places.current();root=plain(root);target=plain(places.data)
     if backend is None:
         from .windows_first_start import Backend
@@ -1169,6 +1201,7 @@ def handover(root,*,places=None):
     """Reopening any admitted version may take over the shared data owner.
     It never imports changes from, or deletes, the other programme folder.
     """
+    if desktop_layout.portable(root):return False  # bind_program owns admission; never stop another copy.
     places=places or Places.current();root=plain(root)
     from . import session_host,migration_lifecycle
     descriptor=places.data/'memory/.control/desktop-session.json'
@@ -1231,7 +1264,8 @@ def creation_config(previous, values):
 
 def create_agent(root,values,*,places=None,progress=None):
     from contextlib import nullcontext
-    places=places or Places.current()
+    places=places or places_for(root)
+    if desktop_layout.portable(root):return _create_agent(root,values,places=places,progress=progress)
     if os.name=='nt':
         from .windows_first_start import Backend
         guard=Backend(root).exclusive(places.data)
@@ -1254,10 +1288,18 @@ def keyless_local_endpoint(base_url)->bool:
 
 
 def _create_agent(root,values,*,places,progress=None):
-    places=places or Places.current();root=plain(root)
+    places=places or places_for(root);root=plain(root)
     if not ready(root,places):raise NativeValueError('first_preparation_needed', 'Сначала нужно завершить подготовку')
     from .boot import birth_custody
-    with birth_custody(plain(places.data)):
+    from contextlib import ExitStack
+    with ExitStack() as held:
+        if desktop_layout.portable(root):
+            from .first_start_profile import setup_lock,configuration
+            held.enter_context(setup_lock(root))
+            previous=configuration(root,places.data)
+            if previous.get('setup_complete') is not False or previous.get('mode')=='remote':
+                raise NativeValueError('first_already_bound','This profile is already configured')
+        held.enter_context(birth_custody(plain(places.data)))
         return _create_agent_locked(root,values,places=places,progress=progress)
 
 
@@ -1273,7 +1315,12 @@ def _create_agent_locked(root,values,*,places,progress=None):
         # settings page uses for its local provider; public endpoints still require a key.
         if provider=='openai' and keyless_local_endpoint(values.get('base_url')):key='local'
         else:raise NativeValueError('first_api_key', 'Введи ключ доступа к API')
-    previous=load(root/'helene.json');config=creation_config(previous,values)
+    folder=plain(desktop_layout.state(root))
+    path=plain(folder/'helene.json')
+    previous=load(path);config=creation_config(previous,values)
+    if folder!=root:
+        from .portable_profile import rebase_program
+        config=rebase_program(config,root)
     # Explicit birth choice lives with the profile, even while subscription
     # sign-in is pending and before the first runner has created soul/SOUL.md.
     # Legacy callers that omit this field retain their existing canonical path.
@@ -1288,9 +1335,9 @@ def _create_agent_locked(root,values,*,places,progress=None):
             from .boot import soul_text
             seed=soul_text(config)
     from . import boot,first_birth
-    if 'soul' not in values:seed=boot.initial_soul_seed(root/'helene.json',places.data)
+    if 'soul' not in values:seed=boot.initial_soul_seed(path,places.data)
     choice=first_birth.intent(config,seed)
-    ticket=first_birth.admit(root,places.data,choice,
+    ticket=first_birth.admit(folder,places.data,choice,
         configured=previous.get('setup_complete') is True,has_agent=agent_exists(places.data))
     if provider=='chatgpt':
         import secrets
@@ -1317,13 +1364,16 @@ def _create_agent_locked(root,values,*,places,progress=None):
         if 'soul' in values:
             from .vision_policy import _write as atomic
             atomic(plain(places.data/'memory/.state/soul-seed.md'),seed.encode('utf-8'),private=True)
-    selected=boot.initial_soul_seed(root/'helene.json',places.data)
-    birth=first_birth.materialize(root,places.data,config,choice,ticket,selected)
-    _write(root/'helene.json',config,private=True)
+    selected=boot.initial_soul_seed(path,places.data)
+    birth=first_birth.materialize(folder,places.data,config,choice,ticket,selected)
+    # Publish a desktop configuration last. Until then bind_program leaves
+    # the pending birth alone, including after an interrupted identity write.
+    if folder==root:_write(path,config,private=True)
     _write(places.data/'memory/.control/profile-identity.json',{'format':'helene-profile-identity.v1',
-        'id':uuid.uuid4().hex,'agent_name':name,'owner_name':owner})
+        'id':birth if folder!=root else uuid.uuid4().hex,'agent_name':name,'owner_name':owner})
     _write(places.data/'memory/.state/helene-profile.json',
            {key:value for key,value in config.items() if key not in ('tree','code','python','app','runner','port','installed')},private=True)
-    first_birth.published(root,birth)
-    (root/'portable-program.json').unlink(missing_ok=True)
+    if folder!=root:_write(path,config,private=True)
+    first_birth.published(folder,birth)
+    if folder==root:(root/'portable-program.json').unlink(missing_ok=True)
     return {'created':True,'name':name}

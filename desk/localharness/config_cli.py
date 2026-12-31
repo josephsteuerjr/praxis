@@ -27,6 +27,12 @@ def mtime_ns(path: Path) -> str | None:
 
 
 def save(path: Path, document: str, seen: str | None) -> dict:
+    from localharness import desktop_layout
+    base = path.parents[2] if path.parent.parent.name == 'agents' else path.parent
+    program = desktop_layout.program_for(base)
+    folder = desktop_layout.state(program)
+    if program != folder:
+        path = folder / path.relative_to(base)
     value = json.loads(document)
     if not isinstance(value,dict):raise ValueError('Settings must be a JSON object')
     from localharness.language_settings import validate as validate_languages
@@ -54,10 +60,10 @@ def save(path: Path, document: str, seen: str | None) -> dict:
     else:
         from localharness.config_transaction import transaction
     with transaction(path):
-        return _commit(path, value, seen)
+        return _commit(path, value, seen, program=program if program != folder else None)
 
 
-def _commit(path, value, seen):
+def _commit(path, value, seen, *, program=None):
     seen = seen.strip() if seen else None
     if seen:
         current = mtime_ns(path)
@@ -75,6 +81,17 @@ def _commit(path, value, seen):
         previous = {}
     if not isinstance(previous, dict):
         previous = {}
+    if program is not None:
+        from localharness import desktop_layout, portable_profile
+        folder = desktop_layout.state(program)
+        # A stale Settings document must not undo an import or point an active
+        # runner at a different extraction. Only the transfer tools move data.
+        if value.get('tree') != previous.get('tree'):
+            raise ValueError('Use profile import to change the data folder')
+        if previous != portable_profile.rebase_program(previous, program):
+            raise ValueError('This profile belongs to a different launch; reopen its Settings')
+        portable_profile.desktop_tree(folder, value.get('tree'), peer=path.parent != folder)
+        value = portable_profile.rebase_program(value, program)
     if isinstance(value.get('voice'), dict) and value['voice'].get('codex_enabled') is True:
         from localharness import codex_speech
         try:

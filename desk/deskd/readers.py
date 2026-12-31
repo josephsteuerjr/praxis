@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 
 from deskd import rooms  # noqa: E402  — комнаты окна (реестр и архивы)
 from .run_trigger import wake_source
+from localharness import desktop_layout
 
 log = logging.getLogger("helene.readers")
 
@@ -51,6 +52,12 @@ def tree() -> Path:
     override = os.environ.get("HELENE_TREE") or os.environ.get("PRAXIS_DESK_TREE")
     if override:
         return _said(Path(override), "HELENE_TREE")
+    if desktop_layout.portable(Path(__file__).resolve().parents[2]):
+        # A manual desktop channel must not open /data or create <extraction>/live.
+        stated = _tree_from_config()
+        if stated is None:
+            raise RuntimeError("Desktop agent data unavailable; start Hélène from its launcher")
+        return _said(stated, "desktop profile")
     if os.name != "nt":
         data = Path("/data")
         if data.is_dir():
@@ -89,7 +96,7 @@ def _said(path: Path, why: str) -> Path:
 
 
 # ------------------------------------------------------- конфиг продукта
-# helene.json лежит рядом с exe (Helene/helene.json), труба — в Helene/app/.
+# Настольный надзор передаёт HELENE_CONFIG даже для основного агента.
 # Читаем ровно два-три скаляра: настроена ли модель и включено ли реле. Ключи
 # и токены отсюда не уходят в ответы НИКОГДА — берём поимённо, не блоком.
 
@@ -106,6 +113,11 @@ def config_path() -> Path | None:
         path = Path(raw)
         return path if path.is_file() else None
     here = Path(__file__).resolve()
+    program = here.parents[2]
+    folder = desktop_layout.state(program)
+    if folder != program:
+        path = folder / CONFIG_NAME
+        return path if path.is_file() else None
     for cand in (here.parents[2] / CONFIG_NAME, here.parents[1] / CONFIG_NAME):
         try:
             if cand.is_file():

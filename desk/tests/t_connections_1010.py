@@ -168,6 +168,34 @@ class Transfer(unittest.TestCase):
             self.assertEqual(kit.extractfile('app/channel.py').read(), b'my-app/channel.py')
             self.assertNotIn('app/code.py', kit.getnames())
 
+    def test_portable_peer_identity_is_in_first_export_before_remote_attachment(self):
+        from localharness import agents, desktop_layout, portable_profile, server_return
+        home = self.root/'user/Helene'
+        folder = home/'desktop'
+        folder.mkdir(parents=True)
+        data = home/'data'
+        data.mkdir()
+        cfg = dict(json.loads(self.config.read_bytes()), tree=str(data), setup_complete=True)
+        (folder/'helene.json').write_text(json.dumps(cfg))
+        (self.program/'python-app.json').write_text(json.dumps(dict(delivery='portable', desktop_profile=desktop_layout.FORMAT)))
+        with (mock.patch.object(desktop_layout,'home',return_value=home),
+              mock.patch.object(desktop_layout,'__file__',str(self.program/'app/localharness/desktop_layout.py')),
+              mock.patch.object(Path,'home',return_value=home.parent)):
+            portable_profile.bind_program(self.program)
+            peer = agents.create(self.program,'Secondary')
+            agents._write_config(peer.config,dict(agents.read_config(peer.config),telegram=cfg['telegram']))
+            transfer.carry.export.side_effect = self.real_export
+            result = transfer.run(self.raw,peer.config,self.program)
+            identity = 'memory/.control/profile-identity.json'
+            with zipfile.ZipFile(result['archive']) as archive:
+                original = archive.read('data/'+identity)
+            returned = self.root/'returned'
+            (returned/identity).parent.mkdir(parents=True)
+            (returned/identity).write_bytes(original)
+            portable_profile.bind_program(self.program)
+            self.assertEqual((peer.tree/identity).read_bytes(),original)
+            server_return._check_profile(peer.tree,returned,peer.config,self.program)
+
     def test_archive_is_exported_under_the_actual_runner_lease(self):
         exported=self.export
         def capture(config,path,**kwargs):

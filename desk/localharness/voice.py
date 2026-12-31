@@ -56,6 +56,12 @@ import time
 import uuid
 from pathlib import Path
 
+if __name__ == '__main__' and not __package__:
+    # The desktop launches this script directly for background voice jobs.
+    # The parent app/ must be importable without inheriting a cwd/PYTHONPATH.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = 'localharness'
+
 SCHEMA = "helene.voice.v1"
 PROGRESS = "voice-download.json"
 SPEECH_PROGRESS = "speech-download.json"
@@ -283,7 +289,8 @@ def _pack_url(root: Path, rec: dict) -> str:
         return override
     if rec.get('offline_only'):return ''  # Supplied archive/cache, never guessed release URLs.
     if rec.get('url'):return rec['url']
-    api = str((_read(root / "helene.json").get("update") or {}).get("url") or "")
+    from localharness.desktop_layout import state
+    api = str((_read(state(root) / "helene.json").get("update") or {}).get("url") or "")
     m = re.search(r"repos/([^/\s]+)/([^/\s]+)/releases", api)
     repo = f"{m.group(1)}/{m.group(2)}" if m else DEFAULT_RELEASES
     return f"https://github.com/{repo}/releases/download/v{rec['version']}/{rec['name']}"

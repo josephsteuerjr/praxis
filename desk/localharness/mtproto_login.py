@@ -103,7 +103,11 @@ async def main(args) -> None:
     session.parent.mkdir(parents=True, exist_ok=True)
     codehash = session.with_suffix(".codehash")
     import telegram_proxy
-    config = Path(args.config) if getattr(args, 'config', '') else session.parent.parent.parent / 'helene.json'
+    if getattr(args, 'config', ''):
+        config = Path(args.config)
+    else:
+        from localharness.boot import config_for_tree
+        config = config_for_tree(session.parent.parent)
     cfg = json.loads(config.read_text(encoding='utf-8-sig')) if config.exists() else {}
     proxy_url, proxy_key = telegram_proxy.settings(cfg)
     connection = {'connection': telegram_proxy.connection_type(proxy_url, proxy_key)} if proxy_url else {}
@@ -213,6 +217,7 @@ def _from_env(args) -> None:
 
 
 if __name__ == "__main__":
+    sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", required=True)
     ap.add_argument("--config", default="")

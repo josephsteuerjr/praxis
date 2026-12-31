@@ -1,6 +1,6 @@
-# Hélène 3.10.0 — Python desktop
+# Hélène 4.0.0 — Python desktop
 
-Windows x64, macOS (Apple silicon and Intel), Debian and Fedora x86_64 archives carry their own Python runtime. Extract into a fresh folder and open the platform launcher. A clean ZIP starts a separate working installation. Keep old configured installations, working copies and agent data folders; they may contain private files. Use the update controls to change versions. See the [changelog](CHANGELOG.md) for automatic Life indexing, VPS transfers and optional Codex speech via Relay 1.6.0.
+The Windows x64, macOS (Apple silicon and Intel), Debian and Fedora x86_64 ZIPs include Python. Extract the whole ZIP **outside `~/Helene`** and open its launcher. Hélène runs this copy, not a hidden installation. Your profile, including desktop settings, stays under `~/Helene`. To change builds, quit completely and open a fresh extraction of a compatible version. Back up the profile and save any code edits first. If the 3.10 updater installs 4.0 in the old hidden folder, Hélène moves the program to Downloads and restarts there. See the [portable update guide](PORTABLE-UPDATE.md) and [changelog](CHANGELOG.md) for the transition from 3.10.
 
 See the [release overview](../README.md), [platform source snapshots](../SOURCE-SNAPSHOTS.md) and [release kit](../release/README.md). Older native builder documentation below describes previous editions.
 
@@ -20,7 +20,7 @@ computer use, голос, изображения, диагностика и ре
 Семейство Hélène включает Windows, macOS Apple Silicon и Linux x86_64.
 Python-приложение ветки 1.9 имеет отдельный POSIX-сборщик
 `installer/python_posix_bundle.py` и DEB/RPM-адаптер `python_posix_packages.py`.
-Linux-мастер `localharness/migration_wizard.py` открывается до супервизора при
+В старых версиях (не в портативной 4.0) Linux-мастер `localharness/migration_wizard.py` открывается до супервизора при
 первом запуске, прерванном переносе или `--migration-wizard`; тот же вход доступен
 из «Настройки → Перенос». Read-only preview и копирование используют единый
 `profile_paths.validate_offline`, а запись держит существующий installation-lock.
@@ -311,7 +311,7 @@ STT-коробка). Подробно — `ОБНОВЛЕНИЕ.md`, `installer/
 Что где лежит внутри поставки и что можно переписать — `resources/HELENE-MAP.md`
 (едет в архив как `КАК-УСТРОЕН-HELENE.md`).
 
-**Архивное описание 0.7.1–0.8.0, не инструкция для 3.10.** Для современных Mac скачайте ZIP своей архитектуры, распакуйте в новую папку и откройте `Helene.app`. Установленную программу обновляйте через «Обновить». Старый выпуск для Apple Silicon содержал второй архив,
+**Архивное описание 0.7.1–0.8.0, не инструкция для 4.0.** Для современных Mac скачайте ZIP своей архитектуры, распакуйте в новую папку и откройте `Helene.app`. Установленную программу обновляйте через «Обновить». Старый выпуск для Apple Silicon содержал второй архив,
 `Helene-<версия>-macos-arm64.zip`, и рядом `install.sh`. Ставится одной строкой —
 `curl -fsSL https://github.com/josephsteuerjr/praxis/releases/latest/download/install.sh | sh`
 (GitHub отдаёт последний выпуск; какой тег качать, знает сам скрипт) —
@@ -489,7 +489,7 @@ helene-setup.exe --uninstall --purge --quiet
 helene-setup.exe --probe находки.json
 ```
 
-Только для старых выпусков с `Helene Setup.app`, не для 3.10: на macOS использовался `install.sh` (или `sh install.sh --from <zip>` с
+Только для старых выпусков с `Helene Setup.app`, не для 4.0: на macOS использовался `install.sh` (или `sh install.sh --from <zip>` с
 архивом на диске): он сверяет сумму, распаковывает в staging и открывает
 `Helene Setup.app`; при уже стоящей программе — обновляет поверх тихо.
 Снятие: `sh install.sh --uninstall [--purge]`. Тот же мастер в бандле понимает

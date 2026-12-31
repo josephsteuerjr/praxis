@@ -6,7 +6,9 @@ from .package_notice import read,write
 FORMAT='helene-session-exit.v1'
 
 
-def path(program):return Path(program)/'.helene/exit-request.json'
+def path(program):
+    from .program_state import root
+    return root(program,create=False)/'exit-request.json'
 
 
 def profile_path(program,tree=None):

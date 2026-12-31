@@ -45,8 +45,8 @@ TERMINAL = {'completed', 'failed', 'needs_resolution', 'cancelled'}
 
 def pointer(target,*,create=True):
     target = Path(target).resolve()
-    from .program_state import root
-    return root(target,create=create)/'progress.json'
+    from .program_state import operation_private
+    return operation_private(target,create=create)/'progress.json'
 
 
 def legacy_pointer(target):

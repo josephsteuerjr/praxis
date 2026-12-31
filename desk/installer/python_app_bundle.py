@@ -1,6 +1,6 @@
 """Build the broker-free Python application from a clean distribution stage.
 
-The permanent application contains Python, UI and seed agent code. The MIT
+The portable application contains Python, UI and stock agent code. The MIT
 praxis-relay downloads separately; voice models are optional components;
 none is needed to launch the window. This builder neither installs nor publishes.
 """
@@ -49,7 +49,7 @@ def install_runtime_dependencies(runtime, wheels):
         for metadata in runtime.glob(distribution+'-*.dist-info/direct_url.json'):
             metadata.unlink()
     expected=[record['packages'][name]['version'] for name in ('psutil','PySocks')]
-    subprocess.run([str(runtime/'python.exe'),'-s','-c',
+    subprocess.run([str(runtime/'python.exe'),'-B','-s','-c',
         'import json,sys,psutil,socks;sys.exit([psutil.__version__,socks.__version__]!=json.loads(sys.argv[1]))',
         json.dumps(expected)],check=True)
     (Path(runtime)/'runtime-additions.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
@@ -68,7 +68,8 @@ def assemble(stage, output, relay=None, relay_source=None, *, version, toolchain
     def ignored(directory,names):
         path=Path(directory)
         omitted={'.git','__pycache__','local_auth'}
-        if path==stage:omitted|={'relay-product','helene-relay.exe','data','agents','backups','helene-host.exe','helene-svc.exe','owner-stop.json','python-migration.json','migration-start.log','install.log','helene.json','helene.json.bak','agent-default.json','local-build.json','.env'}
+        if path==stage:omitted|={'relay-product','helene-relay.exe','data','agents','backups','helene-host.exe','helene-svc.exe','owner-stop.json','python-migration.json','migration-start.log','install.log','helene.json','helene.json.bak','agent-default.json','local-build.json','.env',
+                                 '.helene','.praxis-desktop','desktop','kit-birth.json','window-preferences.json','portable-program.json','bootstrap-seed.json','data-relocation.json'}
         if path==stage/'components':omitted|={'broker','relay','toolchain','xtts','whisper'}
         return [name for name in names if name in omitted or name.endswith('.pyc')]
     shutil.copytree(stage,output,ignore=ignored)
@@ -123,8 +124,10 @@ def assemble(stage, output, relay=None, relay_source=None, *, version, toolchain
     (migration/'legacy-package-files.json').write_text(json.dumps({'files':legacy},indent=2),encoding='utf-8')
     (output/'components').mkdir(exist_ok=True)
     (output/'components/components.json').write_text(json.dumps({'format':'helene-components.v1','components':{}}),encoding='utf-8')
-    (output/'Start Hélène.cmd').write_text('@echo off\r\ncd /d "%~dp0"\r\n"runtime\\python.exe" -s "app\\python_app.py" --root "%~dp0." %*\r\n',encoding='utf-8')
-    manifest={'format':'helene-python-app.v1','version':version,'entry':'app/python_app.py','window':'pywebview',
+    (output/'Start Hélène.cmd').write_bytes(b'@echo off\r\nsetlocal\r\nset PYTHONDONTWRITEBYTECODE=1\r\ncd /d "%~dp0"\r\n"runtime\\python.exe" -B -s "app\\python_app.py" --root "%~dp0." %*\r\n')
+    from release_guide import DESKTOP_DELIVERY, stage_desktop_catalogs, write_stage
+    stage_desktop_catalogs(DESK, app)
+    manifest={**DESKTOP_DELIVERY,'format':'helene-python-app.v1','version':version,'target':'windows-x86_64','entry':'app/python_app.py','window':'pywebview',
         'data':'resolved from helene.json tree','components':'components/components.json',
         'extensions':{'xtts':{'default':False,'license':'CPML non-commercial','assets':['Helene-components-xtts-runtime.zip','Helene-components-xtts-model.zip']},
                       'whisper':{'default':False,'assets':['Helene-components-whisper.zip']}}}
@@ -139,7 +142,6 @@ def assemble(stage, output, relay=None, relay_source=None, *, version, toolchain
         'platform':'windows','version_source':'python-app.json'},indent=2),encoding='utf-8')
     from localharness.authored_baseline import seal as seal_authored_baseline
     seal_authored_baseline(output)
-    from release_guide import write_stage
     write_stage(DESK.parent, output, version, "windows", "windows-x86_64")
     files={p.relative_to(output).as_posix():app_components.digest(p) for p in output.rglob('*')
            if p.is_file() and p.relative_to(output).parts[0] not in ('data','agents','backups','tree','components')

@@ -84,7 +84,7 @@ def _soul_args(args) -> dict | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="агенты этой установки")
     parser.add_argument("what", choices=("list", "add", "set-enabled", "set-default", "remove"))
-    parser.add_argument("--base", default="", help="папка установки (где helene.json)")
+    parser.add_argument("--base", default="", help="папка программы")
     parser.add_argument("--name", default="", help="имя нового агента словами владельца")
     parser.add_argument("--soul-kind", default="", help="canonical | inherit | text (умолчание canonical)")
     parser.add_argument("--soul-file", default="", help="для text: путь к файлу с текстом души")
@@ -143,10 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     if not name:
         print("у агента должно быть имя — им он подписывает свои слова", file=sys.stderr)
         return 2
-    if not (base / agents.CONFIG_NAME).is_file():
-        # Заводить соседа рядом с несуществующей установкой нельзя: пути в его
-        # конфиге ведут «на два уровня вверх», и вести им будет некуда.
-        print(f"рядом нет {agents.CONFIG_NAME} — это не папка установки: {base}", file=sys.stderr)
+    if not agents.find(base, agents.BASE_ID).config.is_file():
+        print(f"для этой программы ещё нет {agents.CONFIG_NAME}: {base}", file=sys.stderr)
         return 2
     try:
         soul = _soul_args(args)

@@ -11,6 +11,15 @@ from .essential_backup import configs
 from .package_notice import write
 
 
+def _settings(program):
+    from .component_store import PINS,pin_file
+    from .desktop_layout import state
+    base = state(program)
+    for path in [*configs(program), *(base/n for n in ('agent-default.json','window-preferences.json','owner-stop.json'))]:
+        yield path, path.relative_to(base).as_posix()
+    yield pin_file(program), PINS
+
+
 def settings_snapshot(old, operation, progress=None):
     """Only settings changed by this update; manual/periodic backups stay full.
 
@@ -24,13 +33,12 @@ def settings_snapshot(old, operation, progress=None):
     path = folder / (operation + '-settings.zip')
     staged = path.with_suffix('.tmp')
     total = 0
-    from .component_store import PINS
     try:
         with zipfile.ZipFile(staged, 'x', zipfile.ZIP_DEFLATED) as output:
-            for source in [*configs(old), *(old / n for n in ('agent-default.json', 'window-preferences.json', 'owner-stop.json', PINS))]:
+            for source, name in _settings(old):
                 if source.is_file():
                     content = source.read_bytes()
-                    output.writestr(source.relative_to(old).as_posix(), content)
+                    output.writestr(name, content)
                     total += len(content)
                     from .update_io import count
                     count(progress, 'settings_backup', len(content))
@@ -55,11 +63,10 @@ def selection(old):
     found = app_migration.discover(old)
     from .update_composition import app_inventory
     result = {'settings': {}, 'sources': {}, 'git': {},'app':app_inventory(old/'app')}
-    from .component_store import PINS
-    for config in [*configs(old), *(old / n for n in ('agent-default.json', 'window-preferences.json', 'owner-stop.json', PINS))]:
+    for config, name in _settings(old):
         checkpoint()
         if config.is_file():
-            with config.open('rb') as stream:result['settings'][config.relative_to(old).as_posix()]=digest(stream)
+            with config.open('rb') as stream:result['settings'][name]=digest(stream)
     for code in dict.fromkeys(str(Path(row['code']).resolve()) for row in found['agents'] if row['value'].get('mode') != 'remote'):
         checkpoint()
         root = Path(code)
@@ -117,6 +124,8 @@ def _component_references(old, new):
 
 
 def prepare(old, new, progress=None, *, attached_data=None, snapshot=True):
+    from .desktop_layout import portable
+    if portable(old) or portable(new):raise ValueError('Shared desktop settings cannot be staged as application files')
     old, new = Path(old).resolve(), Path(new).resolve()
     found = app_migration.discover(old)
     components = _component_references(old, new)

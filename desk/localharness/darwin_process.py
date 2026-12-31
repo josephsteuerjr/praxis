@@ -40,7 +40,7 @@ class DarwinChild(_posix.PosixChild):
             leases = tuple(fd for fd in leases if fd is not None)
             guardian_env = {k: v for k, v in os.environ.items()
                             if not k.startswith('HELENE_CUSTODY_')}
-            process = subprocess.Popen([sys.executable, '-I', '-u', str(Path(__file__).resolve())],
+            process = subprocess.Popen([sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve())],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=guardian_env, start_new_session=True, close_fds=True, pass_fds=leases)
         child = cls(process)
@@ -320,7 +320,7 @@ def guardian():
         marker = 'HELENE_CUSTODY_' + secrets.token_hex(16)
         env = dict(request['env'], **{marker: '1', 'HELENE_PARENT_PID': str(os.getpid())})
         with log.open('ab', buffering=0) as output:
-            child = subprocess.Popen([sys.executable, '-I', '-u', '-c', _SHIM,
+            child = subprocess.Popen([sys.executable, '-I', '-B', '-u', '-c', _SHIM,
                                       str(read_fd), *request['argv']],
                 cwd=request['cwd'], env=env, stdin=subprocess.DEVNULL,
                 stdout=output, stderr=output, start_new_session=True,

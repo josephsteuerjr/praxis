@@ -2,7 +2,7 @@
 from pathlib import Path
 import hashlib,os,re,time
 from .package_notice import read,write
-from .program_state import _plain,hidden
+from .program_state import _plain,hidden,operation_root
 from . import source_merge as merge
 
 FORMAT='helene-source-materials.v1'
@@ -63,7 +63,7 @@ def _remaining(path):
 def capture(program,note):
     """Record hashes of generated payloads; no additional code copy is made."""
     program=Path(program).resolve();plans=[]
-    for row in read(program/'code-transition-plan.json').get('plans',[]):
+    for row in read(operation_root(program)/'code-transition-plan.json').get('plans',[]):
         directory=_scope(row['directory'],note);plan=merge.validate_inputs(directory)
         if plan.get('state')!='ready' or merge.inventory(directory/'result')!=plan.get('result'):
             raise ValueError('Only the accepted source candidate may plan material retirement')
@@ -93,7 +93,7 @@ def capture(program,note):
                       'candidate_sha256':merge.signature(plan['result']),'operation':operation.get('id'),
                       'roots':roots,'reviews':reviews})
     value={'format':FORMAT,'id':note['id'],'target':note['new_root'],'plans':plans}
-    path=program/'source-materials.json';write(path,value);hidden(path)
+    path=operation_root(program)/'source-materials.json';write(path,value);hidden(path)
     return value
 
 
@@ -123,7 +123,7 @@ def ensure_committed_materials(program,incoming,note):
     if not choice or note.get('source_policy') not in (None,choice['mode']):
         raise ValueError('Committed source policy differs from its admitted choice')
     note['source_policy']=choice['mode'];note['source_choice']=choice
-    manifest=read(program/'source-materials.json')
+    manifest=read(operation_root(program)/'source-materials.json')
     if manifest.get('id')!=note['id'] or manifest.get('format')!=FORMAT or Path(manifest.get('target') or '.').resolve()!=program:
         capture(program,note)
         note['material_preparation']='incoming-after-confirmed-startup'
@@ -132,7 +132,7 @@ def ensure_committed_materials(program,incoming,note):
 def commit(program,note):
     """Close exact source requests on the installed data, including relocation."""
     from . import source_update
-    program=Path(program).resolve();value=read(program/'source-materials.json')
+    program=Path(program).resolve();value=read(operation_root(program)/'source-materials.json')
     if not value:return []  # older admitted operations retain their recovery
     if (value.get('format')!=FORMAT or value.get('id')!=note['id'] or Path(value['target']).resolve()!=program
             or not note.get('startup_proof') or note.get('state') not in ('new_app_started','completed','retirement_incomplete')):
@@ -176,10 +176,10 @@ def commit(program,note):
 def retire(program,note):
     """Delete only captured unchanged leaves, preserving unknown/later material."""
     from .update_io import remove_created_file
-    program=Path(program).resolve();value=read(program/'source-materials.json')
+    program=Path(program).resolve();value=read(operation_root(program)/'source-materials.json')
     if not value:return {'state':'none'}
     commit(program,note)
-    previous=read(program/'source-materials-retired.json')
+    previous=read(operation_root(program)/'source-materials-retired.json')
     if previous.get('id')==note['id'] and previous.get('state')=='retired':return previous
     result={'id':note['id'],'removed_files':0,'removed_bytes':0,'retained':[]}
     for item in value['plans']:
@@ -220,5 +220,5 @@ def retire(program,note):
             if record.get('snapshot'):record['snapshot']=str(_remap(record['snapshot'],note))
             record['material_retirement']=note['id'];write(record_path,record)
     result['state']='retained-material' if result['retained'] else 'retired'
-    path=program/'source-materials-retired.json';write(path,result);hidden(path)
+    path=operation_root(program)/'source-materials-retired.json';write(path,result);hidden(path)
     return result

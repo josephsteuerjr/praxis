@@ -1,4 +1,4 @@
-"""A release ZIP is a launcher, not the writable installation.
+"""Legacy 3.10 seed protocol, retained for earlier migration receipts only.
 
 Copy declared distribution files once. Never refresh a running installation
 from the seed: even a newer archive must not replace authored files or settings.
@@ -404,7 +404,27 @@ def launch(root, arguments):
 
 def bootstrap(root, arguments):
     """None means continue this entry; an integer is the final exit code."""
-    if any(arg.split('=', 1)[0] in ('--panic', '--session-job', '--migration') for arg in arguments):
+    if any(arg.split('=', 1)[0] in ('--panic', '--session-job') for arg in arguments):
+        return None
+    from . import desktop_layout
+    if desktop_layout.portable(root):
+        from .desktop_downloads import redirect
+        result = redirect(root, arguments)
+        if result is not None:
+            return result
+        legacy = desktop_layout.home().parent / '.praxis-desktop'
+        if os.path.lexists(legacy) and arguments != ['--prepare-only']:
+            from . import desktop_status
+            with desktop_status.show('profile'):
+                desktop_layout.prepare(root)
+        else:
+            desktop_layout.prepare(root)
+        if arguments == ['--prepare-only']:
+            from .bootstrap_ready import signal
+            signal()
+            return 0
+        return None
+    if any(arg.split('=', 1)[0] == '--migration' for arg in arguments):
         return None
     target = prepare(root)
     if target != root:

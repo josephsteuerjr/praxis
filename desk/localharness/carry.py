@@ -21,6 +21,8 @@
 `helene-setup.exe --export`. Импорт — `python carry.py import --config
 helene.json --archive путь.zip`: прежняя `data/` (если была) отходит в
 `data.before-<штамп>/` и не удаляется, конфиг сливается по правилу ниже.
+Если на POSIX данные занимали весь ~/Helene, новый профиль получает свою
+подпапку внутри desktop/imports: настройки и соседи не перемещаются.
 Обратный перенос сервер → ПК — тем же архивом.
 
 Формат v1 — для обычных файлов. После перехода на SQL (даже при возврате
@@ -83,7 +85,7 @@ AGENT_KEYS = ("agent", "owner", "model", "telegram", "relay", "env", "update", "
 #: Блоки конфига, которые остаются за местом (архив их не трогает).
 HOST_KEYS = ("return_pending", "mode", "python", "app", "runner", "tree", "code", "port", "agent_mode",
              "sandbox", "service", "computer", "phone", "installed", "setup_complete",
-             "read_dotenv", "base", "key")
+             "read_dotenv", "base", "key", "backup")
 
 #: Что в `data/` не едет: относительные пути (с завершающим `/` — папка целиком)
 #: и маски имён.
@@ -144,6 +146,9 @@ def _write_config(path: Path, cfg: dict) -> None:
 
 
 def tree_of(config_path: Path, cfg: dict) -> Path:
+    from localharness import carry_scope
+    if carry_scope.desktop_program(config_path):
+        return carry_scope.configured_roots(config_path, cfg)['data']
     raw = str(cfg.get("tree") or "data")
     tree = Path(raw)
     return tree if tree.is_absolute() else (config_path.parent / tree).resolve()
@@ -191,7 +196,7 @@ def _project_slug(path: Path, taken: set) -> str:
     return name
 
 
-def _scan(data: Path, projects=()) -> dict:
+def _scan(data: Path, projects=(), *, desktop_home=None) -> dict:
     """Everything of data/ for the archive, plus chosen external projects. Nothing silently.
 
     -> files [(source, arcname)], empty directories (arcnames), links recreated on
@@ -200,6 +205,12 @@ def _scan(data: Path, projects=()) -> dict:
     """
     data = Path(data)
     home = data.resolve()
+    from localharness.carry_scope import home_exclusions, excluded_at, reserved_project, desktop_backup
+    excluded = home_exclusions(home)
+
+    def skip(rel, name):
+        return excluded_at(rel, excluded) or _skip(rel, name)
+
     chosen = {}
     taken = {p.name.casefold() for p in (data / PROJECTS_DIR).iterdir()} if (data / PROJECTS_DIR).is_dir() else set()
     for raw in projects:
@@ -207,10 +218,12 @@ def _scan(data: Path, projects=()) -> dict:
             path = Path(raw).resolve(strict=True)
         except (OSError, RuntimeError):
             raise ValueError(f"Выбранной папки проекта больше нет: {raw}. Открой перенос заново.") from None
-        if not path.is_dir() or path.is_relative_to(home) or home.is_relative_to(path):
+        if (not path.is_dir() or path.is_relative_to(home) or home.is_relative_to(path)
+                or reserved_project(path, desktop_home, home)):
             raise ValueError(f"Проект для переноса должен быть отдельной папкой вне данных агента: {raw}")
         chosen[path] = _project_slug(path, taken)
     result = {"files": [], "empty": [], "links": [], "left": [], "projects": {}}
+    backups = set()
 
     def walk(top: Path, prefix: str, host_rules: bool):
         def unreadable(error):
@@ -223,7 +236,7 @@ def _scan(data: Path, projects=()) -> dict:
             keep, kept = [], 0
             for d in dirs:
                 rel = at(d)
-                if host_rules and _skip(rel + "/", d):
+                if host_rules and skip(rel + "/", d):
                     continue
                 if _is_reparse(root_p / d):
                     result["links"].append((prefix + rel, root_p / d))
@@ -236,13 +249,17 @@ def _scan(data: Path, projects=()) -> dict:
             dirs[:] = keep
             for f in files:
                 rel = at(f)
-                if host_rules and _skip(rel, f):
+                if host_rules and skip(rel, f):
                     continue
                 if _is_reparse(root_p / f):
                     result["links"].append((prefix + rel, root_p / f))
                     continue
                 if not _stat.S_ISREG((root_p / f).lstat().st_mode):
                     raise ValueError('Специальный файл требует отдельного переноса: ' + str(root_p / f))
+                if desktop_home and desktop_backup(root_p / f):
+                    backups.add(root_p / f)
+                    result.setdefault('host_backups', []).append(prefix + rel)
+                    continue
                 result["files"].append((root_p / f, "data/" + prefix + rel))
                 kept += 1
             if rel_root and not keep and not kept:
@@ -260,9 +277,12 @@ def _scan(data: Path, projects=()) -> dict:
             left.append({"path": rel, "target": "", "reason": "ссылка никуда не ведёт"})
             continue
         place = None
+        if target in backups:
+            result['host_backups'].append(rel)
+            continue
         if target.is_relative_to(home):
             inner = target.relative_to(home).as_posix()
-            if inner == "." or _skip(inner + ("/" if target.is_dir() else ""), target.name):
+            if inner == "." or skip(inner + ("/" if target.is_dir() else ""), target.name):
                 left.append({"path": rel, "target": str(target), "reason": "ведёт в служебную папку этого компьютера"})
                 continue
             place = inner
@@ -411,7 +431,7 @@ def _import_code(zf: zipfile.ZipFile, root: Path, data: Path, *, life=False) -> 
         return {"note": "переносчика правок кода нет в этой установке — правки остались в архиве (code/)"}
     manifest = json.loads(zf.read(CODE_MANIFEST).decode("utf-8"))
     version = str(manifest.get("version") or "")
-    here = _install_version(root, _read_config(root / CONFIG_NAME)) if (root / CONFIG_NAME).is_file() else ""
+    here = _install_version(root, _read_config(root / CONFIG_NAME) if (root / CONFIG_NAME).is_file() else {})
     work = Path(tempfile.mkdtemp(prefix="helene-carry-code-"))
     try:
         for name in names:
@@ -486,12 +506,12 @@ def _import_code(zf: zipfile.ZipFile, root: Path, data: Path, *, life=False) -> 
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _portable_git(scan, config_path, cfg, temporary):
+def _portable_git(scan, config_path, cfg, temporary, program):
     """Replace forward worktree pointers with independent, verified Git histories."""
     from localharness.carry_git import standalone
     from localharness.carry_scope import configured_roots
     cc = _codecarry()
-    git = cc._bundled_git(config_path.parent) if cc is not None else None
+    git = cc._bundled_git(program) if cc is not None else None
     def members(path, prefix):
         return [(item, prefix + '/' + item.relative_to(path).as_posix())
                 for item in sorted(path.rglob('*')) if item.is_file()]
@@ -503,7 +523,7 @@ def _portable_git(scan, config_path, cfg, temporary):
         else:
             files.append((source, arc))
     scan['files'] = files
-    code = configured_roots(config_path, cfg)['code']
+    code = configured_roots(config_path, cfg, program=program)['code']
     pointer = code / '.git'
     if not pointer.exists() and not pointer.is_symlink():
         return None
@@ -594,27 +614,51 @@ def export(config_path: Path, out: Path | None = None, *, preserve_phone_lease: 
     """
     config_path = Path(config_path).resolve()
     cfg = _read_config(config_path)
-    data = tree_of(config_path, cfg)
+    from localharness import life_storage, carry_scope
+    selected = carry_scope.desktop_program(config_path, program)
+    if selected:
+        from localharness.portable_profile import rebase_program
+        cfg = rebase_program(cfg, selected)
+        # A manual downgrade does not necessarily rewrite installed.version.
+        # The baseline for a code diff must match the selected extraction.
+        cfg['installed'] = dict(cfg.get('installed') or {}, version=_install_version(selected, {}))
+        data = carry_scope.configured_roots(config_path, cfg, program=selected)['data']
+        if out is None:
+            # The legacy main data tree contains desktop/; never include a
+            # previous export in the next one or put secrets beside ~/Helene.
+            folder = carry_scope.roster_root(config_path) / 'exports'
+            if folder.resolve() != folder:
+                raise ValueError('Папка экспорта не должна быть ссылкой.')
+            out = folder / _archive_name(cfg)
+    else:
+        data = tree_of(config_path, cfg)
+    program = selected or program or config_path.parent
     if not data.is_dir():
         raise SystemExit(f"папки данных нет: {data}")
-    from localharness import life_storage, carry_scope
     with ExitStack() as stack:
         mode = 'off'
         if life_storage.enrolled(data):
             stack.enter_context(_cold(data, transfer=preserve_phone_lease))
             stack.enter_context(_life_locks(data))
-            roots = carry_scope.program_roots(config_path, cfg, program or config_path.parent)
+            roots = carry_scope.program_roots(config_path, cfg, program)
             mode = life_storage.check_portable(data, roots['code'], recover=True)
-        return _export(config_path, cfg, data, mode, out, preserve_phone_lease, projects, program)
+        return _export(config_path, cfg, data, mode, out, preserve_phone_lease, projects, program,
+                       desktop_home=carry_scope.roster_root(config_path).parent if selected else None)
 
 
-def _export(config_path, cfg, data, mode, out, preserve_phone_lease, projects, program):
-    from localharness.life_storage import require_unenrolled
-    life = mode != 'off'
+def _archive_name(cfg):
     agent = str((cfg.get("agent") or {}).get("name") or "agent").strip() or "agent"
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in agent).strip("-") or "agent"
+    return f"helene-{safe}-{_stamp()}.zip"
+
+
+def _export(config_path, cfg, data, mode, out, preserve_phone_lease, projects, program, *, desktop_home=None):
+    from localharness.life_storage import require_unenrolled
+    from localharness.carry_scope import home_exclusions
+    life = mode != 'off'
+    agent = str((cfg.get("agent") or {}).get("name") or "agent").strip() or "agent"
     if out is None:
-        out = data.parent / f"helene-{safe}-{_stamp()}.zip"
+        out = data.parent / _archive_name(cfg)
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     # Ключи и вход едут внутри: без них агент на новом месте нем. Паспорт
@@ -631,12 +675,14 @@ def _export(config_path, cfg, data, mode, out, preserve_phone_lease, projects, p
         "agent_mode": str(cfg.get("agent_mode") or ""),
         "data_git_head": _git_head(data),
         "secrets": secrets,
-        "skipped": list(SKIP_PATHS) + ["*.log в корне данных (журналы процессов этого компьютера)"],
+        "skipped": [*SKIP_PATHS, *home_exclusions(data),
+                    "*.log в корне данных (журналы процессов этого компьютера)"],
         "files": 0,
         "bytes": 0,
         "inventory": "helene-inventory.json",
     }
-    scan = _scan(data, projects)
+    scan = _scan(data, projects, desktop_home=desktop_home) if desktop_home else _scan(data, projects)
+    passport['skipped'].extend(scan.get('host_backups', ()))
     passport.update({"links": len(scan["links"]), "empty_dirs": len(scan["empty"]),
                      "not_carried": scan["left"], "projects": scan["projects"]})
     exported_cfg = {k: v for k, v in cfg.items()}
@@ -648,7 +694,7 @@ def _export(config_path, cfg, data, mode, out, preserve_phone_lease, projects, p
         if life:
             passport['life'] = mode
             _snapshot(scan, data, Path(git_temporary.name))
-        code_git = _portable_git(scan, config_path, cfg, Path(git_temporary.name))
+        code_git = _portable_git(scan, config_path, cfg, Path(git_temporary.name), program)
         from private_files import write_private
         write_private(tmp,b'')  # protection is verified BEFORE the ZIP receives secrets
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -693,12 +739,13 @@ def _export(config_path, cfg, data, mode, out, preserve_phone_lease, projects, p
                 zf.writestr('data/memory/.state/phone-access/telegram-menu.json',raw)
                 files+=1;total+=len(raw);passport['phone_menu_lease']=True
             from localharness.carry_voice import export as export_voice
-            exported_cfg, voice_files, voice_bytes = export_voice(zf, data, cfg, program=config_path.parent)
+            exported_cfg, voice_files, voice_bytes = export_voice(
+                zf, data, cfg, program=program if desktop_home else config_path.parent)
             files += voice_files; total += voice_bytes
             passport["voice_samples"] = voice_files
             passport["files"] = files
             passport["bytes"] = total
-            passport["code"] = _export_code(zf, config_path, cfg, program or config_path.parent)
+            passport["code"] = _export_code(zf, config_path, cfg, program)
             zf.writestr(CONFIG_NAME, json.dumps(exported_cfg, ensure_ascii=False, indent=2) + "\n")
             zf.writestr(PASSPORT, json.dumps(passport, ensure_ascii=False, indent=2) + "\n")
         # Reopen the persisted central directory: Windows ZipInfo.from_file
@@ -734,7 +781,7 @@ def _passport(zf):
     return passport
 
 
-def merge_config(local: dict, carried: dict) -> dict:
+def merge_config(local: dict, carried: dict, *, local_relay=False) -> dict:
     """Слить: у архива — блоки агента, у места — блоки хоста (см. шапку)."""
     out = dict(local)
     for key in AGENT_KEYS:
@@ -747,6 +794,13 @@ def merge_config(local: dict, carried: dict) -> dict:
     for key, value in carried.items():
         if key not in out and key not in HOST_KEYS:
             out[key] = value
+    if local_relay and isinstance(out.get('relay'), dict):
+        # A server or a previous extraction cannot appoint this PC's binary.
+        relay = dict(out['relay'])
+        relay.pop('executable', None)
+        if (local.get('relay') or {}).get('executable'):
+            relay['executable'] = local['relay']['executable']
+        out['relay'] = relay
     return out
 
 
@@ -782,10 +836,13 @@ def _import_code_git(zf: zipfile.ZipFile, config_path: Path, local: dict, data: 
     names = [info for info in zf.infolist() if info.filename.startswith("code/git/") and not info.is_dir()]
     if not names:
         return {}
-    from localharness.carry_scope import configured_roots
+    from localharness.carry_scope import configured_roots, desktop_program
     code = configured_roots(config_path, local)["code"]
     target, note = code / ".git", "история кода восстановлена"
-    if target.exists() or target.is_symlink() or not code.is_dir():
+    if desktop_program(config_path):
+        target = data / 'workspace' / f'code-git-{_stamp()}-{os.urandom(4).hex()}'
+        note = 'история кода сохранена вне заменяемой программы в workspace/' + target.name
+    elif target.exists() or target.is_symlink() or not code.is_dir():
         target = data / "workspace" / f"code-git-{_stamp()}"
         note = "у кода здесь уже своя история — прежняя сохранена в workspace/" + target.name
     for info in names:
@@ -796,7 +853,7 @@ def _import_code_git(zf: zipfile.ZipFile, config_path: Path, local: dict, data: 
     return {"files": len(names), "place": str(target), "note": note}
 
 
-def _bindings(config, data, staged, stack):
+def _bindings(config, data, staged, stack, *, destination=None):
     """Explicit import may replace *one* desktop binding, never another profile's."""
     birth = config.with_name('kit-birth.json')
     if birth.exists():
@@ -804,10 +861,13 @@ def _bindings(config, data, staged, stack):
         if (value.get('schema') != 1 or Path(value.get('tree', '')).resolve() != data.resolve()
                 or value.get('state') not in ('complete', 'partial', 'prepared')):
             raise RuntimeError('Проверь незавершённое создание агента перед импортом.')
-        if value['state'] == 'prepared':
+        prepared = value['state'] == 'prepared'
+        if prepared:
             if value.get('source') != 'agents.create' or birth.with_suffix('.json.claim').exists():
                 raise RuntimeError('Дождись завершения первого запуска перед импортом.')
-            yield birth, dict(value, state='complete')  # do not seed the imported agent
+            value = dict(value, state='complete')  # do not seed the imported agent
+        if destination or prepared:
+            yield birth, dict(value, tree=str(destination or data))
     root = config.parent
     if root.parent.name == 'agents':
         root = root.parent.parent
@@ -829,7 +889,7 @@ def _bindings(config, data, staged, stack):
         incoming = _read_config(staged / identity)['id']
         if not incoming or any(row['id'] == incoming for row in profiles.values()):
             raise RuntimeError('Эта память уже привязана к другому агенту в программе.')
-        profiles[name] = {'id': incoming, 'path': str(data)}
+        profiles[name] = {'id': incoming, 'path': str(destination or data)}
     # Pre-identity archives get their first id from bind_program on next launch.
     yield marker, value
 
@@ -855,17 +915,38 @@ def import_(config_path: Path, archive: Path, *, keep_config: bool = False) -> d
         if not isinstance(carried_cfg, dict): raise ValueError('В архиве нет корректных настроек агента.')
         links_doc = json.loads(zf.read(LINKS).decode('utf-8')) if LINKS in names else {}
         _check_life_members(zf, links_doc, life)
+        from localharness import life_storage, carry_scope
+        selected = carry_scope.desktop_program(config_path)
+        if selected:
+            from localharness.config_transaction import transaction
+            from localharness.agents import _default_writer_lock
+            stack.enter_context(_default_writer_lock(selected))
+            stack.enter_context(transaction(config_path))
         if config_path.is_file():
             local = _read_config(config_path)
-        elif life:
+        elif life or selected:
             raise RuntimeError('Сначала настрой папку данных в этой установке Hélène.')
         else:
             local = {"mode": "local", "tree": "data", "code": "tree", "port": 8094}
-        if life and not local.get('tree'):
+        if (life or selected) and not local.get('tree'):
             raise RuntimeError('В местных настройках не указана папка данных.')
+        if selected:
+            from localharness.portable_profile import rebase_program
+            local = rebase_program(local, selected)
         data = tree_of(config_path, local)
-        from localharness import life_storage, carry_scope
         code = carry_scope.configured_roots(config_path, local)['code']
+        old_home = None
+        if selected and data.resolve() == carry_scope.roster_root(config_path).parent:
+            # The legacy main is also the parent of the roster, backups and
+            # peers. Keep it intact; publish only the imported profile and
+            # atomically switch its config pointer, including --keep-config.
+            old_home = data
+            folder = carry_scope.roster_root(config_path) / 'imports'
+            if folder.resolve() != folder:
+                raise ValueError('Папка импорта не должна быть ссылкой.')
+            data = folder / os.urandom(12).hex() / 'data'
+        elif config_path.is_relative_to(data.resolve()):
+            raise ValueError('Папка данных содержит настройки. Нужен отдельный каталог для импорта.')
         receipt = {"passport": passport, "data": str(data), "backup": "", "config": str(config_path), "integrity": integrity}
         data.parent.mkdir(parents=True, exist_ok=True)
         temp = stack.enter_context(tempfile.TemporaryDirectory(dir=data.parent, prefix='.carry-'))
@@ -897,10 +978,17 @@ def import_(config_path: Path, archive: Path, *, keep_config: bool = False) -> d
                 raise RuntimeError('Режим памяти не совпадает с паспортом переноса.')
         else:
             life_storage.require_unenrolled(staged)
-        bindings = list(_bindings(config_path, data, staged, stack))
+        if old_home:
+            stack.enter_context(_cold(old_home))
+            with _life_locks(old_home):
+                if life_storage.enrolled(old_home):
+                    life_storage.check_portable(old_home, code, moving=False, recover=True)
+            receipt['previous_data'] = str(old_home)
+        bindings = list(_bindings(config_path, old_home or data, staged, stack,
+                                  destination=data if old_home else None))
         latch = data / 'owner-stop.json'
         guarded = life or life_storage.enrolled(data) or bool(bindings) or os.path.lexists(latch)
-        if (data.exists() and any(data.iterdir())) or bindings:
+        if not old_home and ((data.exists() and any(data.iterdir())) or bindings):
             stamp = _stamp()
             backup = data.with_name(f"{data.name}.before-{stamp}")
             if os.path.lexists(backup):
@@ -923,7 +1011,7 @@ def import_(config_path: Path, archive: Path, *, keep_config: bool = False) -> d
             if not guarded or os.name == 'nt':
                 os.rename(data, backup)
             receipt['backup'] = str(backup)
-        elif data.exists():
+        elif not old_home and data.exists():
             data.rmdir()
         # Publish one data tree and its local bindings together. Roll back
         # ordinary I/O failures before attempting optional code merges.
@@ -981,15 +1069,20 @@ def import_(config_path: Path, archive: Path, *, keep_config: bool = False) -> d
                 write(path, value)
                 undo.callback(write, path, prior)
             receipt['config_merged'] = bool(not keep_config and carried_cfg)
-            if receipt['config_merged']:
-                merged = merge_config(local, carried_cfg)
+            if receipt['config_merged'] or old_home:
+                merged = (merge_config(local, carried_cfg, local_relay=bool(selected))
+                          if receipt['config_merged'] else dict(local))
+                if old_home:
+                    merged['tree'] = str(data)
+                if selected:
+                    merged = rebase_program(merged, selected)
                 receipt['agent'] = str((merged.get('agent') or {}).get('name') or '')
                 _write_config(config_path, merged)
             undo.pop_all()
         if receipt['backup'] and guarded:
             tree_lock_path(backup).unlink()
         try:
-            receipt["code"] = _import_code(zf, config_path.parent, data, life=life)
+            receipt["code"] = _import_code(zf, selected or config_path.parent, data, life=life)
         except Exception as exc:                  # данные уже на месте — не отказ всего переноса
             receipt["code"] = {"note": f"правки кода не легли: {type(exc).__name__}: {exc}"}
         receipt["code_git"] = _import_code_git(zf, config_path, local, data)
@@ -1017,6 +1110,23 @@ def _print_passport(p: dict) -> None:
         print("  архив — не для пересылки посторонним")
 
 
+def _cli_config(raw):
+    from localharness import desktop_layout
+    program = Path(__file__).resolve().parents[2]
+    if not desktop_layout.portable(program):
+        return Path(raw)
+    from localharness.first_start import plain
+    root = plain(desktop_layout.state(program))
+    # Older help text gave the config relative to the application root.
+    path = plain(Path(raw).absolute())
+    if raw == 'helene.json' or path == program/'helene.json':
+        path = plain(root/'helene.json')
+    if (path.name != 'helene.json' or not path.is_file()
+            or not (path.parent == root or path.parent.parent == root/'agents')):
+        raise ValueError('Select an existing Hélène desktop agent configuration')
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -1037,7 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
     sh.add_argument("archive")
     args = parser.parse_args(argv)
     if args.cmd == "export":
-        passport = export(Path(args.config), Path(args.out) if args.out else None)
+        passport = export(_cli_config(args.config), Path(args.out) if args.out else None)
         # Человеку — фраза, машине — строка. ⚠ Раньше окно и установщик доставали
         # путь к архиву, отрезая от этой фразы префикс «архив: »: один перевод
         # интерфейса — и успешный экспорт показывался бы человеку провалом,
@@ -1052,7 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "show":
         _print_passport(read_passport(Path(args.archive)))
         return 0
-    receipt = import_(Path(args.config), Path(args.archive), keep_config=args.keep_config)
+    receipt = import_(_cli_config(args.config), Path(args.archive), keep_config=args.keep_config)
     _print_passport(receipt["passport"])
     print(f"развёрнуто в {receipt['data']}: файлов {receipt['files']}")
     code = receipt.get("code") or {}
@@ -1061,6 +1171,8 @@ def main(argv: list[str] | None = None) -> int:
               + (f"; материалы — data/{code['folder']}" if code.get("folder") else ""))
     if receipt["backup"]:
         print(f"прежние данные: {receipt['backup']} (не удалены)")
+    elif receipt.get('previous_data'):
+        print(f"прежние данные оставлены на месте: {receipt['previous_data']}")
     print("конфиг: " + ("слит — блоки агента из архива, блоки хоста местные"
                         if receipt["config_merged"] else "не тронут"))
     return 0

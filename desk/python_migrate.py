@@ -249,6 +249,8 @@ def migrate(old: Path, package: Path, new: Path, data: Path, *, stop_service=Fal
 def fresh(package:Path,new:Path,data:Path,*,extensions=None,launch=True,progress=None,shortcuts=None,
           prepared=False,data_exact=False,connect_data=False,desktop_shortcut=False,bootstrap_id=''):
     """New ordinary app; no previous service and no model work before first setup."""
+    from localharness.windows_installation import require_installer
+    require_installer(package,new,trees=(data,))
     package,new,data=(Path(p).resolve() for p in (package,new,data))
     progress=progress or (lambda value:None)
     if not prepared and (new==package or new.is_relative_to(package) or package.is_relative_to(new)):raise ValueError('Use a separate permanent application folder')
@@ -375,6 +377,8 @@ def main():
     if not a.confirmed:raise ValueError('Open the migration wizard and confirm the switch')
     package=Path(__file__).resolve().parent.parent
     home=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))
+    from localharness.windows_installation import require_installer
+    require_installer(package,a.dir,a.new_dir,trees=(a.data_home,))
     def progress(stage):print(json.dumps(stage if isinstance(stage,dict) else {'stage':stage}),flush=True)
     with (installation_lock(a.dir if a.in_place else (a.new_dir or home/'Programs/Helene')) if a.in_place or a.fresh else nullcontext()):
         if a.in_place:

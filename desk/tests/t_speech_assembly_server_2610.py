@@ -56,6 +56,9 @@ class SpeechAssemblyServer(unittest.TestCase):
         put(self.desk.parent, 'RELEASE-ORIGIN.json', json.dumps({'version':'2.2.0','commit':'a'*40}).encode())
         for name in ('resources/HELENE-MAP.md', 'installer/PYTHON-START-HERE.md', 'installer/PYTHON-MACOS-START-HERE.md'):
             put(self.desk, name, (DESK / name).read_bytes())
+        for language in ('ru', 'en', 'fr', 'zh'):
+            name = 'lang/' + language + '.json'
+            put(self.desk, name, (DESK / name).read_bytes())
         for name in ('kit.py','build.py','source_archive.py','privacy.py','ci.py','ci_worker.py','README.md','inputs.json'):
             put(self.desk.parent, 'release/' + name, (DESK.parent / 'release' / name).read_bytes())
         for name in ('speech_worker.py', 'speech_protocol.py', 'speech_encode.py'):
@@ -85,6 +88,15 @@ class SpeechAssemblyServer(unittest.TestCase):
         return output
 
     def assert_engine(self, output):
+        metadata = json.loads((output / 'python-app.json').read_bytes())
+        self.assertEqual(metadata['delivery'], 'portable')
+        self.assertEqual(metadata['desktop_profile'], 'helene-desktop-profile.v1')
+        self.assertNotIn('portable_seed', metadata)
+        self.assertFalse((output / 'helene.json').exists())
+        for language in ('ru', 'en', 'fr', 'zh'):
+            catalog = json.loads((output / 'app/lang' / (language + '.json')).read_bytes())
+            for key in ('downloads', 'profile', 'automatic'):
+                self.assertTrue(catalog['native.desktop.' + key])
         path = output / 'app/localharness/xtts_tts_worker.py'
         self.assertEqual(path.read_bytes(), self.canonical)
         module = load_worker(output / 'app/localharness/speech_worker.py')

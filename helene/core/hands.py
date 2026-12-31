@@ -28,6 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 import frame_language
+import hands_search
 from typing import Callable
 
 log = logging.getLogger("praxis-hands")
@@ -83,7 +84,7 @@ def resolve_read(path: str, base: str | Path | None = None) -> Path | None:
     try:
         target = (home / path).resolve()
         target.relative_to(home)
-        return target
+        return None if hands_search.private_path(target, hands_search.private_roots(home)) else target
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -331,6 +332,7 @@ def walk(pattern: str, glob: str, folder: Path, *, cap: int, scan_cap: int, seco
     answer = _ask_search_process({"mode": "walk", "root": str(folder), "pattern": pattern, "glob": glob,
                                   "cap": cap, "scan_cap": scan_cap, "seconds": seconds,
                                   "max_bytes": SEARCH_MAX_FILE_BYTES, "skip_dirs": sorted(SKIP_DIRS),
+                                  "private": list(map(str, hands_search.private_roots(home))),
                                   "skip_runs": skip_runs}, seconds)
     if answer is not None:
         receipt("search", True, pattern, f"{len(answer.get('rows') or [])} совпадений", base=home)
@@ -351,6 +353,7 @@ def search(literal: str, glob: str = "**/*.py", root: str = "", cap: int = 60,
     if scope is None or not scope.is_dir() or not folder.is_relative_to(scope):
         return {"ok": False, "msg": "плохая область поиска"}
     request = {"root": str(folder), "scope_root": str(scope), "literal": literal, "glob": glob, "cap": cap,
+               "private": list(map(str, hands_search.private_roots(home))),
                "budget": SEARCH_FILE_BUDGET, "seconds": SEARCH_SECONDS,
                "max_bytes": SEARCH_MAX_FILE_BYTES, "skip_dirs": sorted(SKIP_DIRS)}
     answer = _ask_search_process(request, SEARCH_SECONDS)

@@ -48,7 +48,7 @@
 копились бы вечно, по одному на каждую папку установки.
 """
 from __future__ import annotations
-from localharness import machine_words
+from localharness import desktop_layout, machine_words
 
 import ctypes
 import hashlib
@@ -308,7 +308,20 @@ def _dlls():
     return userenv, kernel32, advapi32
 
 
-def secret_paths(install_root: Path, tree: Path) -> list[Path]:
+def _nested_profile_paths(install_root: Path, tree: Path) -> list[Path]:
+    if not desktop_layout.portable(install_root):
+        return []
+    profile = desktop_layout.home().resolve()
+    data = profile / 'data'
+    # Legacy POSIX agents have ~/Helene as their entire home.
+    if Path(tree).resolve() == profile:
+        return [profile / 'desktop', profile / 'agents', profile / '.desktop-download.json', data / 'owner-stop.json']
+    if Path(tree).resolve() == data:
+        return [data / 'owner-stop.json']
+    return []
+
+
+def secret_paths(install_root: Path, tree: Path, config_path: Path | None = None) -> list[Path]:
     """Секреты владельца — ОДИН список на права контейнера и на файловые руки.
 
     Списков было два (icacls в `Container._secrets` и проверка рук в `install`),
@@ -351,7 +364,11 @@ def secret_paths(install_root: Path, tree: Path) -> list[Path]:
     часть в службе».
     """
     state = Path(tree) / "memory" / ".state"
-    return [Path(install_root) / "helene.json",
+    protected = _nested_profile_paths(install_root, tree)
+    config = Path(config_path) if config_path else desktop_layout.state(install_root) / 'helene.json'
+    if not any(config.is_relative_to(path) for path in protected):
+        protected.append(config)
+    return [*protected,
             Path(tree) / "memory" / "llm.json",
             state / "anatomy.json",
             state / "desk-token",
@@ -574,6 +591,10 @@ def mount_refusal(path: Path, install_root: Path, tree: Path) -> str:
                     + ": смонтировать её значит отдать агенту машину. Для такой "
                     "работы есть интерактивный режим")
     root, data = _real(install_root), _real(tree)
+    if desktop_layout.portable(root):
+        profile = _real(desktop_layout.home())
+        if _within(real, profile) or _holds(real, profile):
+            return "это папка профиля Hélène — настройки и данные агентов не монтируются"
     # Порядок: сначала «папка ДЕРЖИТ Hélène» (и сама папка установки), потом
     # «папка ВНУТРИ Hélène». Равенство считается только в свою сторону, иначе
     # дерево данных попадало бы в первую ветку и получало не тот ответ.
@@ -1046,8 +1067,9 @@ def _stamp_text() -> str:
 class Container:
     """AppContainer для одной установки: имя от пути папки, права выданы один раз."""
 
-    def __init__(self, install_root: Path, workspace: Path, network: bool):
+    def __init__(self, install_root: Path, workspace: Path, network: bool, *, config_path=None):
         self.root = install_root
+        self.config_path = config_path
         self.workspace = workspace
         self.network = network
         self.userenv, self.kernel32, self.advapi32 = _dlls()
@@ -1106,6 +1128,11 @@ class Container:
         # acl3 (06.09): к правам добавился `.git` дерева — личный репозиторий
         # агента; прежний маркер не дал бы выдать его на уже живой установке.
         marker = self.workspace / ".fence" / f"acl3-{self.sid_text}.ok"
+        if desktop_layout.portable(self.root):
+            # The workspace outlives a same-name extraction. A marker from the
+            # previous copy cannot attest grants on the new runtime and app.
+            from localharness.program_state import operation_root
+            marker = marker.with_name(f'acl4-{self.sid_text}-{operation_root(self.root).name}.ok')
         if marker.exists():
             return
         (self.workspace / ".fence").mkdir(parents=True, exist_ok=True)
@@ -1187,7 +1214,7 @@ class Container:
 
     def _secrets(self, tree: Path) -> list[Path]:
         """Что контейнеру нельзя читать никогда, даже внутри разрешённых папок."""
-        return secret_paths(self.root, tree)
+        return secret_paths(self.root, tree, self.config_path)
 
     # --- монтирование -------------------------------------------------------- #
 
@@ -1855,7 +1882,7 @@ def install(agent_mod, tree: Path, cfg: dict, config_path: Path | None = None,
     if enabled:
         try:
             if os.name == "nt":
-                container = Container(install_root, workspace, network)
+                container = Container(install_root, workspace, network, config_path=config_path)
                 container.prepare()
                 STATE["reason"] = (f"shell в AppContainer {container.sid_text}, "
                                    f"сеть {'есть' if network else 'нет'}")
@@ -1871,7 +1898,7 @@ def install(agent_mod, tree: Path, cfg: dict, config_path: Path | None = None,
                     import fence_posix as posix_fence  # noqa: PLC0415 — только здесь
                 container = posix_fence.Container(
                     install_root, workspace, network, tree=tree,
-                    secrets=secret_paths(install_root, tree))
+                    secrets=secret_paths(install_root, tree, config_path))
                 container.prepare()
                 STATE["reason"] = container.describe()
                 STATE['display_reason'] = machine_words.make('fence.active',mechanism=container_word(),network=machine_words.make('fence.yes' if network else 'fence.no'))
@@ -1908,7 +1935,7 @@ def install(agent_mod, tree: Path, cfg: dict, config_path: Path | None = None,
     if enabled:
         try:
             mounts = Mounts(Path(config_path) if config_path
-                            else install_root / "helene.json",
+                            else desktop_layout.state(install_root) / "helene.json",
                             install_root, tree, workspace)
             mounts.container = container
             mounts.refresh(force=True)
@@ -1940,8 +1967,10 @@ def install(agent_mod, tree: Path, cfg: dict, config_path: Path | None = None,
     except ImportError:
         command_execution = None  # retained pre-port agent source
     if command_execution is not None:
+        private = [str(p) for p in _nested_profile_paths(install_root, tree)]
         command_execution.home_file_policy = lambda: {
             'open': not enabled, 'homes': [str(tree), str(install_root / 'tree')],
+            **({'private': private} if private else {}),
             'read': [str(p) for p in mounts.roots(write=False)] if mounts else [],
             'write': [str(p) for p in mounts.roots(write=True)] if mounts else [],
         }
@@ -1959,7 +1988,7 @@ def install(agent_mod, tree: Path, cfg: dict, config_path: Path | None = None,
         return
     read_roots = [install_root, tree]
     write_roots = [tree]
-    secrets = secret_paths(install_root, tree)
+    secrets = secret_paths(install_root, tree, config_path)
     base = Path(getattr(agent_mod, "BASE", install_root))
     # Две границы, и они РАЗНЫЕ — врать одной строкой в анатомии больше нельзя:
     # `writable_roots` — куда пишет shell из контейнера, `hands_write_root` — куда

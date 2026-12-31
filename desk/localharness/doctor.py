@@ -57,6 +57,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import agents  # noqa: E402  — раскладка установки (roster), не свой парсер
+from localharness.desktop_layout import state
 
 SCHEMA = "helene.doctor.v1"
 
@@ -409,7 +410,7 @@ def tail_log(folder: Path, key: str, lines: int = TAIL_LINES) -> str:
     spec = table.get(key)
     if spec is None:
         return ""
-    path = Path(folder) / spec[0]
+    path = (state(folder) if table is INSTALL_LOGS else Path(folder)) / spec[0]
     try:
         with path.open("rb") as fh:
             size = fh.seek(0, os.SEEK_END)
@@ -536,7 +537,7 @@ def diagnose_install(base: Path, agent_id: str | None = None) -> dict:
                 entry["runner_tail"] = diag["runner_tail"]
         out.append(entry)
     report = {"schema": SCHEMA, "base": str(base),
-              "install_logs": read_log_facts(base, INSTALL_LOGS, time.time()),
+              "install_logs": read_log_facts(state(base), INSTALL_LOGS, time.time()),
               "agents": out}
     return report
 
@@ -584,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("status", "explain"),
                         help="status — машиночитаемый JSON; explain — словами владельца")
     parser.add_argument("--base", default=".",
-                        help="корень установки (где helene.json; умолчание — текущая папка)")
+                        help="корень программы (умолчание — текущая папка)")
     parser.add_argument("--agent", default=None,
                         help="диагноз только этого агента (id из карточки «Агенты»)")
     args = parser.parse_args(argv)

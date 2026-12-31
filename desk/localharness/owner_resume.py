@@ -92,16 +92,17 @@ def clear(*,cancelled=lambda:False):
     """Stop stays latched until explicit Resume commits all captured markers."""
     machine=owner_stop.seed_file() if os.name=='nt' else None
     client=owner_stop.client_file()
-    legacy=owner_stop.legacy_client_file() if os.name=='nt' else None
+    legacy=owner_stop.legacy_client_file() if os.name=='nt' else owner_stop.seed_file()
     if legacy==client:legacy=None
+    imported=owner_stop.imported_stop(client)
     def check():
         if cancelled():raise InterruptedError('Выход из программы отменил возобновление')
     check()
     unreadable=False
     try:system=_snapshot(machine)
     except PermissionError:system=None;unreadable=True
-    local=_snapshot(client);old=_snapshot(legacy)
-    if system is None and local is None and old is None and not unreadable:return []
+    local=_snapshot(client);old=_snapshot(legacy);roster=_snapshot(imported)
+    if system is None and local is None and old is None and roster is None and not unreadable:return []
     if client is None:raise RuntimeError('Не определена папка аварийного стопа владельца')
     client=Path(client)
     # Hold a user-level Stop through an optional Windows permission dialog.
@@ -128,6 +129,8 @@ def clear(*,cancelled=lambda:False):
         removed.append('legacy-machine')
     check()
     if _remove(legacy,old):removed.append('legacy-user')
+    check()
+    if _remove(imported,roster):removed.append('legacy-roster')
     check()
     if _remove(client,local):removed.append('user')
     if owner_stop.stopped():raise RuntimeError('Сохраняется новый аварийный стоп; запуск отменён')

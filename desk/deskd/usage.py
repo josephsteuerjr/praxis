@@ -50,9 +50,14 @@ def _row(rows):
 
 def _clock(tree):
     # Use the agent's small stdlib-only clock module, not a second timezone default.
-    path = tree / "praxis_time.py"
-    if not path.is_file():
-        path = tree.parent / "tree" / "praxis_time.py"
+    from localharness import desktop_layout
+    program = Path(__file__).resolve().parents[2]
+    if desktop_layout.portable(program):
+        path = program / 'tree' / 'praxis_time.py'
+    else:
+        path = tree / "praxis_time.py"
+        if not path.is_file():
+            path = tree.parent / "tree" / "praxis_time.py"
     if path.is_file():
         spec = importlib.util.spec_from_file_location("helene_usage_clock", path)
         module = importlib.util.module_from_spec(spec)

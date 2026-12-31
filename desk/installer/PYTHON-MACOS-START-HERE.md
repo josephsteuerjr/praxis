@@ -5,13 +5,21 @@ Unpack the complete archive into a new folder and open
 Do not move Helene.app out of the surrounding Helene folder. No system service,
 administrator installation, Tauri shell or global Python installation is used.
 
-From 3.10, a clean ZIP makes a full working copy in
-`~/.praxis-desktop/macos-arm64`. Keep this directory: `active.json` selects the
-working folder with your settings, drafts, roster and edits. After startup you
-may discard the new extraction. Another fresh ZIP opens the same installation.
-Use Update to change versions. Do not discard older configured folders. To keep
-authored changes across the first handoff, use Update in the old program first.
-After the switch, do not launch the old copy, including from the Dock.
+The desktop ZIP runs directly from the folder you open. Keep it outside
+`~/Helene`: that is your profile, including settings in `~/Helene/desktop`.
+To switch builds, quit Hélène completely, extract a compatible ZIP into a new
+folder and start it there. No hidden installation chooses the version. Replacing
+code does not roll back profile changes or carry over your source edits.
+Back up the stopped profile and save any edits before discarding old code.
+
+If the 3.10 updater puts 4.0 inside the old hidden installation, Hélène
+shows its progress before starting the agent, creates a program folder in
+Downloads and restarts from there. Use that folder for later launches, not
+an old shortcut. If you extract 4.0 yourself, Hélène
+runs where you opened it. On first launch Hélène checks for
+`~/.praxis-desktop` and removes the old installation only after verifying that
+its data is safe. If the check fails, keep the old folder for recovery. Never
+unpack a ZIP over an older installation or your profile.
 
 Without an existing agent, create one or connect an existing data folder. The new
 profile defaults to **~/Helene**, outside the program folder. For a new agent,
@@ -20,9 +28,8 @@ not need a relay. Choosing a ChatGPT subscription uses the bundled native
 Praxis Relay and opens its sign-in settings. The agent remains
 paused until you sign in and explicitly continue it.
 
-The working **app/** and **tree/** folders contain editable Python. Back up
-both the working copy and your profiles; the separate profile keeps its
-conversations, queued work, device bindings and phone pairing ledger. A fixed
+The folders **app/** and **tree/** contain editable Python. The profile keeps
+conversations, queued work, device bindings and phone pairing records. A fixed
 phone origin also needs its existing external HTTPS route to remain available;
 temporary automatic tunnel addresses can change.
 

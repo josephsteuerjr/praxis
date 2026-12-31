@@ -73,6 +73,8 @@ def verify(program: Path, name: str):
 
 
 def status(program: Path, owner: Path):
+    from .desktop_layout import state
+    owner = state(owner)
     rows = []
     for name in sorted(NAMES):
         try:
@@ -99,7 +101,10 @@ def status(program: Path, owner: Path):
 
 
 def install(program: Path, owner: Path, name: str):
+    from .desktop_layout import state
     entry = verify(program, name)
+    owner = state(owner)
+    owner.mkdir(parents=True, exist_ok=True)
     install_name = str(entry["install_name"])
     if Path(install_name).name != install_name or ":" in install_name or "\\" in install_name:
         raise ValueError("invalid component destination")

@@ -1422,8 +1422,8 @@ async def _r_home(c: Call):
 async def _r_who(c: Call):
     """Кто держит этот порт — анонимно. Окно спрашивает ДО ключа: иначе токен
     дерева уезжал бы первому, кто занял порт (см. `control.who`)."""
-    # Корень установки — папка, где лежит helene.json. Это путь, а не секрет:
-    # его печатает мастер и видно в списке процессов.
+    # This wire field identifies the agent's config directory, not the shared
+    # executable. Controller.readiness compares it before sending the tree key.
     cfg = readers.config_path()
     return control.who(cfg.parent if cfg is not None else None)
 

@@ -9,16 +9,19 @@
 Теперь правило названо и записано ЗДЕСЬ, а Rust повторяет его в
 `common/agents.rs` (сверка — `tests/roster-cases.json`, его читают оба стенда):
 
-    <установка>/helene.json              — первый агент, id `main`
-    <установка>/agents/<id>/helene.json  — каждый следующий, id = имя папки
+    <реестр>/helene.json              — первый агент, id `main`
+    <реестр>/agents/<id>/helene.json  — каждый следующий, id = имя папки
+
+У распакованной 4.0 реестр живёт в ~/Helene/desktop, файлы программы — в
+выбранной распаковке. Для старых установок и сервера реестр остаётся на месте.
 
 ⚠ Почему у второго агента ПОЛНЫЙ конфиг, а не «наследование от корневого».
 Наследование заставляет держать две базы для относительных путей: `runtime/`
 и `app/` считались бы от установки, а `data` — от папки агента. Один такой
 разъезд уже стоил нам дня (`layout.py`): относительный путь, посчитанный не от
 той папки, не падает, а МОЛЧА указывает в пустоту. Здесь база одна и та же для
-всех путей внутри файла — папка самого файла, — а `../../runtime/python.exe`
-в конфиге второго агента пишет не человек, а `create()`.
+всех относительных путей внутри файла — папка самого файла. В 4.0 пути к
+коду абсолютные, обновляются из запускаемой распаковки, не наоборот.
 
 ⚠ Порт у каждого агента свой, и это не косметика: порт — это труба окна, и на
 неё же смотрит замок «чужая установка» в оболочке. Два агента на одном порту
@@ -43,7 +46,7 @@ if not __package__:
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from localharness.windows_paths import Path
-from localharness import portable_profile
+from localharness import desktop_layout, portable_profile
 
 # Константы продукта — как везде в дереве: объявлены здесь, сверены с
 # `ui-kit/contract.json` стендом `tests/t_contract.py`. Читать контракт в
@@ -191,7 +194,7 @@ def roster(base_dir: Path) -> list[Agent]:
     который в этот момент пуст, оставил бы окно без единой строки. Пусто в
     списке и «агента нет» — разные вещи, и путать их незачем.
     """
-    base_dir = Path(base_dir)
+    base_dir = desktop_layout.state(base_dir)
     out = [_one(base_dir, BASE_ID, base=True, index=0)]
     seen_ports: dict[int, str] = {out[0].port: out[0].id}
     home = base_dir / ROSTER_DIR
@@ -226,7 +229,7 @@ def find(base_dir: Path, agent_id: str) -> Agent | None:
         return None
     if wanted == BASE_ID:
         # The base is always first and wins any duplicate port in roster().
-        return _one(Path(base_dir), BASE_ID, base=True, index=0)
+        return _one(desktop_layout.state(base_dir), BASE_ID, base=True, index=0)
     for got in roster(base_dir):
         if got.id == wanted:
             return got
@@ -247,8 +250,7 @@ def update_roster(root):
     active, held = [], {}
     primary = find(root, BASE_ID)
     for agent in [primary, *(a for a in raisable(root) if a.id != BASE_ID)]:
-        folder = Path(root) if agent.id == BASE_ID else Path(root) / ROSTER_DIR / agent.id
-        path = folder / CONFIG_NAME
+        path = agent.config
         cfg = read_config(path)
         if cfg.get('return_pending'):
             from localharness.server_return import pending_marker
@@ -320,7 +322,7 @@ def _default_writer_lock(base_dir: Path):
     lock a different inode while an old writer still holds the first one.
     A failed/untrusted lock is a refusal, never permission to mutate unlocked.
     """
-    path = base_dir / ".agent-default.lock"
+    path = desktop_layout.state(base_dir) / ".agent-default.lock"
     if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
         raise RuntimeError(f"замок выбора агента — ссылка: {path}")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -432,12 +434,12 @@ def _soul_seed_text(base_dir: Path, soul: dict | None, donor_id: str | None) -> 
 def resource_text(base_dir: Path, parts: tuple[str, ...]) -> str | None:
     """Текст ресурса поставки: resources/<parts> от корня установки. None — нет.
 
-    `base_dir` здесь — тот же корень, что в roster/create (папка с agents/).
+    `base_dir` здесь — программный корень, а не внешний реестр.
     Ищем и `resources/`, и `app/resources/`: каналы сборки кладут комплект в
     разные места, а отказ «не нашёл» по неправильному корню ломал бы кнопку
     доктора на ровном месте.
     """
-    root = Path(base_dir).resolve()
+    root = desktop_layout.program_for(base_dir).resolve()
     for prefix in ("resources", "app/resources"):
         cand = root.joinpath(prefix, *parts)
         try:
@@ -449,7 +451,7 @@ def resource_text(base_dir: Path, parts: tuple[str, ...]) -> str | None:
 
 def resource_files(base_dir: Path, folder: tuple[str, ...]) -> list[tuple[str, str]]:
     """Все .md-файлы папки ресурсов: [(имя, текст)]. Пусто — папки нет."""
-    root = Path(base_dir).resolve()
+    root = desktop_layout.program_for(base_dir).resolve()
     found: list[tuple[str, str]] = []
     for prefix in ("resources", "app/resources"):
         cand = root.joinpath(prefix, *folder)
@@ -520,6 +522,7 @@ def _set_default_locked(base_dir: Path, agent_id: str) -> Agent:
         raise ValueError(f"конфиг агента «{got.id}» не разбирается как JSON — "
                          "сохранённый выбор не менялся")
 
+    base_dir = desktop_layout.state(base_dir)
     path = base_dir / "agent-default.json"
     if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
         raise ValueError(f"выбор агента — ссылка: {path}; сохранённый выбор не менялся")
@@ -556,7 +559,8 @@ def _remove_agent_locked(base_dir: Path, agent_id: str, attic: Path | None) -> P
     установка), отсутствующий id, недоступный чердак — тогда агент остаётся на
     месте, а не исчезает молча.
     """
-    base_dir = Path(base_dir)
+    program = desktop_layout.program_for(base_dir)
+    base_dir = desktop_layout.state(program)
     wanted = (agent_id or "").strip().lower()
     if not wanted:
         raise ValueError("не назван агент: пустой id")
@@ -573,10 +577,11 @@ def _remove_agent_locked(base_dir: Path, agent_id: str, attic: Path | None) -> P
         # A normal desktop removal keeps the settings with the user's profiles,
         # not in a programme wrapper that a clean update may later retire. A
         # portable drive still needs a same-volume archive for atomic rename.
-        attic = base_dir.parent / '_state' / 'attic'
+        attic = (base_dir / 'removed' if base_dir != program
+                 else base_dir.parent / '_state' / 'attic')
         raw = read_config(dir_ / CONFIG_NAME).get('tree')
         if isinstance(raw, str) and Path(raw).is_absolute():
-            peers = Path(portable_profile.peer_root()).resolve()
+            peers = portable_profile.peer_root(program=program).resolve()
             if (Path(raw).parent.parent == peers and peers.is_dir()
                     and peers.stat().st_dev == dir_.stat().st_dev):
                 attic = peers / 'removed'
@@ -667,28 +672,32 @@ def create(base_dir: Path, name: str, *, brain_from_base: bool = True,
 
 def _create_locked(base_dir: Path, name: str, *, brain_from_base: bool,
                    soul: dict | None, donor_id: str | None) -> Agent:
-    base_dir = Path(base_dir)
+    program = desktop_layout.program_for(base_dir)
+    base_dir = desktop_layout.state(program)
     others = roster(base_dir)
     # Include the always-present main agent. The same held lock covers the
     # count, slug/port choice and completed birth, so two CLI callers cannot
     # both claim the last slot or race a cooperating remove.
     if len(others) >= 16:
         raise ValueError("шестнадцать агентов в одной установке — это уже сервер, а не рабочий стол")
-    seed_text = _soul_seed_text(base_dir, soul, donor_id)
+    seed_text = _soul_seed_text(program, soul, donor_id)
     agent_id = slug(name, {a.id for a in others} | {BASE_ID})
     dir_ = base_dir / ROSTER_DIR / agent_id
     dir_.parent.mkdir(parents=True, exist_ok=True)
     if dir_.exists():
         raise ValueError(f"папка агента уже существует вне реестра: {dir_}; "
                          "не перезаписываю её при рождении")
-    tree = portable_profile.new_peer_tree(base_dir, agent_id, (a.tree for a in others))
+    tree = portable_profile.new_peer_tree(program, agent_id, (a.tree for a in others))
     root = read_config(base_dir / CONFIG_NAME) if brain_from_base else {}
     cfg: dict = {k: v for k, v in root.items() if k not in _NOT_INHERITED}
-    # Пути установки — от папки агента: два уровня вверх (`agents/<id>/`).
-    for key, default in (("python", DEFAULT_PYTHON), ("app", "app/deskapp.py"),
-                         ("runner", "app/localharness/runner.py"), ("code", "tree")):
-        raw = str(root.get(key) or default)
-        cfg[key] = raw if Path(raw).is_absolute() else f"../../{raw}"
+    if program != base_dir:
+        cfg = portable_profile.rebase_program(cfg, program)
+    else:
+        # Старые установки: от папки агента два уровня вверх (`agents/<id>/`).
+        for key, default in (("python", DEFAULT_PYTHON), ("app", "app/deskapp.py"),
+                             ("runner", "app/localharness/runner.py"), ("code", "tree")):
+            raw = str(root.get(key) or default)
+            cfg[key] = raw if Path(raw).is_absolute() else f"../../{raw}"
     cfg["mode"] = str(root.get("mode") or "local")
     named = (name or "").strip() or agent_id
     cfg["agent"] = {"name": named}
@@ -702,7 +711,7 @@ def _create_locked(base_dir: Path, name: str, *, brain_from_base: bool,
     if isinstance(voice, dict) and voice.get('tts_reference'):
         from localharness.component_store import reference_path
         donor = next(agent for agent in others if agent.base)
-        reference = reference_path(donor.tree, voice['tts_reference'], program=base_dir)
+        reference = reference_path(donor.tree, voice['tts_reference'], program=program)
         cfg['voice'] = dict(voice, tts_reference=str(reference.resolve()))
     # A new agent has neither the donor's account binding nor its permission
     # to send audio. Keep both Codex lanes off until separately opted in.
@@ -735,7 +744,7 @@ def _create_locked(base_dir: Path, name: str, *, brain_from_base: bool,
     # adopts a pre-existing directory, even if the same name was used before.
     with tempfile.TemporaryDirectory(dir=base_dir, prefix='.agent-') as tmp:
         staged = Path(tmp)
-        _prepare_birth(base_dir, staged, cfg, soul, seed_text)
+        _prepare_birth(program, staged, cfg, soul, seed_text)
         with ExitStack() as reservation:
             tree.parent.mkdir(mode=0o700, parents=True)
             reservation.callback(tree.parent.rmdir)

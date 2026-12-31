@@ -16,6 +16,7 @@ import shutil
 import time
 from . import source_merge as merge
 from .package_notice import read, write
+from .program_state import operation_root
 
 FORMAT = 'helene-update-composition.v1'
 MANIFESTS = ('python-app.json', 'source-inputs.json', 'python-package-files.json',
@@ -29,6 +30,11 @@ class RuntimeAdmission:
     files: tuple
 
 _EDIT_RUNTIME = ContextVar('source_edit_runtime_admission', default=None)
+
+
+def overlay_path(new):
+    root=operation_root(new)
+    return (root.parent if root==Path(new).resolve() else root)/'compound-overlay.json'
 
 
 def app_directory(directory):
@@ -175,7 +181,7 @@ def _frozen(directory, state):
         raise ValueError('Frozen incoming app snapshot changed')
     actual=app_inventory(program/'app')
     if actual!=state['base_app']:
-        overlay=read(program.parent/'compound-overlay.json')
+        overlay=read(overlay_path(program))
         admitted=overlay.get('format')==FORMAT and any(Path(row['directory']).resolve()==directory.resolve()
             for row in overlay.get('identities',[]))
         if not admitted or actual!=app_inventory(directory/'compound/app'):
@@ -285,7 +291,7 @@ def shared(new, plans=None):
     """
     new = Path(new).resolve()
     if plans is None:
-        plans = read(new / 'code-transition-plan.json').get('plans', [])
+        plans = read(operation_root(new) / 'code-transition-plan.json').get('plans', [])
     if not any(read(Path(row['directory']) / 'composition.json') for row in plans):
         return {'consistent': True, 'changed': False, 'candidates': [], 'different_paths': []}
     base = app_inventory(new / 'app')
@@ -347,7 +353,7 @@ def overlay(new, plans):
                 raise ValueError('Agents propose different shared application repairs; reconcile before apply')
             mapping.setdefault(key,value)
     value = {'format': FORMAT, 'identities': identities, 'files': mapping}
-    target = new.parent / 'compound-overlay.json'
+    target = overlay_path(new)
     write(target, value)
     return value
 
@@ -355,12 +361,12 @@ def overlay(new, plans):
 def selected_files(new):
     """Recheck map against canonical plans, not an editable self-approval flag."""
     new = Path(new).resolve()
-    value = read(new.parent / 'compound-overlay.json')
+    value = read(overlay_path(new))
     if not value:
         return {}
     if value.get('format') != FORMAT:
         raise ValueError('Unknown compound overlay format')
-    transition = read(new / 'code-transition-plan.json')
+    transition = read(operation_root(new) / 'code-transition-plan.json')
     require_shared(new, transition.get('plans', []))
     expected_identities = [{'directory': str(Path(row['directory']).resolve()),
         'sha256': signature(row['directory'])} for row in transition.get('plans', [])

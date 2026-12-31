@@ -146,6 +146,7 @@ export function serverAgentCard(renderVoice: VoiceFields): { el: HTMLElement } {
         "/api/agent-config", { config: submitted, mtime_ns: seen });
       seen = got.mtime_ns;
       if (submitted.voice && got.saved.includes('voice')) speech?.didSave(submitted.voice);
+      else if (got.saved.includes('model')) speech?.checkSaved(loaded.voice || {});
       loaded = { ...loaded, ...submitted };
       if (revision === submittedRevision) draft = {};
       const dropped = got.dropped?.length ? uiText("ui.remote.src.serveragent.7329173f79", {p0: String(got.dropped.join(", "))}) : "";

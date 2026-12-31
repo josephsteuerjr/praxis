@@ -9,6 +9,7 @@ import datetime as dt
 import os
 import time
 from . import first_start as common
+from . import desktop_layout
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,9 @@ class Places:
         if root is not None:
             from .package_notice import read
             root=Path(root).resolve()
+            if desktop_layout.portable(root):
+                from .first_start_profile import selected
+                return cls(selected(root,posix=True))
             saved=read(common.receipt(root))
             if saved.get('format')==common.FORMAT and saved.get('data'):
                 return cls(Path(saved['data']).expanduser().resolve())
@@ -36,8 +40,18 @@ def ready(root, places=None):
     return common.ready(root, places or Places.current(root))
 
 
+def prepared(root, places):
+    if not desktop_layout.portable(root):return ready(root,places)
+    from .first_start_profile import prepared as profile_prepared
+    return profile_prepared(root,places)
+
+
 agent_exists = common.agent_exists
-ensure_config = common.ensure_config
+configured = common.configured
+
+
+def ensure_config(root, *, places=None, refresh_profile=False):
+    return common.ensure_config(root,places=places or Places.current(root),refresh_profile=refresh_profile)
 
 
 def _guard(root, places):
@@ -53,6 +67,7 @@ def _guard(root, places):
 
 def handover(root, *, places=None):
     """Retire only the authenticated previous owner of this exact profile."""
+    if desktop_layout.portable(root):return False
     from . import session_host
     from .package_notice import read
     root=Path(root).resolve();places=places or Places.current()
@@ -99,6 +114,12 @@ def handover(root, *, places=None):
 
 def connect(root, path, *, places=None, progress=None):
     places=places or Places.current(root)
+    if desktop_layout.portable(root):
+        from .portable_profile import desktop_tree
+        from .first_start_profile import prepare as prepare_profile
+        selected=Places(desktop_tree(desktop_layout.state(root),Path(path).expanduser()))
+        prepare_profile(root,selected,progress,connect=True)
+        return selected
     if agent_exists(places.data):raise ValueError('The current profile already contains an agent')
     selected=Places(common.plain(Path(path).expanduser()))
     if not selected.data.is_dir() or not agent_exists(selected.data):raise ValueError('Select an existing agent data folder')
@@ -118,6 +139,9 @@ def connect(root, path, *, places=None, progress=None):
 
 
 def prepare(root, *, places=None, progress=None):
+    if desktop_layout.portable(root):
+        from .first_start_profile import prepare as prepare_profile
+        return prepare_profile(root,places or Places.current(root),progress)
     places=places or Places.current();root=common.plain(root)
     report=progress or (lambda value:None)
     with _guard(root,places):
@@ -146,6 +170,8 @@ def prepare(root, *, places=None, progress=None):
 
 
 def create_agent(root, values, *, places=None, progress=None):
+    if desktop_layout.portable(root):
+        return common._create_agent(root,values,places=places or Places.current(root),progress=progress)
     places=places or Places.current()
     with _guard(root,places):
         return common._create_agent(root,values,places=places,progress=progress)

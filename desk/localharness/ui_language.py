@@ -193,8 +193,9 @@ def text(key: str, language: str, values: dict | None = None) -> str:
 
 def _settings(root: Path) -> dict:
     """A failed preference read grants no authority; preparation reports it."""
-    path = Path(root) / 'helene.json'
+    from .desktop_layout import state
     try:
+        path = state(root) / 'helene.json'
         if path.stat().st_size > 8 * 1024 * 1024:
             return {}
         value = json.loads(path.read_text(encoding='utf-8-sig'))

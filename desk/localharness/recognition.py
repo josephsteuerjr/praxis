@@ -34,7 +34,7 @@ class Recognition:
     def _token(self):
         from .component_store import pin_file
         root = voice.install_root()
-        return tuple(stamp(path) for path in (self.config, pin_file(self.tree), pin_file(root),
+        return tuple(stamp(path) for path in (self.config, pin_file(self.tree, model=True), pin_file(root),
             self.model_manifest, root / 'voice/installed.json', root / 'helene-build.json'))
 
     def current(self):

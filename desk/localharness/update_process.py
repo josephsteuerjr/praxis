@@ -36,9 +36,19 @@ def python_launch(argv, cwd):
     if os.name != 'nt':
         return argv, cwd
     argv=list(argv)
-    for i, arg in enumerate(argv[:2]):
-        if os.path.isabs(arg):
-            argv[i]=os.fspath(Path(arg))
+    # Our Python entries also use -B, -Bu, -I and -s before the script.
+    # Never reinterpret a command string (-c), module or application data.
+    script = 1
+    while script < len(argv):
+        if argv[script] in ('-B', '-Bu', '-I', '-s'):
+            script += 1
+        elif argv[script:script+2] == ['-X', 'utf8']:
+            script += 2
+        else:
+            break
+    for i in (0, script):
+        if i < len(argv) and os.path.isabs(argv[i]):
+            argv[i]=os.fspath(Path(argv[i]))
     if len(str(cwd).encode('utf-16-le')) >= 500:
         import ctypes
         buf=ctypes.create_unicode_buffer(32768)

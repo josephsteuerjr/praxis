@@ -9,7 +9,10 @@ MODES=('preserve','clean')
 class SourceChoiceCancelled(RuntimeError):pass
 
 def choice_path(new):
-    new=Path(new).resolve();current=new/'.helene/source-choice.json'
+    from .program_state import operation_private
+    from .desktop_layout import portable
+    new=Path(new).resolve();current=operation_private(new)/'source-choice.json'
+    if portable(new):return current
     legacy=new.parent/'source-choice.json'
     previous=read(legacy) if not current.exists() else {}
     if previous.get('format')=='helene-source-choice.v1' and previous.get('new')==str(new):
@@ -38,7 +41,7 @@ def select(old,new,mode,*,by,require_review=False,resolution_owner='agent',resol
     if resolution_runtime is not None:value['resolution_runtime']=str(Path(resolution_runtime).resolve())
     previous=read(choice_path(new))
     if (previous and previous.get('mode')=='preserve' and mode=='clean'
-            and read(Path(new)/'source-resolution-unavailable.json')==identity(old,new)):
+            and read(unavailable(new))==identity(old,new)):
         # No source writer is admitted before the capability check. Only an
         # explicit second owner choice may take the clean-code path.
         import uuid
@@ -56,6 +59,11 @@ def select(old,new,mode,*,by,require_review=False,resolution_owner='agent',resol
         from .program_state import root
         root(new)
     write(target,value);return value
+
+def unavailable(new):
+    from .program_state import operation_root
+    return operation_root(new)/'source-resolution-unavailable.json'
+
 
 def selected(old,new):
     value=read(choice_path(new))
@@ -81,6 +89,8 @@ def require(old,new,progress=None):
 
 def clean_prepare(old,new,note,choice):
     """Select the verified shipped tree directly; no source/Git duplicates."""
+    from .desktop_layout import portable
+    if portable(new):raise ValueError('Desktop source selection cannot overwrite shared settings')
     from .essential_backup import configs,load
     old,new=Path(old).resolve(),Path(new).resolve()
     if selected(old,new)!=choice or choice['mode']!='clean':raise ValueError('Clean source choice changed')

@@ -1,20 +1,20 @@
 {
-  "version": "3.10.0",
+  "version": "4.0.0",
   "platform_notes": {
     "linux": {
       "runtime": {
-        "ru": "Обновление через DEB/RPM и пакетный менеджер; из приложения оно на Linux не ставится",
-        "en": "Updated through DEB/RPM and the package manager; on Linux it is not installed from inside the app",
-        "fr": "Mise à jour par DEB/RPM et le gestionnaire de paquets ; sous Linux, elle ne se fait pas depuis l'application",
-        "zh": "通过 DEB/RPM 和包管理器更新；在 Linux 上不能从应用内安装"
+        "ru": "Для ZIP запускают новую распаковку. Старые пакеты DEB/RPM обновляются через пакетный менеджер",
+        "en": "For a ZIP, open a fresh extraction. Use the package manager for legacy DEB/RPM installations",
+        "fr": "Pour un ZIP, ouvre le nouveau dossier extrait. Pour les anciennes installations DEB/RPM, utilise le gestionnaire de paquets",
+        "zh": "ZIP 版从新解压的目录启动。旧版 DEB/RPM 安装使用软件包管理器更新"
       }
     },
     "fedora": {
       "runtime": {
-        "ru": "Обновление через DEB/RPM и пакетный менеджер; из приложения оно на Linux не ставится",
-        "en": "Updated through DEB/RPM and the package manager; on Linux it is not installed from inside the app",
-        "fr": "Mise à jour par DEB/RPM et le gestionnaire de paquets ; sous Linux, elle ne se fait pas depuis l'application",
-        "zh": "通过 DEB/RPM 和包管理器更新；在 Linux 上不能从应用内安装"
+        "ru": "Для ZIP запускают новую распаковку. Старые пакеты DEB/RPM обновляются через пакетный менеджер",
+        "en": "For a ZIP, open a fresh extraction. Use the package manager for legacy DEB/RPM installations",
+        "fr": "Pour un ZIP, ouvre le nouveau dossier extrait. Pour les anciennes installations DEB/RPM, utilise le gestionnaire de paquets",
+        "zh": "ZIP 版从新解压的目录启动。旧版 DEB/RPM 安装使用软件包管理器更新"
       }
     }
   },
@@ -281,12 +281,21 @@
       }
     },
     {
-      "id": "working_copy",
-      "title": "По описанию запуска отличи чистую распаковку ZIP от рабочей установки. В старой установке могут остаться настройки и данные. Ничего не удаляй и не раскрывай пути или ключи. Без подтверждения разделения укажи `unverified` и причину.",
+      "id": "portable_profile",
+      "title": "По метаданным и описанию запуска проверь, что на компьютере код выбирает открытая распаковка ZIP, а настройки и список агентов находятся в ~/Helene/desktop. Не открывай личные файлы и не запускай другую версию. Без доказательств укажи `unverified` и причину.",
       "titles": {
-        "en": "Use the startup documentation to distinguish a fresh ZIP extraction from the working installation. Older installations may still contain settings and data. Do not delete anything or disclose paths or keys. Without evidence of separation, report `unverified` and explain why.",
-        "fr": "D’après la documentation de démarrage, distingue le dossier d’un ZIP fraîchement décompressé de l’installation de travail. Une ancienne installation peut encore contenir des réglages et des données. Ne supprime rien et ne révèle aucun chemin ni aucune clé. Sans preuve de séparation, indique `unverified` et précise pourquoi.",
-        "zh": "根据启动说明区分全新解压的 ZIP 目录和实际运行的安装目录。旧安装目录中可能仍有设置和数据。不要删除任何内容或透露路径、密钥。没有证据表明目录已分开时，标为 `unverified` 并说明原因。"
+        "en": "Check the metadata and startup documentation: the desktop runs the selected ZIP extraction, while settings and the agent list live in ~/Helene/desktop. Do not open private files or run another build. Without evidence, report `unverified` and explain why.",
+        "fr": "D’après les métadonnées et la documentation de démarrage, vérifie que le code exécuté sur ordinateur vient du ZIP choisi et que les réglages et la liste des agents résident dans ~/Helene/desktop. N’ouvre aucun fichier privé et ne lance pas d’autre version. Sans preuve, indique `unverified` et précise pourquoi.",
+        "zh": "根据元数据和启动说明，检查桌面版是否运行所选 ZIP 解压目录中的代码，并将设置和智能体列表保存在 ~/Helene/desktop。不要打开私人文件或启动其他版本。证据不足时请标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "legacy_directory",
+      "title": "По описанию проверь перезапуск из «Загрузок», если обновлятор 3.10 установил программу в .praxis-desktop, и проверку сохранности данных и правок перед удалением. Отсутствие папки не доказывает перенос. Ничего не удаляй и не снимай Stop. Без доказательств укажи `unverified` и причину.",
+      "titles": {
+        "en": "Check the documented restart from Downloads if the 3.10 updater installed the program in .praxis-desktop, and the verification of data and edits before removal. An absent folder does not prove migration. Do not delete anything or clear Stop. Without evidence, report `unverified` and explain why.",
+        "fr": "Si la mise à jour 3.10 a installé le programme dans .praxis-desktop, vérifie dans la documentation le redémarrage depuis Téléchargements et la vérification des données et des modifications avant suppression. L’absence du dossier ne prouve pas la migration. Ne supprime rien et ne lève pas Stop. Sans preuve, indique `unverified` et précise pourquoi.",
+        "zh": "如果 3.10 版更新程序将程序安装在 .praxis-desktop 中，请查阅说明，检查从“下载”目录重新启动的流程，以及删除旧目录前如何验证数据和修改。目录不存在并不能证明迁移成功。不要删除任何内容或解除 Stop。证据不足时请标为 `unverified` 并说明原因。"
       }
     },
     {
@@ -320,9 +329,8 @@
   "current_goals": [
     "runtime",
     "life_upgrade",
-    "working_copy",
-    "server_transfer",
-    "relay_speech",
+    "portable_profile",
+    "legacy_directory",
     "compatibility"
   ]
 }

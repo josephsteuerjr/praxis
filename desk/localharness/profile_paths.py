@@ -42,6 +42,8 @@ def validate_offline(old, new, data_home, aliases, *, resume=False):
     """Read-only admission shared by the graphical preview and actual copy."""
     from . import app_migration
     old,new,data_home=map(lambda p:Path(p).resolve(),(old,new,data_home))
+    from .data_relocation import require_legacy_layout
+    require_legacy_layout(old, new, trees=(old, data_home))
     if old == new or old.is_relative_to(new) or new.is_relative_to(old):
         raise ValueError('Source and destination program directories must be separate')
     if (data_home == old or data_home == new or data_home.is_relative_to(old)
@@ -89,6 +91,9 @@ def preview_offline(old, new, data_home, aliases, *, resume=False):
 
 
 def prepare_offline(old, new, data_home, aliases, *, resume=False, progress=None):
+    # Refuse before installation_lock can create a file in the extraction.
+    from .data_relocation import require_legacy_layout
+    require_legacy_layout(old, new, trees=(old, data_home))
     from . import app_migration
     from .desktop_supervisor import _tree_hold
     from contextlib import ExitStack

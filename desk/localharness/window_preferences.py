@@ -7,14 +7,15 @@ import os
 from pathlib import Path
 import re
 from .config_transaction import transaction
+from .desktop_layout import state
 
 APPEARANCE=frozenset({'helene.look','frame.theme','frame.rail','frame.panel','frame.rail.width','frame.panel.width','helene.zoom'})
 
 def preference_key(key):
     return isinstance(key,str) and key.startswith(('frame.','helene-','helene.','settings.','draft.'))
 
-def _load(root):
-    try:value=json.loads((Path(root)/'window-preferences.json').read_text(encoding='utf-8'))
+def _load(path):
+    try:value=json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:return {}
     if not isinstance(value,dict):raise ValueError('Invalid window preferences')
     return value
@@ -25,15 +26,16 @@ def _state(values):
     return {'ok':True,'scope':'installation','values':selected,'seen':hashlib.sha256(raw.encode()).hexdigest(),'restart_needed':False}
 
 def read(root):
-    with transaction(Path(root)/'window-preferences.json'):return _state(_load(root))
+    path=state(root)/'window-preferences.json'
+    with transaction(path):return _state(_load(path))
 
 def storage(root):
-    with transaction(Path(root)/'window-preferences.json'):
-        return {k:v for k,v in _load(root).items() if preference_key(k) and isinstance(v,str)}
+    return bootstrap(root)[0]
 
 def bootstrap(root):
-    with transaction(Path(root)/'window-preferences.json'):
-        values=_load(root)
+    path=state(root)/'window-preferences.json'
+    with transaction(path):
+        values=_load(path)
         return {k:v for k,v in values.items() if preference_key(k) and isinstance(v,str)}, _state(values)['seen']
 
 def validate(key,value):
@@ -60,9 +62,9 @@ def change(root,patch,seen=None,*,appearance_only=False):
     for key,value in patch.items():
         validate(key,value)
         if appearance_only and key not in APPEARANCE:raise ValueError('Not an appearance key')
-    path=Path(root)/'window-preferences.json'
+    path=state(root)/'window-preferences.json'
     with transaction(path):
-        values=_load(root);before=_state(values)
+        values=_load(path);before=_state(values)
         if APPEARANCE.intersection(patch) and ((appearance_only and seen is None) or (seen is not None and seen!=before['seen'])):
             return dict(before,ok=False,code='conflict',error='Appearance changed; read and reapply')
         changed=[]

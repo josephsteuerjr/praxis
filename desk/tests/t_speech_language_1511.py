@@ -76,7 +76,7 @@ class SpeechLanguages(unittest.TestCase):
                     self.choose('zh','fr' if frame!='fr' else 'en');return {'id':RAW,'status':'queued'}
                 service.submit.side_effect=admit
                 answer=fake.tool_speak(RAW,RAW)
-                service.submit.assert_called_once_with(RAW,RAW,identity=hashlib.sha256(b'run-literal:call-literal').hexdigest()[:32],run_id='run-literal',chat_id='chat-literal')
+                service.submit.assert_called_once_with(RAW,RAW,identity=hashlib.sha256(b'run-literal:call-literal').hexdigest()[:32],run_id='run-literal',chat_id='chat-literal',author=None)
                 with fl.use(frame):self.assertEqual(answer,fl.text('native.speech.accepted',id=RAW,status='queued'))
                 self.assertEqual(by_frame.setdefault(frame,answer),answer);self.assertIn(RAW,answer)
         self.assertEqual(len(set(by_frame.values())),4)

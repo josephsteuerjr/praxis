@@ -6,18 +6,24 @@ Use a desktop Linux installation with its normal graphics driver and base
 C++ runtime (`libstdc++6`/`libgcc-s1` on Debian). The archive keeps that driver
 paired with the operating system's libraries.
 
-From 3.10, a clean ZIP makes a full working copy in
-`~/.praxis-desktop/linux-x86_64-debian` or `~/.praxis-desktop/linux-x86_64-fedora`.
-Keep this directory: `active.json` selects the working folder with your settings,
-drafts, roster and edits. After startup you may discard the new extraction.
-Another fresh ZIP opens the same installation. Use Update to change versions.
-Do not delete older configured folders. To keep authored changes across the
-first handoff, use Update in the old program before opening a fresh ZIP.
-After the switch, do not launch the old copy, including from pinned shortcuts.
+The desktop ZIP runs directly from the folder you open. Keep it outside
+`~/Helene`: that is your profile, including settings in `~/Helene/desktop`.
+To switch builds, quit Hélène completely, extract a compatible ZIP into a new
+folder and start it there. No hidden installation chooses the version. Replacing
+code does not roll back profile changes or carry over your source edits.
+Back up the stopped profile and save any edits before discarding old code.
+
+If the 3.10 updater puts 4.0 inside the old hidden installation, Hélène
+shows its progress before starting the agent, creates a program folder in
+Downloads and restarts from there. Use that folder for later launches, not
+an old shortcut. If you extract 4.0 yourself, Hélène
+runs where you opened it. On first launch Hélène checks for
+`~/.praxis-desktop` and removes the old installation only after verifying that
+its data is safe. If the check fails, keep the old folder for recovery. Never
+unpack a ZIP over an older installation or your profile.
 
 Without an existing agent the first window lets you create one or connect an
-existing data folder. Back up both the working copy and your profiles. The
-default data folder is `~/Helene`, separate from the application.
+existing data folder.
 
 ChatGPT subscriptions use the bundled native Praxis Relay. Sign in from
 Settings, then choose Continue. API keys

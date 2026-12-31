@@ -17,7 +17,7 @@ class Launcher(unittest.TestCase):
    env={k:v for k,v in os.environ.items() if k!='LD_LIBRARY_PATH'}
    if previous is not None:env['LD_LIBRARY_PATH']=previous
    rows=subprocess.check_output([str(entry),'--argument','value with spaces'],env=env,cwd='/',text=True).splitlines()
-   self.assertEqual(rows[1:],['-s',str(root/'app/python_app.py'),'--root',str(root),'--argument','value with spaces'])
+   self.assertEqual(rows[1:],['-B','-s',str(root/'app/python_app.py'),'--root',str(root),'--argument','value with spaces'])
    return rows[0],str(root/'runtime/system-libs')
  def test_linux_prefers_its_verified_libraries_and_retains_owner_tail(self):
   actual,bundled=self.run_entry(previous='/fixture/owner libraries:/fixture/second')

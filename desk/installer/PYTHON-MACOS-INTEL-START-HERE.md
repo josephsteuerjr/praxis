@@ -5,14 +5,21 @@ inside it. Keep the app, runtime and other files together in the Helene folder.
 Python and the interface are included. No system Python or administrator
 installation is needed. This package targets **macOS 14 or later, Intel x86_64**.
 
-From 3.10, a clean ZIP makes a full working copy in
-`~/.praxis-desktop/macos-x86_64`. Keep this directory: `active.json` selects the
-working folder with your settings, drafts, roster and edits. After startup you
-may discard the new extraction. Another fresh ZIP opens the same installation.
-Use Update to change versions. Do not discard older configured folders. To keep
-authored changes across the first handoff, use Update in the old program first.
-After the switch, do not launch the old copy, including from the Dock.
-Back up both the working copy and your profiles.
+The desktop ZIP runs directly from the folder you open. Keep it outside
+`~/Helene`: that is your profile, including settings in `~/Helene/desktop`.
+To switch builds, quit Hélène completely, extract a compatible ZIP into a new
+folder and start it there. No hidden installation chooses the version. Replacing
+code does not roll back profile changes or carry over your source edits.
+Back up the stopped profile and save any edits before discarding old code.
+
+If the 3.10 updater puts 4.0 inside the old hidden installation, Hélène
+shows its progress before starting the agent, creates a program folder in
+Downloads and restarts from there. Use that folder for later launches, not
+an old shortcut. If you extract 4.0 yourself, Hélène
+runs where you opened it. On first launch Hélène checks for
+`~/.praxis-desktop` and removes the old installation only after verifying that
+its data is safe. If the check fails, keep the old folder for recovery. Never
+unpack a ZIP over an older installation or your profile.
 
 Without an existing agent, create one or connect an existing data folder.
 The default profile is **~/Helene**, separate from the program. Choosing a

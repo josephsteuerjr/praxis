@@ -1,8 +1,4 @@
-"""Setup: pristine program, attached data, explicit legacy retirement.
-
-The same wizard is used by first launch and an extracted Update. Migration
-attaches existing data to pristine code and retires the stopped old program.
-"""
+"""Legacy installer and shared configuration template. Not a 4.x launcher."""
 from __future__ import annotations
 
 import copy
@@ -13,7 +9,7 @@ import shutil
 import socket
 import time
 
-from . import app_migration, migration_source, migration_lifecycle as migration_windows
+from . import app_migration, desktop_layout, migration_source, migration_lifecycle as migration_windows
 from .essential_backup import configs, load, tree_path
 from .package_notice import read, write
 
@@ -36,6 +32,9 @@ def version(root):
 
 
 def default_data(old):
+    if old and desktop_layout.portable(old):
+        from .first_start_profile import selected
+        return str(selected(old,posix=os.name!='nt'))
     if not old or not (Path(old) / 'helene.json').is_file():
         from .portable_profile import default_data as new_default
         return str(new_default())
@@ -62,17 +61,29 @@ def relocation_recommended(data):
 def blank_config(program, data):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-    return {'mode': 'local', 'tree': str(data), 'code': 'tree',
+    value = {'mode': 'local', 'tree': str(data), 'code': 'tree',
             'port': port, 'python': 'runtime/python.exe' if os.name=='nt' else 'runtime/bin/python3',
             'app': 'app/deskapp.py',
             'runner': 'app/localharness/runner.py',
             'setup_complete': False, 'installed': {'service': False},
             'model': {'framework': 'openai', 'base_url': '', 'model': '', 'key': ''},
             'relay': {'enabled': False}, 'voice': {'enabled': False}}
+    if desktop_layout.portable(program):
+        from .portable_profile import rebase_program
+        return rebase_program(value,program)
+    return value
+
+
+def require_installer(*roots, trees=()):
+    # This installer publishes its roster beside the executable and can retire
+    # a previous installation. Neither operation applies to desktop profiles.
+    from .data_relocation import require_legacy_layout
+    require_legacy_layout(*(p for p in roots if p),trees=tuple(p for p in trees if p))
 
 
 def finish(new, note, *, remove_old, progress):
     """Only a confirmed new owner may remove the old program/integrations."""
+    require_installer(new,note.get('old_root'))
     from . import clean_update
     if note.get('clean_switch')==clean_update.FORMAT:
         progress('retiring_old')
@@ -136,6 +147,7 @@ def finish(new, note, *, remove_old, progress):
 
 def clean_attached(package,target,old,data,*,progress,cancelled=None,data_destination=None):
     """Retire a dead legacy owner before attaching any existing data."""
+    require_installer(package,target,old,trees=(data,data_destination))
     import python_migrate
     from . import data_relocation
     from .source_update_host import verified_runtime
@@ -262,6 +274,7 @@ def clean_attached(package,target,old,data,*,progress,cancelled=None,data_destin
 def run(package, target, *, old=None, data=None, fresh=False, remove_old=False,
         launch=True, progress=None, source_mode=None, cancelled=None,force_extensions=False,bootstrap_id='',data_destination=None):
     """Connect the existing migration/fresh/update lifecycles, not another one."""
+    require_installer(package,target,old,trees=(data,data_destination))
     import python_migrate
     package,target=Path(package).resolve(),Path(target).resolve()
     old=Path(old).resolve() if old and not fresh else None
@@ -293,6 +306,7 @@ def run(package, target, *, old=None, data=None, fresh=False, remove_old=False,
 
 def in_place(package, old, *, data=None, progress,source_mode='preserve',cancelled=None,force_extensions=False):
     """Use the existing byte-preimage/rollback transaction for the current folder."""
+    require_installer(package,old,trees=(data,))
     import threading
     from types import SimpleNamespace
     from python_migrate import installation_lock

@@ -108,6 +108,7 @@ def admit(package,target,*,old=None,data=None,fresh=False,remove_old=False,sourc
     package,target=Path(package).resolve(),Path(target).resolve()
     old=Path(old).resolve() if old and not fresh else None
     data=Path(data or installation.default_data(old)).resolve()
+    installation.require_installer(package,target,old,trees=(data,data_destination))
     archive_update=bool(old and old!=target and installation.is_python_program(old))
     if archive_update:
         from .python_archive_update import require_idle_data

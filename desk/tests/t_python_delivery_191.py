@@ -241,6 +241,9 @@ class DeliveryTests(unittest.TestCase):
             output=root/'application'
             put(root,'LICENSE');put(desk,'installer/ЛИЦЕНЗИЯ.md');put(desk,'installer/THIRD-PARTY.md');put(desk,'installer/PYTHON-START-HERE.md', (python_app_bundle.DESK/'installer/PYTHON-START-HERE.md').read_bytes())
             put(root,'RELEASE-ORIGIN.json',json.dumps(dict(commit='a'*40,version='1.9.1')).encode())
+            for language in ('ru','en','fr','zh'):
+                name='lang/'+language+'.json'
+                put(desk,name,(python_app_bundle.DESK/name).read_bytes())
             put(desk,'resources/HELENE-MAP.md',b'test map')
             for doc in ('kit.py','build.py','source_archive.py','privacy.py','ci.py','ci_worker.py','README.md','inputs.json'):
                 put(root,'release/'+doc)

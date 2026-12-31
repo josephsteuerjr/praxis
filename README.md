@@ -25,19 +25,23 @@ Hélène is a desktop home for agents with their own character, lasting memory,
 settings and working files. Talk in the desktop window, connect Telegram, or use
 a paired phone and web interface while the host is online. Powered by Praxis.
 
-## What changed in 3.10.0
+## Desktop 4.0: the folder you open is the version you run
 
-- **Your working copy is separate from a freshly extracted desktop ZIP.** The
-  normal launcher creates or opens a private working copy. Opening another ZIP
-  is not an update. Use **Update** to change versions. Keep any older configured
-  installation: it may still contain settings, keys or agent data. An in-app
-  update is not proof that the old folder is safe to remove.
+- **Moving from 3.10?** If the old updater stages 4.0 inside the private
+  installation, Hélène moves the program to Downloads and starts it there.
+  You can also exit the app and open a fresh extraction. The first launch
+  checks the old private working copy before retiring it.
+  Keep earlier configured folders until you have checked all your agents.
+- Back up **`~/Helene`** (Windows: `%USERPROFILE%\Helene`). It holds the
+  roster, settings, drafts and agent data. To switch versions, exit and open
+  another compatible 4.x extraction. This does not roll back memory or merge
+  local edits to source. See [Portable updates](desk/PORTABLE-UPDATE.md).
 - **Life prepares its SQLite index automatically** on the first eligible desktop
   startup, outside an update trial. A red bar shows progress before the agent
   handles messages. Originals are retained. The automatic Life backup is not
   a full profile backup. After migration, use compatible versions only.
 - **Moving to a VPS and back:** transfers check the profile before switching
-  sides. The 3.10.0 server coordinates installation, updates and return. Before
+  sides. The server coordinates installation, updates and return. Before
   bringing an agent back, make sure your desktop version is at least as new as
   the server's. After an interruption use the transfer controls rather than
   starting a second copy.
@@ -53,10 +57,10 @@ See the [changelog](desk/CHANGELOG.md) and [memory and transfer guide](desk/docs
 
 ## Reading the source
 
-This branch combines Hélène 3.10.0 with the Praxis cloud snapshot from
+This branch combines Hélène 4.0.0 with the Praxis cloud snapshot from
 31 December 2026 UTC. For the exact sources of the published packages, use
-[the v3.10.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.10.0) or
-[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.10.0/Helene-3.10.0-source.zip).
+[the v4.0.0 tag](https://github.com/josephsteuerjr/praxis/tree/v4.0.0) or
+[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v4.0.0/Helene-4.0.0-source.zip).
 
 | Path | Source |
 | --- | --- |

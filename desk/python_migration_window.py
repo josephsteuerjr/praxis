@@ -142,6 +142,8 @@ class MigrationWindow(Application):
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',type=Path,required=True);p.add_argument('--old',default='');p.add_argument('--target',default='');p.add_argument('--admission',type=Path);p.add_argument('--source-mode',choices=('clean',),default='clean');p.add_argument('--force-extensions',action='store_true');args=p.parse_args(argv)
+    from localharness.windows_installation import require_installer
+    require_installer(args.root,args.old,args.target)
     if sys.platform.startswith('linux'):os.environ.setdefault('QT_NO_GLIB','1')
     import webview
     root=args.root.resolve();app=MigrationWindow(root,args.old,args.target,args.source_mode,args.force_extensions);app.serve()

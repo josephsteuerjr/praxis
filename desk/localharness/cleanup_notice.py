@@ -5,7 +5,8 @@ import json
 
 
 def status(program):
-    path = Path(program) / 'python-migration.json'
+    from .program_state import operation_root
+    path = operation_root(program) / 'python-migration.json'
     try:
         with path.open('rb') as stream:
             raw = stream.read(1024 * 1024 + 1)

@@ -3,6 +3,8 @@ import json,os,socket
 from pathlib import Path
 
 def previous_installations(root):
+    from .desktop_layout import portable
+    if portable(root):return []
     root=Path(root).resolve();found=[]
     if os.name=='nt':
         import winreg
@@ -29,6 +31,13 @@ def previous_installations(root):
     return found
 
 def initialize(root):
+    from .desktop_layout import portable
+    if portable(root):
+        # A 4.x roster is admitted by bootstrap and by the session owner.
+        # Never create a second configuration in the installation itself.
+        from .portable_profile import bind_program
+        bind_program(root)
+        return
     root=Path(root).resolve();path=root/'helene.json'
     if path.exists():
         from .portable_profile import bind_program
