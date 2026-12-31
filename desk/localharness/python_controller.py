@@ -59,6 +59,8 @@ class Controller:
         self.owner_status=None
         self.status_seen=0.0
         self.refresh_waiters={}
+        self.locating = {}
+        self.locator_lock = threading.Lock()
 
     def _default(self):
         try:
@@ -76,16 +78,82 @@ class Controller:
             raise ValueError('Selected agent no longer exists')
         return found
 
-    def channel(self):
+    def control_only(self, agent):
+        """An interrupted return needs the desktop controls, not a live channel.
+
+        Never use this as a readiness or migration proof. After a successful
+        explicit Resume the new channel is identified in the ordinary way.
+        """
+        cfg = agents.read_config(agent.config)
+        if cfg.get('return_pending'):
+            from .server_return import pending_marker
+            return bool(pending_marker(agent.config, cfg, self.root))
+        if cfg.get('mode') != 'remote':
+            return False
+        from .server_transfer import saved_transfer
+        row = saved_transfer(agent.config)
+        return bool(row.get('return') or row.get('return_offline') or row.get('phase') == 'server-stopped')
+
+    def admit_window(self, agent, timeout=30):
+        """The SSH return controls must open even when the HTTPS channel is down.
+
+        Only a local listener needs ownership proof before publishing its key.
+        Remote windows discover and connect after launch; this is never a
+        migration or Resume proof, even if a saved address exists.
+        """
+        if self.control_only(agent):
+            return {'control_only': True}
+        if agents.read_config(agent.config).get('mode') == 'remote':
+            return {'remote': True, 'deferred': True}
+        return self.readiness(agent=agent, timeout=timeout)
+
+    def _located_base(self, agent, cfg):
+        """Share concurrent gateway probes, never cache a rotated tunnel URL."""
+        from concurrent.futures import Future
+        from .remote_locator import locate
+        identity = (agent.id, json.dumps(cfg, sort_keys=True))
+        with self.locator_lock:
+            flight = self.locating.get(identity)
+            if flight is None:
+                self.locating[identity] = flight = Future()
+                leader = True
+            else:
+                leader = False
+        if leader:
+            try:
+                flight.set_result(locate(cfg))
+            except BaseException as exc:
+                flight.set_exception(exc)
+            finally:
+                with self.locator_lock:
+                    del self.locating[identity]
+        base = flight.result()
+        if agents.read_config(agent.config) != cfg or self.control_only(agent):
+            raise RuntimeError('Remote profile changed during discovery')
+        return base
+
+    def channel(self, *, program=False, bootstrap=False):
         agent = self.current()
         cfg = agents.read_config(agent.config)
         common = {'agent': agent.name, 'agent_id': agent.id, 'product':'Hélène',
                   'lang':cfg.get('lang',''),
                   'agents':[a.as_dict() for a in agents.roster(self.root)]}
+        if self.control_only(agent):
+            # Do not publish a stale VPS token or create a local channel key
+            # while there is no listener belonging to this generation.
+            return dict(common, base='', key='', local_agent=cfg.get('mode') != 'remote', control_only=True)
         if cfg.get('mode') == 'remote':
-            return dict(common, base=cfg.get('base',''), key=cfg.get('key',''),
+            discover = cfg.get('server_locator') == 'telegram-menu'
+            base = cfg.get('base', '')
+            if program and discover:
+                # The MiniApp keeps /program/<id> and its device key. Only the
+                # computer-side gateway may address the verified VPS directly.
+                if bootstrap:
+                    return dict(common, base='', key='', local_agent=False)
+                base = self._located_base(agent, cfg)
+            return dict(common, base=base, key=cfg.get('key',''),
                         local_agent=False, needs_remote=not cfg.get('base'),
-                        discover_server=cfg.get('server_locator') == 'telegram-menu')
+                        discover_server=discover and not program)
         from .desktop_supervisor import _token
         from .python_relay import signature
         needs_login=bool((cfg.get('onboarding') or {}).get('subscription_login') and
@@ -240,10 +308,15 @@ class Controller:
         cfg=load(target.config)
         if cfg.get('mode')=='remote':
             from .python_updates import request_json
-            base=str(cfg.get('base','')).rstrip('/')
-            value=request_json(base+'/api/home?key='+urllib.parse.quote(str(cfg.get('key',''))))
+            if self.control_only(target):
+                raise RuntimeError('Remote channel unavailable during return')
+            base = (self._located_base(target, cfg) if cfg.get('server_locator') == 'telegram-menu'
+                    else str(cfg.get('base', '')).rstrip('/'))
+            value=request_json(base+'/api/home', headers={'Authorization': 'Bearer ' + str(cfg.get('key',''))})
             if not isinstance(value,dict) or not value.get('tree'):raise ValueError('Remote channel identity unavailable')
-            return {'remote':True,'base':cfg.get('base'),'connected':True}
+            # The migration receipt binds the configured profile separately
+            # from the current origin proved by the agent's menu challenge.
+            return {'remote':True,'base':cfg.get('base'),'connected_base':base,'connected':True}
         from .desktop_supervisor import _token
         base=f'http://127.0.0.1:{target.port}'
         end=time.monotonic()+timeout
@@ -439,7 +512,7 @@ class Controller:
             target=agents.find(self.root,args['id'])
             if not target or not target.enabled or target.conflict:
                 raise ValueError('Agent unavailable')
-            self.readiness(agent=target)
+            self.admit_window(target)
             self.selected=target.id
             self.event('replace-window',{'script':'window.DESK_CONFIG_OVERRIDE = '+json.dumps(self.channel())+';'})
             return {'ok':True,'id':target.id,'name':target.name}

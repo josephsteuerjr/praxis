@@ -17,29 +17,55 @@ need Git, a compiler or a separate Python installation to start.
 
 The first window helps you create an agent or connect your existing data. A new
 agent can start with the Hélène constitution or your own editable text or file.
-Choose a permanent program folder, then configure your model provider. Local voice is
-optional. Files named `SHA256SUMS` and `release-evidence` are verification
+Extract the ZIP into a **new, empty folder**, not over a configured installation.
+Choose your model provider in setup. Voice is optional.
+Files named `SHA256SUMS` and `release-evidence` are verification
 material; download the application archive for your system.
 
 Hélène is a desktop home for agents with their own character, lasting memory,
 settings and working files. Talk in the desktop window, connect Telegram, or use
 a paired phone and web interface while the host is online. Powered by Praxis.
 
+## What changed in 3.10.0
+
+- **Your working copy is separate from a freshly extracted desktop ZIP.** The
+  normal launcher creates or opens a private working copy. Opening another ZIP
+  is not an update. Use **Update** to change versions. Keep any older configured
+  installation: it may still contain settings, keys or agent data. An in-app
+  update is not proof that the old folder is safe to remove.
+- **Life prepares its SQLite index automatically** on the first eligible desktop
+  startup, outside an update trial. A red bar shows progress before the agent
+  handles messages. Originals are retained. The automatic Life backup is not
+  a full profile backup. After migration, use compatible versions only.
+- **Moving to a VPS and back:** transfers check the profile before switching
+  sides. The 3.10.0 server coordinates installation, updates and return. Before
+  bringing an agent back, make sure your desktop version is at least as new as
+  the server's. After an interruption use the transfer controls rather than
+  starting a second copy.
+- **Relay 1.6.0 and speech:** the model catalog includes context sizes where
+  available. In the desktop window and Telegram Mini App you can opt into Codex
+  for transcription, speech synthesis or both. Dictation sends audio through a
+  signed-in Relay account. Synthesis sends the provider your text and then the
+  generated audio for a transcription check. It also needs the
+  [local voice bridge](desk/localharness/codex_bridge/) and a
+  separately signed-in Codex CLI.
+
+See the [changelog](desk/CHANGELOG.md) and [memory and transfer guide](desk/docs/SQL-AND-RETURNS.md).
+
 ## Reading the source
 
-Hélène 3.7.0 combines the shared Praxis snapshot from 20 December 2026 UTC
-with an edition-specific engine and desktop host. See [the feature guide](desk/docs/PORT-2612.md)
-for work and delivery receipts, wake history, memory and optional channels.
-For the exact sources of the previous 3.6.0 packages, use
-[the v3.6.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.6.0) or
-[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.6.0/Helene-3.6.0-source.zip).
+Hélène combines a shared Praxis snapshot with an edition-specific engine and
+desktop host. Use the source ZIP matching your installed version to reproduce
+its code. The package's `START-HERE.md` identifies the archive and source map.
+See [the feature guide](desk/docs/PORT-2612.md) for work and delivery receipts,
+wake history, memory and optional channels.
 
 | Path | Source |
 | --- | --- |
 | [`desk/`](desk/) | Hélène desktop host, lifecycle, installer and interfaces |
 | [`helene/core/`](helene/core/) | Hélène engine adaptations over the shared base |
 | [`praxis/`](praxis/) | Live cloud Praxis engine, tools and schemas |
-| [`release/`](release/) | Hélène release kit and the [bundled Relay 1.4.2 sources](release/embedded-relay/) |
+| [`release/`](release/) | Hélène release kit and the [bundled Relay 1.6.0 sources](release/embedded-relay/) |
 | [`RELAY-SOURCE.json`](RELAY-SOURCE.json) | Separate cloud relay snapshot |
 
 The desktop build starts with `praxis/` and applies `helene/core/` on top.
@@ -319,8 +345,9 @@ host; the mechanical switch confirms the new program's startup or rolls back.
 See [Update and migration ownership](desk/docs/UPDATE-SESSION-HOST-230.md).
 
 Updates offer preserved source with conflict resolution, checks and independent
-review, or clean release code. Memory, conversations, settings and keys stay
-with the selected data folders. Legacy migration follows its explicit preview;
+review, or clean release code. Keep both the working installation and each
+profile's data folder: settings and keys can live outside the data folder.
+Legacy migration follows its explicit preview;
 program code and agent data have separate ownership. New preserve updates bind
 all selected core variants and one shared application into one candidate. One
 coordinator/hand reconciles it, then one separate test launcher produces the

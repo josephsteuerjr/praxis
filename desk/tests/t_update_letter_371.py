@@ -16,9 +16,9 @@ import package_notice as notice
 import update_inspection
 
 # Independent release expectations: bumping the version alone is not enough.
-RELEASE = '3.9.0'
-CURRENT_GOALS = ['runtime', 'life_search', 'activity_sql', 'archive_search',
-                 'window_return', 'forge_return', 'compatibility']
+RELEASE = '3.10.0'
+CURRENT_GOALS = ['runtime', 'life_upgrade', 'working_copy', 'server_transfer',
+                 'relay_speech', 'compatibility']
 
 
 def programme(path, version):
@@ -81,9 +81,8 @@ class Letter(unittest.TestCase):
 
     def test_fresh_upgrade_assigns_this_releases_checks_in_each_frame_language(self):
         # A previous valid request would be reused even if this manifest were stale.
-        receipt = dict(id='upgrade', from_version='3.8.1', to_version=RELEASE, platform='windows-x86_64')
-        groups = {'en': 'groups', 'ru': 'групп', 'fr': 'groupes', 'zh': '群聊'}
-        for language in groups:
+        receipt = dict(id='upgrade', from_version='3.9.0', to_version=RELEASE, platform='windows-x86_64')
+        for language in ('en', 'ru', 'fr', 'zh'):
             with self.subTest(language=language):
                 tree = self.tree/language
                 config = tree/'helene.json'
@@ -95,11 +94,10 @@ class Letter(unittest.TestCase):
                 self.assertEqual([g['id'] for g in request['goals']], CURRENT_GOALS)
                 titles = {g['id']: g['title'] for g in request['goals']}
                 for goal, markers in [
-                    ('life_search', ('Life', 'memory_navigate', 'history', 'address', 'version', 'memory_link')),
-                    ('activity_sql', ('Activity 5', 'activity_sql', 'SQL', groups[language])),
-                    ('archive_search', ('model_input', 'run_file', 'original(', 'coverage')),
-                    ('window_return', ('reply', 'commitment', 'report_required', 'report_text')),
-                    ('forge_return', ('Forge', 'linked_task_id', 'linked_window')),
+                    ('life_upgrade', ('Life', 'SQLite', 'life-before-sql*.zip')),
+                    ('working_copy', ('ZIP',)),
+                    ('server_transfer', ('helene.carry.v2', 'VPS', 'Stop')),
+                    ('relay_speech', ('Relay 1.6.0', 'Codex', 'STT', 'TTS', 'Mini App')),
                 ]:
                     for marker in (*markers, 'unverified'):
                         self.assertIn(marker, titles[goal], (goal, language))
@@ -113,10 +111,16 @@ class Letter(unittest.TestCase):
         # Direct upgrades from before 3.4 still receive the historical goals.
         definitions = {g['id']: g for g in inspection['goals']}
         server = {'en': 'server-only', 'ru': 'сервер', 'fr': 'serveur', 'zh': '服务器'}
+        groups = {'en': 'groups', 'ru': 'групп', 'fr': 'groupes', 'zh': '群聊'}
         for language in ('en','ru','fr','zh'):
             for goal, markers in [('r6', ('R6', 'coding_session', 'defer', 'automatic_return=false', 'results=[]', 'resume')),
                                   ('selfdev', ('Selfdev', 'proposal', 'test', 'submit', 'skip_tests')),
-                                  ('test_scope', (server[language],))]:
+                                  ('test_scope', (server[language],)),
+                                  ('life_search', ('Life', 'memory_navigate', 'history', 'address', 'version', 'memory_link')),
+                                  ('activity_sql', ('Activity 5', 'activity_sql', 'SQL', groups[language])),
+                                  ('archive_search', ('model_input', 'run_file', 'original(', 'coverage')),
+                                  ('window_return', ('reply', 'commitment', 'report_required', 'report_text')),
+                                  ('forge_return', ('Forge', 'linked_task_id', 'linked_window'))]:
                 definition = definitions[goal]
                 title = definition['title'] if language == 'ru' else definition['titles'][language]
                 for marker in (*markers, 'unverified'):
@@ -130,10 +134,14 @@ class Letter(unittest.TestCase):
             for text in (ui['update.changes.'+version], frame['native.updates.changes.'+version]):
                 self.assertEqual([line.split(' · ')[0]+' · ' for line in text.splitlines()
                                   if ' · ' in line and line[0].isdigit()], labels)
-                for marker in ('Life', 'Activity 5', 'SQL', 'Forge'):
+                for marker in ('Life', 'SQLite', 'ZIP', 'VPS', 'Relay 1.6.0', 'Codex CLI', 'Mini App'):
                     self.assertIn(marker, text, language)
-            for marker in ('{previous}', '{version}', 'activity_sql'):
+            for marker in ('{previous}', '{version}', 'activity_sql', 'helene.carry.v2', 'Stop'):
                 self.assertIn(marker, frame['native.updates.changes.'+version], language)
+            for old in (ui['update.changes.3.9.0'], frame['native.updates.changes.3.9.0']):
+                for marker in ('3.9.0 · ', 'Life', 'Activity 5', 'SQL', 'Forge'):
+                    self.assertIn(marker, old, language)
+                self.assertNotIn(RELEASE, old, language)
 
     def test_paused_after_restart_then_real_model_request(self):
         self.run_phases('lost', 'paused', 'send')

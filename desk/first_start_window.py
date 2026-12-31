@@ -60,8 +60,10 @@ class FirstStartWindow(Application):
         if command=='first_status':return self.status()
         if command=='first_connect' and self.flow is not first_start:
             self.places=self.flow.connect(self.root,str(args.get('path') or ''),places=self.places,progress=self.publish)
+            from localharness import owner_stop
             from localharness.standalone_relay import ensure_configured
-            ensure_configured(self.root,self.flow.ensure_config(self.root,places=self.places),self.publish)
+            if not owner_stop.stopped():
+                ensure_configured(self.root,self.flow.ensure_config(self.root,places=self.places),self.publish)
             self.publish({'stage':'ready','label':'Открываем агента'})
             return {'connected':True}
         if command=='first_create':

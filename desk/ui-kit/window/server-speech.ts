@@ -17,7 +17,7 @@ class SpeechError extends Error {
 }
 
 export function serverSpeechCard(): HTMLElement {
-  const channel={base:cfg.base,key:cfg.key,agent:cfg.agent};
+  const channel={base:cfg.transport_base || cfg.base,key:cfg.key,agent:cfg.agent};
   const scope=()=>JSON.stringify([cfg.base,cfg.key,cfg.agent]);
   const identity=scope();
   const storageKey='helene.speech-preview:'+sha256(new TextEncoder().encode(identity));
@@ -99,7 +99,8 @@ export function serverSpeechCard(): HTMLElement {
     note.className='receipt err';drawJob();
   }
   async function request<T>(path:string,payload?:unknown):Promise<T>{
-    if(disposed||identity!==scope()||S.view!=='settings')throw new SpeechError('scope_changed');
+    if(disposed||identity!==scope()||S.view!=='settings'||cfg.control_only||
+        (cfg.discover_server&&!cfg.transport_base))throw new SpeechError('scope_changed');
     const token=epoch;
     const response=await fetch((channel.base||'')+path,{method:payload===undefined?'GET':'POST',
       credentials:'same-origin',cache:'no-store',signal:controller.signal,

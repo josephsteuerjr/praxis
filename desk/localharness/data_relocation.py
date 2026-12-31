@@ -17,7 +17,7 @@ from .package_notice import read,write
 FORMAT='helene-data-relocation.v1'
 EPHEMERAL={'.desktop-owner.lock','.python-desktop-status',
     'memory/.control/desktop-session.json','memory/.control/desktop-session.lock',
-    'memory/.control/desktop-update-request.json'}
+    'memory/.control/desktop-update-request.json','memory/.secrets/helene-codex-voice-ipc/token'}
 
 
 def _check(cancelled):

@@ -30,6 +30,10 @@ def refusal(command: str, arguments: dict) -> str:
     """A human reason when the command belongs to the computer's desktop, else ''."""
     if command in COMPUTER_ONLY:
         return 'На компьютере: ' + COMPUTER_ONLY[command]
+    if command == 'server_connection' and arguments.get('action') == 'check-agent':
+        return 'На компьютере: подключить окно к серверному агенту можно в установленном приложении.'
+    if command == 'server_transfer' and arguments.get('action') == 'run':
+        return 'Начни перенос на компьютере: при остановке местного агента связь с телефоном прервётся.'
     if command == 'open_path':
         path = str(arguments.get('path') or '')
         if not path.lower().startswith(('https://', 'http://')):

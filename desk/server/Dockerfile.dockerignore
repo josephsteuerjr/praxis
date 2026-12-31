@@ -6,6 +6,16 @@ data
 data.before-*
 helene.json
 .updater
+.transfer-import
+.transfer-import.sha256
+.window-transfer*
+.window-install*
+.install*
+.host-access
+component-store
+component-state
+components
+server/.env*
 runtime
 *.exe
 *.zip

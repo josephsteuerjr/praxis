@@ -39,6 +39,20 @@ class Resume(unittest.TestCase):
         self.owner.readiness.assert_called_once()
         self.assertTrue(result)
 
+    def test_returned_window_reconnects_even_when_optional_relay_fails(self):
+        self.cfg.write_text(json.dumps({'mode':'local','return_pending':True,'relay':{'enabled':True}}))
+        self.owner.channel=Mock(return_value={'agent_id':'main','base':'http://localhost:8094'})
+        self.owner.event=Mock()
+        self.owner.status.return_value={'agents':{'main':{'problems':{'relay':'port in use'}}}}
+        with patch('localharness.server_return.release_pending') as release:
+            with self.assertRaisesRegex(RuntimeError,'port in use'):
+                commands.invoke(self.owner,'owner_control',{'action':'resume'})
+        release.assert_called_once_with(self.cfg,self.root)
+        self.owner.readiness.assert_called_once()
+        self.owner.event.assert_called_once()
+        self.assertEqual(self.owner.event.call_args.args[0],'replace-window')
+        self.assertIn('localhost:8094',self.owner.event.call_args.args[1]['script'])
+
     def test_autonomy_pause_is_preserved_when_emergency_stop_is_resumed(self):
         pause=self.data/'memory/.control/autonomy-paused.json';pause.parent.mkdir(parents=True);pause.write_bytes(b'owner pause')
         commands.invoke(self.owner,'owner_control',{'action':'resume'})

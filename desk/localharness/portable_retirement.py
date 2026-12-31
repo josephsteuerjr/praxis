@@ -3,13 +3,14 @@
 The immutable plan is sealed by first-start admission. Progress never restores
 elapsed wall time, and a commit never discovers additional deletion targets.
 """
-from .windows_paths import Path
 from contextlib import contextmanager
 import datetime as dt
 import copy,hashlib,json,os,subprocess,sys,time,uuid
 if __package__ in (None,''):
-    sys.path.insert(0,str(Path(__file__).resolve().parents[1]));__package__='localharness'
+    sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.realpath(__file__))));__package__='localharness'
+from .windows_paths import Path
 from .package_notice import read
+from .clean_update import attic_paths,preserve_attics
 
 FORMAT='helene-portable-retirement.v1'
 
@@ -89,10 +90,10 @@ def capture(program,plan,places,assets,*,mode):
             continue
         roots.append(root)
     targets=[]
-    guard_cleanup_data(roots,places,[places.data])
     for root in roots:
         programs=[p for p in plan['retained'] if p==root or p.is_relative_to(root)]
         if not programs:raise ValueError('Retirement container has no admitted programme')
+        guard_cleanup_data([root],places,[places.data,*attic_paths(root,programs)])
         stamp=root.stat()
         targets.append({'root':str(root),'directory':[stamp.st_dev,stamp.st_ino],
             'programs':{str(p):programme_snapshot(p,places) for p in programs}})
@@ -167,7 +168,7 @@ def validate(program,value,places):
             continue
         if str(root)==deleting and not root.exists():continue
         if missing(root):continue  # A captured programme may already have been uninstalled.
-        guard_cleanup_data([root],places,[places.data])
+        guard_cleanup_data([root],places,[places.data,*attic_paths(root,row['programs'])])
         stamp=root.stat()
         if [stamp.st_dev,stamp.st_ino]!=row['directory']:raise ValueError('Retirement directory was replaced')
         if not row['programs']:raise ValueError('No receipt protects the captured programme')
@@ -198,7 +199,7 @@ def _validate_target(row,value,places):
     checkpoint()
     root=plain(row['root'])
     if missing(root):return False
-    guard_cleanup_data([root],places,[places.data]);stamp=root.stat()
+    guard_cleanup_data([root],places,[places.data,*attic_paths(root,row['programs'])]);stamp=root.stat()
     if [stamp.st_dev,stamp.st_ino]!=row['directory']:raise ValueError('Retirement directory was replaced')
     for raw,previous in row['programs'].items():
         checkpoint()
@@ -237,6 +238,13 @@ def commit(program,value,window,*,places=None,backend=None):
     value.update(state='commit-started',healthy_seconds=TRIAL_SECONDS,working_trial=admission)
     _write(path(program),value,private=True)
     try:
+        # A recovered updater reaches this same sealed boundary, never the
+        # helper's initial startup ACK. Failed or paused trials keep OLD.
+        if value['mode']=='update' and value.get('completion'):
+            from . import portable_seed
+            previous=plain(value['completion']['args']['old'])
+            if not portable_seed.activate(program,previous=previous) and portable_seed.managed(previous):
+                raise ValueError('Private update would retire the active working copy')
         backend.stop(roots,())  # Canonical data never grants killing affinity.
         monitored_validation(program,window,lambda:validate(program,value,places),stopped=stopped)
         if value.get('supersession'):
@@ -266,6 +274,13 @@ def commit(program,value,window,*,places=None,backend=None):
                 monitored_validation(program,window,lambda:_validate_target(captured,value,places),stopped=stopped)
                 if owner_stop.stopped() or session_exit.requested(program) or retirement_update.cancelled(value):
                     raise InterruptedError('Owner stopped before programme deletion')
+                # Registration cleanup does not delete files. Only now, with
+                # the former owners quiet, retain their final archived agents.
+                saved=preserve_attics(attic_paths(root,captured['programs']),program,roots,data=places.data)
+                if saved:
+                    value.setdefault('retained_attics',{}).update(saved)
+                    _write(path(program),value,private=True)
+                    monitored_validation(program,window,lambda:_validate_target(captured,value,places),stopped=stopped)
                 backend.remove(root)
             if root.exists():
                 # 11.11 (the owner): files Windows protects from a non-administrator stay and are

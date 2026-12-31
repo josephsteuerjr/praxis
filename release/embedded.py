@@ -8,6 +8,7 @@ import os
 import platform
 import shutil
 import subprocess
+import tomllib
 import wave
 import zipfile
 
@@ -39,7 +40,23 @@ def probe(command):
     check(9600001, False)
 
 
+def edition_pin(source):
+    # The published release pin identifies the upstream, not Hélène's local
+    # modifications. Bind the latter separately to the sealed source archive.
+    pin = json.loads((source / "desk/localharness/relay-release.json").read_bytes())
+    src = source / "release/embedded-relay"
+    package = tomllib.loads((src / "Cargo.toml").read_text(encoding="utf8"))["package"]
+    lock = tomllib.loads((src / "Cargo.lock").read_text(encoding="utf8"))["package"]
+    versions = [p["version"] for p in lock if p["name"] == "praxis-relay" and "source" not in p]
+    if (package["name"] != "praxis-relay" or versions != [package["version"]]
+            or package["version"] != pin["version"]
+            or pin["source_commit"] != "d50169b610e0243ce8b61961038603fed6f4bdf0"):
+        raise ValueError("Embedded relay source and standalone release pin disagree")
+    return pin
+
+
 def compile_relay(source, work, target, server):
+    pin = edition_pin(source)
     src = source / "release/embedded-relay"
     out = work / "relay"
     out.mkdir()
@@ -78,9 +95,8 @@ def compile_relay(source, work, target, server):
     shutil.copy2(build / "release" / name, out / name)
     probe([*launcher, str(out / name)])
     origin = json.loads((source / "RELEASE-ORIGIN.json").read_bytes())
-    passport = dict(product="praxis-relay", version="1.4.2", edition="helene-" + origin['version'],
-                    base_commit="863b7bfd1ee8f408ff2d88d02c3b7f636af33c40",
-                    upstream_commit="863b7bfd1ee8f408ff2d88d02c3b7f636af33c40",
+    passport = dict(product="praxis-relay", version=pin["version"], edition="helene-" + origin['version'],
+                    base_commit=pin["source_commit"], upstream_commit=pin["source_commit"],
                     source_commit=origin['commit'], source_archive_sha256=digest(out / "source.zip"),
                     native_platform=target, binary=dict(name=name, sha256=digest(out / name)),
                     qualification=dict(scope="cargo test --locked --lib, check-media", audio_limit=600,

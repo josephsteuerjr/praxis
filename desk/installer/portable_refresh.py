@@ -280,7 +280,7 @@ def _metadata(p, source, core, origins, version, platform, donor_sha, front, bun
             raise ValueError('Missing distribution carrier: ' + name)
         value.update(version=version, local_candidate=re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version) is None)
         if name == 'python-app.json':
-            value.update(delivery='portable', verification_bundle_sha256=bundle_sha)
+            value.update(delivery='portable', portable_seed='helene-desktop-seed.v1', verification_bundle_sha256=bundle_sha)
         p.put_value(name, value)
     downloads = p.value('app/component-downloads.json')
     if not isinstance(downloads, dict):
@@ -349,9 +349,25 @@ def _requirements(source, core, platform):
     return channel, core['requirements.txt'].data + b'\n# H\xc3\xa9l\xc3\xa8ne channel/runtime\n' + channel
 
 
+def vps_relay(directory, native):
+    """The agent's server runs Linux even when the owner sends it from Windows."""
+    binary = 'praxis-relay-headless'
+    passport = json.loads((directory / 'BUILD-PASSPORT.json').read_bytes())
+    elf = (directory / binary).read_bytes()
+    if (elf[:6] != b'\x7fELF\x02\x01' or elf[18:20] != b'\x3e\x00'
+            or passport.get('native_platform') != 'linux-x86_64'
+            or passport.get('binary') != {'name': binary, 'sha256': sha(elf)}
+            or any(passport[k] != native[k] for k in ('product', 'version', 'edition', 'base_commit', 'source_commit'))):
+        raise ValueError('Wrong server relay architecture, binary or release')
+    passport.update(format='helene-server-relay.v1', target='linux-x86_64', sha256=sha(elf))
+    return {binary: Entry(elf, '100755'), 'BUILD-PASSPORT.json': Entry(encoded(passport)),
+            **{name: Entry((directory / name).read_bytes()) for name in ('LICENSE', 'LICENSE-APACHE', 'NOTICE')}}
+
+
 def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
          verification_bundle, verification_sha256, legacy_admission=False,
-         runtime_overlay=None, runtime_overlay_sha256='',windows_bootstrap=None,verification_tools=None,relay_dir=None):
+         runtime_overlay=None, runtime_overlay_sha256='',windows_bootstrap=None,verification_tools=None,relay_dir=None,
+         vps_relay_dir=None):
     donor, source = Path(donor).resolve(), Path(source).resolve()
     if platform not in PLATFORMS or not re.fullmatch(r'\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?', version):
         raise ValueError('Explicit platform and product semver release version required')
@@ -372,8 +388,10 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
         p = Package(reader)
         for name in p.infos:
             rel = name[len(PREFIX):]
-            top = rel.split('/')[0]
+            top = rel.split('/')[0].casefold()
             if (top in {'data', 'agents', 'backups', 'logs', 'downloads', '.git', 'profile', 'memory', 'code', 'workspace'}
+                    or top in {'.helene', 'bootstrap-seed.json', 'portable-program.json', 'data-relocation.json',
+                               'kit-birth.json', 'agent-default.json', 'window-preferences.json'}
                     or top in {'auth.json', 'credentials.json', '.env', 'local_auth'}
                     or top.startswith('.env.') and top != '.env.example'):
                 raise ValueError('Distribution donor contains profile state: ' + rel)
@@ -438,6 +456,9 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
             app_meta = p.value("python-app.json")
             app_meta["bundled_relay_source_commit"] = upstream
             p.put_value("python-app.json", app_meta)
+            if vps_relay_dir:
+                for name, entry in vps_relay(vps_relay_dir, native).items():
+                    p.put(PREFIX + 'server/relay-linux-x86_64/' + name, entry)
             for name in (binary, "source.zip", "BUILD-PASSPORT.json", "LICENSE", "LICENSE-APACHE", "NOTICE", "README.md"):
                 p.put(PREFIX + 'relay-product/' + name,
                       Entry((relay_dir / name).read_bytes(), "100755" if name == binary else "100644"))
@@ -459,6 +480,11 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
             for name in INSTRUCTION_FILES:p.put(PREFIX+name,Entry(instructions().encode('utf-8')))
         if platform=='macos':
             _macos_bootstrap(p, source, version)
+        if platform in ('debian','fedora') and p.value('python-app.json').get('target')=='linux-x86_64':
+            # The donor predates the disposable launcher. Disable bytecode
+            # creation before even importing the seed's standard library.
+            from python_posix_bundle import launcher
+            p.put(PREFIX+'helene',Entry(launcher('linux-x86_64').encode(), '100755'))
         if (source / "release/README.md").is_file():
             from release_guide import desktop_start, documents
             target = p.value("python-app.json")["target"]
@@ -498,6 +524,10 @@ def plan(donor, source, version, platform, *, expected_sha256, frontend_receipt,
 def verify_archive(path, report):
     with zipfile.ZipFile(path) as reader:
         p = Package(reader)
+        if any(name[len(PREFIX):].split('/')[0].casefold() in {
+                'helene.json', 'source-admission-state.json', 'python-migration.json', 'owner-stop.json'}
+                for name in p.names()):
+            raise ValueError('Refreshed desktop archive contains previous startup state')
         hashes = p.hashes()  # stream all bytes through CRC + independent SHA
         full = p.value('python-package-files.json')
         actual = {n[len(PREFIX):]: h for n, h in hashes.items() if n != PREFIX + 'python-package-files.json'}

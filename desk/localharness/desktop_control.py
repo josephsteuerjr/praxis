@@ -56,8 +56,8 @@ class Control:
                 continue
             self.handled[agent] = identity
             target = request.get('target')
-            roles = {'runner': {'runner'}, 'relay': {'relay'},
-                     'all': {'runner', 'channel', 'relay', 'xtts'}}.get(target)
+            roles = {'runner': {'runner'}, 'relay': {'relay', 'codex_voice'},
+                     'all': {'runner', 'channel', 'relay', 'xtts', 'codex_voice'}}.get(target)
             config = Path(next(iter(specs.values())).env.get('HELENE_CONFIG', tree / 'helene.json')) if specs else tree / 'helene.json'
             language = ui_language.for_root(config.parent)
             if request.get('action') != 'restart' or not roles:

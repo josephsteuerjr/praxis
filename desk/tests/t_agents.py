@@ -119,6 +119,19 @@ class Create(BirthFixture):
             "setup_complete": True,
         }})
 
+    def test_new_agent_does_not_inherit_codex_speech_consent(self):
+        path = self.root / 'helene.json'
+        donor = agents.read_config(path)
+        donor['voice'] = dict(speak=True, voice='codex', codex_voice='cove',
+                              enabled=True, recognition='codex', codex_enabled=True)
+        lay_out(self.root, {'helene.json':donor})
+        voice = agents.read_config(agents.create(self.root,'Peer').config)['voice']
+        self.assertNotIn('codex_enabled', voice)
+        self.assertNotIn('codex_voice', voice)
+        self.assertFalse(voice['speak'])
+        self.assertFalse(voice['enabled'])
+        self.assertEqual(agents.read_config(path), donor)
+
     def test_new_agent_is_reachable_and_separate(self):
         made = agents.create(self.root, "Мира")
         self.assertEqual(made.id, "mira")

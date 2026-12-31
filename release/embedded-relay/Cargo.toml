@@ -1,6 +1,6 @@
 [package]
 name = "praxis-relay"
-version = "1.4.2"
+version = "1.6.0"
 edition = "2021"
 authors = ["Praxis Relay maintainers <noreply@github.com>"]
 license = "MIT"
@@ -54,11 +54,8 @@ url = "2.5"
 futures-util = "0.3"
 once_cell = "1.21.3"
 
-# Signed release verification and bounded portable archive extraction
+# Constant-time voice token verification
 ring = "0.17"
-zip = { version = "4.6", default-features = false, features = ["deflate"] }
-tar = { version = "0.4", default-features = false }
-flate2 = "1"
 
 [dev-dependencies]
 pretty_assertions = "1"

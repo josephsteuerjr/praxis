@@ -93,13 +93,13 @@ export async function remoteComputerCard(context: EditionContext): Promise<HTMLE
     catch (error) { status.textContent = humanError(error).text; }
     finally { busy = false; }
   };
-  await refresh();
+  // An offline VPS must not hold up local Settings, especially SSH return.
   const poll = async () => {
     if (!box.isConnected) return;
     if (!busy) await refresh();
     window.setTimeout(() => void poll(), 3000);
   };
-  window.setTimeout(() => void poll(), 3000);
+  void refresh().then(() => window.setTimeout(() => void poll(), 3000));
   if (context.host?.platform === "windows") {
     const block = context.saved.computer as Record<string, unknown> | undefined;
     const remote = (block?.remote || {}) as Remote;

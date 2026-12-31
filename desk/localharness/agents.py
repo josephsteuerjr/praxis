@@ -704,6 +704,16 @@ def _create_locked(base_dir: Path, name: str, *, brain_from_base: bool,
         donor = next(agent for agent in others if agent.base)
         reference = reference_path(donor.tree, voice['tts_reference'], program=base_dir)
         cfg['voice'] = dict(voice, tts_reference=str(reference.resolve()))
+    # A new agent has neither the donor's account binding nor its permission
+    # to send audio. Keep both Codex lanes off until separately opted in.
+    if isinstance(voice, dict):
+        fresh = cfg['voice'] = dict(cfg['voice'])
+        fresh.pop('codex_enabled', None)
+        fresh.pop('codex_voice', None)
+        if fresh.get('voice') == 'codex':
+            fresh['speak'] = False
+        if fresh.get('recognition') == 'codex':
+            fresh['enabled'] = False
     cfg["port"] = free_port({a.port for a in others}, DESK_PORT + len(others))
     cfg["telegram"] = {"bot_token": "", "owner_id": int((root.get("telegram") or {}).get("owner_id") or 0)}
     # Тело — своя дверь у каждого: один порт моста на двоих означал бы, что

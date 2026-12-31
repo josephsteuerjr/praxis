@@ -227,6 +227,26 @@ assert not ml.hot_records('window')
 ''')
 
 
+def test_legacy_caption_without_archive_id_keeps_file_reader(profile):
+    tree, run = profile
+    run('''from localharness import transport
+desk = transport.Desk(tree, 'window', 'Owner', 'Window', ml)
+(tree/'media').mkdir()
+(tree/'media/test.txt').write_bytes(b'test')
+desk.archive('caption', outgoing=True, media_path='media/test.txt', media_kind='file')
+desk.life('caption', direction='out', actor=desk.agent_name, source_id='file-123')
+row = json.loads(next(ml.EVENTS_DIR.glob('*.jsonl')).read_bytes())
+assert row['source_id'] and not desk.rows()[0].get('source_id')
+ml._write_compact('window', {'summary':'past'}, tier=1, depth=1, source_events=[row['id']],
+                  source_compacts=[], event_count=1, continued=False, first_ts=row['ts'], last_ts=row['ts'])
+assert ml.rebuild_state('window')['frontier']
+assert start() is None
+assert memory_upgrade.status(tree,os.getpid())['state']=='failed'
+assert desk.rows()[0]['text'] == 'caption'
+assert (tree/'media/test.txt').read_bytes() == b'test'
+''')
+
+
 @pytest.mark.parametrize('bad', ['epoch/window.json', 'group_wakes.json'])
 def test_invalid_legacy_object_never_publishes_sql(profile, bad):
     tree, run = profile

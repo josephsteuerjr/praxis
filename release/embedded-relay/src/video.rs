@@ -85,6 +85,7 @@ fn decoder(name: &str) -> Command {
     for key in [
         "RELAY_CLIENT_KEY",
         "RELAY_API_KEY",
+        "PRAXIS_VOICE_KEY",
         "OPENAI_API_KEY",
         "FFREPORT",
     ] {

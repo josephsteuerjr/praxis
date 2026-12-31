@@ -15,6 +15,7 @@ JSON object on stdin; output is one JSON object on stdout.
 The archive lives in <installation>.return-<id>/, outside every archived root.
 A repeated snapshot returns the existing receipt while the fence still holds.
 """
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import fcntl
 import hashlib
@@ -29,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from localharness import carry_git, carry_payload, carry_scope  # noqa: E402
 from localharness.private_files import write_private  # noqa: E402
 import transfer_recover as ownership  # noqa: E402
+from transfer_recover import version  # noqa: E402
 
 FORMAT = 'helene.return.v1'
 
@@ -37,15 +39,22 @@ HOST_DATA = (
     ('.serverboot', 'ключ окна и надзор принадлежат серверу'),
     ('.channel', 'канал окна этого сервера'),
     ('.owner-stop', 'остановка владельцем относится к серверной копии'),
+    ('owner-stop.json', 'местный Stop остаётся на компьютере'),
     ('body', 'тело компьютера живёт на своей машине'),
     ('models', 'модели голоса — снаряжение машины, скачиваются заново'),
     ('.helene-component-pins.json', 'закрепления компонентов этой машины'),
     ('relay/logs', 'журналы серверного реле'),
     ('memory/.state/harness.lock', 'замок дерева серверного процесса'),
+    ('memory/.state/forks.service.lock', 'замок процесса Life'),
+    ('memory/.state/forks2.lease', 'замок процесса SQLite'),
     # A stopped server may still have committed pages in the WAL. Keep them
     # with the database; the target rebuilds the host-specific shared index.
     ('memory/.state/forks2.sqlite3-shm', 'временный индекс журнала SQLite этого сервера'),
     ('memory/.state/desk-token', 'ключ окна сервера'),
+    ('memory/.secrets/helene-codex-voice-ipc', 'ключ местного голосового процесса'),
+    ('memory/.control/desktop-session.json', 'сеанс окна принадлежит компьютеру'),
+    ('memory/.control/desktop-session.lock', 'замок сеанса принадлежит компьютеру'),
+    ('memory/.control/desktop-update-request.json', 'задание обновления принадлежит компьютеру'),
     ('memory/.state/body.json', 'привязка тела сервера'),
     ('memory/.state/phone-access', 'туннель и кнопка Mini App сервера'),
     ('memory/.state/server-transfer.json', 'квитанция переноса ведётся на компьютере'),
@@ -57,22 +66,27 @@ HOST_DATA = (
 
 def installation(row):
     root = ownership.canonical(row)
-    if not (root / 'helene.json').is_file():
+    if not (root / 'helene.json').is_file() or (root / 'helene.json').is_symlink():
         raise ValueError('installation is missing')
     if not ownership.claimed(row, root):
         raise ValueError('installation ownership mismatch')
+    ownership.require_import(row, root)
+    # Docker mounts *these* host paths. Do not copy a different profile if a
+    # config points outside them, or resembles an absolute in-container path.
+    config = root / 'helene.json'
+    roots = carry_scope.configured_roots(config, carry_scope.read_config(config))
+    if roots != {'data': root / 'data', 'code': root / 'tree', 'application': root / 'app'}:
+        raise ValueError('Папки агента не совпадают с установкой на сервере.')
+    if not (root / 'data/memory').is_dir():
+        raise ValueError('На сервере нет памяти перенесённого агента.')
     return root
-
-
-def version(root):
-    try:
-        return str(json.loads((root / 'helene-build.json').read_text(encoding='utf-8')).get('version') or '')
-    except (OSError, ValueError):
-        return ''
 
 
 def scope(row):
     root = installation(row)
+    ownership.owned(row, root, returning=True)
+    if not version(root):
+        raise ValueError('Версия серверной установки не подтверждена.')
     found = carry_scope.discover(root / 'helene.json')
     for item in found['roots']:
         # Counts and problems only: listing every file name is neither needed nor private.
@@ -144,7 +158,9 @@ def _plan_roots(root, plan, found, row=None, stage=None):
     pristine = root / 'pristine'
     if pristine.is_dir() and not pristine.is_symlink():
         roots['pristine'] = pristine
-    left = departure(root, row, stage) if row is not None and stage is not None else None
+    # Once the updater has replaced the release the old desktop kit is no
+    # longer a merge base. A platform change is not a user edit.
+    left = departure(root, row, stage) if row and row.get('version') == current and stage is not None else None
     if left is not None:
         roots['departure'] = left
     known = {os.path.normcase(str(Path(item['path']).resolve())): item for item in found['projects']}
@@ -186,6 +202,10 @@ def _exclusions(roots):
     for name, path in roots.items():
         links.extend((name, link) for link in carry_scope.inventory(path)['links'])
     for name, link in links:
+        if name == 'data' and (link['path'] in ('memory', 'memory/.state', 'memory/.control')
+                               or link['path'].startswith(('memory/.state/forks', 'memory/.state/epoch',
+                                                          'memory/.control/profile-identity.json'))):
+            raise ValueError('Ссылка вместо памяти Life или идентификатора агента. Проверь данные на сервере.')
         if excluded(name, link['path']):
             continue
         if not link['target']:
@@ -214,43 +234,64 @@ def _stage(root, plan):
     return stage
 
 
+@contextmanager
+def _cold(root):
+    """Also exclude offline maintenance. Never create an enrollment marker."""
+    state = root / 'data/memory/.state'
+    if state.resolve() != state:
+        raise ValueError('linked Life state')
+    with ExitStack() as stack:
+        for name in ('forks.service', 'forks2.lease'):
+            try:
+                fd = os.open(state / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def snapshot(row, plan):
-    root = installation(row)
-    stage = _stage(root, plan)
-    receipt_path = stage / 'snapshot.json'
-    fd = os.open(root / '.install.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    root = ownership.canonical(row)
+    with ownership.exclusive(row, root) as installed:
+        if not installed or installation(row) != root:
+            raise ValueError('installation ownership mismatch')
         if not ownership.fenced(row, root):
             raise ValueError('the server copy is not fenced for return')
-        identities = ownership.owned(row, root)
+        identities = ownership.owned(row, root, returning=True)
         if not ownership.stopped(identities):
             raise ValueError('the server copy is running')
-        decisions = plan.get('projects') or []
-        if receipt_path.exists():
-            receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-            archive = Path(receipt['archive'])
-            if receipt.get('projects') == decisions and archive.is_file():
-                with archive.open('rb') as stream:
-                    if carry_payload.checks.file_sha256(stream) == receipt['sha256']:
-                        return {**receipt, 'ok': True, 'reused': True}
-        found = carry_scope.discover(root / 'helene.json')
-        config, roots, current = _plan_roots(root, plan, found, row, stage)
-        exclusions = _exclusions(roots)
-        git = carry_git.plan(roots)
-        metadata = {'format': FORMAT, 'transfer_id': row['id'], 'return_id': plan['return_id'],
-                    'version': current, 'config': config, 'git': git['worktrees'],
-                    'roots': {name: str(path) for name, path in git['roots'].items()},
-                    'unavailable': found['unavailable']}
-        result = carry_payload.create(stage / 'payload.zip', git['roots'], exclusions=exclusions, metadata=metadata)
-        receipt = {'format': FORMAT, 'archive': result['archive'], 'sha256': result['sha256'],
-                   'bytes': (stage / 'payload.zip').stat().st_size, 'integrity': result['integrity'],
-                   'roots': result['roots'], 'links': result['links'], 'exclusions': exclusions,
-                   'version': current, 'stopped': identities, 'projects': decisions}
-        write_private(receipt_path, (json.dumps(receipt, ensure_ascii=False) + '\n').encode())
-        return {**receipt, 'ok': True, 'reused': False}
-    finally:
-        os.close(fd)
+        with _cold(root):
+            return _snapshot(root, row, plan, identities)
+
+
+def _snapshot(root, row, plan, identities):
+    stage = _stage(root, plan)
+    receipt_path = stage / 'snapshot.json'
+    archive = stage / 'payload.zip'
+    current = version(root)
+    if not current:
+        raise ValueError('Версия серверной установки не подтверждена.')
+    binding = {'format': FORMAT, 'transfer_id': row['id'], 'return_id': plan['return_id'],
+               'archive_sha': row['archive_sha'], 'version': current, 'projects': plan.get('projects') or []}
+    if receipt_path.exists() and not receipt_path.is_symlink():
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        if (all(receipt.get(k) == v for k, v in binding.items()) and receipt.get('archive') == str(archive)
+                and archive.is_file() and not archive.is_symlink() and archive.stat().st_size == receipt.get('bytes')):
+            with archive.open('rb') as stream:
+                if carry_payload.checks.file_sha256(stream) == receipt['sha256']:
+                    return {**receipt, 'ok': True, 'reused': True}
+    found = carry_scope.discover(root / 'helene.json')
+    config, roots, current = _plan_roots(root, plan, found, row, stage)
+    exclusions = _exclusions(roots)
+    git = carry_git.plan(roots)
+    metadata = {**binding, 'config': config, 'git': git['worktrees'],
+                'roots': {name: str(path) for name, path in git['roots'].items()},
+                'unavailable': found['unavailable']}
+    result = carry_payload.create(archive, git['roots'], exclusions=exclusions, metadata=metadata)
+    receipt = {**binding, **result, 'bytes': archive.stat().st_size, 'exclusions': exclusions, 'stopped': identities}
+    write_private(receipt_path, (json.dumps(receipt, ensure_ascii=False) + '\n').encode())
+    return {**receipt, 'ok': True, 'reused': False}
 
 
 def main():

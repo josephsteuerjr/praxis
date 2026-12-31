@@ -59,7 +59,7 @@ def selected(old,new):
             and choice.get('new')==str(Path(new).resolve()))
 
 
-def choose(old,new):
+def choose(old,new,*,by='window'):
     old,new=roots(old,new)
     from .update_source import choice_path
     previous=read(choice_path(new))
@@ -67,7 +67,7 @@ def choose(old,new):
         raise ValueError('Another source policy is already selected for this update')
     if not previous:
         write(choice_path(new),{'format':'helene-source-choice.v1','old':str(old),'new':str(new),
-            'mode':'clean','by':'window','at':time.time(),'clean_switch':FORMAT})
+            'mode':'clean','by':by,'at':time.time(),'clean_switch':FORMAT})
     return previous
 
 
@@ -130,7 +130,7 @@ def _previous_preparation(new,*,refresh=False):
     return {}
 
 
-def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,refresh=False):
+def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,refresh=False,seed_adoption=False):
     """Bind configurations and permanent dependencies without reading programme bytes."""
     from .app_migration import discover
     from .essential_backup import configs
@@ -139,9 +139,12 @@ def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,ref
     from .private_files import write_private
     from .program_state import hidden
     from .python_source_updater import prepared_install_path
-    old,new=roots(old,new);choose(old,new)
+    old,new=roots(old,new);choose(old,new,by='seed' if seed_adoption else 'window')
     previous=_previous_preparation(new,refresh=refresh)
     prepared=identity(old,new,previous) if previous.get('format')==FORMAT else None
+    if prepared and refresh:seed_adoption=bool(prepared['note'].get('seed_adoption'))
+    if seed_adoption and previous and not (prepared and prepared['note'].get('seed_adoption')):
+        raise ValueError('Another update already owns this installation')
     if prepared and not refresh:return prepared
     if refresh and not prepared:raise ValueError('Settings refresh requires an existing clean preparation')
     if prepared:previous={}
@@ -299,13 +302,21 @@ def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,ref
         'normal_python_update':True,'source_policy':'clean','source_layout':'shipped-tree',
         'installation_flow':'clean-folder-switch','clean_switch':FORMAT,'remove_old':True,
         'old_directory_identity':directory_identity(old)}
+    if seed_adoption:
+        note.update(seed_adoption=True,remove_old=False)
     value={'format':FORMAT,'old':str(old),'new':str(new),'note':note,'moves':reduced,
         'legacy_components':legacy_components,'data_pin_updates':data_pin_updates,'empty_data':empty_data,
         'progress':prepared.get('progress','') if prepared else str(getattr(progress,'path','')) if progress else ''}
     if prepared:
         for key in ('data_home','data_paths','old_data_paths','old_directory_identity'):
             if note[key]!=prepared['note'][key]:raise ValueError('Selected profile binding changed since clean preparation')
-        for key in ('moves','legacy_components','empty_data'):
+        # 3.9 discovered implicit backups after voice/webview. Require the
+        # same pairs and multiplicities, retaining the original receipt order.
+        def move_key(row):return row['source'],row['target']
+        if sorted(reduced,key=move_key)!=sorted(prepared['moves'],key=move_key):
+            raise ValueError('Retained data binding changed since clean preparation')
+        value['moves']=prepared['moves']
+        for key in ('legacy_components','empty_data'):
             if value[key]!=prepared.get(key,[]):raise ValueError('Retained data binding changed since clean preparation')
     # Only small selected settings are refreshed after the old owner is quiet.
     # The startup caller retains the incoming preimages before requesting it.
@@ -318,8 +329,8 @@ def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,ref
         if (old/name).is_file():
             write_private(new/name,(old/name).read_bytes())
             hidden(new/name)
-    write(new/'python-migration.json',note)
     write(prepared_install_path(new),value)
+    write(new/'python-migration.json',note)
     if progress:progress.phase('prepared',preparation_completed=True,clean_switch=True)
     return value
 
@@ -412,6 +423,61 @@ def _peer_births(value, *, restore=False):
             write(target,dict(ticket,tree=str(selected)))
 
 
+def attic_paths(root,programs=()):
+    """Archives below a deletion root, including a portable outer wrapper."""
+    root=Path(root)
+    paths={root/'agents-attic',root/'_state/attic'}
+    for raw in programs:
+        member=Path(raw)
+        if not member.is_relative_to(root):raise ValueError('Receipt leaves retirement container')
+        paths.add(member/'agents-attic')
+        if member!=root:paths.add(member.parent/'_state/attic')
+    return sorted(paths)
+
+
+def preserve_attics(sources,new,retiring,*,data=None):
+    """3.9 archived whole agents inside OLD, outside its prepared moves.
+
+    Publish a complete verified directory beside removed peers. Never change
+    the handoff binding or consume the source: both rollback and a retry after
+    interrupted cleanup must still work, even with an older helper's sidecar.
+    """
+    import hashlib,json,tempfile
+    from .first_start import plain as checked
+    from .first_start_assets import snapshot,copy_asset
+    from .portable_profile import peer_root
+    saved={}
+    for source in sources:
+        try:source.lstat()
+        except FileNotFoundError:continue
+        source=checked(source)
+        expected=snapshot(source)
+        if expected['kind']!='directory':raise NotADirectoryError(str(source))
+        key=hashlib.sha256(json.dumps([str(source),expected],sort_keys=True).encode()).hexdigest()
+        dest=checked(peer_root(data)/'removed'/('legacy-'+key))
+        for root in retiring:_outside(dest,checked(root),checked(new))
+        if not dest.exists():
+            dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=dest.parent,prefix='.attic-') as work:
+                staged=Path(work)/'agents-attic'
+                copy_asset(source,staged,expected)
+                staged.rename(dest)
+        if snapshot(dest)!=expected or snapshot(source)!=expected:
+            raise ValueError('Retained agent archive differs: '+str(source))
+        saved[str(source)]=str(dest)
+    return saved
+
+
+def _move_retained(value,source,target,*,restore=False):
+    # Private adoption revalidates the primary directory's original inode.
+    # shutil.move may silently copy/delete after *any* failed rename.
+    note=value['note']
+    move=(os.rename if note.get('seed_adoption') and Path(note['old_data_paths'][0]).is_relative_to(source)
+          else shutil.move)
+    if restore:source,target=target,source
+    move(wide(source),wide(target))
+
+
 def relocate(old,new,value):
     """The old process has exited; rename internal state into permanent storage."""
     identity(old,new,value)
@@ -436,6 +502,9 @@ def relocate(old,new,value):
             'clean_version':read(new/'python-app.json').get('version'),
             'clean_directory_identity':directory_identity(new),
             'clean_handoff':relocation_binding(value),'clean_pins':pins}
+    # Fail before any move if the archive cannot be retained. Seed adoption
+    # also needs this: even though it never deletes OLD, its ZIP is disposable.
+    preserve_attics(attic_paths(old),new,[old])
     write(receipt(new),intent)
     value['_relocation_started']=True
     for path in value.get('empty_data',[]):plain(path).mkdir(parents=True,exist_ok=True)
@@ -444,7 +513,7 @@ def relocate(old,new,value):
         if source.exists() and target.exists():raise ValueError('Retained data destination already exists')
         if source.exists():
             target.parent.mkdir(parents=True,exist_ok=True)
-            shutil.move(wide(source),wide(target))
+            _move_retained(value,source,target)
         elif not target.exists():raise ValueError('Retained data is missing from both locations')
     for row in value.get('data_pin_updates',[]):write(row['path'],row['after'])
     _peer_births(value)
@@ -469,7 +538,7 @@ def restore(value):
     for row in reversed([*value.get('moves',[]),*value.get('legacy_components',[])]):
         source,target=plain(row['source']),plain(row['target'])
         if target.exists() and not source.exists():
-            source.parent.mkdir(parents=True,exist_ok=True);shutil.move(wide(target),wide(source))
+            source.parent.mkdir(parents=True,exist_ok=True);_move_retained(value,source,target,restore=True)
     for row in value.get('data_pin_updates',[]):write(row['source_path'],row['before'])
     _peer_births(value,restore=True)
 
@@ -504,10 +573,40 @@ def rebind_job(args,value,*,reverse=False):
         bound['path']=str(target);write(reference,bound)
 
 
+def finish_adoption(new,note):
+    """The new private generation owns the UI, not the former ZIP's files.
+
+    This is not an updater trial. Confirm the working copy directly, even
+    for a stopped control window, without scheduling a retirement worker.
+    """
+    from . import portable_seed, migration_lifecycle, login_migration
+    from .package_notice import clean_handoff
+    old,new=roots(note['old_root'],new)
+    if (note.get('remove_old') is not False or portable_seed.previous(new)!=old
+            or not clean_handoff(new,note,read(new/'python-app.json').get('version'))):
+        raise ValueError('Private startup does not match the selected handoff')
+    note.update(state='completed',retirement={'old_folder_removed':False,'clean_switch':True},cleanup_errors=[])
+    write(new/'python-migration.json',note)
+    try:
+        if old.exists():
+            if directory_identity(old)!=note.get('old_directory_identity'):
+                raise ValueError('Former programme was replaced; shortcuts not changed')
+            note['integrations']=migration_lifecycle.cleanup_installation(old,new)
+            note['cleanup_errors'].extend(note['integrations'].get('retained') or [])
+        note['login_migration']=login_migration.commit(new)
+        note['shortcuts']=migration_lifecycle.install_shortcuts(new,desktop_only=True)
+    except (OSError,ValueError,RuntimeError) as exc:
+        note['cleanup_errors'].append(str(exc))
+    if note['cleanup_errors']:note['state']='retirement_incomplete'
+    write(new/'python-migration.json',note)
+    return note
+
+
 def finish(old,new,note,*,stopped=lambda:False):
     """Retire exactly the explicitly replaced programme after one startup ack."""
     old,new=roots(old,new)
     if (note.get('clean_switch')!=FORMAT or note.get('source_policy')!='clean' or not note.get('startup_proof')
+            or note.get('seed_adoption') or note.get('remove_old') is False
             or note.get('id')!=read(new/'python-migration.json').get('id')
             or note.get('old_root')!=str(old) or note.get('new_root')!=str(new)):
         raise ValueError('Clean retirement lacks its selected new application startup')
@@ -528,6 +627,15 @@ def finish(old,new,note,*,stopped=lambda:False):
     from . import migration_lifecycle
     if os.name=='nt':migration_lifecycle.quiescent(old)
     else:migration_lifecycle.quiescent(old,successor=(new,note))
+    from .clean_startup import require_current_settings,retain_legacy_settings,_settings_snapshot
+    partial=note.get('state') in ('retiring_old','retirement_incomplete','completed')
+    settings=require_current_settings(old,new,note,partial=partial) if old.exists() else None
+    # Startup alone is revocable. Only the cutover owner can now publish
+    # the successor, before any removal or irreversible OS integration.
+    from . import portable_seed
+    if stopped():raise InterruptedError('Owner stopped before clean update commit')
+    if not portable_seed.activate(new,previous=old) and portable_seed.managed(old):
+        raise ValueError('Private update would retire the active working copy')
     note['state']='retiring_old';write(new/'python-migration.json',note)
     note['integrations']=migration_lifecycle.cleanup_installation(old,new)
     from .login_migration import commit
@@ -548,7 +656,23 @@ def finish(old,new,note,*,stopped=lambda:False):
     if old.exists():
         from .program_state import release_wrapper_id
         wrapper=release_wrapper_id(old)
-        shutil.rmtree(wide(old),onerror=readonly)
+        saved=preserve_attics(attic_paths(old),new,[old])
+        if saved:
+            note.setdefault('retained_attics',{}).update(saved)
+        if settings is None:
+            settings=retain_legacy_settings(old,new,note)
+        if saved or note.get('retained_settings'):
+            write(new/'python-migration.json',note)
+        # A late observer saves through this same fence. Its kernel lock
+        # lives outside OLD and therefore does not block Windows removal.
+        from .config_transaction import transaction
+        with transaction(old/'window-preferences.json'):
+            if stopped():raise InterruptedError('Owner stopped before old programme retirement')
+            if directory_identity(old)!=note.get('old_directory_identity'):
+                raise ValueError('The selected former programme directory was replaced')
+            if _settings_snapshot(old)!=settings:
+                raise ValueError('Previous settings changed during retirement; both installations retained')
+            shutil.rmtree(wide(old),onerror=readonly)
         if wrapper and not old.exists() and old.parent.exists() and directory_identity(old.parent)==wrapper:
             try:old.parent.rmdir()
             except OSError:pass  # A nonempty or locked wrapper stays, never recursively delete it.
@@ -604,6 +728,13 @@ def run(args,value,report,stopped):
             current=read(new/'python-migration.json')
             if current.get('id')==note['id'] and current.get('startup_proof'):
                 current['cleanup_errors']=[type(exc).__name__+': '+str(exc)]
+                if current.get('state')=='new_app_started':
+                    # The private pointer may not have been published. Retry
+                    # from NEW's acknowledgement, never claim a cutover here.
+                    write(new/'python-migration.json',current)
+                    report('failed',error=str(exc),effect='unconfirmed')
+                    _job_report(args,'attention',error=str(exc),result={'effect':'unconfirmed'})
+                    raise
                 # Keep the cleanup retry cursor. Acknowledging startup alone
                 # cannot publish an update: the launch loop can still roll back.
                 current['cleanup_committed']=note['id']
@@ -625,6 +756,11 @@ def run(args,value,report,stopped):
     migration_lifecycle.stop(old);migration_lifecycle.quiescent(old)
     launched=False
     try:
+        from .clean_startup import _refresh_settings, _relocation_snapshot
+        if not _relocation_snapshot(old,new,value):
+            # The observer can still have saved a draft while OLD was closing.
+            value=_refresh_settings(old,new,value)
+        if stopped():raise InterruptedError('Owner stopped before clean application startup')
         relocate(old,new,value)
         rebind_job(args,value)
         if stopped():raise InterruptedError('Owner stopped before clean application startup')
@@ -660,7 +796,7 @@ def run(args,value,report,stopped):
 def start_retirement(program,*,owner=None):
     """A manually opened clean archive retires its known old owner after UI ack."""
     program=plain(program);note=read(program/'python-migration.json')
-    if note.get('clean_switch')!=FORMAT or not note.get('app_retirement'):return None
+    if note.get('clean_switch')!=FORMAT or not note.get('app_retirement') or note.get('seed_adoption'):return None
     if note.get('state')=='completed':return {'started':False,'completed':True,'clean_switch':True}
     with _RETIREMENT_LOCK:
         existing=_RETIREMENTS.get(str(program))
@@ -688,7 +824,8 @@ def start_retirement(program,*,owner=None):
             except Exception as exc:
                 current=read(program/'python-migration.json')
                 if current.get('id')==note['id']:
-                    current.update(state='retirement_incomplete',cleanup_errors=[type(exc).__name__+': '+str(exc)])
+                    if current.get('state')=='retiring_old':current['state']='retirement_incomplete'
+                    current['cleanup_errors']=[type(exc).__name__+': '+str(exc)]
                     write(program/'python-migration.json',current)
         thread=threading.Thread(target=work,name='clean-update-retirement',daemon=True)
         _RETIREMENTS[str(program)]=thread;thread.start()

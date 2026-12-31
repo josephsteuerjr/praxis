@@ -60,7 +60,13 @@ def build(source,output,*,version,arch,relay):
             write(name,(source/'desk/installer'/name).read_bytes())
     write('THIRD-PARTY.md',(source/'desk/installer/THIRD-PARTY.md').read_bytes())
     for name in ('praxis-relay-headless','LICENSE','LICENSE-APACHE','NOTICE','BUILD-PASSPORT.json','source.zip','README.md'):
-        if (relay/name).is_file():write('relay-product/'+name,(relay/name).read_bytes(),0o755 if name=='praxis-relay-headless' else 0o644)
+        if not (relay/name).is_file():continue
+        data, mode = (relay/name).read_bytes(), 0o755 if name=='praxis-relay-headless' else 0o644
+        write('relay-product/'+name, data, mode)
+        # Old updaters replace server/ but leave the original relay-product mount.
+        # A later local rebuild needs the same binary as the new image.
+        if name not in ('source.zip', 'README.md'):
+            write(f'server/relay-linux-{arch}/'+name, data, mode)
     write('helene.json',(source/'desk/server/helene.server.json').read_bytes())
     for name in ('data','components','component-store','component-state'):(output/name).mkdir(exist_ok=True)
     target='linux-'+arch

@@ -1,5 +1,5 @@
 {
-  "version": "3.9.0",
+  "version": "3.10.0",
   "platform_notes": {
     "linux": {
       "runtime": {
@@ -272,6 +272,42 @@
       }
     },
     {
+      "id": "life_upgrade",
+      "title": "Life. По доступным признакам отличи подготовку индекса SQLite от его активации. Процент не подтверждает переход. Копия life-before-sql*.zip сохраняет исходные записи Life, а не весь профиль. Не переключай режим. Если он неясен, укажи `unverified` и причину.",
+      "titles": {
+        "en": "Life. Distinguish SQLite index preparation from activation using available evidence. Progress alone does not prove a switch. A life-before-sql*.zip backup covers Life originals, not the entire profile. Do not switch modes. If the mode is unclear, report `unverified` and explain why.",
+        "fr": "Life. Distingue la préparation de l’index SQLite de son activation à partir des éléments disponibles. Le pourcentage ne prouve pas la bascule. Une sauvegarde life-before-sql*.zip couvre les originaux de Life, pas tout le profil. Ne change pas de mode. Si le mode reste incertain, indique `unverified` et précise pourquoi.",
+        "zh": "Life。根据已有证据区分 SQLite 索引的准备和启用。进度百分比不代表已经切换。life-before-sql*.zip 备份的是 Life 原始记录，而非整个配置及其数据。不要切换模式。无法确定模式时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "working_copy",
+      "title": "По описанию запуска отличи чистую распаковку ZIP от рабочей установки. В старой установке могут остаться настройки и данные. Ничего не удаляй и не раскрывай пути или ключи. Без подтверждения разделения укажи `unverified` и причину.",
+      "titles": {
+        "en": "Use the startup documentation to distinguish a fresh ZIP extraction from the working installation. Older installations may still contain settings and data. Do not delete anything or disclose paths or keys. Without evidence of separation, report `unverified` and explain why.",
+        "fr": "D’après la documentation de démarrage, distingue le dossier d’un ZIP fraîchement décompressé de l’installation de travail. Une ancienne installation peut encore contenir des réglages et des données. Ne supprime rien et ne révèle aucun chemin ni aucune clé. Sans preuve de séparation, indique `unverified` et précise pourquoi.",
+        "zh": "根据启动说明区分全新解压的 ZIP 目录和实际运行的安装目录。旧安装目录中可能仍有设置和数据。不要删除任何内容或透露路径、密钥。没有证据表明目录已分开时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "server_transfer",
+      "title": "По описаниям проверь совместимость helene.carry.v2, перенос на VPS и обратно, обновление сервера и сохранение Stop. Не подключайся к серверу и не запускай операции. Без доказательств работы укажи `unverified` и причину.",
+      "titles": {
+        "en": "From descriptions, check helene.carry.v2 compatibility, transfers to and from a VPS, server updates and preservation of Stop. Do not connect to a server or start operations. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "D’après les descriptions, vérifie la compatibilité avec helene.carry.v2, les transferts aller-retour vers un VPS, les mises à jour du serveur et le maintien de Stop. Ne te connecte à aucun serveur et ne lance aucune opération. Sans preuve du fonctionnement, indique `unverified` et précise pourquoi.",
+        "zh": "根据说明检查 helene.carry.v2 的兼容性、与 VPS 之间的双向迁移、服务器更新和 Stop 状态的保留。不要连接服务器或启动操作。没有实际运行的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
+      "id": "relay_speech",
+      "title": "Relay 1.6.0. По локальным описаниям проверь сведения о размере контекста и раздельный выбор Codex для распознавания (STT) и синтеза (TTS) в окне и Mini App. Не включай голос и не отправляй запросы. Без подтверждения работы укажи `unverified` и причину.",
+      "titles": {
+        "en": "Relay 1.6.0. Check local descriptions for model context sizes and separate Codex choices for transcription (STT) and speech synthesis (TTS) on desktop and in the Mini App. Do not enable voice or send requests. Without evidence of behavior, report `unverified` and explain why.",
+        "fr": "Relay 1.6.0. Dans les descriptions locales, vérifie la taille de contexte des modèles et le choix indépendant de Codex pour la transcription (STT) et la synthèse vocale (TTS) sur ordinateur et dans la Mini App. N’active pas la voix et n’envoie aucune requête. Sans preuve du fonctionnement, indique `unverified` et précise pourquoi.",
+        "zh": "Relay 1.6.0。查阅本地说明，检查模型上下文长度信息以及桌面窗口和 Mini App 中能否分别选择 Codex 进行语音识别（STT）和语音合成（TTS）。不要启用语音或发送请求。没有实际运行的证据时，标为 `unverified` 并说明原因。"
+      }
+    },
+    {
       "id": "compatibility",
       "title": "Проверь совместимость с местными правками и навыками. При чистой замене кода правки не переносятся автоматически.",
       "titles": {
@@ -283,11 +319,10 @@
   ],
   "current_goals": [
     "runtime",
-    "life_search",
-    "activity_sql",
-    "archive_search",
-    "window_return",
-    "forge_return",
+    "life_upgrade",
+    "working_copy",
+    "server_transfer",
+    "relay_speech",
     "compatibility"
   ]
 }

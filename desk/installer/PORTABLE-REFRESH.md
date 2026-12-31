@@ -2,8 +2,10 @@
 
 `portable_refresh.py` builds **a new ZIP**, not an installed directory. It replaces
 the former directory-copy refresh entry (no current callers in this tree). It
-never invokes a native compiler, migrates a profile, publishes, or qualifies GUI,
-model, voice, signed wrapper, startup or update behavior.
+never migrates a profile, publishes, or qualifies GUI, model, voice, signed
+wrapper, startup or update behavior. A macOS refresh builds the launcher on a
+matching Mac. For Windows supply a source-bound bootstrap if the donor is stale;
+`release/build.py` builds it when needed. Linux refreshes the shell launcher.
 
 ## Inputs and ownership
 
@@ -97,6 +99,16 @@ native dependency still needs an actual source-bound build and native acceptance
 this source-only refresh cannot supply that evidence.
 
 ## Consumer checks
+
+Release ZIPs from 3.10 carry `portable_seed` in `python-app.json`. Their first
+launch uses the full `python-package-files.json` inventory to populate a private
+working copy (see [Portable lifecycle](../PORTABLE-UPDATE.md)). The donor must
+not include private `.helene` receipts or agent registrations. On a disposable
+native runner, invoke the packaged launcher with `--prepare-only` to execute both
+launcher stages without opening a window. This writes the private installation,
+not an agent. Compare the extraction before/after, then re-open from a separate
+extraction to check the original working generation remains selected. This
+check cannot establish UI readiness, profile migration or update behavior.
 
 ```text
 python -m unittest discover -s desk/tests -p t_portable_refresh_230.py -v

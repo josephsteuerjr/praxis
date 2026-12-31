@@ -27,13 +27,15 @@ MUTABLE={
     'voice':('enabled','model','language','threads','keep_loaded','compute_type','beam_size',
              'tts_enabled','tts_provider','tts_model','tts_voice','tts_speed','tts_reference','tts_language',
              'tts_device','tts_speaker','speak','voice','fish_voice','fish_model','fish_delivery',
-             'recognition','video_audio','video_frames','long_audio'),
+             'recognition','video_audio','video_frames','long_audio','codex_enabled','codex_voice'),
     'owner_context':('messages','characters','tokens'),
     'self_review':('after_update','after_self_edit','depth','models','max_parallel','max_iters'),
 }
 
 def _scalar(field,value):
     if value is None:return True
+    if field in ('codex_enabled','speak','long_audio','video_audio'):return type(value) is bool
+    if field=='video_frames':return type(value) is int and 1<=value<=12
     if field in ('enabled','network','status_message','keep_loaded','pinned','session0','firewall','tts_enabled'):
         return type(value) is bool
     if field in ('owner_id','api_id'):return type(value) in (str,int)

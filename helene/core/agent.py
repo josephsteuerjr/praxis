@@ -7112,6 +7112,15 @@ def tool_send_media(path: str, kind: str, caption: str = "", voice_note: bool = 
     return _stage_turn_media(p, kind=kind, caption=caption, voice_note=voice)
 
 
+def _speech_author(framework, model, observation):
+    """Evidence for the application voice adapter, not model-supplied arguments."""
+    if (framework == 'openai' and isinstance(model, str) and isinstance(observation, dict)
+            and observation.get('served_model') == model
+            and type(observation.get('speech_relay_port')) is int):
+        return model, observation['speech_relay_port']
+    return None
+
+
 @frame_language.pinned
 def tool_speak(text: str, caption: str = "") -> str:
     """Озвучить короткий текст женским голосом и отложить аудио до общего guard."""
@@ -17392,6 +17401,12 @@ class _AgentResumeRuntime:
                 "args": dict(call_input), "side_effect": bool(side_effect),
                 "replay": replay_basis, "idempotency_key": idempotency_key,
             }
+            if isinstance(self, _AgentHandRuntime):
+                execution['_speech_author'] = self.outer.get('_speech_author')
+            elif (plan := getattr(self, 'plan', None)) is not None:
+                saved = getattr(plan, 'model_output', None) or {}
+                execution['_speech_author'] = _speech_author(
+                    saved.get('framework'), saved.get('model'), saved.get('provider_observation'))
             if closing is not None:
                 execution["_linked_end"] = closing
                 execution["model_request"] = {"tool": "end_turn", "args": closing["raw"]}
@@ -21164,6 +21179,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 "args": dict(call_input),
                 "side_effect": bool(side_effect),
                 "idempotency_key": idempotency_key,
+                "_speech_author": _speech_author(getattr(resp, 'framework', ''), getattr(resp, 'model', ''),
+                                                  getattr(resp, 'provider_observation', None)),
                 **_tool_request_projection(original_call, tools or [], b['name'], call_input),
             }
             if closing is not None:

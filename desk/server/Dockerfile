@@ -36,7 +36,14 @@ RUN python server/prepare_requirements.py requirements.txt requirements-runtime.
 COPY app/ ./app/
 COPY tree/ ./tree/
 COPY helene-build.json ./helene-build.json
-COPY server/serverboot.py server/supervisor_policy.py server/emergency_stop.py ./server/
+COPY server/serverboot.py server/supervisor_policy.py server/emergency_stop.py server/updater/life_admission.py server/updater/image_relay.py ./server/
+
+# A daemon predating this update preserves the host's read-only relay-product
+# mount. Keep the executable tied to the image instead: code rollback selects
+# its previous generation, and neither restart nor rollback needs the network.
+RUN --mount=type=bind,source=.,target=/inputs chmod -R a+rX app tree server \
+    && python -B server/image_relay.py /inputs /opt/helene-pinned
+ENV HELENE_PINNED_RELAY=/opt/helene-pinned/relay-product/praxis-relay-headless
 
 
 ENV PYTHONUNBUFFERED=1 PYTHONUTF8=1 HELENE_HOST=0.0.0.0

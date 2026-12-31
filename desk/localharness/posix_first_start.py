@@ -102,6 +102,17 @@ def connect(root, path, *, places=None, progress=None):
     if agent_exists(places.data):raise ValueError('The current profile already contains an agent')
     selected=Places(common.plain(Path(path).expanduser()))
     if not selected.data.is_dir() or not agent_exists(selected.data):raise ValueError('Select an existing agent data folder')
+    from . import portable_seed, clean_startup
+    if portable_seed.managed(root):
+        with _guard(root,selected):
+            if portable_seed.connect_previous(root,selected.data) is not None:
+                # The selected profile's old installation also owns its peers,
+                # drafts and settings. Do not reconstruct just the primary.
+                with clean_startup.handoff(root) as admitted:
+                    current=Places.current(root)
+                    if not admitted or not ready(root,current):
+                        raise RuntimeError('Previous profile handoff is unconfirmed')
+                    return current
     prepare(root,places=selected,progress=progress)
     return selected
 

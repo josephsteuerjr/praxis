@@ -110,7 +110,7 @@ class SpeechJobs:
             self.thread=threading.Thread(target=self._loop,name='application-speech',daemon=True)
             self.thread.start()
 
-    def submit(self, text, caption, *, identity, run_id, chat_id):
+    def submit(self, text, caption, *, identity, run_id, chat_id, author=None):
         if not ipc.identity(identity) or not run_id or not chat_id:raise ValueError('Stable speech request and recipient required')
         if not isinstance(text,str) or not text.strip() or len(text)>4000:raise ValueError('Speech expects 1..4000 characters')
         if not isinstance(caption,str) or len(caption)>1024:raise ValueError('Speech caption exceeds 1024 characters')
@@ -118,6 +118,11 @@ class SpeechJobs:
         cfg=self.configuration()
         if self.closed.is_set() or ipc.blocked(self.tree) or (cfg.get('voice') or {}).get('speak') is not True:
             raise InterruptedError('Speech disabled or stopped')
+        if cfg['voice'].get('voice') == 'codex':
+            from .codex_speech import name, route
+            name(cfg['voice'].get('codex_voice'))
+            if author != route(cfg):
+                raise ValueError('Speech author not confirmed on this Relay')
         self.start()
         binding=_binding(run_id,chat_id,text,caption)
         with ipc._queue_lock(self.home):
@@ -185,7 +190,7 @@ class SpeechJobs:
                 owner=self.preflight(job) if self.preflight is not None else None
                 cfg=self._check(job)
                 job=self._update(job,status='generating',window_owner=owner,
-                                 provider='xtts' if _local(cfg) else None)
+                                 provider='xtts' if _local(cfg) else ('codex' if cfg['voice'].get('voice') == 'codex' else None))
             if job['status']=='prepared':
                 # A finished copy is independent of the old worker's lease.
                 from types import SimpleNamespace

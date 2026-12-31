@@ -121,18 +121,24 @@ def instructions():
 Extract the complete archive into a new folder, then open **helene.exe**.
 Python and the complete runtime are included.
 
-For a clean upgrade of an existing Python Hélène, the completed extraction is
-used directly: the application reconnects the existing data, opens the new
-version and removes the previous programme folder after its startup acknowledgement.
-There is no comparison of files in either programme folder and no five-minute
-trial. Save any source edits you want separately before choosing clean code.
+For fresh ZIPs from 3.10, the first launch makes a full working copy in
+`%USERPROFILE%\\.praxis-desktop\\windows-x86_64`. Allow space for that copy.
+Keep this directory: it contains settings, drafts, agent registrations and edits.
+`active.json` names the working folder inside it. Once the program has opened,
+the new extraction can be discarded. Another fresh ZIP opens the same working
+copy. Use Update in the app to change versions.
+
+Earlier configured folders are not disposable. For a first handoff from such a
+folder, the fresh archive uses upstream code, not a merge. Save your changes
+or use the old application's Preserve edits update before opening the archive.
+After switching, do not start the old copy, including from pinned shortcuts.
 
 The usual data home is:
 
     %USERPROFILE%\\Helene\\data
 
-Memory, conversations, credentials and settings are kept separately from the
-programme. Pinned Whisper and XTTS dependencies stay in their permanent store;
+Memory and conversations live in the data profile. Back up the profiles as
+well as the working copy. Pinned Whisper and XTTS stay in their permanent store;
 the updater reuses their small references instead of copying the weights.
 
 If there is no recognised Python owner, the first-start window connects existing

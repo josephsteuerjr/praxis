@@ -92,6 +92,7 @@ SKIP_PATHS = ("body/", "workspace/.fence/", "workspace/.tmp/",
               # принадлежат этому хосту и каналу, не агенту.
               ".serverboot/", ".channel/", "owner-stop.json",
               "relay/logs/", "memory/.state/harness.lock", "memory/.state/desk-token",
+              "memory/.secrets/helene-codex-voice-ipc/",  # Host IPC (including private token staging).
               "memory/.state/forks.service.lock", "memory/.state/forks2.lease",
               "memory/.state/body.json",
               "memory/.state/phone-access/", # tunnel binary, origin and menu lease belong to this host

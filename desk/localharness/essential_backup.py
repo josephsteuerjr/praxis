@@ -55,6 +55,10 @@ def _directory(source):
     for directory, dirs, files in walk(source, followlinks=False, onerror=failed):
         base = Path(directory)
         dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP and not (base / d).is_symlink())
+        if source.name == 'memory' and base == source / '.secrets':
+            # Dedicated host IPC (including any in-flight private staging),
+            # not a subscription login, Fish key or agent memory.
+            dirs[:] = [d for d in dirs if d != 'helene-codex-voice-ipc']
         for filename in sorted(files):
             path = base / filename
             if path.is_symlink() or filename.endswith((".pyc", ".log", ".lock")) or ".log." in filename:

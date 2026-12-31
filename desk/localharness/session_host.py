@@ -147,6 +147,21 @@ def _rpc(descriptor, action, args=None, *, timeout=30):
     return value['result']
 
 
+def invoke_timeout(command, args):
+    """Observer RPC only. The owner enforces individual VPS command timeouts.
+
+    Full transfers include unbounded archive I/O. A short observer timeout
+    falsely invites a second click while the first command is still running.
+    """
+    action = args.get('action')
+    if command == 'owner_control' and action == 'resume':
+        return 610
+    if (command == 'server_transfer' and action in ('run', 'recover-local', 'return', 'return-scope', 'transfer-scope')
+            or command == 'server_install' and action in ('install', 'connect', 'update')):
+        return None
+    return 180
+
+
 class SessionClient(Controller):
     """Compatibility-shaped client, never a second supervisor in the window."""
     def __init__(self, root, descriptor, event, origin='', agent='', browser_mode=False, *, session_job=''):
@@ -156,10 +171,13 @@ class SessionClient(Controller):
         self.browser_mode = browser_mode
         self.observer = secrets.token_hex(16)
         self._detached = threading.Event()
-        self._cursor = 0
-        self._request('attach', {'observer': self.observer, 'origin': origin,
-                                'agent': self.selected, 'browser_mode': bool(browser_mode),
-                                'pid': os.getpid(), 'birth': __import__('psutil').Process().create_time()})
+        attached = self._request('attach', {
+            'observer': self.observer, 'origin': origin,
+            'agent': self.selected, 'browser_mode': bool(browser_mode),
+            'pid': os.getpid(), 'birth': __import__('psutil').Process().create_time()})
+        # This window reads a fresh channel. Never replay a previous window's
+        # replace-window (e.g. the local channel from before a server move).
+        self._cursor = attached['cursor']
         self._events = threading.Thread(target=self._observe, name='helene-session-observer', daemon=True)
         self._events.start()
 
@@ -191,12 +209,14 @@ class SessionClient(Controller):
     def status(self):
         return self._request('status')
 
-    def channel(self):
+    def channel(self, *, program=False, bootstrap=False):
+        if program:
+            return self._request('program_channel', {'ready': bootstrap}, timeout=45)
         return self._request('channel')
 
-    def readiness(self, timeout=30, require_runner=False, agent=None):
+    def readiness(self, timeout=30, require_runner=False, agent=None, *, window=False):
         return self._request('readiness', {'agent': agent.id if agent is not None else self.selected,
-            'timeout': timeout, 'require_runner': require_runner}, timeout=max(5, timeout + 5))
+            'timeout': timeout, 'require_runner': require_runner, 'window': window}, timeout=max(5, timeout + 5))
 
     def refresh(self):
         return self._request('refresh')
@@ -204,7 +224,7 @@ class SessionClient(Controller):
     def invoke(self, command, args):
         result = self._request('invoke', {'command': command, 'arguments': args,
                                          'observer': self.observer},
-            timeout=610 if command=='owner_control' and args.get('action')=='resume' else 180)
+            timeout=invoke_timeout(command, args))
         if command == 'switch_agent' and isinstance(result, dict):
             self.selected = result['id']
         return result
@@ -488,9 +508,10 @@ class Host:
                 if not target.enabled or target.conflict:
                     raise ValueError('Agent unavailable')
                 # A phone observer never changes the native window selection.
-                if args.get('ready') is True:
-                    self.owner.readiness(agent=target)
-                return self.owner.channel()
+                bootstrap = args.get('ready') is True
+                if bootstrap:
+                    self.owner.admit_window(target)
+                return self.owner.channel(program=True, bootstrap=bootstrap)
             if action == 'attach':
                 origin = _origin(args['origin']) if args.get('origin') else ''
                 identity = str(args['observer'])
@@ -503,7 +524,9 @@ class Host:
                         'pid': args['pid'], 'birth': args['birth'],
                         'browser_mode': args.get('browser_mode') is True}
                     self.publish()
-                return {'generation': self.descriptor['generation'], 'pid': os.getpid()}
+                    # Registration and subscription share the event producer's lock.
+                    return {'generation': self.descriptor['generation'], 'pid': os.getpid(),
+                            'cursor': self.sequence}
             if action == 'detach':
                 with self.lock:
                     self.observers.pop(args.get('observer'), None)
@@ -525,6 +548,8 @@ class Host:
                 self.publish('owner-stopped' if owner_stop.stopped() else 'running')
                 return {'started': not owner_stop.stopped(), 'generation': self.descriptor['generation']}
             if action == 'readiness':
+                if args.get('window') is True and not args.get('require_runner'):
+                    return self.owner.admit_window(self.owner.current(), timeout=float(args.get('timeout', 30)))
                 return self.owner.readiness(timeout=float(args.get('timeout', 30)),
                     require_runner=args.get('require_runner') is True, agent=self.owner.current())
             if action == 'refresh':

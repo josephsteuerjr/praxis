@@ -177,7 +177,7 @@ class ServerSnapshot(unittest.TestCase):
                 return identity if args[4].endswith('helene$') else ''
             return json.dumps([{'Id': identity, 'State': {'Running': True},
                                 'Config': {'Labels': {'com.docker.compose.project': 'helene'}},
-                                'Mounts': [{'Source': str(self.install)}]}])
+                                'Mounts': [{'Source': str(self.install), 'Destination': '/opt/helene'}]}])
         with mock.patch.object(self.helper.ownership, 'command', running):
             with self.assertRaisesRegex(ValueError, 'running'):
                 self.helper.snapshot(self.row, self.plan())

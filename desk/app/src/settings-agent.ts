@@ -859,6 +859,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
     // фраза состояния сказать про него не может.
     note: () => noKeyNote + mode.note(),
     didSave(saved: Config) {
+      voice.didSave(saved);
       relayConnection.didSave();
       savedModelProvider = providerOf(saved);
       savedModelName = String(saved.model?.model || '').trim();
@@ -870,6 +871,8 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
       syncFastMode();
     },
     collect(out: Config): string {
+        const voiceError = voice.validate();
+        if (voiceError) return voiceError;
         out.model = keepBlock(out.model, { framework: "openai" });
         out.model.provider = provider;
         delete out.model.pinned;
@@ -937,7 +940,7 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
         const imageError = images.collect(out);
         if (imageError) return imageError;
         if (provider === "chatgpt") out.relay = keepBlock(out.relay, { key: out.model.key });
-        const audioRelay=voice.enabled() && ['auto','astra'].includes(String(draft.voice?.recognition));
+        const audioRelay=draft.voice?.codex_enabled === true || (voice.enabled() && ['auto','astra'].includes(String(draft.voice?.recognition)));
         if ((images.enabled() || audioRelay) && !String(out.relay?.key || "").trim()) {
           out.relay = keepBlock(out.relay, { key: keys.chatgpt || newRelayKey(), port: Number(relayBlock.port) || RELAY_PORT });
         }

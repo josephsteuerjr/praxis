@@ -443,6 +443,7 @@ pub fn python_interpreter() -> io::Result<PythonCommand> {
     }
     for candidate in candidates {
         let mut probe = std::process::Command::new(&candidate.program);
+        probe.env_remove("PRAXIS_VOICE_KEY");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -509,6 +510,7 @@ pub fn spawn_login_with_chatgpt(codex_home: &Path) -> std::io::Result<SpawnedLog
     let script_path = write_login_script_to_disk()?;
     let python = python_interpreter()?;
     let mut cmd = std::process::Command::new(&python.program);
+    cmd.env_remove("PRAXIS_VOICE_KEY");
     cmd.args(&python.args)
         .arg(script_path.as_os_str())
         .env("CODEX_HOME", codex_home)
@@ -553,6 +555,7 @@ pub async fn login_with_chatgpt(codex_home: &Path, capture_output: bool) -> std:
         .map_err(io::Error::other)??;
     let script_path = write_login_script_to_disk()?;
     let mut command = Command::new(&python.program);
+    command.env_remove("PRAXIS_VOICE_KEY");
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     command.args(&python.args).arg(script_path.as_os_str());

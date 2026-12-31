@@ -849,7 +849,11 @@ async def api_pair_telegram(request):
         raise web.HTTPForbidden(text="этот мини-апп открыт только владельцу агента")
     peer = request.transport.get_extra_info("peername") if request.transport else None
     got = await asyncio.to_thread(_tg_login, user, str(peer[0]) if peer else "")
-    response = _json({"key": got["key"], "agent": _agent_name(), "device": got["name"]})
+    paired = {"key": got["key"], "agent": _agent_name(), "device": got["name"]}
+    # serverboot owns a single channel, not a desktop session controller.
+    if os.environ.get('HELENE_SUPERVISOR') == 'serverboot':
+        paired['server_channel'] = True
+    response = _json(paired)
     response.headers['Cache-Control'] = 'no-store'
     response.set_cookie(COOKIE, got["key"], max_age=365 * 24 * 3600,
                         httponly=True, samesite="Lax",
@@ -913,6 +917,7 @@ class Call:
     local: bool            # запрос с этой машины (петля)
     role: str              # owner | device
     app: Any = None        # per-channel private services, never a global cross-agent relay
+    disconnected: Callable[[], bool] = lambda: False
 
 
 @dataclasses.dataclass
@@ -1641,11 +1646,7 @@ async def _r_log(c: Call):
 
 
 def _voice_config() -> dict:
-    """Только блок `voice` из helene.json — и ничего больше.
-
-    Канал не отдаёт наружу ключи никогда; читать конфиг целиком ради одной
-    ручки значило бы завести вторую дорогу к `model.key`.
-    """
+    """Only speech settings and, for opt-in Codex, the non-secret route fields."""
     path = readers.config_path()
     if path is None:
         return {}
@@ -1654,7 +1655,21 @@ def _voice_config() -> dict:
     except (OSError, ValueError):
         return {}
     block = raw.get("voice") if isinstance(raw, dict) else None
-    return {"voice": block if isinstance(block, dict) else {}, '_speech_epoch': path.stat().st_mtime_ns}
+    cfg = {"voice": block if isinstance(block, dict) else {}, '_speech_epoch': path.stat().st_mtime_ns}
+    if cfg['voice'].get('codex_enabled') is True:
+        for key, fields in [('model', ('model','framework','base_url')), ('relay', ('enabled','port'))]:
+            cfg[key] = {field: raw[key][field] for field in fields if field in (raw.get(key) or {})}
+    return cfg
+
+
+async def _r_codex_catalog(c: Call):
+    from deskd.codex_ui import request
+    return await request(c, preview=False)
+
+
+async def _r_codex_preview(c: Call):
+    from deskd.codex_ui import request
+    return await request(c, preview=True)
 
 
 async def _r_voice(c: Call):
@@ -1926,6 +1941,8 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/api/memory-fold/{room}", _r_fold_state),
     # Compaction belongs to the acting agent; no owner force-fold ingress.
     Route("GET", "/api/voice", _r_voice),
+    Route("GET", "/api/speech/codex", _r_codex_catalog),
+    Route("POST", "/api/speech/codex/preview", _r_codex_preview),
     Route("POST", "/api/voice/preview", _r_voice_preview),
     Route("POST", "/api/voice/fish-key", _r_voice_fish_key),
     Route("GET", "/api/voice/intent", _r_voice_intent),
@@ -1997,7 +2014,8 @@ def _http_handler(route: Route):
             body = await _json_body(request)
         call = Call(match=dict(request.match_info),
                     query={k: request.query.get(k) for k in request.query},
-                    body=body, local=_is_loopback(request), role=_role(request), app=request.app)
+                    body=body, local=_is_loopback(request), role=_role(request), app=request.app,
+                    disconnected=lambda: request.transport is None)
         result = await route.handler(call)
         if isinstance(result, web.StreamResponse):
             return result
@@ -2006,7 +2024,7 @@ def _http_handler(route: Route):
             # причину из тела ответа словами.
             return web.Response(status=result.status, text=result.error)
         response = _json(result)
-        if route.path.startswith((_remote_computer.PREFIX, '/api/forge/')) or route.path in ('/api/agenda', '/api/work-status'):
+        if route.path.startswith((_remote_computer.PREFIX, '/api/forge/', '/api/speech/')) or route.path in ('/api/agenda', '/api/work-status'):
             response.headers['Cache-Control'] = 'no-store'
         return response
     return handler

@@ -1,13 +1,28 @@
-# Portable Python lifecycle — owner decision, 30 October 2026
+# Portable Python lifecycle — release ZIPs from 3.10
 
-The application is its extracted folder. Agent data live in
-`%USERPROFILE%/Helene/data`, independently of application versions.
+Open the native launcher in a **fresh, complete** extraction. The first launch
+copies the package once to a writable installation in the user's home, under
+`.praxis-desktop/<target>/` (Linux adds `-debian` or `-fedora` to the target).
+Allow space for a full second copy. The relative `program` field in `active.json`
+selects the working generation. The original extraction is disposable after a
+successful start. An ordinary launch from **another clean ZIP** on the same
+target reopens this generation; it does not install an upgrade or downgrade.
+Use Update to change versions. If interrupted during the first copy, reopen the
+ZIP. Incomplete copies cannot be selected as working generations.
 
-Opening a fresh upstream archive adopts those data and runs that upstream.
-It does not reconcile authored source changes. Another Python application
-folder with a valid first-start receipt is preserved. Legacy native copies
-and migration remnants without a receipt follow the first-start retirement
-policy. A completed receipt makes subsequent starts ordinary starts.
+Do not delete the private installation: it contains settings, drafts, the agent
+roster, pending creation files and authored changes. Back it up alongside your
+profiles, including any independently selected data directories. Default primary
+data: `%USERPROFILE%/Helene/data` on Windows and `~/Helene` on macOS and Linux.
+
+This changes the original October 2026 rule that **the extraction itself** was
+the running program. Already configured installations and staged updates keep
+their existing lifecycle. Do not unpack over them or discard them as if they were
+new ZIPs. On first adoption from an identified prior Python installation the
+program starts with upstream code, not a merge, and keeps the previous folder;
+do not launch that former copy after the handoff. To carry authored changes
+forward, start Update from the old working installation instead. Legacy native
+installations without a receipt follow the first-start migration policy.
 
 Source reconciliation is available only through Update in the running old
 application. That old agent owns the work: compare Git base, authored source
@@ -21,7 +36,7 @@ confirmed operation by the admitted new tree. A living launcher, an elapsed
 wall timer or an open window alone is not proof. A failure or generation
 change invalidates the observation interval. Cleanup belongs only to this
 explicit in-app update and removes its old application and temporary work.
-Manual archive launches never acquire that cleanup authority.
+Manual launches from a disposable seed do not acquire that cleanup authority.
 
 Implementation status is recorded in the task checkpoint; this document is
 the accepted contract and does not itself assert qualification.

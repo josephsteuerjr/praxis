@@ -254,7 +254,7 @@ class Speaking(Ground):
         self.install_voice()
         said = voice.speech_state(self.tree, {"voice": {"speak": True}})
         marks = {one["id"]: one["installed"] for one in said["catalog"]}
-        self.assertEqual(marks,{'xtts':True,'fish':False})
+        self.assertEqual(marks,{'xtts':True,'fish':False,'codex':False})
 
 
 class Choosing(Ground):

@@ -336,6 +336,11 @@ def receipted_programs(container,places):
     return result
 
 
+def _agent_archive(path):
+    return (path.name.casefold()=='agents-attic' or
+            (path.name.casefold()=='attic' and path.parent.name.casefold()=='_state'))
+
+
 def data_sources(roots,configs,places):
     from .life_storage import require_unenrolled
     found={Path(row['tree']) for row in configs if Path(row['tree']).is_dir() and _data_allowed(Path(row['tree']),places)}
@@ -353,6 +358,8 @@ def data_sources(roots,configs,places):
         todo=[(root,0)]
         while todo:
             here,depth=todo.pop()
+            # A removed agent is neither the primary nor a merge candidate.
+            if _agent_archive(here):continue
             if agent_exists(here) and _data_allowed(here,places):
                 configured=any(Path(row['tree'])==here for row in configs)
                 if not configured and any((here/name).exists() for name in ('agent.py','llm.py','app','runtime')):
@@ -396,7 +403,9 @@ def guard_cleanup_data(candidates,places,admitted=()):
             here=plain(todo.pop())
             if any(here==source or here.is_relative_to(source) for source in admitted):continue
             memory=here/'memory'
-            if agent_exists(here) or (memory.is_dir() and any(memory.iterdir())):
+            # Even an unstarted agent's config and birth seed can be unique.
+            # Only a retirement owner retaining the archive may admit it.
+            if (_agent_archive(here) and any(here.iterdir())) or agent_exists(here) or (memory.is_dir() and any(memory.iterdir())):
                 reason='Найдены данные вне AppData/Program Files' if not _data_allowed(here,places) else 'Не определена структура прежних данных'
                 raise NativeValueError('first_cleanup_data', reason+': '+str(here)+'. Исходные файлы сохранены.', reason=str(reason), path=str(here))
             for child in here.iterdir():
@@ -979,12 +988,15 @@ def prepare(root,*,places=None,backend=None,progress=None):
         def handoff(old):
             clean_update.roots(old,root)
             value=clean_update.prepare(old,root,attached_data=target)
+            report({'stage':'stopping','label':'Завершаем прежнюю Hélène'})
+            backend.stop([old],[target]);backend.assert_quiet([old],[target])
+            from .clean_startup import _refresh_settings, _relocation_snapshot
+            if not _relocation_snapshot(old,root,value):
+                value=_refresh_settings(old,root,value)
             value['note']['app_retirement']=True
             from .python_source_updater import prepared_install_path
             from .package_notice import write as write_note
             write_note(prepared_install_path(root),value);write_note(root/'python-migration.json',value['note'])
-            report({'stage':'stopping','label':'Завершаем прежнюю Hélène'})
-            backend.stop([old],[target]);backend.assert_quiet([old],[target])
             clean_update.relocate(old,root,value)
             report({'stage':'completed','label':'Готово'})
             return {'state':'completed','data':str(target),'agent':True,'clean_switch':True}

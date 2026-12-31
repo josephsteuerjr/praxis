@@ -327,7 +327,7 @@ class SpeechApplication(unittest.TestCase):
         transport.tree = self.root
         transport._before_send = Mock()
         transport.client = types.SimpleNamespace(upload=Mock(return_value={'message_id': 7}))
-        transport._retry_send = lambda peer, method, send: (send(), 0)
+        transport._retry_send = lambda peer, method, send, *, room, generation: (send(), 0)
         transport.rooms = types.SimpleNamespace(record=Mock())
         transport.contacts = types.SimpleNamespace(label=lambda ref: 'fixture')
         path = self.root / 'note.ogg'

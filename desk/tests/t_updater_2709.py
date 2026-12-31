@@ -51,6 +51,8 @@ import updater as up  # noqa: E402
 LINUX = os.name == "posix" and hasattr(os, "O_NOFOLLOW")
 GIT = shutil.which("git") is not None
 OLD, NEW = "1.1.1", "1.1.2"
+OLD_ID, NEW_ID = 'sha256:' + 'a' * 64, 'sha256:' + 'b' * 64
+SNAP_PREFIX = 'sha256:' + 'c' * 56
 
 
 def agent_py(version: str, *, hello: str = "hi", helper: str = "1") -> bytes:
@@ -142,8 +144,8 @@ class FakeDocker:
     def __init__(self, install: Path):
         self.install = install
         self.calls: list[list[str]] = []
-        self.tags = {"helene-helene:latest": "sha256:old"}
-        self.image = "sha256:old"
+        self.tags = {"helene-helene:latest": OLD_ID}
+        self.image = OLD_ID
         self.running = True
         self.restarts = 0
         self.env = {"HELENE_HOSTS": "helene.example.com", "HELENE_PUBLIC_URL": "https://helene.example.com",
@@ -152,13 +154,13 @@ class FakeDocker:
         self.models = "/opt/praxis-models"
         self.working_dir = str(install / "server")
         self.fail_build = False
-        self.alive = {"sha256:old": True, "sha256:new": True}
-        self.versions = {"sha256:old": OLD, "sha256:new": NEW}
+        self.alive = {OLD_ID: True, NEW_ID: True}
+        self.versions = {OLD_ID: OLD, NEW_ID: NEW}
         self.extensions_report = {"ok": True, "summary": "все 1 расширений грузятся"}
-        self.falls = {"sha256:old": 0, "sha256:new": 0}   # падения раннера в записке надзора
+        self.falls = {OLD_ID: 0, NEW_ID: 0}   # падения раннера в записке надзора
         self.brain = False                                 # мозг настроен? (испытание — только с ним)
         #: Код с диска (compose с 27.09) — у какого образа какой compose.
-        self.code_mounts = {"sha256:old": True, "sha256:new": True}
+        self.code_mounts = {OLD_ID: True, NEW_ID: True}
         #: Прежняя версия не поднимается на данных, которые тронула новая (метка в data/).
         self.data_breaks_old = False
         self.on_up = None           # что «новая версия» делает с data/ при подъёме
@@ -173,7 +175,7 @@ class FakeDocker:
         # Ревью 27.09: подделка не должна быть добрее демона.
         self.missing = False               # контейнера нет (владелец сделал rm; убит посреди пересоздания)
         self.fail_up = 0                   # столько следующих `compose up` падают
-        self.images = {"sha256:old", "sha256:new"}
+        self.images = {OLD_ID, NEW_ID}
         self.removed: list[str] = []       # что снято rmi
         self.config_files = [self.working_dir + "/docker-compose.yml"]
         self.garbage = {}                  # образ -> что его «python» печатает вместо пробы
@@ -212,7 +214,7 @@ class FakeDocker:
         return self.fs[self.created[box]]
 
     def _alive_now(self) -> bool:
-        if (self.data_breaks_old and self.image == "sha256:old"
+        if (self.data_breaks_old and self.image == OLD_ID
                 and (self.install / "data" / "memory" / "migrated.flag").exists()):
             return False
         return self.alive[self.image]
@@ -267,7 +269,7 @@ class FakeDocker:
                 return 1, "", "Error response from daemon: commit failed"
             snap = self.install.parent / f"commit-{len(self.images)}"
             shutil.copytree(self.layer, snap)
-            ident = f"sha256:commit{len(self.images)}"
+            ident = f"{SNAP_PREFIX}{len(self.images):08x}"
             self.images.add(ident)
             self.fs[ident] = snap
             for table in (self.alive, self.versions, self.falls, self.code_mounts):
@@ -333,11 +335,18 @@ class FakeDocker:
             return (0 if self.extensions_report.get("ok") else 2), json.dumps(self.extensions_report), ""
         if args[0] == "compose":
             if "config" in args:
+                if '--format' in args:
+                    names = ['data', 'helene.json']
+                    if self.code_mounts[self.tags['helene-helene:latest']]:
+                        names.extend(('tree', 'app'))
+                    volumes = [{'type': 'bind', 'source': str(self.install / name),
+                                'target': '/opt/helene/' + name} for name in names]
+                    return 0, json.dumps({'services': {'helene': {'volumes': volumes}}}), ''
                 return 0, "helene\n", ""
             if "build" in args:
                 if self.fail_build:
                     return 1, "", "pip: resolution failed"
-                self.tags["helene-helene:latest"] = "sha256:new"
+                self.tags["helene-helene:latest"] = NEW_ID
                 return 0, "built", ""
             if "stop" in args:
                 self.running = False
@@ -460,13 +469,13 @@ class Base(unittest.TestCase):
         """Установка до 27.09 (как у Дмитрия): код агента — в образе, его правки — в слое
         контейнера, на диске сервера — нетронутая поставка. `edits`: путь -> содержимое в
         слое (None — агент файл удалил)."""
-        self.docker.code_mounts["sha256:old"] = False
+        self.docker.code_mounts[OLD_ID] = False
         image = Path(self._tmp.name) / "image-old"
         for rel, blob in dist_files(OLD).items():
             if rel.startswith(("tree/", "app/")):
                 (image / rel).parent.mkdir(parents=True, exist_ok=True)
                 (image / rel).write_bytes(blob)
-        self.docker.fs["sha256:old"] = image
+        self.docker.fs[OLD_ID] = image
         self.docker.layer = Path(self._tmp.name) / "layer-old"
         shutil.copytree(image, self.docker.layer)
         for rel, blob in (edits or {}).items():
@@ -611,8 +620,8 @@ class UpdaterFlow(Base):
 
     def test_правки_агента_на_откате_возвращаются_как_были(self):
         self.edit_agent("tree/memory_life.py", "# memory\nKEEP = 7  # Йоно\n".encode())
-        self.docker.alive["sha256:new"] = False
-        self.docker.falls["sha256:new"] = 3
+        self.docker.alive[NEW_ID] = False
+        self.docker.falls[NEW_ID] = 3
         r = self.run_update()
         self.assertEqual(r["state"], "rolled_back", r.get("note"))
         self.assertEqual(self.code("tree/memory_life.py"), "# memory\nKEEP = 7  # Йоно\n")
@@ -707,7 +716,7 @@ class NoAutomaticTrial(Base):
         up.Shared(self.install/"data").write(*up.CTL,control.UPDATE_VERDICT,{"id":self.u.state["id"],"key":"obsolete-key","verdict":"reject"})
         self.u.tick()
         self.assertEqual(self.receipt()["state"], "done")
-        self.assertEqual(self.docker.image, "sha256:new")
+        self.assertEqual(self.docker.image, NEW_ID)
 
     def test_legacy_trial_retires_with_evidence_without_agent_acceptance(self):
         self.run_update()
@@ -725,10 +734,10 @@ class NoAutomaticTrial(Base):
 @unittest.skipUnless(LINUX, "исполнитель живёт на Linux: O_NOFOLLOW и dir_fd")
 class RollbackAndFailures(Base):
     def test_новая_версия_не_прошла_откат_без_касания_данных(self):
-        self.docker.alive["sha256:new"] = False
+        self.docker.alive[NEW_ID] = False
 
         def new_version_writes(image):
-            if image == "sha256:new":
+            if image == NEW_ID:
                 (self.install / "data" / "memory" / "migrated.flag").write_text("x")
 
         self.docker.on_up = new_version_writes
@@ -742,20 +751,20 @@ class RollbackAndFailures(Base):
         bdir = Path(self.u.state["backup_dir"])
         self.assertTrue((bdir / "data").is_dir(), "копия data/ должна лежать для ручного случая")
         self.assertTrue((bdir / "failed-new" / "app" / "desk.json").exists())
-        self.assertEqual(self.docker.tags["helene-helene:latest"], "sha256:old")
-        self.assertEqual(self.docker.image, "sha256:old")
+        self.assertEqual(self.docker.tags["helene-helene:latest"], OLD_ID)
+        self.assertEqual(self.docker.image, OLD_ID)
         runner = {c["name"]: c for c in r["checks"]}["runner"]
         self.assertFalse(runner["ok"])
         self.assertTrue(all(c["ok"] for c in r["rollback_checks"]))
         # собранный образ несостоявшейся версии не висит без тега
-        self.assertIn("sha256:new", self.docker.removed)
+        self.assertIn(NEW_ID, self.docker.removed)
 
     def test_прежняя_не_поднимается_на_новых_данных_данные_из_копии(self):
-        self.docker.alive["sha256:new"] = False
+        self.docker.alive[NEW_ID] = False
         self.docker.data_breaks_old = True
 
         def new_version_migrates(image):
-            if image == "sha256:new":
+            if image == NEW_ID:
                 (self.install / "data" / "memory" / "migrated.flag").write_text("x")
 
         self.docker.on_up = new_version_migrates
@@ -768,15 +777,15 @@ class RollbackAndFailures(Base):
         self.assertIn("на данных новой не поднялась", " ".join(r["rollback"]["notes"]))
 
     def test_квитанция_прежнего_контейнера_не_живость(self):
-        self.docker.alive["sha256:new"] = False
+        self.docker.alive[NEW_ID] = False
         self.docker.channel_says_alive = True
         r = self.run_update(wait_min=2)
         self.assertEqual(r["state"], "rolled_back", r.get("note"))
         self.assertIn("от прежнего контейнера", r["note"])
 
     def test_раннер_падает_раз_за_разом_откат_без_ожидания(self):
-        self.docker.alive["sha256:new"] = False
-        self.docker.falls["sha256:new"] = 3
+        self.docker.alive[NEW_ID] = False
+        self.docker.falls[NEW_ID] = 3
         started = self.now[0]
         r = self.run_update(wait_min=30)
         self.assertEqual(r["state"], "rolled_back", r.get("note"))
@@ -791,7 +800,7 @@ class RollbackAndFailures(Base):
         self.assertIn("pip: resolution failed", r["note"])
         self.assertFalse(self.docker.did("stop"))
         self.assertEqual((self.install / "app" / "desk.json").read_bytes(), before)
-        self.assertEqual(self.docker.tags["helene-helene:latest"], "sha256:old")
+        self.assertEqual(self.docker.tags["helene-helene:latest"], OLD_ID)
         # тег отката без копии никто бы не снял — снят сразу
         self.assertNotIn(f"helene-helene:{self.u.state['rollback_tag']}", self.docker.tags)
 
@@ -881,18 +890,18 @@ class RollbackAndFailures(Base):
         self.assertEqual(code["merged"], ["tree/agent.py"])
         self.assertEqual(code["carried"], ["tree/yono_tool.py"])
         # снимок контейнера — образ отката: с ним откат вернул бы агента вместе с правками
-        self.assertTrue(self.docker.tags[f"helene-helene:{self.u.state['rollback_tag']}"].startswith("sha256:commit"))
+        self.assertTrue(self.docker.tags[f"helene-helene:{self.u.state['rollback_tag']}"].startswith(SNAP_PREFIX))
         self.assertTrue(self.docker.did("commit", "--pause=false"))
         self.assertEqual(self.docker.created, {})           # временный контейнер базы убран
         self.assertTrue({c["name"]: c for c in r["checks"]}["code"]["ok"])
 
     def test_старая_установка_откат_возвращает_правки_из_снимка(self):
         self.old_style({"tree/yono_tool.py": b"def tool():\n    return 42\n"})
-        self.docker.alive["sha256:new"] = False
-        self.docker.falls["sha256:new"] = 3
+        self.docker.alive[NEW_ID] = False
+        self.docker.falls[NEW_ID] = 3
         r = self.run_update()
         self.assertEqual(r["state"], "rolled_back", r.get("note"))
-        self.assertTrue(self.docker.image.startswith("sha256:commit"))
+        self.assertTrue(self.docker.image.startswith(SNAP_PREFIX))
         self.assertEqual((self.docker.layer / "tree" / "yono_tool.py").read_bytes(),
                          b"def tool():\n    return 42\n")
         self.assertIn("правки агента в коде — как были до обновления", r["note"])
@@ -906,7 +915,7 @@ class RollbackAndFailures(Base):
         # пересоздать контейнер значило бы стереть слой с правками агента
         rollback_up = [c for c in self.docker.calls if c[0] == "compose" and "up" in c][-1]
         self.assertNotIn("--force-recreate", rollback_up)
-        self.assertEqual(self.docker.image, "sha256:old")
+        self.assertEqual(self.docker.image, OLD_ID)
         self.assertEqual((self.docker.layer / "tree" / "yono_tool.py").read_bytes(),
                          b"def tool():\n    return 42\n")
         self.assertTrue(self.docker.running)
@@ -946,13 +955,13 @@ class RollbackAndFailures(Base):
         self.u._rehearse_extensions = lambda: (_ for _ in ()).throw(SystemExit("убит после сборки"))
         with self.assertRaises(SystemExit):
             self.u.tick()
-        self.assertEqual(self.docker.tags["helene-helene:latest"], "sha256:new")
+        self.assertEqual(self.docker.tags["helene-helene:latest"], NEW_ID)
         again = self.again()
         again.recover()
         r = self.receipt()
         self.assertEqual(r["state"], "failed")
         self.assertIn("перезапустился посреди подготовки", r["note"])
-        self.assertEqual(self.docker.tags["helene-helene:latest"], "sha256:old")
+        self.assertEqual(self.docker.tags["helene-helene:latest"], OLD_ID)
         self.assertFalse(self.docker.did("stop"))
 
     def test_сбой_посреди_подмены_папок_агент_не_тронут(self):
@@ -1041,7 +1050,7 @@ class Recovery(Base):
         self.assertEqual(r["state"], "rolled_back", r.get("note"))
         self.assertIn("рука shell молчит", r["note"])
         self.assertTrue(self.docker.running)
-        self.assertEqual(self.docker.image, "sha256:old")
+        self.assertEqual(self.docker.image, OLD_ID)
 
     def test_принято_и_упал_посреди_уборки_итог_доводится(self):
         self.trial()
@@ -1120,7 +1129,7 @@ class Recovery(Base):
         self.assertEqual(r["state"], "rolled_back", r.get("note"))
         self.assertIn("новая версия не поднималась", r["note"])
         self.assertTrue(self.docker.running)
-        self.assertEqual(self.docker.image, "sha256:old")
+        self.assertEqual(self.docker.image, OLD_ID)
         self.assertEqual(json.loads(self.code("app/desk.json"))["version"], OLD)
 
     def test_упал_между_записью_и_переименованием_прежний_код_на_месте(self):
@@ -1167,7 +1176,7 @@ class Recovery(Base):
         self.assertTrue(self.docker.running)
 
     def test_данные_из_копии_только_если_новая_поднималась(self):
-        self.docker.alive["sha256:old"] = False      # прежняя «не поднимается», но новая не запускалась
+        self.docker.alive[OLD_ID] = False      # прежняя «не поднимается», но новая не запускалась
         self.u._carry_agent_code = lambda bdir: (_ for _ in ()).throw(OSError("диск"))
         r = self.run_update(wait_min=2)
         self.assertEqual(r["state"], "failed", r.get("note"))
@@ -1216,13 +1225,13 @@ class Recovery(Base):
     def test_мусор_в_пробе_не_роняет_исполнителя(self):
         garbage = json.dumps({"now": "abc", "state": [], "health": "x", "reader": {"at": {"x": 1}},
                               "supervisor": {"beat_epoch": "abc", "children": "x", "started_utc": 5}})
-        self.docker.garbage["sha256:new"] = garbage
+        self.docker.garbage[NEW_ID] = garbage
         r = self.run_update(wait_min=2)
         self.assertEqual(r["state"], "rolled_back", r.get("note"))     # мусор — «не прошло»
         self.assertTrue(all(c["ok"] for c in r["rollback_checks"]))
 
     def test_ответ_пробы_глубже_разбора(self):
-        self.docker.garbage["sha256:new"] = "[" * 100000               # RecursionError, не ValueError
+        self.docker.garbage[NEW_ID] = "[" * 100000               # RecursionError, не ValueError
         r = self.run_update(wait_min=2)
         self.assertEqual(r["state"], "rolled_back", r.get("note"))
 
@@ -1288,8 +1297,8 @@ class Simple(Base):
         self.assertIn(f"Готово: теперь стоит {NEW}.", text)
 
     def test_итоги_простыми_словами(self):
-        self.docker.alive["sha256:new"] = False
-        self.docker.falls["sha256:new"] = 3
+        self.docker.alive[NEW_ID] = False
+        self.docker.falls[NEW_ID] = 3
         r = self.run_update()
         self.assertEqual(r["state"], "rolled_back")
         self.assertEqual(r["summary"], f"Не получилось — вернул прежнюю версию {OLD}. Почему: новая "

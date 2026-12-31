@@ -176,7 +176,7 @@ def _own(path: Path, uid: int, gid: int) -> int:
     return fixed
 
 
-def _set(path: Path, uid: int, gid: int, dmode: int, fmode: int) -> None:
+def _set(path: Path, uid: int, gid: int, dmode: int, fmode: int, *, keep_exec=False) -> None:
     """Дерево — во владение uid:gid ровно с такими правами; ссылки не разыменовываются."""
     import stat as _st
 
@@ -184,7 +184,10 @@ def _set(path: Path, uid: int, gid: int, dmode: int, fmode: int) -> None:
         st = os.lstat(p)
         os.lchown(p, uid, gid)
         if not _st.S_ISLNK(st.st_mode):
-            os.chmod(p, dmode if _st.S_ISDIR(st.st_mode) else fmode)
+            mode = dmode if _st.S_ISDIR(st.st_mode) else fmode
+            if keep_exec and st.st_mode & 0o111:
+                mode |= 0o110
+            os.chmod(p, mode)
 
     one(str(path))
     if path.is_dir() and not path.is_symlink():
@@ -234,6 +237,11 @@ def separate(tree: Path, code: Path, config: Path, who: dict) -> str:
             continue
         fixed += _own(entry, agent, gid)
     fixed += _own(code, agent, gid)
+    # Private imports may leave app/ at 0700. Both roles need to read it;
+    # neither should own the other one's entry point.
+    application = config.parent / 'app'
+    if application.is_dir() and not application.is_symlink():
+        _set(application, 0, gid, 0o750, 0o640, keep_exec=True)
     # Настройки окна пишет канал; агент (раннер) читает через группу, но не пишет.
     os.chown(config, desk, gid)
     os.chmod(config, 0o640)
@@ -311,21 +319,28 @@ class Child:
         # Bind speech IPC to this physical spawn, including automatic retries.
         # Keep the plan argv stable so a restart cannot accumulate generations.
         argv = self.argv + ["--generation", secrets.token_hex(16)] if self.key == "xtts" else self.argv
-        self.proc = subprocess.Popen(argv, env=self.env, cwd=str(self.cwd),
-                                     stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                     start_new_session=True, **extra)
-        out.close()
+        with out:
+            self.proc = subprocess.Popen(argv, env=self.env, cwd=str(self.cwd),
+                                         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                         start_new_session=True, **extra)
         self.since_utc = _utc()
         print(f"[serverboot] {self.name} поднят, pid {self.proc.pid}", flush=True)
 
     def stop(self) -> None:
-        if self.proc is None or self.proc.poll() is not None:
+        if self.proc is None:
             return
-        os.killpg(self.proc.pid, signal.SIGTERM)
         try:
-            self.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.proc.pid, signal.SIGKILL)
+            if self.proc.poll() is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    self.proc.wait()
+            # The bridge can die or exit before its Codex CLI.
+            if self.key == 'codex_voice':
+                os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
             self.proc.wait()
 
 
@@ -342,6 +357,8 @@ def child_env(base: dict, tree: Path, token: str) -> dict:
                HELENE_SUPERVISOR="serverboot")
     env.pop("PRAXIS_DESK_TOKEN", None)
     env.pop("RELAY_API_KEY", None)
+    from localharness import voice_bridge
+    voice_bridge.scrub(env)
     return env
 
 
@@ -354,6 +371,8 @@ def settle(child: Child, now: float) -> str:
     падение, и пауза перед подъёмом растёт.
     """
     code = child.proc.poll() if child.proc is not None else None
+    if child.key == 'codex_voice':
+        child.stop()
     child.proc = None
     decision = decide_exit(key=child.key, name=child.name, code=code, now=now,
                            falls=tuple(child.falls), retry_at=child.retry_at,
@@ -379,7 +398,9 @@ def relay_child(base: Path, cfg: dict, tree: Path, env: dict, *, check_port: boo
             print("[serverboot] ⚠ мозг агента смотрит в локальное реле, но relay.enabled "
                   "не стоит — реле не поднимаю, и модель отвечать не будет", flush=True)
         return None
-    exe = Path((os.environ.get("HELENE_RELAY") or "").strip() or (base / RELAY_NAME))
+    pinned = os.environ.get('HELENE_PINNED_RELAY', '')
+    default = Path(pinned) if pinned else base / RELAY_NAME
+    exe = Path((os.environ.get("HELENE_RELAY") or "").strip() or default)
     if not exe.is_file():
         exe=base/"relay-product/praxis-relay-headless"
     if not exe.is_file():
@@ -421,6 +442,8 @@ def relay_child(base: Path, cfg: dict, tree: Path, env: dict, *, check_port: boo
     if key:
         # Ключ мозга = ключ петли: реле требует его Bearer-ом на /chat/completions.
         relay_env["RELAY_API_KEY"] = key
+    from localharness import voice_bridge
+    voice_bridge.configure(relay_env, cfg)
     return Child("relay", "реле", [str(exe), "serve"], relay_env, home, tree / "relay.log")
 
 
@@ -468,8 +491,22 @@ def main() -> int:
     check_server_target(base)
     tree = _tree(config, cfg)
     tree.mkdir(parents=True, exist_ok=True)
+    # A PID in harness.lock is container-local. Serialize on the actual bind
+    # mount BEFORE removing that file, including across container namespaces.
+    import fcntl
+    fd = os.open(tree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return supervise(config, cfg, tree)
+    finally:
+        os.close(fd)
+
+
+def supervise(config, cfg, tree):
+    base = config.parent
     import emergency_stop
     emergency_stop.prepare(tree)
+    emergency_stop.consume(tree)
     port = int(cfg.get("port") or 8094)
     app = base / str(cfg.get("app") or "app/deskapp.py")
     runner = base / str(cfg.get("runner") or "app/localharness/runner.py")
@@ -490,6 +527,7 @@ def main() -> int:
             print(f"[serverboot] снят замок дерева прошлого контейнера: {stale}", flush=True)
         except OSError as exc:
             print(f"[serverboot] замок дерева не снят ({exc}) — раннер может отказаться", flush=True)
+    sys.path.insert(0,str(app.parent))
     env = child_env(os.environ, tree, token)
     env["HELENE_CONFIG"] = str(config)
     code = base / str(cfg.get("code") or "tree")
@@ -498,13 +536,10 @@ def main() -> int:
         try:
             print(f"[serverboot] права по ролям: {separate(tree, code, config, who)}", flush=True)
         except OSError as exc:
-            who = None
-            print(f"[serverboot] ⚠ права по ролям не встали ({exc}) — всё под root, как раньше; "
-                  "записки владельца в приёмной не сверяются", flush=True)
+            raise SystemExit(f'[serverboot] права по ролям не встали ({exc}) — запуск отменён') from exc
     else:
         print("[serverboot] ⚠ образ без пользователей helene/desk (или надзор не root) — агент "
               "работает под root, как до 1.2.5; пересобери образ из поставки 1.2.5+", flush=True)
-    sys.path.insert(0,str(app.parent))
     os.environ['HELENE_SUPERVISOR'] = 'serverboot'
     from localharness.server_components import prepare as prepare_components
     prepare_components(base, tree)
@@ -520,6 +555,14 @@ def main() -> int:
                            HOME=who["desk_home"], USER=DESK_USER)
         runner_env.update(HELENE_INBOX_SEALED="1", HOME=who["agent_home"], USER=AGENT_USER)
         channel_user, runner_user, group = who["desk"], who["agent"], who["gid"]
+    # A stopped deployment only starts the channel. It must not pass updater
+    # health checks while incapable of opening its own Life profile.
+    if emergency_stop.stopped(tree):
+        from localharness import life_storage
+        if life_storage.enrolled(tree):
+            access = {'user': runner_user, 'group': group, 'extra_groups': [], 'umask': 0o002} if who else {}
+            subprocess.run([sys.executable, '-I', '-B', str(base / 'server/life_admission.py'), str(base)],
+                           check=True, timeout=120, **access)
     children = []
     # Реле первым: пока оно не слушает, первый же ход агента с подпиской
     # ChatGPT уходит в никуда. Порядок тот же, что в плане оболочки.
@@ -531,6 +574,13 @@ def main() -> int:
             seal_relay(tree / "relay", who["gid"])
             relay.umask = 0o027
         children.append(relay)
+        if channel_user is not None:
+            from localharness import voice_bridge
+            bridge = voice_bridge.launch(relay.env, cfg, settings=os.environ)
+            if bridge is not None:
+                argv, bridge_env = bridge
+                children.append(Child('codex_voice', 'Codex Voice', argv, bridge_env, app.parent,
+                                      tree / 'codex-voice.log', user=channel_user, group=group))
     speech = xtts_child(base, cfg, tree, runner_env, user=runner_user, group=group)
     if speech is not None:
         children.append(speech)
@@ -569,6 +619,8 @@ def main() -> int:
                 return False, "настройки реле не применены: конфиг или исходящий маршрут некорректен"
             if fresh is None:
                 return False, "настройки реле не применены: реле выключено или бинарь отсутствует"
+            if any(child.env.get(k) != fresh.env.get(k) for k in ('PRAXIS_VOICE_KEY', 'PRAXIS_VOICE_BRIDGE_PORT')):
+                return False, 'Настройки Codex Voice изменились; перезапусти весь серверный харнесс'
             child.argv, child.env, child.cwd = fresh.argv, fresh.env, fresh.cwd
         child.stop()
         child.proc = None
@@ -625,9 +677,16 @@ def main() -> int:
     subscription_control = relay_control.start(tree, config,
         uid=who['desk'] if who else None, gid=who['gid'] if who else None,
         stopped=lambda: emergency_stop.stopped(tree))
-    was_stopped = emergency_stop.stopped(tree)
+    was_stopped = emergency_stop.consume(tree)
     for child in children:
-        if not was_stopped or child.key == "channel": child.spawn()
+        if not was_stopped or child.key == "channel":
+            try:
+                child.spawn()
+            except OSError as exc:
+                if child.key != 'codex_voice':
+                    raise
+                child.retry_at = time.monotonic() + 30
+                print(f'[serverboot] Codex Voice не поднялся: {exc}', flush=True)
 
     def activate_auth(save):
         picked = next((child for child in children if child.key == "relay"), None)

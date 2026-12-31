@@ -33,7 +33,8 @@ def share_fish(path):
     if not who:
         return
     path = Path(path)
-    if (path.parent.name, path.parent.parent.name) not in (
+    voice_token = path.parts[-3:] == ('.secrets', 'helene-codex-voice-ipc', 'token')
+    if not voice_token and (path.parent.name, path.parent.parent.name) not in (
             ('fish', '.secrets'), ('fish-speech', '.state')):
         raise ValueError('Invalid server speech path')
     for directory in (path.parent.parent, path.parent):
@@ -49,7 +50,7 @@ def share_fish(path):
     if not stat.S_ISREG(info.st_mode) or (info.st_uid != os.geteuid() and os.geteuid() != 0):
         raise PermissionError('Server speech file ownership is unconfirmed')
     os.chown(path, who['desk'] if os.geteuid() == 0 else -1, who['gid'])
-    path.chmod(0o640 if path.name == 'api-key' else 0o660)
+    path.chmod(0o640 if voice_token or path.name == 'api-key' else 0o660)
     lock = path.parent / '.agent-default.lock'
     if lock.exists() and lock.stat().st_uid == os.geteuid():
         os.chown(lock, -1, who['gid']); lock.chmod(0o660)

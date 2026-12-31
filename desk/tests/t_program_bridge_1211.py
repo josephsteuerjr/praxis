@@ -90,7 +90,7 @@ class Presentation(unittest.TestCase):
         host, invoked = self.host(self.root, self.config)
         for command, arguments in (('reveal_path', {'path': 'C:/x'}), ('install_service', {}),
                                    ('open_privacy_pane', {'kind': 'screen'}), ('open_path', {'path': 'C:/Users/me/x.log'}),
-                                   ('tray_exit', {})):
+                                   ('tray_exit', {}), ('server_connection', {'action': 'check-agent'})):
             with self.assertRaisesRegex(ValueError, '^На компьютере: '):
                 self.call(host, command, arguments)
         self.assertEqual(invoked, [])

@@ -47,7 +47,8 @@
 
 Откат возвращает код и образ, но НЕ память и не `helene.json`: «откат кода не откатывает
 память — это её жизнь, а не версия продукта» (владелец, 25.09). Копии `data/` и `helene.json`
-лежат рядом и идут в дело, только если прежняя версия на данных новой не поднимается.
+остаются для ручного восстановления. Только на старых установках без Stop и без Life
+ещё возможен автоматический возврат копии, если прежняя версия иначе не поднимается.
 Правки, которые агент успел сделать в коде новой версии, откат отдаёт ему в workspace.
 
 Прерванное (перезапуск посреди любого шага) я довожу сам: состояние пишется ДО каждого
@@ -75,6 +76,7 @@ HELENE_UPDATE_RELEASES, HELENE_UPDATE_ASSET, HELENE_UPDATE_KEEP, HELENE_UPDATE_I
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import datetime as dt
 import difflib
 import hashlib
@@ -82,6 +84,7 @@ import json
 import math
 import os
 import platform
+import posixpath
 import re
 import secrets
 import shutil
@@ -126,6 +129,11 @@ from codecarry import (  # noqa: E402,F401
 KEEP_IN_PLACE = frozenset({"data", "helene.json", ".updater", "relay-product", ".host-access",
     "components", "component-store", "component-state", ".helene-component-pins.json",
     ".window-transfer.json", ".window-transfer-stopped", ".transfer-import", ".transfer-import.sha256", ".install.lock"})
+# Kept in sync with life_storage and carry by t_server_upgrade31. The privileged
+# updater must not import either module from the writeable installation.
+LIFE_MARKERS = ('forks.mode', 'forks.epoch', 'forks.dated.json', 'forks.archive-only.json', 'forks.service')
+LIFE_READERS = ('tree/forks_runtime.py', 'tree/forks_service.py', 'app/localharness/life_storage.py',
+                'app/localharness/carry.py', 'app/localharness/runner.py')
 #: Чего из архива серверу не нужно: `runtime/` — встроенный Python для Windows (~590 МБ).
 #: Его не распаковываю и не трогаю — на сервере Python свой, в образе.
 SERVER_SKIP = frozenset({"runtime"})
@@ -146,6 +154,7 @@ REQUIRED = ("helene-build.json", "requirements.txt", "app/deskapp.py", "app/desk
 CARRY_ENV = {
     "HELENE_PUBLIC_URL": "HELENE_PUBLIC_URL",
     "HELENE_HOSTS": "HELENE_HOSTS",
+    "HELENE_XTTS_PYTHON": "HELENE_XTTS_PYTHON",
     "HELENE_STT_THREADS": "PRAXIS_STT_CPU_THREADS",
     "HELENE_STT_KEEP_LOADED": "PRAXIS_STT_KEEP_LOADED",
 }
@@ -184,6 +193,33 @@ def mb(size: int | float) -> str:
     return f"{size / 1024 ** 2:.0f} МБ" if size < 1024 ** 3 else f"{size / 1024 ** 3:.1f} ГБ"
 
 
+def _sync(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _move(source: Path, target: Path) -> None:
+    os.rename(source, target)
+    _sync(source.parent)
+    _sync(target.parent)
+
+
+@contextmanager
+def _exclusive(path: Path, *, directory=False):
+    """Share the kernel locks used by install/return and by serverboot."""
+    import fcntl
+    flags = os.O_RDONLY | os.O_DIRECTORY if directory else os.O_RDWR | os.O_CREAT
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
@@ -220,7 +256,7 @@ class Shared:
         self.root = Path(root)
 
     def _dir_fd(self, parts: tuple[str, ...], create: bool) -> int:
-        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             for part in parts:
                 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -244,6 +280,43 @@ class Shared:
             return True
         except OSError:
             return False
+
+    def marker(self, *path: str) -> bool:
+        """Absence is different from a broken lock, symlink or unreadable witness."""
+        try:
+            dfd = self._dir_fd(tuple(path[:-1]), create=False)
+            try:
+                info = os.stat(path[-1], dir_fd=dfd, follow_symlinks=False)
+            finally:
+                os.close(dfd)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(info.st_mode):
+            raise UpdateError(f"Некорректная запись состояния: {'/'.join(path)}")
+        return path[-1] != 'forks.service' or info.st_size > 0
+
+    def enrolled(self) -> bool:
+        return any(self.marker('memory', '.state', leaf) for leaf in LIFE_MARKERS)
+
+    @contextmanager
+    def offline(self):
+        """Exclude offline maintenance too, without enrolling a file-only user."""
+        import fcntl
+        with ExitStack() as stack:
+            try:
+                state = self._dir_fd(('memory', '.state'), create=False)
+            except FileNotFoundError:
+                yield
+                return
+            stack.callback(os.close, state)
+            for name in ('forks.service', 'forks2.lease'):
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+                except FileNotFoundError:
+                    continue
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
 
     def read(self, *path: str) -> dict:
         *parts, name = path
@@ -282,7 +355,7 @@ class Shared:
         finally:
             os.close(dfd)
 
-    def put(self, parts: tuple[str, ...], blob: bytes) -> None:
+    def put(self, parts: tuple[str, ...], blob: bytes, *, durable=False) -> None:
         """Новый файл по вложенному пути (папки заводятся без следования ссылкам).
 
         Файл обязан быть новым (O_EXCL): кладу только в свежую папку, и занятое место —
@@ -295,6 +368,11 @@ class Shared:
                          dir_fd=dfd)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(blob)
+                if durable:
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            if durable:
+                os.fsync(dfd)
         finally:
             os.close(dfd)
 
@@ -510,6 +588,18 @@ def pick_release(rel: dict, asset_prefix: str, *, machine=None) -> dict:
             "published_at": str(rel.get("published_at") or "")}
 
 
+def _mount_map(entries) -> dict:
+    # Docker uses Linux paths. A duplicate target or a non-bind mount is
+    # never proof that the corresponding host directory is visible.
+    mounts = {}
+    for target, source in entries:
+        if not isinstance(target, str) or not target.startswith('/'):
+            raise UpdateError('Не удалось проверить путь монтирования Docker')
+        path = posixpath.normpath('/' + target.lstrip('/'))
+        mounts[path] = source if path not in mounts else None
+    return mounts
+
+
 def describe(row: dict) -> dict:
     """Ответ `docker inspect` о контейнере -> то, что важно для подмены."""
     cfg = row.get("Config") or {}
@@ -520,8 +610,10 @@ def describe(row: dict) -> dict:
     for item in cfg.get("Env") or []:
         key, _, value = str(item).partition("=")
         env[key] = value
-    mounts = {str(m.get("Destination") or ""): str(m.get("Source") or "")
-              for m in row.get("Mounts") or [] if isinstance(m, dict)}
+    entries = [(m.get('Destination'), m.get('Source') if m.get('Type', 'bind') == 'bind' else None)
+               for m in row.get('Mounts') or []]
+    entries.extend((target, None) for target in host.get('Tmpfs') or {})
+    mounts = _mount_map(entries)
     files = str(labels.get("com.docker.compose.project.config_files") or "")
     return {
         "name": str(row.get("Name") or "").lstrip("/"),
@@ -562,6 +654,18 @@ def code_mounted(info: dict) -> bool:
     """Код агента в этом контейнере — с диска сервера (compose с 27.09), а не из образа."""
     mounts = info.get("mounts") or {}
     return all(mounts.get(IN_CONTAINER_CODE[name]) for name in CODE_DIRS)
+
+
+def unresolved_rollback(st: dict) -> bool:
+    # Same gate as install.sh. A fresh request must not replace this journal.
+    return st.get('state') == 'failed' and bool(
+        st.get('stopped') or st.get('phase') == 'rollback' or 'rollback' in st)
+
+
+def image_id(value: str) -> str:
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', value):
+        raise UpdateError('Docker не подтвердил полный идентификатор образа')
+    return value
 
 
 def image_repo(image: str) -> tuple[str, str]:
@@ -854,11 +958,7 @@ def _only_plain(base: str, names: list[str]) -> list[str]:
     """Для copytree: сокеты, FIFO и устройства в копию не едут (копия зависла бы на FIFO)."""
     skip = []
     for name in names:
-        try:
-            mode = os.lstat(os.path.join(base, name)).st_mode
-        except OSError:
-            skip.append(name)
-            continue
+        mode = os.lstat(os.path.join(base, name)).st_mode
         if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
             skip.append(name)
     return skip
@@ -984,9 +1084,11 @@ class Updater:
     def _load(self) -> dict:
         try:
             data = json.loads(self._state_path().read_text("utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raise UpdateError('Повреждён журнал обновления, нужна проверка на сервере')
+        return data
 
     def save(self) -> None:
         """Состояние — на диск, расписка — агенту и окну.
@@ -1000,8 +1102,12 @@ class Updater:
             tmp = self.home / f".state-{secrets.token_hex(4)}.json"
             try:
                 self.home.mkdir(parents=True, exist_ok=True)
-                tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=1), "utf-8")
+                with tmp.open('x', encoding='utf-8') as out:
+                    json.dump(self.state, out, ensure_ascii=False, indent=1)
+                    out.flush()
+                    os.fsync(out.fileno())
                 os.replace(tmp, self._state_path())
+                _sync(self.home)
                 self.save_error = ""
             except OSError as exc:
                 if not self.save_error:
@@ -1022,6 +1128,12 @@ class Updater:
                 # след. Полный диск не должен прятать идущее обновление.
                 log(f"расписка в дерево агента не записалась: {exc}")
                 self._save_receipt_failed(exc)
+
+    def checkpoint(self) -> None:
+        """A missing UI receipt is tolerable; a missing pre-rename journal is not."""
+        self.save()
+        if self.save_error:
+            raise UpdateError(self.save_error)
 
     def _save_receipt_failed(self, exc: Exception) -> None:
         """Расписка, не лёгшая в дерево агента, — второй попыткой рядом, потом дома.
@@ -1074,7 +1186,7 @@ class Updater:
         log(f"{'·' if ok else '✗'} {text}{' — ' + note if note else ''}")
         self.save()
 
-    def finish(self, state: str, note: str, summary: str = "") -> None:
+    def finish(self, state: str, note: str, summary: str = "", *, discard_images=False) -> None:
         """Итог. `note` — подробно (агенту, в журнал, под «Подробнее»); `summary` — одной
         фразой простыми словами: её первой видит владелец, который не айтишник."""
         now = self.clock()
@@ -1103,6 +1215,10 @@ class Updater:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError:
             pass
+        # A replay may need the new image to admit Life even for the OLD
+        # reader. Only retire it after the terminal journal is durable.
+        if discard_images and not self.save_error:
+            self._drop_images(tag=state == 'failed')
 
     # --- о себе -------------------------------------------------------------
 
@@ -1118,9 +1234,11 @@ class Updater:
             return ""
         return str(got) if protocol.version_tuple(got) else ""
 
-    def inspect(self) -> dict:
+    def inspect(self, *, allow_missing=False) -> dict:
         code, out, err = self.docker.run(["inspect", self.cfg.container], timeout=60)
         if code != 0:
+            if allow_missing and ('No such object:' in err or 'No such container:' in err):
+                return {}
             raise UpdateError(f"контейнер {self.cfg.container} не найден: {(err or out).strip()[:200]}")
         try:
             rows = json.loads(out)
@@ -1129,6 +1247,29 @@ class Updater:
         if not rows or not isinstance(rows[0], dict):
             raise UpdateError(f"контейнер {self.cfg.container} не найден")
         return describe(rows[0])
+
+    def _confirm_stopped(self, *, rollback=False):
+        info = self.inspect(allow_missing=rollback)
+        allowed = ('exited', 'created') if rollback else ('exited',)
+        if info and (info['running'] or info['restarting'] or info['status'] not in allowed):
+            raise UpdateError('Остановка контейнера не подтверждена')
+        if info:
+            # A legacy update can leave either the old layer or new binds.
+            mounted = self.state.get('code_mounted') or (rollback and code_mounted(info))
+            self._check_mounts(info['mounts'], mounted=mounted)
+
+    def _check_mounts(self, mounts: dict, *, mounted: bool) -> None:
+        # A nested override can hide either the reader or the memory being
+        # backed up. Legacy in-image code has neither code mount, not just one.
+        roots = (IN_CONTAINER_DATA, IN_CONTAINER_CONFIG, *IN_CONTAINER_CODE.values())
+        actual = {target: source for target, source in mounts.items()
+                  if any(target == path or target.startswith(path + '/') or path.startswith(target.rstrip('/') + '/')
+                         for path in roots)}
+        expected = {IN_CONTAINER_DATA: str(self.data), IN_CONTAINER_CONFIG: str(self.install / 'helene.json')}
+        if mounted:
+            expected.update({path: str(self.install / name) for name, path in IN_CONTAINER_CODE.items()})
+        if actual != expected:
+            raise UpdateError('Монтирования data/, helene.json, app/ или tree/ не совпадают с этой установкой')
 
     def check_self(self) -> dict:
         """Могу ли я работать: вижу ли установку тем же путём, что докер хоста.
@@ -1141,7 +1282,7 @@ class Updater:
         info: dict = {}
         if not (self.install / "server" / "docker-compose.yml").is_file():
             problems.append(f"не вижу установку в {self.install} (нет server/docker-compose.yml)")
-        if not self.data.is_dir():
+        if self.data.is_symlink() or not self.data.is_dir():
             problems.append(f"не вижу папку агента {self.data}")
         try:
             info = self.inspect()
@@ -1155,9 +1296,10 @@ class Updater:
             elif os.path.normpath(info["working_dir"]) != expected:
                 problems.append(f"контейнер собран из {info['working_dir'] or '?'}, а я смотрю в "
                                 f"{expected}: подними меня с HELENE_DIR=<папка установки на хосте>")
-            source = info["mounts"].get(IN_CONTAINER_DATA)
-            if source and os.path.normpath(source) != str(self.data):
-                problems.append(f"данные агента на хосте — {source}, а я вижу {self.data}")
+            try:
+                self._check_mounts(info['mounts'], mounted=code_mounted(info))
+            except UpdateError as exc:
+                problems.append(str(exc))
         self.health = {"ok": not problems, "why": "; ".join(problems), "info": info}
         return self.health
 
@@ -1193,7 +1335,11 @@ class Updater:
                "busy": self.busy, "install": str(self.install), "container": self.cfg.container,
                "current_version": self.current_version(), "latest": self.latest,
                "state": self.state.get("state", ""), "plan_id": self.state.get("id", "")}
-        self.shared.write(*CTL, protocol.UPDATER_BEAT, row)
+        with self.lock:
+            if unresolved_rollback(self.state):
+                row.update(ok=False, why='Откат не проверен — нужна помощь на сервере (README-СЕРВЕР, §3.2)')
+            if not self.fenced():
+                self.shared.write(*CTL, protocol.UPDATER_BEAT, row)
 
     def refresh_latest(self, force: bool = False) -> None:
         if not force and self.clock() - self.latest_at < LATEST_EVERY:
@@ -1335,10 +1481,32 @@ class Updater:
 
     # --- ход --------------------------------------------------------------------
 
+    def fenced(self) -> bool:
+        return os.path.lexists(self.install / '.window-transfer-stopped')
+
     def tick(self) -> None:
+        # install.sh drops this lock after publishing the plan, BEFORE watch.
+        # Return cannot race a stop/recreate, even when the update came from chat.
+        entered = False
+        try:
+            with _exclusive(self.install / '.install.lock'):
+                entered = True
+                if not self.fenced():
+                    # A second process may have completed or interrupted a
+                    # switch while we waited; don't replay an obsolete plan.
+                    if not self.save_error:
+                        self.state = self._load()
+                    self._tick()
+        except BlockingIOError:
+            if entered:
+                raise
+
+    def _tick(self) -> None:
         """Один шаг цикла: прерванное — довести, истечение, «да»/«нет», испытание, новый план."""
         st = self.state
         current = st.get("state")
+        if unresolved_rollback(st):
+            return
         if current in ("checking", "confirmed", "running") or (
                 current == "trial" and st.get("phase") not in (None, "trial")):
             # Сюда попадаю только после сбоя: сверка и исполнение идут синхронно внутри
@@ -1405,6 +1573,10 @@ class Updater:
         try:
             self._consider(raw)
         except Exception as exc:  # noqa: BLE001 — причина обязана доехать до расписки
+            if self.state.get('state') in ('confirmed', 'running'):
+                # Inline host/window consent can reach execute() here. Keep
+                # the rollback journal live for recover_due, not 'refused'.
+                raise
             self.finish("refused", f"сверка плана упала: {said(exc)}",
                         "Проверка новой версии сорвалась — ничего не менялось. Можно попробовать "
                         "ещё раз; подробности ниже.")
@@ -1497,6 +1669,11 @@ class Updater:
         момент может и не быть (упал посреди пересоздания, владелец сделал `rm`), а
         поднимать его обратно всё равно надо.
         """
+        if self.fenced():
+            raise UpdateError('Сервер остановлен для возврата на компьютер')
+        data = self.install / 'data'
+        if 'up' in args and (data.is_symlink() or not data.is_dir()):
+            raise UpdateError('Папка агента недоступна; запуск с пустой памятью запрещён')
         st = self.state
         project = st.get("project") or (self.health.get("info") or {}).get("project")
         if not project:
@@ -1519,6 +1696,44 @@ class Updater:
             tail = "\n".join((err or out).strip().splitlines()[-12:])
             raise UpdateError(f"{what}: код {code}\n{tail}"[:1500])
         return out
+
+    def _tagged_image(self) -> str:
+        st = self.state
+        ref = f"{st['image_repo']}:{st['image_tag']}"
+        out = self._must(self.docker.run(['image', 'inspect', '-f', '{{.Id}}', ref], timeout=60),
+                         'не удалось проверить образ Docker')
+        return image_id(out.strip())
+
+    def _expected_image(self, rollback: bool) -> str:
+        st = self.state
+        key = 'layer_image_id' if st.get('layer_committed') else 'old_image_id'
+        return image_id(st.get(key if rollback else 'new_image_id') or '')
+
+    def _check_compose(self, *, mounted: bool) -> None:
+        # Inspect the effective files, including owner overrides. Do not copy
+        # rendered environment variables or errors into the public receipt.
+        st = self.state
+        code, out, _ = self.compose('config', '--format', 'json', timeout=120)
+        try:
+            service = json.loads(out)['services'][st['service']]
+            entries = [(v['target'], v.get('source') if v.get('type') == 'bind' else None)
+                       for v in service['volumes']]
+            tmpfs = service.get('tmpfs') or []
+            for item in ([tmpfs] if isinstance(tmpfs, str) else tmpfs):
+                entries.append((item.partition(':')[0], None))
+            for kind in ('configs', 'secrets'):
+                for item in service.get(kind) or []:
+                    if isinstance(item, dict) and str(item.get('target')).startswith('/'):
+                        entries.append((item['target'], None))
+            mounts = _mount_map(entries)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise UpdateError('Не удалось проверить монтирования Compose') from None
+        if code or service.get('volumes_from'):
+            raise UpdateError('Не удалось проверить монтирования Compose')
+        self._check_mounts(mounts, mounted=mounted)
+        ref = service.get('image') or f"{st['project']}-{st['service']}"
+        if image_repo(ref) != (st['image_repo'], st['image_tag']):
+            raise UpdateError('Образ Compose не совпадает с образом установки')
 
     def execute(self, who: dict) -> None:
         st = self.state
@@ -1545,10 +1760,11 @@ class Updater:
             st.update(state="running", carried={k: v for k, v in before.items()
                                                 if not k.startswith("__")},
                       carried_before=before, image_repo=repo, image_tag=tag,
-                      old_image_id=info["image_id"], project=info["project"],
+                      old_image_id=image_id(info["image_id"]), project=info["project"],
                       service=info["service"], compose_files=[str(p) for p in files],
                       code_mounted=code_mounted(info),
                       rollback_tag=f"helene-rollback-{bdir.name}")
+            self._check_compose(mounted=st['code_mounted'])
             self.save()
             self._prepare(bdir)
         except Exception as exc:  # noqa: BLE001 — любой сбой: вернуть или откатить, не застрять
@@ -1557,11 +1773,12 @@ class Updater:
                                   + (f"но вернулось не всё: {left}" if left else "всё как было"),
                         "Обновление не началось — агент работал всё время, ничего не менялось."
                         + (" Подробности ниже." if not left else
-                           " Но вернулось не всё — подробности ниже, их стоит показать тому, кто ставил Hélène."))
+                           " Но вернулось не всё — подробности ниже, их стоит показать тому, кто ставил Hélène."),
+                        discard_images=not left)
             return
         st["phase"] = "switch"
-        self.save()
         try:
+            self.checkpoint()
             self._switch(bdir)
             st["phase"] = "verify"
             self.save()
@@ -1641,13 +1858,13 @@ class Updater:
                   note=f"образ {st['image_repo']}:{st['rollback_tag']}")
         self.step("готовлю новую версию — это несколько минут", note="сборка образа")
         st["built"] = True
+        self.checkpoint()
         self._must(self.compose("build", st["service"], file=root / "server" / "docker-compose.yml",
                                 timeout=45 * 60), "образ не собрался")
-        code, out, _err = self.docker.run(["image", "inspect", "-f", "{{.Id}}",
-                                           f"{st['image_repo']}:{st['image_tag']}"], timeout=60)
-        if code == 0 and out.strip().startswith("sha256:"):
-            st["new_image_id"] = out.strip()
-        self.step("новая версия готова", note=st.get("new_image_id", ""))
+        st['new_image_id'] = self._tagged_image()
+        if st['new_image_id'] == st['old_image_id']:
+            raise UpdateError('После сборки тег всё ещё указывает на прежний образ')
+        self.step("новая версия готова", note=st['new_image_id'])
         self._rehearse_extensions()
 
     def _rehearse_extensions(self) -> None:
@@ -1707,8 +1924,6 @@ class Updater:
                 self._retag_old()
         except UpdateError as exc:
             problems.append(str(exc))
-        else:
-            self._drop_images(tag=True)
         self._cleanup_stage()
         return "; ".join(problems)
 
@@ -1726,7 +1941,7 @@ class Updater:
                     "Обновление не удалось ещё до остановки агента — всё осталось как было."
                     if not (left or down) else
                     "Обновление не удалось, и вернулось не всё — подробности ниже, их стоит показать "
-                    "тому, кто ставил Hélène.")
+                    "тому, кто ставил Hélène.", discard_images=not (left or down))
 
     def _ensure_running(self) -> str:
         """Агент на ногах? Нет — поднять прежним образом. -> что не вышло (или "")."""
@@ -1736,6 +1951,7 @@ class Updater:
         except UpdateError:
             pass
         try:
+            self._check_start(rollback=True)
             code, out, err = self.compose("up", "-d", "--no-build", "--no-deps",
                                           self.state.get("service") or "helene", timeout=300)
         except UpdateError as exc:
@@ -1776,11 +1992,13 @@ class Updater:
         self.step(f"делаю копию памяти агента ({mb(st['backup'].get('data_bytes') or 0)})", note="data/")
         shutil.rmtree(partial, ignore_errors=True)
         try:
-            shutil.copytree(self.data, partial, symlinks=True, ignore=_only_plain)
+            # Do not let our own heartbeat rename a file during the cold copy.
+            with self.lock:
+                shutil.copytree(self.data, partial, symlinks=True, ignore=_only_plain)
         except BaseException:
             shutil.rmtree(partial, ignore_errors=True)
             raise
-        os.rename(partial, dest)
+        _move(partial, dest)
         st["data_backup"] = str(dest)
         self.step("копия памяти готова")
 
@@ -1796,6 +2014,20 @@ class Updater:
         except OSError:
             return 0
 
+    def _swap(self, root: Path, code_dir: Path, *, live: bool) -> None:
+        # A reboot reattaches mounts by PATH. Keep both code mounts and
+        # their Compose definition intact until the old container is down.
+        st = self.state
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if entry.name in KEEP_IN_PLACE or (entry.name in (*CODE_DIRS, 'server')) != live:
+                continue
+            target = self.install / entry.name
+            st['swapped'].append({'name': entry.name, 'had_old': os.path.lexists(target)})
+            self.checkpoint()
+            if st['swapped'][-1]['had_old']:
+                _move(target, code_dir / entry.name)
+            _move(entry, target)
+
     def _switch(self, bdir: Path) -> None:
         """Подмена: прежняя поставка в копию, новая на место; остановка, копия data/,
         перенос правок агента, подъём."""
@@ -1806,41 +2038,39 @@ class Updater:
             self._space_for_data("после сборки")
         code_dir = bdir / "code"
         code_dir.mkdir(parents=True, exist_ok=True)
-        self._backup_config(bdir)
         # Чистый исходник новой версии — база следующего обновления: запомнить ДО того,
         # как в него лягут правки агента.
         self.save_pristine(root, st["to_version"])
         self.step("кладу новую версию на место прежней", note="прежняя — в копии")
-        for entry in sorted(root.iterdir(), key=lambda p: p.name):
-            if entry.name in KEEP_IN_PLACE:
-                continue
-            target = self.install / entry.name
-            # Запись — ДО переноса: упади я между двумя rename, откат знает, что было
-            # (а `_undo_code` смотрит, где что лежит на самом деле, а не верит записи).
-            st["swapped"].append({"name": entry.name, "had_old": target.exists() or target.is_symlink()})
-            self.save()
-            if st["swapped"][-1]["had_old"]:
-                os.rename(target, code_dir / entry.name)
-            os.rename(entry, target)
-        self._carry_owner_files(code_dir)
+        self._swap(root, code_dir, live=False)
         if not st.get("code_mounted"):
             self._layer_fits()
         self._wait_idle()
+        self._check_mounts(self.inspect()['mounts'], mounted=st['code_mounted'])
         self.step("останавливаю агента на несколько минут")
         # «Остановлен» — ДО команды: упади я посреди неё, восстановление поднимет агента,
         # а не решит, что он работает, и не оставит его лежать со словами «всё как было».
         st["stopped"] = True
-        self.save()
+        self.checkpoint()
         self._must(self.compose("stop", "-t", "60", st["service"], timeout=180), "агент не остановился")
-        if not st.get("code_mounted"):
-            self._capture_layer(bdir)
-        if full:
-            self._space_for_data("после остановки агента")
-            self._backup_data(bdir)
-        self._carry_agent_code(bdir)
+        self._confirm_stopped()
+        st['cold'] = True
+        with _exclusive(self.data, directory=True):
+            st['life'] = self.shared.enrolled()
+            self._backup_config(bdir)
+            if not st.get('code_mounted'):
+                self._capture_layer(bdir)
+            if full:
+                self._space_for_data('после остановки агента')
+                with self.shared.offline():
+                    self._backup_data(bdir)
+            self._swap(root, code_dir, live=True)
+            self._carry_owner_files(code_dir)
+            self._carry_agent_code(bdir)
+            self._check_start()
         self.step(f"запускаю {st['to_version']}")
-        st["new_started"] = True
-        self.save()
+        st.update(new_started=True, cold=False)
+        self.checkpoint()
         self._must(self.compose("up", "-d", "--no-build", "--force-recreate", "--no-deps",
                                 st["service"], timeout=300), "новая версия не поднялась")
 
@@ -1885,11 +2115,12 @@ class Updater:
         st = self.state
         box = self.cfg.container
         self.step("сохраняю код агента из контейнера — в нём его правки")
-        self._must(self.docker.run(["commit", "--pause=false", box,
-                                    f"{st['image_repo']}:{st['rollback_tag']}"], timeout=900),
-                   "снимок контейнера агента не сделался")
+        snapshot_id = self._must(self.docker.run(["commit", "--pause=false", box,
+                                                 f"{st['image_repo']}:{st['rollback_tag']}"], timeout=900),
+                                 "снимок контейнера агента не сделался")
+        st['layer_image_id'] = image_id(snapshot_id.strip())
         st["layer_committed"] = True
-        self.save()
+        self.checkpoint()
         layer, image = bdir / "layer", bdir / "image"
         for root in (layer, image):
             shutil.rmtree(root, ignore_errors=True)
@@ -1939,7 +2170,8 @@ class Updater:
         budget = [MAX_MATERIALS]
         for name in CODE_DIRS:
             rep = carry_code(base_root / name, mine_root / name, self.install / name,
-                             work=self.home / "tmp", labels=labels, prefix=name, budget=budget)
+                             work=self.home / "tmp", labels=labels, prefix=name, budget=budget,
+                             protected=LIFE_READERS if st.get('life') else ())
             for key in ("edited", "carried", "merged", "conflicts", "skipped"):
                 report[key].extend(rep[key])
             materials.extend(rep["materials"])
@@ -2043,6 +2275,7 @@ class Updater:
         while True:
             try:
                 info = self.inspect()
+                self._check_mounts(info['mounts'], mounted=key != 'rollback_checks' or st['code_mounted'])
             except UpdateError as exc:
                 info = {"running": False, "restarting": False, "status": str(exc)[:120],
                         "restart_count": 0, "env": {}, "ports": {}, "mounts": {}}
@@ -2057,6 +2290,10 @@ class Updater:
             info["models_seen"] = self.models_seen((info.get("mounts") or {}).get("/models"))
             self._last_probe = probe
             results = evaluate(probe, info, checks, version, st.get("carried_before") or {})
+            if info.get('image_id') != self._expected_image(rollback=key == 'rollback_checks'):
+                for row in results:
+                    if row['name'] == 'running':
+                        row.update(ok=False, note='Не подтверждён запуск ожидаемого образа Docker')
             st[key] = results
             self.save()
             if all(r["ok"] for r in results):
@@ -2114,9 +2351,9 @@ class Updater:
                 dest = failed / name
                 if dest.exists() or dest.is_symlink():
                     dest = failed / f"{name}.{secrets.token_hex(3)}"
-                os.rename(target, dest)
+                _move(target, dest)
             if row.get("had_old"):
-                os.rename(old, target)
+                _move(old, target)
                 back.append(name)
         st["swapped"] = []
         self.save()
@@ -2147,14 +2384,16 @@ class Updater:
         saved, after = bdir / "data", bdir / "data-after-failed"
         if not st.get("data_backup") or not saved.is_dir():
             return "законченной копии data/ нет — вернуть данные нечем"
-        try:
-            if self.data.exists() and not after.exists():
-                os.rename(self.data, after)
-            if not self.data.exists():
-                os.rename(saved, self.data)
-        except OSError as exc:
-            return f"data/ не возвращена ({exc}); копия до обновления — {saved}"
-        st["data_restored"] = True
+        # Legacy, pre-Stop installations only. Neither a transport failure
+        # nor a failed SQL admission permits overwriting later life or Stop.
+        if self._keep_live_data():
+            raise UpdateError('Память и Stop нельзя заменять старой копией')
+        st['restoring_data'] = True
+        self.checkpoint()
+        _move(self.data, after)
+        _move(saved, self.data)
+        st.update(data_restored=True, restoring_data=False)
+        self.checkpoint()
         words = f"data/ возвращена из копии; то, что успела записать новая версия, — в {after}"
         config = bdir / "helene.json"
         try:
@@ -2166,6 +2405,54 @@ class Updater:
         except OSError as exc:
             words += f"; helene.json не вернулся: {exc}"
         return words
+
+    def _keep_live_data(self) -> bool:
+        st = self.state
+        return (bool(st.get('life')) or (protocol.version_tuple(st.get('to_version')) or ()) >= (1, 9, 2)
+                or any(os.path.lexists(self.install / name) for name in (
+                    '.window-transfer.json', '.transfer-import', '.transfer-import.sha256', 'data/.owner-stop'))
+                or self.shared.marker(*CTL, 'panic.json') or self.shared.enrolled())
+
+    def _check_stop(self) -> None:
+        if self.shared.marker(*CTL, 'panic.json') and not self.shared.marker('.owner-stop', 'stop.json'):
+            # A stop may reach the inbox just before docker stops serverboot.
+            # Latch it before restarting even an older supervisor. Never clear
+            # the request here: only the supervisor/owner may consume it.
+            self.shared.put(('.owner-stop', 'stop.json'), json.dumps(
+                {'via': 'updater', 'by': 'pending', 'at': self.clock()}).encode(), durable=True)
+        if self.shared.marker('.owner-stop', 'stop.json') and not (self.install / 'server/emergency_stop.py').is_file():
+            raise UpdateError('Прежняя версия не поддерживает Stop — автоматический запуск запрещён')
+
+    def _check_start(self, *, rollback=False) -> None:
+        """Check the actual reader before launching it, even with owner Stop."""
+        st = self.state
+        self._check_stop()
+        self._check_compose(mounted=not rollback or st.get('code_mounted'))
+        if self._tagged_image() != self._expected_image(rollback):
+            raise UpdateError('Тег Docker не указывает на ожидаемый образ')
+        if not self.shared.enrolled():
+            if st.get('life'):
+                raise UpdateError('Исчезли метки памяти Life — автоматический запуск запрещён')
+            return
+        if not st.get('code_mounted'):
+            raise UpdateError('Нет проверенного образа для проверки памяти Life')
+        if any((self.install / name).is_symlink() or not (self.install / name).is_dir() for name in CODE_DIRS):
+            raise UpdateError('Папки кода Life недоступны')
+        # Only the trusted release image runs this check. Candidate code is
+        # read-only data, outside sys.path. A helper still running after a
+        # Docker client interruption excludes another check/install/return.
+        code, out, _ = self.docker.run([
+            'run', '--rm', '--name', self.cfg.container + '-transfer', '--network', 'none',
+            '--read-only', '--user', '10001:10000', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges', '--memory', '512m', '--pids-limit', '32',
+            '-v', f'{self.data}:{IN_CONTAINER_DATA}',
+            '-v', f'{self.install / "helene.json"}:{IN_CONTAINER_CONFIG}:ro',
+            '-v', f'{self.install / "app"}:/candidate/app:ro',
+            '-v', f'{self.install / "tree"}:/candidate/tree:ro',
+            self._expected_image(rollback=False), 'python', '-I', '-B', 'server/life_admission.py', '/candidate'],
+            timeout=120, limit=PROBE_LIMIT)
+        if code or out.strip() != 'ready':
+            raise UpdateError('Совместимость памяти Life с запускаемой версией не подтверждена')
 
     def _up_old(self) -> tuple[int, str, str]:
         """Поднять прежнюю версию. Обычно — пересоздав контейнер. Но у установки до 27.09 код
@@ -2182,8 +2469,7 @@ class Updater:
         «Откат кода не откатывает память — это её жизнь, а не версия продукта» (владелец,
         25.09): переписка и дневник за время новой версии — такая же жизнь агента, и
         `helene.json` (настройки, которые владелец или агент поменяли за это время) — тоже.
-        Копия `data/` и `helene.json` идёт в дело, только если прежняя версия на данных
-        новой не поднимается.
+        До появления Stop и Life применялась копия, если прежняя версия иначе не поднималась.
 
         `plain` — почему, простыми словами: из этого складывается итог для владельца.
 
@@ -2204,12 +2490,30 @@ class Updater:
         results: list[dict] = []
         try:
             shutil.rmtree(bdir / "data.partial", ignore_errors=True)
-            self._must(self.compose("stop", "-t", "30", st["service"], timeout=120), "агент не остановился")
-            back = self._undo_code()
+            if not st.get('cold'):
+                self._must(self.compose("stop", "-t", "30", st["service"], timeout=120), "агент не остановился")
+                self._confirm_stopped(rollback=True)
+                st['cold'] = True
+                self.checkpoint()  # server/ itself may disappear between the two renames
+            else:
+                self._confirm_stopped(rollback=True)
+            after = bdir / 'data-after-failed'
+            if after.is_dir() and not os.path.lexists(self.data):
+                # Interrupted legacy recovery, including old, unjournalled
+                # versions. Restore the most recent tree before ANY launch.
+                _move(after, self.data)
+                st['restoring_data'] = False
+            elif after.is_dir() and not (bdir / 'data').exists():
+                st.update(data_restored=True, restoring_data=False)
+            with _exclusive(self.data, directory=True):
+                back = self._undo_code()
+                self._retag_old()
+                self._check_start(rollback=True)
             notes.append("прежний код на месте" + (f" ({len(back)} частей)" if back else "")
                          + ("; правки агента в коде — как были до обновления"
                             if st.get("code_mounted") or st.get("layer_committed") else ""))
-            self._retag_old()
+            st['cold'] = False
+            self.checkpoint()
             self._must(self._up_old(), "прежняя версия не поднялась")
             checks = [c for c in protocol.UPDATE_MANDATORY
                       if (c != "version" or st.get("from_version"))
@@ -2217,11 +2521,13 @@ class Updater:
             wait = min(int(st["plan"]["wait_min"]), 10)
             results = self._verify(st.get("from_version") or "", checks, wait, key="rollback_checks")
             if (not all(r["ok"] for r in results) and st.get("new_started") and st.get("data_backup")
-                    and not st.get("data_restored")):
+                    and not st.get("data_restored") and not self._keep_live_data()):
                 self.step("прежняя версия не запускается на новых данных — возвращаю и память из копии", ok=False)
                 self._must(self.compose("stop", "-t", "30", st["service"], timeout=120),
                            "агент не остановился")
-                notes.append("прежняя версия на данных новой не поднялась — " + self._restore_data())
+                self._confirm_stopped()
+                with self.lock, _exclusive(self.data, directory=True):
+                    notes.append("прежняя версия на данных новой не поднялась — " + self._restore_data())
                 try:
                     self.beat()      # из копии вернулась и моя прежняя записка о себе
                 except OSError:
@@ -2250,8 +2556,6 @@ class Updater:
                         "агента и копии целы.")
             return
         ok = all(r["ok"] for r in results)
-        if ok:
-            self._drop_images(tag=False)
         try:
             after = self._after_update_edits(bdir)
             if after.get("count"):
@@ -2268,7 +2572,7 @@ class Updater:
             self.finish("rolled_back", f"{st.get('to_version')} не прошла ({why[:400]}) — вернул "
                                        f"{was}: " + "; ".join(notes),
                         f"Не получилось — вернул прежнюю версию {was}. Почему: {plain}. "
-                        "Память и настройки агента целы.")
+                        "Память и настройки агента целы.", discard_images=True)
         else:
             bad = "; ".join(f"{r['title']}: {r['note']}" for r in results if not r["ok"])
             self.finish("failed", f"обновление не прошло ({why[:300]}), откат поднят, но не "
@@ -2420,6 +2724,8 @@ class Updater:
     def recover(self) -> None:
         """Прерванное обновление (перезапуск исполнителя или сбой тика): довести или
         откатить, но не бросить. Бросает — тогда `recover_due` повторит через минуту."""
+        if self.fenced():
+            return
         st = self.state
         current, phase = st.get("state"), st.get("phase")
         again = ("Исполнитель обновлений перезапустился, пока проверял новую версию, — ничего не "
@@ -2449,7 +2755,8 @@ class Updater:
                         "работал всё время, ничего не менялось. Можно попросить обновление ещё раз."
                         if not (left or down) else
                         "Исполнитель обновлений перезапустился посреди подготовки, и вернулось не всё — "
-                        "подробности ниже, их стоит показать тому, кто ставил Hélène.")
+                        "подробности ниже, их стоит показать тому, кто ставил Hélène.",
+                        discard_images=not (left or down))
             return
         if phase in ("switch", "verify"):
             if not st.get("stopped"):
@@ -2546,6 +2853,7 @@ def cli(argv: list[str]) -> int:
     """Команды для `server/install.sh` — внутри контейнера исполнителя (там его python):
 
         updater.py status                  готов ли исполнитель (код 0) — или почему нет
+        updater.py retry-rollback          после устранения сбоя повторить откат с проверками
         updater.py plan <версия|latest>    обновить: план с согласием хоста (команду на сервере
                                            запускает владелец или его помощник — это и есть «да»)
         updater.py watch [id]              ход обновления словами, пока не итог или испытание
@@ -2555,6 +2863,20 @@ def cli(argv: list[str]) -> int:
     cfg = Config.from_env()
     shared = Shared(cfg.install / "data")
     command = argv[0] if argv else ""
+    if command == 'retry-rollback':
+        # Host only: rearm the same journal, never clear it or start the
+        # stopped container directly. The daemon owns the actual recovery.
+        with _exclusive(cfg.install / '.install.lock'):
+            worker = Updater(cfg)
+            st = worker.state
+            if (worker.fenced() or not unresolved_rollback(st) or not st.get('stopped')
+                    or st.get('phase') != 'rollback' or _dict(st.get('rollback')).get('ok') is not False):
+                print('Нет незавершённого отката для повтора или сервер остановлен для возврата')
+                return 3
+            st.update(state='running', rollback_tries=0, step='повторяю откат по просьбе владельца')
+            worker.checkpoint()
+            print('Повтор отката запрошен. Дождись результата: updater.py watch ' + st['id'])
+            return 0
     if command == "status":
         beat = shared.read(*CTL, protocol.UPDATER_BEAT)
         fresh = time.time() - _num(beat.get("beat_epoch")) <= 30
@@ -2564,6 +2886,12 @@ def cli(argv: list[str]) -> int:
         print(str(beat.get("why") or "исполнитель ещё не отметился") if fresh else "исполнитель ещё не отметился")
         return 1
     if command == "plan":
+        if os.path.lexists(cfg.install / '.window-transfer-stopped'):
+            print('Сервер остановлен для возврата на компьютер')
+            return 3
+        if unresolved_rollback(Updater(cfg).state):
+            print('Откат не проверен — нужна помощь на сервере (README-СЕРВЕР, §3.2)')
+            return 3
         version = (argv[1] if len(argv) > 1 else "latest").strip().lstrip("vV") or "latest"
         receipt = shared.read(*CTL, protocol.UPDATE_RECEIPT)
         if receipt.get("state") in ("checking", "confirmed", "running", "trial"):

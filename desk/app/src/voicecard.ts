@@ -11,9 +11,9 @@ import { t as uiText, locale, UiError } from "../../lang/lang";
 // которым голос поднимает раннер), а не считается здесь: вторая правда о том,
 // скачана ли модель, разъехалась бы с первой молча.
 import { perception, voices, previewGallery } from './media-settings';
-import './media-settings.css';
 import { voiceOwnedText } from "../../ui-kit/window/voice-owned";
 import { voicePreferencesFields } from "../../ui-kit/window/voice-preferences";
+import { codexSpeech } from "../../ui-kit/window/codex-speech";
 import { api, shell, channelURL } from "../../ui-kit/window/api";
 import { el, humanError } from "../../ui-kit/window/lib";
 import { button, card, choice, toggle } from "../../ui-kit/dom";
@@ -28,6 +28,7 @@ interface VoiceModel {
 }
 
 interface VoiceState {
+  recognition?: string;
   speech_epoch?: string;
   enabled: boolean;
   model: string;
@@ -87,6 +88,8 @@ export interface VoiceCard {
   keepLoaded(): boolean;
   speak(): boolean;
   speakVoice(): string;
+  validate(): string;
+  didSave(saved: Config): void;
 }
 
 const MB = 1024 * 1024;
@@ -139,11 +142,18 @@ export function voiceCard(draft: Config): VoiceCard {
   const fetchBtn = button(uiText("ui.app.src.voicecard.3fcb297329"), "quiet", () => void start());
   actions.append(fetchBtn, note);
 
-  const inputOptions = perception(voice,()=>enabled);
+  const whisper = el('div');
+  const off = el('p','field-hint',uiText('voice.codex.off'));
+  const syncInput = () => {
+    whisper.hidden = voice.recognition === 'codex';
+    off.hidden = !(enabled && voice.recognition === 'codex' && voice.codex_enabled !== true);
+  };
+  const inputOptions = perception(voice,()=>enabled,()=>{syncInput();void refresh()});
+  const codex = codexSpeech(voice,()=>{syncInput();syncProvider()});
   const gallery = previewGallery();
   const onOff = toggle(uiText("ui.app.src.voicecard.f837894d3e"), enabled, (v) => {
     enabled = v;
-    voice.enabled = v;inputOptions.check();
+    voice.enabled = v;inputOptions.check();syncInput();
     void refresh();
   });
   const keepOff = toggle(uiText("ui.app.src.voicecard.f036a094dd"), keep, (v) => {
@@ -171,6 +181,12 @@ export function voiceCard(draft: Config): VoiceCard {
   };
 
   const say = (state: VoiceState) => {
+    if (state.recognition === 'codex') {
+      // The persisted Codex route says nothing about a local installation.
+      status.textContent = uiText('voice.codex.save_local');
+      fetchBtn.disabled = true;
+      return;
+    }
     const down = state.download;
     const busy = !!down && down.state === "running" && (down.active ?? fresh(down.updated_utc));
     fetchBtn.disabled = busy;
@@ -237,10 +253,14 @@ export function voiceCard(draft: Config): VoiceCard {
       // первым ровно тогда, когда владелец нажимает обе кнопки подряд.
       const speech = state.speech;
       if (speech) {
-        if (speech.worker_phase === 'paused') cancelPreview();
+        if (speech.worker_phase === 'paused' && speakVoice !== 'codex') cancelPreview();
         const mine = { ...speech, voice: speakVoice, enabled: speak };
         if (!speechPicker.el.childElementCount) drawVoices(mine);
-        sayVoice(mine);
+        const changingToLocal = speech.voice === 'codex' && speakVoice === 'xtts';
+        if (changingToLocal) {
+          speechStatus.textContent = uiText('voice.codex.save_local');
+          speechBtn.disabled = true;
+        } else sayVoice(mine);
         const names = speech.speakers || [];
         cudaOption.disabled=speech.library.cuda_supported===false;
         deviceNote.textContent=speech.library.cuda_supported===false?uiText("ui.app.src.voicecard.f925355e29"):uiText("ui.app.src.voicecard.5b89d5d3be");
@@ -258,9 +278,9 @@ export function voiceCard(draft: Config): VoiceCard {
           const last=speech.fish.last_request;
           previewNote.textContent='Fish · '+last.request_id+uiText("ui.app.src.voicecard.0f53700da8")+(last.cancelled?uiText("ui.app.src.voicecard.531c2e12dd"):'')+uiText("ui.app.src.voicecard.ba8538676e");
         }
-        previewBtn.disabled = previewing || !speak || speech.worker_phase === 'paused' || (speakVoice === 'xtts' && speech.worker_ready !== true)
+        previewBtn.disabled = changingToLocal || previewing || !speak || speech.worker_phase === 'paused' || (speakVoice === 'xtts' && speech.worker_ready !== true)
           || (speakVoice === 'fish' && (!speech.fish?.configured || !voice.fish_model || !voice.fish_voice));
-        if (!previewing && speakVoice === 'xtts') previewNote.textContent = speech.worker_ready === true ? '' : speechStatusText(mine);
+        if (!previewing && speakVoice === 'xtts') previewNote.textContent = changingToLocal || speech.worker_ready === true ? '' : speechStatusText(mine);
       } else {
         speechStatus.textContent = uiText("ui.app.src.voicecard.cf8c7ba38b");
         speechBtn.disabled = true;
@@ -269,7 +289,7 @@ export function voiceCard(draft: Config): VoiceCard {
       const dv = speech?.download;
       if ((down && down.state === "running" && (down.active ?? fresh(down.updated_utc)))
           || (dv && dv.state === "running" && (dv.active ?? fresh(dv.at || "")))
-          || (speak && speech?.library.present && speech.ready)) {
+          || (speak && speech?.voice !== 'codex' && speech?.library.present && speech.ready)) {
         timer = setTimeout(() => void refresh(), 2000);
       }
     } catch (e) {
@@ -365,6 +385,7 @@ export function voiceCard(draft: Config): VoiceCard {
   let previewEpoch=0;
   let activePreview: {id:string; cancelURL:string; controller:AbortController}|null=null;
   const cancelPreview=()=>{
+    codex.reset();
     previewEpoch++;gallery.stop();audio.pause();audio.removeAttribute('src');audio.hidden=true;
     const current=activePreview;activePreview=null;
     if(current){current.controller.abort();void fetch(current.cancelURL,{method:'POST',headers:{'Content-Type':'application/json'},
@@ -378,7 +399,7 @@ export function voiceCard(draft: Config): VoiceCard {
   const recover=button(uiText("media.recover"),'quiet',()=>void requestSample(true));
   const previewBtn=button(uiText("ui.app.src.voicecard.adc537d82c"),'quiet',()=>void requestSample(false));
   async function requestSample(replay:boolean){
-    if (previewing) return;
+    if (previewing || speakVoice === 'codex') return;
     if(!replay&&speakVoice==='fish'&&!window.confirm(uiText('media.charge')))return;
     if(replay&&(speakVoice!=='fish'||!localStorage.getItem(lastKey)))return;
     cancelPreview();const epoch=previewEpoch;const controller=new AbortController();
@@ -430,8 +451,9 @@ export function voiceCard(draft: Config): VoiceCard {
   }
   const speakOff = toggle(uiText("ui.app.src.voicecard.1551881f7b"), speak, (v) => {
     speak = v;
-    cancelPreview();
+    if (!v || speakVoice !== 'codex') cancelPreview();
     voice.speak = v;
+    syncProvider();
     void refresh();
   });
   let speechPicker = choice<string>([], speakVoice, () => {});
@@ -439,8 +461,8 @@ export function voiceCard(draft: Config): VoiceCard {
   const drawVoices = (state: SpeechState) => {
     const items = state.catalog.map((one) => ({
       value: one.id,
-      title: voiceOwnedText(one.title),
-      text: voiceOwnedText(one.note),
+      title: one.id === 'codex' ? uiText('voice.codex.title') : voiceOwnedText(one.title),
+      text: one.id === 'codex' ? uiText('voice.codex.subtitle') : voiceOwnedText(one.note),
     }));
     speechPicker = choice<string>(items, speakVoice, (v) => {
       speakVoice = v;
@@ -451,9 +473,11 @@ export function voiceCard(draft: Config): VoiceCard {
     });
     speechPicker.el.classList.add('voice-providers');
     speechPickBox.replaceChildren(speechPicker.el);
+    syncProvider();
   };
 
   const sayVoice = (state: SpeechState) => {
+    if(speakVoice==='codex') return;
     if(speakVoice==='fish'){
       speechStatus.textContent=!speak?uiText("ui.app.src.voicecard.6f8f7c0f25"):state.fish?.configured
         ? uiText("ui.app.src.voicecard.49a28346a2")
@@ -521,15 +545,31 @@ export function voiceCard(draft: Config): VoiceCard {
   });
   box.addEventListener('input',()=>queueMicrotask(favorites.update));
   box.addEventListener('change',()=>queueMicrotask(favorites.update));
-  box.append(voicePreferencesFields(), onOff, inputOptions.box, status, pickBox, actions, keepOff,
+  whisper.append(status, pickBox, actions, keepOff,
     el("p", "field-hint",
-      uiText("ui.app.src.voicecard.193c1e810e")),
+      uiText("ui.app.src.voicecard.193c1e810e")));
+  const sampleField=voiceField(uiText("ui.app.src.voicecard.7e6a2f61ab"));sampleField.append(sample);
+  box.append(voicePreferencesFields(), codex.permission, onOff, inputOptions.box, off, whisper,
     inputOptions.clip, el("hr", "card-split"),
-    speakOff, speechPickBox, speechStatus, speechFields, fishFields, favorites.row,
-    (()=>{const field=voiceField(uiText("ui.app.src.voicecard.7e6a2f61ab"));field.append(sample);return field})(), audio, speechActions, gallery.box,
+    speakOff, speechPickBox, speechStatus, speechFields, fishFields, codex.box, favorites.row,
+    sampleField, audio, speechActions, gallery.box,
     el("p", "field-hint",
       uiText("ui.app.src.voicecard.e729dcccfb")));
-  const showProvider=()=>{favorites.update();recover.hidden=speakVoice!=='fish'||!localStorage.getItem(lastKey);speechFields.hidden=speakVoice!=='xtts';fishFields.hidden=speakVoice!=='fish';speechBtn.hidden=speakVoice!=='xtts';speechNote.hidden=speakVoice!=='xtts'};
+  function syncProvider(){
+    speak = !!voice.speak;
+    speakOff.setAttribute('aria-checked', String(speak));
+    speakOff.setAttribute('aria-disabled', String(!speak && speakVoice === 'codex' && !codex.allowed()));
+    const option=speechPickBox.querySelector<HTMLButtonElement>('[data-value="codex"]');
+    if(option)option.setAttribute('aria-disabled',String(!codex.allowed() && speakVoice!=='codex'));
+    codex.paint();
+  }
+  const showProvider=()=>{
+    favorites.update();syncProvider();
+    sampleField.hidden=speechActions.hidden=speechStatus.hidden=speakVoice==='codex';
+    recover.hidden=speakVoice!=='fish'||!localStorage.getItem(lastKey);
+    speechFields.hidden=speechBtn.hidden=speechNote.hidden=speakVoice!=='xtts';fishFields.hidden=speakVoice!=='fish';
+  };
+  syncInput();
   showProvider();
   const observer=new MutationObserver(()=>{if(!box.isConnected){cancelPreview();fishKey.value='';observer.disconnect();if(timer)clearTimeout(timer)}});
   observer.observe(document.body,{childList:true,subtree:true});
@@ -556,5 +596,7 @@ export function voiceCard(draft: Config): VoiceCard {
     keepLoaded: () => keep,
     speak: () => speak,
     speakVoice: () => speakVoice,
+    validate: codex.validate,
+    didSave: saved => {codex.didSave(saved.voice || {});syncProvider();void refresh()},
   };
 }

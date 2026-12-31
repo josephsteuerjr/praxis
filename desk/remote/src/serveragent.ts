@@ -27,13 +27,15 @@ interface AgentConfigState {
   path: string;
   config: Record<string, any>;
   editable: string[];
+  codex_speech?: boolean;
   mtime_ns: string;
   restart_needed?: boolean;
   access?: { agent_mode: string; sandbox_enabled: boolean; session0: boolean; scope: string; socket_present: boolean } | null;
 }
 
 /** Карточка настроек серверного агента. Пустая, если канал их не отдаёт. */
-export function serverAgentCard(): { el: HTMLElement } {
+type VoiceFields = typeof import('./server-voice').serverVoiceFields;
+export function serverAgentCard(renderVoice: VoiceFields): { el: HTMLElement } {
   const box = el("div");
   const status = el("p", "field-hint", uiText("ui.remote.src.serveragent.61bd6769dc"));
   const fields = el("div");
@@ -51,6 +53,7 @@ export function serverAgentCard(): { el: HTMLElement } {
   let revision = 0;
   let busy = false;
   let available = false;
+  let speech: ReturnType<VoiceFields> | undefined;
 
   const put = (block: string, key: string, value: string | number | boolean) => {
     const original = loaded[block];
@@ -60,6 +63,7 @@ export function serverAgentCard(): { el: HTMLElement } {
   };
 
   const draw = (state: AgentConfigState) => {
+    speech?.reset(); speech = undefined;
     fields.replaceChildren();
     available = state.ok;
     if (!state.ok) {
@@ -104,6 +108,10 @@ export function serverAgentCard(): { el: HTMLElement } {
       field(uiText("ui.remote.src.serveragent.ba527ef131"), String(agent.name || ""), (v) => put("agent", "name", v.trim())),
       field(uiText("ui.remote.src.serveragent.02a21de733"), String(owner.name || ""), (v) => put("owner", "name", v.trim())),
     );
+    if (state.codex_speech === true && state.editable.includes('voice')) {
+      speech = renderVoice({...cfg.voice}, voice => {draft.voice = {...voice}; revision++;});
+      fields.append(speech.el);
+    }
     if (state.access) {
       const access = state.access;
       const mode = el("div");
@@ -122,6 +130,8 @@ export function serverAgentCard(): { el: HTMLElement } {
 
   const store = async () => {
     if (busy || !available) return;
+    const problem = draft.voice && speech?.validate();
+    if (problem) {receipt(note, problem, 'err');return;}
     if (!Object.keys(draft).length) {
       receipt(note, uiText("ui.remote.src.serveragent.1246152180"));
       return;
@@ -135,6 +145,7 @@ export function serverAgentCard(): { el: HTMLElement } {
       const got = await post<{ saved: string[]; dropped: string[]; note: string; mtime_ns: string }>(
         "/api/agent-config", { config: submitted, mtime_ns: seen });
       seen = got.mtime_ns;
+      if (submitted.voice && got.saved.includes('voice')) speech?.didSave(submitted.voice);
       loaded = { ...loaded, ...submitted };
       if (revision === submittedRevision) draft = {};
       const dropped = got.dropped?.length ? uiText("ui.remote.src.serveragent.7329173f79", {p0: String(got.dropped.join(", "))}) : "";

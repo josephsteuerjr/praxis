@@ -600,15 +600,27 @@ def _transcribe_path(src: Path) -> str:
     from localharness import speech_input
     cfg = json.loads(boot.read_config_text(_voice_config_path))
     settings = cfg.get("voice") or {}
+    def codex(wav, reserve):
+        from localharness import codex_speech, speech_protocol
+        model, client = codex_speech.client(cfg, _tree, synthesis=False)
+        def check():
+            if (speech_protocol.blocked(_tree)
+                    or json.loads(boot.read_config_text(_voice_config_path)) != cfg):
+                raise InterruptedError('Speech configuration changed or paused')
+        check()
+        reserve()
+        text = client.transcribe(model, wav)
+        check()
+        return text
     own_window = (src.name.startswith("voice-") and
                   (Path(_tree) / "memory/.control/desk_inbox/attachments").resolve() in src.resolve().parents)
     def notice(enabled):
         if not enabled:
             return _frame_word("media.disabled", "[Распознавание выключено. Запись сохранена.]")
-        return _frame_word("media.unavailable", "[Запись сохранена без расшифровки. Проверьте Whisper и настройки речи.]")
+        return _frame_word("media.unavailable", "[Запись сохранена без расшифровки. Проверьте настройки распознавания речи.]")
     return speech_input.recognize(src, _recognition.transcribe, signature=signature,
                                   settings=settings, owner_dm=own_window or speech_input.TELEGRAM_DM.get(),
-                                  unavailable=notice)
+                                  unavailable=notice, codex=codex)
 
 
 @_frame_pinned
@@ -2263,7 +2275,8 @@ def _warm_voice_models(cfg: dict) -> None:
     """
     import threading
     voice_cfg = dict(cfg.get("voice") or {})
-    stt = bool(_voice_state.get("ready")) and bool(voice_cfg.get("keep_loaded"))
+    stt = (voice_cfg.get('recognition') != 'codex' and bool(_voice_state.get("ready"))
+           and bool(voice_cfg.get("keep_loaded")))
     tts = False  # XTTS loads in the supervisor-owned isolated model process.
     if not (stt or tts):
         return

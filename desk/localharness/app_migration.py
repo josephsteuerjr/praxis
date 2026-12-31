@@ -40,6 +40,8 @@ def preserve_source(source: Path, destination: Path, progress=None, *, source_on
     def ignore(directory, names):
         relative_dir = Path(directory).relative_to(source)
         model_names = [n for n in names if (relative_dir/n).as_posix() in pinned_models]
+        if relative_dir.as_posix() == 'memory/.secrets' and not source_only:
+            model_names.append('helene-codex-voice-ipc')  # host-only Relay IPC, not an account
         if not source_only and Path(directory).name == 'models':
             from .component_store import export_references
             refs = export_references(Path(directory).parent)['pins']
@@ -178,6 +180,8 @@ def refresh_preserved(source:Path,destination:Path,delta:Path,progress=None):
         for relative in path.relative_to(base).parents:
             if linked(base/relative):raise ValueError('Retained copy contains a directory link; inspect it before resuming')
     def ignored(directory,names):
+        if Path(directory).relative_to(source).as_posix() == 'memory/.secrets':
+            return ['helene-codex-voice-ipc']
         return [n for n in names if model_item(Path(directory)/n) or (Path(directory)==source and (n in ephemeral or n.startswith('.python-desktop-status.')))]
     wanted={p.relative_to(source) for p in source.rglob('*')}
     for item in source.rglob('*'):
@@ -433,8 +437,42 @@ def prepare(old_root: Path, new_root: Path, data_home: Path, *, old_service_stop
         shutil.rmtree(wide(staged))
 
 
+def held_adoption(root, note, selected, held):
+    """Window-only evidence, never authority to retire or start an agent.
+
+    Callers obtain held from update_roster, which verifies the local return
+    marker against the stopped server's receipt. Bind that receipt and the
+    profile identity from attach to the renderer acknowledgement.
+    """
+    from . import agents, clean_update
+    from .portable_profile import digest
+    if (note.get('seed_adoption') is not True or note.get('remove_old') is not False
+            or note.get('app_retirement') is not False or note.get('state') != 'prepared'
+            or note.get('clean_switch') != clean_update.FORMAT or selected not in held):
+        raise ValueError('Only a private adoption can acknowledge a held control window')
+    rows = agents.roster(root)
+    if ([str(a.tree.resolve()) for a in rows] != note['data_paths'] or not (root/'tree').is_dir()
+            or not note['source_paths'] or any(Path(p['selected']) != root/'tree' for p in note['source_paths'])):
+        raise ValueError('Held profile data or executable source changed')
+    profiles = load(root/'portable-program.json')['profiles']
+    receipts = {}
+    for agent in rows:
+        if agent.id not in held:
+            continue
+        config = load(agent.config)
+        tree = agent.tree.resolve(strict=True)
+        binding = profiles.get(agent.config.relative_to(root).as_posix(), {})
+        if (config.get('mode') != 'local' or config.get('return_pending') != held[agent.id]['id']
+                or code_path(agent.config, config) != root/'tree' or binding.get('path') != str(tree)
+                or not binding.get('id') or binding['id'] != load(tree/'memory/.control/profile-identity.json').get('id')):
+            raise ValueError('Held profile configuration changed')
+        receipts[agent.id] = {'profile':binding['id'], 'config':digest(agent.config),
+                              'receipt':digest(tree/'memory/.state/server-transfer.json')}
+    return {'control_only':True, 'id':selected, 'root':str(root), 'pending_returns':held, 'bindings':receipts}
+
+
 def confirm_started(new_root: Path, operation: str, *, proof):
-    """Called only after the new controller identifies its own channel/runner."""
+    """Confirm a startup or a non-retiring private control window, never both."""
     path = new_root / "python-migration.json"
     note = load(path)
     if note["id"] != operation or Path(note["new_root"]).resolve() != new_root.resolve():
@@ -446,6 +484,14 @@ def confirm_started(new_root: Path, operation: str, *, proof):
             raise FileNotFoundError(data)
     config=load(new_root/'helene.json')
     if not isinstance(proof,dict):raise ValueError('Channel identity proof is absent')
+    if proof.get('control_only') is True:
+        from . import agents, clean_startup, clean_update
+        active, held = agents.update_roster(new_root)
+        if active or proof != held_adoption(new_root, note, proof.get('id'), held):
+            raise ValueError('Held profiles changed during private startup')
+        if clean_startup.pending(new_root, operation) is None:
+            raise ValueError('Private startup is no longer prepared')
+        return clean_update.finish_adoption(new_root, dict(note, startup_proof=proof))
     if not proof.get('stopped'):
         from . import agents
         active, held = agents.update_roster(new_root)
@@ -477,6 +523,9 @@ def confirm_started(new_root: Path, operation: str, *, proof):
     if not remote and not proof.get('stopped') and runner_required(config, proof.get('id', BASE_ID)) and (not proof.get('runner_pid') or proof.get('code') not in [p['selected'] for p in note['source_paths']]):
         raise ValueError('Preserved runner source execution is unconfirmed')
     note['startup_proof']=proof
+    if note.get('seed_adoption'):
+        from .clean_update import finish_adoption
+        return finish_adoption(new_root,note)
     note["state"] = "new_app_started"
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(note, indent=2), encoding="utf-8")

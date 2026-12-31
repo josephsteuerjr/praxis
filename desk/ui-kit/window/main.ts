@@ -92,6 +92,13 @@ export function start(opts: WindowOptions): void {
   localizeMarkup();
   setProductName(opts.productName);
   setLocalAgent(opts.localAgent !== false && cfg.local_agent !== false);
+  // A transferred agent has its own server latch. The computer's Stop stays
+  // set until a separate local Resume; neither is evidence about the other.
+  // Only Hélène's owner windows set local_agent=false: the native shell and
+  // the signed VPS Mini App pairing (which has no desktop bridge).
+  const remoteWindow = opts.localAgent !== false && cfg.local_agent === false;
+  let remoteStopped: boolean | null = null;
+  let remoteStopping = false;
   // Ordinary launches open Now. A newly created subscription agent continues
   // the owner's explicit setup choice at its sign-in controls.
   const initialView: View = cfg.needs_subscription_login ? 'settings' : opts.claudeLayout ? 'talk' : 'now';
@@ -191,7 +198,18 @@ export function start(opts: WindowOptions): void {
   const syncRoom = mountRoomControl(document.querySelector("#head")!, {
     identity: () => JSON.stringify([cfg.base,cfg.key,cfg.agent]), agent: () => S.agent || cfg.agent || "",
     room: () => S.rooms.find(r=>r.key===S.room)?.stub ? "" : S.room, name: () => S.roomName || S.room,
-    read:path=>api(path),write:(path,value)=>post(path,value),panic:()=>post("/api/panic",{}),toast,
+    read:path=>api(path),write:(path,value)=>post(path,value),panic:async()=>{
+      if (remoteWindow) { remoteStopping = true; syncComposer(); }
+      try { return await post<{ok:boolean;latched?:boolean}>("/api/panic",{}); }
+      finally {
+        if (remoteWindow) {
+          remoteStopping = false;
+          remoteStopped = null;
+          syncComposer();
+          void refreshState(true); // discard any pre-Stop read, including a lost reply
+        }
+      }
+    },toast,
     onFreeze: (room,held) => {
       heldRoom=held ? JSON.stringify([cfg.base,cfg.key,cfg.agent,room]) : "";
       if (room===S.room) syncComposer();
@@ -203,6 +221,13 @@ export function start(opts: WindowOptions): void {
   }
   const powerButton = engineControls.querySelector<HTMLButtonElement>("[data-engine-power]")!;
   const restartButton = engineControls.querySelector<HTMLButtonElement>("[data-engine-restart]")!;
+  // The compact layout hides the legacy strip. A local return under Stop
+  // needs an explicit Resume even on machines without a tray.
+  const compactResume = opts.claudeLayout && LOCAL_AGENT && electron?.presentation !== 'miniapp';
+  if (compactResume) {
+    powerButton.classList.add('state-action');
+    document.querySelector('#head .head-copy')?.after(powerButton);
+  }
   let ownerState: OwnerState | null = null;
   let engineOperation: EngineOperation | null = null;
   let engineFailure = "";
@@ -215,11 +240,12 @@ export function start(opts: WindowOptions): void {
   let usingReader = false;
   let stateReadStarted = 0;
   let ownerReading = false;
+  const stopped = () => !!cfg.control_only || (remoteWindow ? remoteStopping || remoteStopped !== false : !!ownerState?.stopped);
   powerButton.addEventListener("click", () => void controlEngine(ownerState?.stopped ? "resume" : "stop"));
   restartButton.addEventListener("click", () => void restartHarness());
 
   function paintEngineControls() {
-    powerButton.hidden = !ownerState?.supported;
+    powerButton.hidden = !ownerState?.supported || !!(compactResume && !ownerState.stopped);
     // Installation-wide stop remains usable if this profile is disabled:
     // another profile or a privileged job may still run.
     {
@@ -229,13 +255,13 @@ export function start(opts: WindowOptions): void {
     }
     powerButton.disabled = engineOperation?.action === "stop";
     restartButton.hidden = foreignHarness();
-    restartButton.disabled = !!engineOperation || !!ownerState?.stopped;
-    restartButton.title = ownerState?.stopped ? uiText("ui.ui.kit.window.main.8575c5d179") : uiText("ui.ui.kit.window.main.5fef4b795f");
+    restartButton.disabled = !!engineOperation || stopped();
+    restartButton.title = stopped() ? uiText("ui.ui.kit.window.main.8575c5d179") : uiText("ui.ui.kit.window.main.5fef4b795f");
     syncComposer();
   }
 
   async function refreshOwner() {
-    if (!inTauri || opts.localAgent === false || ownerReading) return;
+    if (!inTauri || !LOCAL_AGENT || ownerReading) return;
     ownerReading = true;
     const base = cfg.base, key = cfg.key;
     try {
@@ -282,7 +308,8 @@ export function start(opts: WindowOptions): void {
 
   async function controlEngine(action: EngineOperation["action"]) {
     if (engineOperation && action !== "stop") return;
-    if (ownerState?.stopped && action === "restart") { toast(uiText("ui.ui.kit.window.main.8575c5d179")); return; }
+    if (!LOCAL_AGENT && action !== "restart") return;
+    if (stopped() && action === "restart") { toast(uiText("ui.ui.kit.window.main.8575c5d179")); return; }
     const op: EngineOperation = { action, agent_id: ownerState?.agent_id, started: Date.now(),
       previousPid: S.agentState?.runner?.pid || ownerState?.pid || 0, accepted: false };
     engineOperation = op;
@@ -299,7 +326,7 @@ export function start(opts: WindowOptions): void {
           accepted = answer?.ok === true;
           if (!accepted) throw new ApiError(answer?.note || uiText("ui.ui.kit.window.main.42e379a9fe"), 409);
         } catch (error) {
-          if (!inTauri || opts.localAgent === false) throw error;
+          if (!inTauri || !LOCAL_AGENT) throw error;
           if (error instanceof ApiError && error.status && error.status < 500
               && error.status !== 404 && error.status !== 405) throw error;
           await shell("engine_restart");
@@ -327,7 +354,7 @@ export function start(opts: WindowOptions): void {
   }
 
   function paintActivity() {
-    const blocked = !!ownerState?.stopped || !!engineOperation || !channelAvailable || !usingReader;
+    const blocked = stopped() || !!engineOperation || !channelAvailable || !usingReader;
     const target = blocked ? null : talk.currentTurn();
     send.hidden = opts.claudeLayout === true && !!target && !say.value.trim();
     if (!opts.claudeLayout) {
@@ -434,10 +461,10 @@ export function start(opts: WindowOptions): void {
   // Shared recording owner: release sends in the window and globally; Shift pauses.
   const micBtn = document.querySelector<HTMLButtonElement>("#mic");
   const voiceComposer = micBtn ? mountVoiceComposer({mic: micBtn, composer: composerBox,
-    target: () => locked() || S.room.startsWith("mx-") || ownerState?.stopped || engineOperation || S.rooms.find(r=>r.key===S.room)?.stub ? null
+    target: () => locked() || S.room.startsWith("mx-") || stopped() || engineOperation || S.rooms.find(r=>r.key===S.room)?.stub ? null
       : {agent:S.agent,room:S.room,name:S.roomName || S.agent,route:channelURL('/api/say')},
     send: async (blob,target) => {
-      if(S.agent!==target.agent || ownerState?.stopped || engineOperation) throw Error(uiText("ui.ui.kit.window.main.839575fb26"));
+      if(S.agent!==target.agent || stopped() || engineOperation) throw Error(uiText("ui.ui.kit.window.main.839575fb26"));
       const mime=baseMime(blob.type), ext=mime==='audio/mp4'?'m4a':mime==='audio/ogg'?'ogg':'webm';
       const file=new File([blob],`voice-${Date.now()}.${ext}`,{type:mime});
       const payload:Record<string,unknown>={text:'',attachments:[{name:file.name,mime,data:await fileToBase64(file)}]};
@@ -1561,6 +1588,11 @@ export function start(opts: WindowOptions): void {
     }
     statePill.classList.remove('memory-progress');
     stateText.style.removeProperty('--memory-progress');
+    if (remoteWindow && connected && stopped()) {
+      paintStatus('off', remoteStopping ? uiText('room.stopping') : remoteStopped === true
+        ? uiText('ui.ui.kit.autonomy.a9d6e7647a') : uiText('ui.ui.kit.window.views.forge.panel.6f86cfc2f7'));
+      return;
+    }
     const words = engineWords(ownerState, engineOperation);
     if (words) {
       const level = ownerState?.startup?.state === 'unconfirmed' ? 'warn'
@@ -1626,8 +1658,12 @@ export function start(opts: WindowOptions): void {
     const started = lastStateAttempt;
     const identity = cfg.base + "\n" + cfg.key;
     try {
-      const s = await api<AgentState>("/api/state");
+      const [s, panic] = await Promise.all([
+        api<AgentState>("/api/state"),
+        remoteWindow ? api<{stopped?:boolean | null}>("/api/panic").catch(() => null) : null,
+      ]);
       if (stateReading !== read || identity !== cfg.base + "\n" + cfg.key) return;
+      if (remoteWindow) remoteStopped = s.autonomy?.stopped === true || (panic?.stopped ?? null);
       awaitingReadyRead = false;
       awaitingFirstState = false;
       const wasBusy = !!S.agentState?.runner?.busy;
@@ -1673,6 +1709,7 @@ export function start(opts: WindowOptions): void {
       awaitingReadyRead = false;
       awaitingFirstState = false;
       channelAvailable = false;
+      if (remoteWindow) { remoteStopped = null; syncComposer(); }
       renderState(S.agentState, false);
       paintActivity();
     } finally {
@@ -1773,7 +1810,7 @@ export function start(opts: WindowOptions): void {
     }
     say.readOnly=locked();
     say.disabled = !!room?.stub || readOnly;
-    const blocked = locked() || readOnly || !!ownerState?.stopped || !!engineOperation;
+    const blocked = locked() || readOnly || stopped() || !!engineOperation;
     send.disabled = !!room?.stub || sending || blocked;
     attachBtn.disabled = !!room?.stub || blocked;
     syncMicButton();
@@ -1845,7 +1882,7 @@ export function start(opts: WindowOptions): void {
 
   async function doSend() {
     if (locked()) { toast(uiText("room.thaw")+" · ❄"); return; }
-    if (S.room.startsWith("mx-") || sending || ownerState?.stopped || engineOperation) return;
+    if (S.room.startsWith("mx-") || sending || stopped() || engineOperation) return;
     if(voiceComposer && voiceComposer.session.state!=="idle" && !say.value.trim() && !attachments.length){await voiceComposer.session.send();return String(voiceComposer.session.state)==="idle";}
     const typedText = say.value.trim();
     const files = attachments.slice();
@@ -1934,6 +1971,12 @@ export function start(opts: WindowOptions): void {
   // Native agent switches rebuild the window. Discovery can change the
   // server in place, even while the old schedule search still has focus.
   addEventListener('frame-server-changed', () => {
+    if (remoteWindow) {
+      remoteStopped = null;
+      syncComposer();
+      void refreshState(true);
+      if (S.view === 'settings') void show('settings', { quiet: true });
+    }
     plans.dispose();
     dropPage('plans');
     if (S.view === 'plans') void show('plans');
@@ -1942,13 +1985,14 @@ export function start(opts: WindowOptions): void {
   onConnection((ok) => {
     S.connected = ok;
     if (ok) {
-      void refreshState();
+      void refreshState(remoteWindow);
       void loadRooms().then(() => {
         if (S.view === "talk") void show("talk");
       });
       void refreshPulse();
     } else {
       channelAvailable = false;
+      if (remoteWindow) { remoteStopped = null; syncComposer(); }
       renderState(S.agentState, false);
       paintActivity();
     }

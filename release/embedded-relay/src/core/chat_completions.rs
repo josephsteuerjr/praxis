@@ -27,7 +27,7 @@ const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex
 /// visible at 0.144.0, gpt-6-astra carries `minimal_client_version: 0.153.0`.
 /// Fallback protocol identifier. Startup resolves the current release; an
 /// explicit RELAY_CODEX_VERSION override remains available offline.
-const CODEX_CLI_VERSION_DEFAULT: &str = "0.177.4";
+const CODEX_CLI_VERSION_DEFAULT: &str = "0.180.0";
 pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 pub const RELAY_CODEX_VERSION_ENV: &str = "RELAY_CODEX_VERSION";
 static CODEX_CLI_VERSION_CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -348,7 +348,7 @@ fn terminal_event_with_options(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64,
-        model: model.to_string(),
+        model: if relay_terminal.is_none() { model.to_owned() } else { String::new() },
         usage: None,
         service_tier: None,
         choices: vec![ResponseChoice {
@@ -364,6 +364,8 @@ fn terminal_event_with_options(
             finish_reason: Some(finish_reason),
         }],
         relay_terminal,
+        relay_provider_observation: None,
+        relay_served_model: None,
         relay_generation: None,
     }
 }
@@ -380,18 +382,19 @@ fn stream_torn_event(model: &str, terminal: Terminal) -> ResponseEvent {
 }
 
 fn generation_event(
-    model: &str,
     stats: &crate::core::generation_telemetry::Attempt,
 ) -> ResponseEvent {
     ResponseEvent {
         id: "relay-generation".to_string(),
         object: "chat.completion.chunk".to_string(),
         created: chrono::Utc::now().timestamp(),
-        model: model.to_string(),
+        model: String::new(),
         choices: vec![],
         usage: None,
         relay_terminal: None,
         service_tier: None,
+        relay_provider_observation: None,
+        relay_served_model: None,
         relay_generation: Some(stats.snapshot()),
     }
 }
@@ -400,11 +403,10 @@ fn generation_event(
 // backpressure to an otherwise unchanged provider request.
 fn send_generation(
     tx: &tokio::sync::mpsc::Sender<Result<ResponseEvent>>,
-    model: &str,
     stats: &crate::core::generation_telemetry::Attempt,
 ) -> bool {
     !matches!(
-        tx.try_send(Ok(generation_event(model, stats))),
+        tx.try_send(Ok(generation_event(stats))),
         Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
     )
 }
@@ -442,12 +444,13 @@ fn quota_reset_from_body(body: &str) -> (Option<i64>, Option<i64>) {
     let Ok(parsed) = serde_json::from_str::<Value>(body) else {
         return (None, None);
     };
+    quota_reset_fields([Some(&parsed), parsed.get("error"), parsed.get("detail")])
+}
+
+fn quota_reset_fields<const N: usize>(scopes: [Option<&Value>; N]) -> (Option<i64>, Option<i64>) {
     let mut at = None;
     let mut within = None;
-    for scope in [Some(&parsed), parsed.get("error"), parsed.get("detail")]
-        .into_iter()
-        .flatten()
-    {
+    for scope in scopes.into_iter().flatten() {
         if at.is_none() {
             at = scope
                 .get("resets_at")
@@ -505,15 +508,19 @@ fn is_subscription_quota(error: &Value) -> bool {
 /// A 200/SSE response can carry the same subscription exhaustion as HTTP 429.
 /// Only an explicit error code qualifies; quoted prose is never routing authority.
 fn streamed_quota_reset(event: &Value) -> Option<QuotaReset> {
-    let error = event
-        .get("response")
+    let response = event.get("response");
+    let error = response
         .and_then(|r| r.get("error"))
+        .filter(|v| !v.is_null())
         .or_else(|| event.get("error"))
+        .filter(|v| !v.is_null())
         .unwrap_or(event);
     if !is_subscription_quota(error) {
         return None;
     }
-    let (resets_at, resets_in_seconds) = quota_reset_from_body(&error.to_string());
+    let (resets_at, resets_in_seconds) = quota_reset_fields([
+        Some(error), error.get("detail"), response, Some(event), event.get("detail"),
+    ]);
     Some(QuotaReset {
         resets_at,
         resets_in_seconds,
@@ -681,7 +688,7 @@ pub(crate) fn check_media() -> anyhow::Result<()> {
     }
     let complete = json!({"type":"response.completed", "response":{"status":"completed","output":[]}});
     let failure = json!({"type":"response.completed","response":{"status":"completed","error":{"code":"failed"}}});
-    anyhow::ensure!(valid_completion(&complete) && !valid_completion(&failure), "completion contract");
+    anyhow::ensure!(valid_completion(&complete, false) && !valid_completion(&failure, false), "completion contract");
     println!("{}", json!({"parts":parts,"completion":true}));
     Ok(())
 }
@@ -1387,6 +1394,10 @@ pub async fn stream_chat_completions(
             // Deduplication is per upstream attempt. No useful event from a failed,
             // pre-output attempt was sent, so its local state must not affect replay.
             let mut last_sent_content: Option<String> = None;
+            let mut sent_messages = SentMessages::default();
+            let mut identity = ResponseIdentity::default();
+            let mut failure_observation = None;
+            let mut unfinished_item = false;
             let mut calls = std::collections::HashMap::<String, Value>::new();
 
             // Completion is a protocol fact, not an accounting fact. A valid
@@ -1465,9 +1476,10 @@ pub async fn stream_chat_completions(
                         }
 
                         match serde_json::from_str::<Value>(json_str) {
-                            Ok(event_json) => {
+                            Ok(mut event_json) => {
                                 events_seen += 1;
                                 last_event_type = safe_event_type(&event_json).to_string();
+                                identity.observe(&event_json, &last_event_type);
                                 let completed_this_event = last_event_type == "response.completed";
                                 // The vendor may send a provisional finish before a failure.
                                 // Do not replay or report success based on that hint.
@@ -1476,7 +1488,8 @@ pub async fn stream_chat_completions(
                                 // response.completed is the final protocol fact. Once it
                                 // has been parsed, later transport noise, [DONE], or a
                                 // vendor tail cannot revoke successful completion.
-                                if completed_this_event && !valid_completion(&event_json) {
+                                if completed_this_event && (unfinished_item || !valid_completion(&event_json, !calls.is_empty())) {
+                                    failure_observation = failed_action_receipt(&event_json);
                                     stream_quota = streamed_quota_reset(&event_json);
                                     stream_failure =
                                         Some("invalid response.completed envelope".to_string());
@@ -1500,6 +1513,7 @@ pub async fn stream_chat_completions(
                                                 Ok(false) => continue,
                                                 Ok(true) => (),
                                                 Err(why) => {
+                                                    failure_observation = failed_action_receipt(&event_json);
                                                     stream_failure = Some(why.into());
                                                     break 'read_stream;
                                                 }
@@ -1508,7 +1522,6 @@ pub async fn stream_chat_completions(
                                             if let Some(mut call) =
                                                 parse_sse_event(&frame, calls.len() - 1)
                                             {
-                                                call.model = request.model.clone();
                                                 call.service_tier = actual_service_tier.clone();
                                                 if tx.send(Ok(call)).await.is_err() {
                                                     return;
@@ -1544,8 +1557,46 @@ pub async fn stream_chat_completions(
                                     generation.progress_due()
                                 };
                                 if progress_due
-                                    && !send_generation(&tx, &request.model, &generation)
+                                    && !send_generation(&tx, &generation)
                                 {
+                                    return;
+                                }
+                                // Responses may repeat all prior message items in the final
+                                // envelope, followed by text we have never seen. Reconcile
+                                // individual messages after validating the original envelope.
+                                let length = output_limit_reached(&event_json);
+                                let mut fresh_message = false;
+                                if completed_this_event || length {
+                                    if let Some(output) = event_json.pointer_mut("/response/output")
+                                        .and_then(Value::as_array_mut)
+                                    {
+                                        output.retain(|item| {
+                                            if item["type"] != "message" {
+                                                return true;
+                                            }
+                                            let fresh = sent_messages.remember(item);
+                                            fresh_message |= fresh;
+                                            fresh
+                                        });
+                                    }
+                                } else if last_event_type == "response.output_item.done"
+                                    && event_json["item"]["type"] == "message"
+                                {
+                                    let item = &event_json["item"];
+                                    // Text may already be visible before a legitimate length
+                                    // stop, but a later empty success cannot complete it.
+                                    unfinished_item |= item.get("status").is_some_and(|s| s != "completed")
+                                        || item.get("error").is_some_and(|v| !v.is_null());
+                                    if !sent_messages.remember(item) {
+                                        continue;
+                                    }
+                                    fresh_message = true;
+                                }
+                                if length {
+                                    let mut chunk = length_event(&event_json);
+                                    chunk.model = identity.served().to_owned();
+                                    chunk.service_tier = actual_service_tier;
+                                    let _ = tx.send(Ok(chunk)).await;
                                     return;
                                 }
                                 let failed_event = matches!(
@@ -1565,6 +1616,7 @@ pub async fn stream_chat_completions(
                                       sent_chars = text_chars_sent,
                                       "апстрим прислал событие отказа внутри стрима");
                                     stream_quota = streamed_quota_reset(&event_json);
+                                    failure_observation = failed_action_receipt(&event_json);
                                     stream_failure = Some(if has_audio(&request.messages) {
                                         "Upstream stream failed (audio request)".to_owned()
                                     } else {
@@ -1576,6 +1628,10 @@ pub async fn stream_chat_completions(
                                 if last_event_type == "response.output_item.done"
                                     && event_json["item"]["type"] == "function_call"
                                 {
+                                    if event_json["item"]["status"] == "incomplete" {
+                                        unfinished_item = true;
+                                        continue;
+                                    }
                                     match record_call(&mut calls, &event_json["item"]) {
                                         Ok(false) => continue,
                                         Ok(true) => (),
@@ -1589,8 +1645,16 @@ pub async fn stream_chat_completions(
                                     parse_sse_event(&event_json, index)
                                 {
                                     response_event.service_tier = actual_service_tier.clone();
-                                    if response_event.model.is_empty() {
-                                        response_event.model = request.model.clone();
+                                    // Never echo the requested model as evidence of who
+                                    // issued a tool call. A discarded attempt cannot speak
+                                    // for the one that ultimately completed, either.
+                                    response_event.model.clear();
+                                    if completed_this_event {
+                                        let served = identity.served();
+                                        if !served.is_empty() {
+                                            response_event.model = served.to_owned();
+                                            response_event.relay_served_model = Some(served.to_owned());
+                                        }
                                     }
                                     // Deduplication logic
                                     let mut should_send = true;
@@ -1603,7 +1667,7 @@ pub async fn stream_chat_completions(
                                     // Only deduplicate non-empty content messages
                                     if let Some(ref new_content) = content {
                                         if let Some(ref last_content) = last_sent_content {
-                                            if !new_content.is_empty()
+                                            if !fresh_message && !new_content.is_empty()
                                                 && new_content == last_content
                                             {
                                                 should_send = false;
@@ -1640,6 +1704,7 @@ pub async fn stream_chat_completions(
                                     }
                                     if should_send {
                                         let response_is_useful = response_event.usage.is_some()
+                                            || response_event.relay_provider_observation.is_some()
                                             || response_event
                                                 .service_tier
                                                 .as_ref()
@@ -1711,6 +1776,7 @@ pub async fn stream_chat_completions(
             }
 
             if let Some(reason) = stream_failure {
+                meaningful_event_sent |= failure_observation.is_some() || unfinished_item;
                 warn!(slot = %account.slot, events = events_seen,
                   last_event = %last_event_type, sent_chars = text_chars_sent,
                   meaningful_event_sent, reason = %reason,
@@ -1728,6 +1794,10 @@ pub async fn stream_chat_completions(
                     let switched = tokio::select! {
                         biased;
                         _ = tx.closed() => return,
+                        _ = generation_deadline(generation.started, generation.limits.attempt_ms) => {
+                            let _ = tx.send(Ok(runaway_event(&request.model, &mut generation, "attempt_ms"))).await;
+                            return;
+                        },
                         result = account_router.switch_after_quota_for_downstream(
                             &account, reset, &cancellation) => result,
                     };
@@ -1762,6 +1832,7 @@ pub async fn stream_chat_completions(
                         terminal_event(&request.model, terminal)
                     };
                     event.service_tier = actual_service_tier;
+                    event.relay_provider_observation = failure_observation;
                     let _ = tx.send(Ok(event)).await;
                     break 'upstream_attempt;
                 }
@@ -1783,6 +1854,7 @@ pub async fn stream_chat_completions(
                     Terminal::new(TERMINAL_TORN, reason).on_slot(&account.slot),
                 );
                 terminal.service_tier = actual_service_tier;
+                terminal.relay_provider_observation = failure_observation;
                 let _ = tx.send(Ok(terminal)).await;
             }
             break 'upstream_attempt;
@@ -1793,6 +1865,145 @@ pub async fn stream_chat_completions(
         inner: rx,
         cancellation: receiver_cancellation,
     })
+}
+
+/// Responses names the author on the response envelope. An arbitrary delta,
+/// a top-level echo or a local progress event cannot establish that fact. Read
+/// even suppressed items for conflicts before committing a tool batch.
+#[derive(Default)]
+struct ResponseIdentity {
+    model: Option<String>,
+    response_id: Option<String>,
+    reported: bool,
+    conflict: bool,
+}
+
+impl ResponseIdentity {
+    fn observe(&mut self, event: &Value, kind: &str) {
+        let response = &event["response"];
+        self.conflict |= Self::conflicts(&mut self.model, &event["model"]);
+        self.conflict |= Self::conflicts(&mut self.response_id, &event["response_id"]);
+        self.conflict |= Self::conflicts(&mut self.model, &response["model"]);
+        self.conflict |= Self::conflicts(&mut self.response_id, &response["id"]);
+        self.reported |= matches!(
+            kind,
+            "response.created" | "response.in_progress" | "response.completed" | "response.incomplete"
+        ) && response["model"].as_str().is_some_and(|s| !s.is_empty());
+    }
+
+    fn conflicts(slot: &mut Option<String>, value: &Value) -> bool {
+        match value {
+            Value::Null => false,
+            Value::String(s) if s.is_empty() => false,
+            Value::String(s) => slot.get_or_insert_with(|| s.clone()).as_str() != s.as_str(),
+            _ => true,
+        }
+    }
+
+    fn served(&self) -> &str {
+        if self.reported && !self.conflict {
+            self.model.as_deref().unwrap_or_default()
+        } else {
+            ""
+        }
+    }
+}
+
+fn failed_action_receipt(event: &Value) -> Option<Value> {
+    if !event.pointer("/response/output")?.as_array()?.iter()
+        .any(|item| item["type"] == "web_search_call") {
+        return None;
+    }
+    let mut receipt = hosted_provider_observation(event)?;
+    receipt["coverage"] = json!("partial");
+    Some(receipt)
+}
+
+fn hosted_provider_observation(event: &Value) -> Option<Value> {
+    fn opaque(value: Option<&Value>) -> Option<&str> {
+        value.and_then(Value::as_str).filter(|id| !id.is_empty() && id.len() <= 200
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    }
+    fn item_receipt(item: &Value) -> Option<Value> {
+        if item.get("type").and_then(Value::as_str) != Some("web_search_call") { return None; }
+        let id = opaque(item.get("id"))?;
+        let status = item.get("status").and_then(Value::as_str)?;
+        if !matches!(status, "in_progress" | "searching" | "completed" | "failed" | "incomplete") { return None; }
+        let mut receipt = json!({"item_id": id, "tool_type": "web_search", "status": status});
+        if let Some(action) = item.get("action").and_then(|action| action.get("type")).and_then(Value::as_str) {
+            if matches!(action, "search" | "open_page" | "find_in_page") { receipt["action_type"] = json!(action); }
+        }
+        Some(receipt)
+    }
+    let kind = event.get("type").and_then(Value::as_str)?;
+    let complete = kind == "response.completed";
+    let mut items = Vec::new();
+    let mut invalid = false;
+    if complete || matches!(kind, "response.failed" | "response.incomplete" | "response.error" | "error") {
+        if let Some(output) = event.get("response").and_then(|r| r.get("output")).and_then(Value::as_array) {
+            for item in output {
+                if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
+                    if let Some(receipt) = item_receipt(item) { items.push(receipt); }
+                    else { invalid = true; }
+                }
+            }
+        }
+    } else if matches!(kind, "response.output_item.added" | "response.output_item.done") {
+        let item = event.get("item")?;
+        if item.get("type").and_then(Value::as_str) != Some("web_search_call") { return None; }
+        if let Some(receipt) = item_receipt(item) { items.push(receipt); }
+        else { invalid = true; }
+    } else {
+        let status = kind.strip_prefix("response.web_search_call.")?;
+        if let Some(id) = opaque(event.get("item_id")) {
+            if matches!(status, "in_progress" | "searching" | "completed" | "failed" | "incomplete") {
+                items.push(json!({"item_id": id, "tool_type": "web_search", "status": status}));
+            } else { invalid = true; }
+        } else { invalid = true; }
+    }
+    let truncated = items.len() > 256;
+    items.truncate(256);
+    let response_id = opaque(event.get("response").and_then(|r| r.get("id")).or_else(|| event.get("response_id")));
+    Some(json!({"schema": "relay.provider-observation.v1",
+        "coverage": if complete && !truncated && !invalid { "complete" } else { "partial" },
+        "response_id": response_id, "events": items, "truncated": truncated, "invalid_events": invalid}))
+}
+
+// An exhausted output budget is a final provider response, not a torn
+// transport. Never promote partial tool calls to a successful tool batch.
+fn output_limit_reached(event: &Value) -> bool {
+    event["type"] == "response.incomplete"
+        && event.pointer("/response/status").and_then(Value::as_str) == Some("incomplete")
+        && event.pointer("/response/incomplete_details/reason").and_then(Value::as_str)
+            == Some("max_output_tokens")
+        && event.get("error").is_none_or(Value::is_null)
+        && event["response"].get("error").is_none_or(Value::is_null)
+        && event.get("finish_reason").is_none_or(|v| v.is_null() || v == "length")
+        && event["response"].get("finish_reason").is_none_or(|v| v.is_null() || v == "length")
+}
+
+fn length_event(event: &Value) -> ResponseEvent {
+    ResponseEvent {
+        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+        object: "chat.completion.chunk".into(),
+        created: chrono::Utc::now().timestamp(),
+        model: String::new(),
+        choices: vec![ResponseChoice {
+            index: 0,
+            delta: ResponseDelta {
+                role: None,
+                content: extract_responses_message(&event["response"]),
+                tool_calls: None,
+            },
+            finish_reason: Some("length".into()),
+        }],
+        usage: response_usage(event),
+        service_tier: extract_service_tier(event),
+        relay_terminal: None,
+        relay_provider_observation: hosted_provider_observation(event),
+        relay_served_model: None,
+        relay_generation: None,
+    }
 }
 
 fn extract_service_tier(event: &Value) -> Option<Value> {
@@ -1841,16 +2052,19 @@ fn record_call(
     }
 }
 
-fn valid_completion(event: &Value) -> bool {
+fn valid_completion(event: &Value, has_streamed_calls: bool) -> bool {
     let Some(response) = event.get("response").and_then(Value::as_object) else {
         return false;
     };
+    let has_calls = has_streamed_calls || response.get("output").and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|i| i["type"] == "function_call"));
+    let expected = if has_calls { "tool_calls" } else { "stop" };
     let clean = |v: &Value| {
         v.get("status").is_none_or(|s| s == "completed")
             && v.get("error").is_none_or(Value::is_null)
             && v.get("incomplete_details").is_none_or(Value::is_null)
             && v.get("finish_reason")
-                .is_none_or(|v| v.is_null() || v == "stop" || v == "tool_calls")
+                .is_none_or(|v| v.is_null() || v == expected)
     };
     clean(event)
         && clean(&event["response"])
@@ -1863,22 +2077,24 @@ fn valid_completion(event: &Value) -> bool {
 
 fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEvent> {
     let event_type = event.get("type").and_then(Value::as_str);
-    if event_type.is_some_and(|event_type| event_type.starts_with("response.web_search_call.")) {
-        return None;
-    }
-
-    // Hosted search is completed by OpenAI. It is observability, not a client
-    // function call, so never translate it into a tool_call for Praxis.
-    if matches!(
-        event_type,
-        Some("response.output_item.added" | "response.output_item.done")
-    ) && event
-        .get("item")
-        .and_then(|item| item.get("type"))
-        .and_then(Value::as_str)
-        == Some("web_search_call")
+    let observation = hosted_provider_observation(event);
+    if event_type.is_some_and(|kind| kind.starts_with("response.web_search_call."))
+        || (matches!(event_type, Some("response.output_item.added" | "response.output_item.done"))
+            && event["item"]["type"] == "web_search_call")
     {
-        return None;
+        return observation.map(|receipt| ResponseEvent {
+            id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+            object: "chat.completion.chunk".into(),
+            created: chrono::Utc::now().timestamp(),
+            model: String::new(),
+            choices: vec![],
+            usage: None,
+            service_tier: None,
+            relay_terminal: None,
+            relay_provider_observation: Some(receipt),
+            relay_served_model: None,
+            relay_generation: None,
+        });
     }
 
     // Слово модели берётся из ГОТОВОГО элемента сообщения (response.output_item.done
@@ -1976,6 +2192,8 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                         finish_reason: None,
                     }],
                     relay_terminal: None,
+                    relay_provider_observation: None,
+                    relay_served_model: None,
                     relay_generation: None,
                 });
             }
@@ -2013,6 +2231,8 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                         finish_reason: None,
                     }],
                     relay_terminal: None,
+                    relay_provider_observation: None,
+                    relay_served_model: None,
                     relay_generation: None,
                 });
             }
@@ -2049,6 +2269,8 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
     // Create OpenAI-compatible response
     Some(ResponseEvent {
         relay_terminal: None,
+        relay_provider_observation: observation,
+        relay_served_model: None,
         relay_generation: None,
         usage: extract_completed_usage(event),
         service_tier: extract_service_tier(event),
@@ -2103,6 +2325,10 @@ fn extract_completed_usage(event: &Value) -> Option<crate::core::models::Usage> 
     if safe_event_type(event) != "response.completed" {
         return None;
     }
+    response_usage(event)
+}
+
+fn response_usage(event: &Value) -> Option<crate::core::models::Usage> {
     let usage = event.get("response")?.get("usage")?;
     let prompt = usage
         .get("input_tokens")
@@ -2253,21 +2479,39 @@ fn extract_content_from_chatgpt_response(event: &Value) -> Option<String> {
     None
 }
 
-fn extract_responses_message(response: &Value) -> Option<String> {
-    let output = response.get("output").and_then(Value::as_array)?;
-    for item in output {
-        if item.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        // Тот же сборщик, что и у response.output_item.done: если бэкенд когда-нибудь снова
-        // положит сообщение в response.completed, текст совпадёт байт в байт и дедуп стрима
-        // погасит повтор, а не отдаст клиенту вторую копию.
-        if let Some(text) = message_item_text(item) {
-            return Some(text);
+#[derive(Default)]
+struct SentMessages {
+    ids: HashSet<String>,
+    named_text: HashSet<String>,
+    anonymous_text: HashSet<String>,
+}
+
+impl SentMessages {
+    // Distinct IDs may carry the same words. Use the rendered text for
+    // reconciliation only if one of the two copies is missing its ID.
+    fn remember(&mut self, item: &Value) -> bool {
+        let Some(text) = message_item_text(item) else {
+            return false;
+        };
+        if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) {
+            if !self.ids.insert(id.to_owned()) {
+                return false;
+            }
+            let repeated = self.anonymous_text.remove(&text);
+            self.named_text.insert(text);
+            !repeated
+        } else {
+            !self.named_text.contains(&text) && self.anonymous_text.insert(text)
         }
     }
+}
 
-    None
+fn extract_responses_message(response: &Value) -> Option<String> {
+    let text: String = response.get("output")?.as_array()?.iter()
+        .filter(|item| item["type"] == "message")
+        .filter_map(message_item_text)
+        .collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Текст готового элемента сообщения Responses API: части `output_text`, каждая — со
@@ -3151,6 +3395,253 @@ mod tests {
         }
     }
 
+    fn capped() -> Value {
+        json!({"type":"response.incomplete","response":{"model":"fixture","status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"},"error":null,
+            "usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":1024},
+                     "output_tokens":16,"total_tokens":1216,"output_tokens_details":{"reasoning_tokens":8}}}})
+    }
+
+    #[test]
+    fn streamed_quota_keeps_reset_from_envelope() {
+        let event = json!({"type":"response.failed","response":{"error":null},
+            "error":{"type":"usage_limit_reached","code":null},"resets_in_seconds":120});
+        assert_eq!(streamed_quota_reset(&event).and_then(|r| r.resets_in_seconds), Some(120));
+    }
+
+    #[test]
+    fn output_ceiling_requires_explicit_consistent_evidence() {
+        assert!(output_limit_reached(&capped()));
+        for (field, value) in [
+            ("/type", json!("response.failed")),
+            ("/response/incomplete_details/reason", json!("content_filter")),
+            ("/response/incomplete_details", Value::Null),
+            ("/response/status", json!("completed")),
+            ("/response/error", json!({"message":"bad"})),
+        ] {
+            let mut row = capped();
+            *row.pointer_mut(field).unwrap() = value;
+            assert!(!output_limit_reached(&row));
+        }
+        let mut bad = capped();
+        bad["finish_reason"] = json!("tool_calls");
+        assert!(!output_limit_reached(&bad));
+        let mut row = capped();
+        row["response"].as_object_mut().unwrap().remove("usage");
+        assert!(length_event(&row).usage.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn output_ceiling_is_final_even_with_no_visible_text() {
+        let _guard = lever_guard();
+        let wire = relay_fixture(vec![capped()]).await;
+        assert_eq!(relay_finishes(&wire), ["length"]);
+        let end = last(&wire);
+        assert_eq!(end["usage"]["completion_tokens"],16);
+        assert_eq!(end["usage"]["prompt_tokens_details"]["cached_tokens"],1024);
+        assert_eq!(end["usage"]["total_tokens"],1216);
+        assert!(end["choices"][0]["delta"]["tool_calls"].is_null());
+        assert!(end.get("relay_served_model").is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn output_ceiling_never_repeats_text_or_commits_a_tool_call() {
+        let _guard = lever_guard();
+        let item = json!({"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"partial","annotations":[]}]});
+        let mut end = capped();
+        end["response"]["output"] = json!([item.clone()]);
+        let wire = relay_fixture(vec![
+            json!({"type":"response.output_item.done","item":item}),
+            end,
+            json!({"type":"response.completed","response":{"status":"completed"}})
+        ]).await;
+        assert_eq!(relay_finishes(&wire), ["length"]);
+        let text: String = wire.iter().filter_map(|(_,e)| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(text, "partial");
+        let wire = relay_fixture(vec![
+            json!({"type":"response.output_item.done","item":{"type":"function_call",
+                "status":"incomplete","call_id":"x","name":"read","arguments":"{"}}), capped()
+        ]).await;
+        assert_eq!(relay_finishes(&wire), ["length"]);
+        assert!(wire.iter().all(|(_,e)| e["choices"][0]["delta"]["tool_calls"].is_null()));
+    }
+
+    async fn relay_fixture(events: Vec<Value>) -> Vec<(String, Value)> {
+        let (wire, hits) = run_turn_with_hits(
+            Upstream::ArgumentFixture {
+                events,
+                pending: false,
+                dropped: Arc::new(tokio::sync::Semaphore::new(0)),
+            },
+            TerminalNaming::Field,
+        ).await;
+        assert_eq!(hits, 1, "an emitted message or tool must never replay");
+        wire
+    }
+
+    fn relay_finishes(wire: &[(String, Value)]) -> Vec<&str> {
+        wire.iter().filter_map(|(_, e)| e["choices"][0]["finish_reason"].as_str()).collect()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn voice_tool_finish_reports_the_author_not_the_requested_model() {
+        let _guard = lever_guard();
+        // test_turn requests gpt-5.6-sol; neither a progress frame nor this
+        // request is evidence of who authored the tool call.
+        for author in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", ""] {
+            let mut end = json!({"type":"response.completed","response":{"output":[]}});
+            if !author.is_empty() {
+                end["response"]["model"] = json!(author);
+            }
+            let wire = relay_fixture(vec![
+                json!({"type":"response.output_item.done","item":{
+                    "type":"function_call", "name":"send_voice", "call_id":"c", "arguments":"{}"}}),
+                end,
+            ]).await;
+            assert_eq!(relay_finishes(&wire), ["tool_calls"]);
+            assert_eq!(last(&wire)["model"], author);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_responds_once_per_message_even_when_the_final_lists_several() {
+        let _guard = lever_guard();
+        let message = |id: &str, text: &str| json!({"type":"message","id":id,
+            "content":[{"type":"output_text","text":text}]});
+        let first = message("m1", "first.");
+        let second = message("m2", "second.");
+        for length in [false, true] {
+            for already_sent in 0..=2 {
+                let mut end = if length { capped() } else { json!({
+                    "type":"response.completed","response":{"status":"completed"}}) };
+                end["response"]["output"] = json!([first, second]);
+                let mut events: Vec<Value> = [&first, &second].into_iter().take(already_sent)
+                    .map(|item| json!({"type":"response.output_item.done","item":item})).collect();
+                events.push(end);
+                let wire = relay_fixture(events).await;
+                let text: String = wire.iter().filter_map(|(_,e)| e["choices"][0]["delta"]["content"].as_str()).collect();
+                assert_eq!(text, "first.second.", "length={length}, sent={already_sent}");
+                assert_eq!(relay_finishes(&wire), [if length { "length" } else { "stop" }]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_hosted_search_must_not_repeat_on_disconnect() {
+        let _guard = lever_guard();
+        let wire = relay_fixture(vec![json!({"type":"response.output_item.done","item":{
+            "type":"web_search_call","id":"ws_1","status":"completed"}})]).await;
+        assert_eq!(relay_finishes(&wire), ["error"]);
+        assert_eq!(wire[0].1["relay_provider_observation"]["events"][0]["item_id"], "ws_1");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_hosted_search_in_a_failed_envelope_prevents_replay() {
+        let _guard = lever_guard();
+        let wire = relay_fixture(vec![json!({"type":"response.failed","response":{
+            "id":"resp_1","output":[{"type":"web_search_call","id":"ws_1","status":"completed"}],
+            "error":{"code":"server_error"}}})]).await;
+        assert_eq!(relay_finishes(&wire), ["error"]);
+        assert_eq!(last(&wire)["relay_provider_observation"]["events"][0]["item_id"], "ws_1");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn malformed_call_beside_hosted_search_is_not_replayed() {
+        let _guard = lever_guard();
+        let wire = relay_fixture(vec![json!({"type":"response.completed","response":{
+            "id":"resp_1","output":[{"type":"web_search_call","id":"ws_1","status":"completed"},
+            {"type":"function_call","name":"broken","arguments":"{}"}]}})]).await;
+        assert_eq!(relay_finishes(&wire), ["error"]);
+        let receipt = &last(&wire)["relay_provider_observation"];
+        assert_eq!(receipt["events"][0]["item_id"], "ws_1");
+        assert_eq!(receipt["coverage"], "partial");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_incomplete_message_needs_a_length_stop_not_success() {
+        let _guard = lever_guard();
+        let item = json!({"type":"message","status":"incomplete",
+            "content":[{"type":"output_text","text":"part"}]});
+        let done = json!({"type":"response.output_item.done","item":item});
+        for (end, expected) in [
+            (json!({"type":"response.completed","response":{"output":[]}}), "error"),
+            (capped(), "length"),
+        ] {
+            let wire = relay_fixture(vec![done.clone(), end]).await;
+            assert_eq!(relay_finishes(&wire), [expected]);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_repeated_message_with_only_one_id_is_not_appended_twice() {
+        let _guard = lever_guard();
+        let item = json!({"type":"message","content":[{"type":"output_text","text":"ok"}]});
+        let mut named = item.clone();
+        named["id"] = json!("m1");
+        let mut other = item.clone();
+        other["id"] = json!("m2");
+        for (first, second, expected) in [(&item, &named, "ok"), (&named, &item, "ok"), (&named, &other, "okok")] {
+            let wire = relay_fixture(vec![
+                json!({"type":"response.output_item.done","item":first}),
+                json!({"type":"response.completed","response":{"output":[second]}}),
+            ]).await;
+            let text: String = wire.iter().filter_map(|(_,e)| e["choices"][0]["delta"]["content"].as_str()).collect();
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_compact_sse_tool_before_quota_cannot_be_replayed() {
+        let _guard = lever_guard();
+        let (wire, hits, _) = run_turn_with_account_count(Upstream::StreamQuota {
+            prefix: "data:{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"read\",\"arguments\":\"{}\"}}\r\n\r\n",
+            null_code: false, exhaust_standby: false, accounts_seen: Arc::default()
+        }, TerminalNaming::Field, 2).await;
+        assert_eq!(hits, 1);
+        assert_eq!(last(&wire)["relay_terminal"]["code"], TERMINAL_TORN);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_conflicting_finish_cannot_authorize_a_call() {
+        let _guard = lever_guard();
+        let done = json!({"type":"response.output_item.done","item":{
+             "type":"function_call","call_id":"c","name":"read","arguments":"{}"}});
+        let wire = relay_fixture(vec![done, json!({"type":"response.completed",
+            "response":{"status":"completed","finish_reason":"stop","output":[]}})]).await;
+        assert_eq!(relay_finishes(&wire), ["error"]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn voice_author_cannot_leak_across_subscription_attempts() {
+        let _guard = lever_guard();
+        let (wire, hits, _) = run_turn_with_account_count(
+            Upstream::StreamQuota {
+                prefix: "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\"}}\n\n",
+                null_code: false,
+                exhaust_standby: false,
+                accounts_seen: Arc::default(),
+            },
+            TerminalNaming::Field,
+            2,
+        ).await;
+        assert_eq!(hits, 2);
+        assert!(wire.iter().all(|(_, chunk)| chunk["model"] != "gpt-6.2-sol"));
+        assert_eq!(last(&wire)["model"], "gpt-5.6-sol");
+    }
+
     fn argument_delta(text: &str) -> Value {
         json!({"type":"response.function_call_arguments.delta","item_id":"private-item","delta":text})
     }
@@ -3159,10 +3650,10 @@ mod tests {
     fn progress_never_blocks_a_full_downstream_queue() {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let stats = crate::core::generation_telemetry::Attempt::new(Default::default());
-        assert!(send_generation(&tx, "fixture", &stats));
-        assert!(send_generation(&tx, "fixture", &stats));
+        assert!(send_generation(&tx, &stats));
+        assert!(send_generation(&tx, &stats));
         drop(rx);
-        assert!(!send_generation(&tx, "fixture", &stats));
+        assert!(!send_generation(&tx, &stats));
     }
 
     #[tokio::test]
@@ -4886,7 +5377,9 @@ mod tests {
                 "item": {"type": "web_search_call", "id": "ws_1"}
             }),
         ] {
-            assert!(parse_sse_event(&event, 0).is_none());
+            let chunk = parse_sse_event(&event, 0).unwrap();
+            assert!(chunk.choices.is_empty());
+            assert_eq!(chunk.relay_provider_observation.unwrap()["coverage"], "partial");
         }
     }
 
@@ -5103,10 +5596,52 @@ mod codex_version_tests {
 
     #[test]
     fn newer_means_newer_by_numbers_not_by_text() {
+        assert_eq!(super::CODEX_CLI_VERSION_DEFAULT, "0.180.0");
+        assert!(version_is_newer("0.180.1", super::CODEX_CLI_VERSION_DEFAULT));
         assert!(version_is_newer("0.157.1", "0.153.3"));
         assert!(version_is_newer("0.153.10", "0.153.3"));
         assert!(!version_is_newer("0.153.3", "0.153.3"));
         assert!(!version_is_newer("0.99.0", "0.153.3"));
         assert!(!version_is_newer("garbage", "0.153.3"));
     }
+}
+
+#[cfg(test)]
+mod provider_observation_tests {
+    use super::*;
+
+    #[test]
+    fn provider_observation_keeps_hosted_action_without_payload_or_function_call() {
+        let event = json!({"type":"response.output_item.done","response_id":"resp_1",
+            "item":{"id":"ws_1","type":"web_search_call","status":"completed",
+                "action":{"type":"open_page","url":"https://example.com/private?key=secret"},
+                "secret":"do not leak"}});
+        let chunk = parse_sse_event(&event,0).unwrap();
+        assert!(chunk.choices.is_empty());
+        let receipt=chunk.relay_provider_observation.unwrap();
+        assert_eq!(receipt["events"][0]["action_type"],"open_page");
+        assert_eq!(receipt["response_id"],"resp_1");
+        let serialized=receipt.to_string();
+        assert!(!serialized.contains("secret"));
+        assert!(!serialized.contains("url"));
+    }
+    #[test]
+    fn provider_observation_completed_empty_is_known_not_unknown() {
+        let chunk=parse_sse_event(&json!({"type":"response.completed",
+            "response":{"id":"resp_1","output":[]}}),0).unwrap();
+        let receipt=chunk.relay_provider_observation.unwrap();
+        assert_eq!(receipt["coverage"],"complete");
+        assert_eq!(receipt["events"],json!([]));
+    }
+    #[test]
+    fn provider_observation_completed_backfills_and_truncation_is_visible() {
+        let items: Vec<Value>=(0..257).map(|i|json!({"type":"web_search_call",
+            "id":format!("ws_{i}"),"status":"completed","action":{"type":"search"}})).collect();
+        let receipt=hosted_provider_observation(&json!({"type":"response.completed",
+            "response":{"output":items}})).unwrap();
+        assert_eq!(receipt["events"].as_array().unwrap().len(),256);
+        assert_eq!(receipt["coverage"],"partial");
+        assert_eq!(receipt["truncated"],true);
+    }
+
 }

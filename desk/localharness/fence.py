@@ -355,6 +355,7 @@ def secret_paths(install_root: Path, tree: Path) -> list[Path]:
             Path(tree) / "memory" / "llm.json",
             state / "anatomy.json",
             state / "desk-token",
+            Path(tree) / "memory" / ".secrets" / "helene-codex-voice-ipc",
             state / "body-token",
             state / "broker-token",
             state / "broker-asks.json",
@@ -374,7 +375,7 @@ def secret_paths(install_root: Path, tree: Path) -> list[Path]:
 #: хоть раз. Без этого списка `_secure_secrets` считал бы установку вечно
 #: недоделанной, не ставил маркер и гонял `icacls` по кругу на каждом старте.
 SECRETS_MAYBE_ABSENT = ("body-token", "broker-token",
-                        "broker-asks.json", "broker-answers.json", ".control")
+                        "broker-asks.json", "broker-answers.json", ".control", "helene-codex-voice-ipc")
 
 
 def shut_out_container(path: Path, *, share_read: bool = False) -> bool:

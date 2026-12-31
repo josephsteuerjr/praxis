@@ -20,9 +20,9 @@ mod core;
 pub use core::config::auth_root;
 mod local_key;
 mod video;
+mod voice;
 mod login;
 pub mod service;
-pub mod update;
 pub mod settings;
 
 use core::account_router::{AccountLease, AccountRouter};
@@ -114,6 +114,13 @@ pub fn check_media() -> anyhow::Result<()> {
 
 pub async fn cli_main() -> anyhow::Result<()> {
     service::cli().await
+}
+
+fn serving_router(state: AppState, port: u16) -> Router {
+    // Voice is server-to-server only. Attach it outside the browser CORS layer
+    // and only to a real listener (never the updater's transient health probe).
+    let voice = voice::router(&state.accounts, state.api_key.as_deref(), port);
+    app_router(state).merge(voice)
 }
 
 fn app_router(app_state: AppState) -> Router {
@@ -532,7 +539,6 @@ async fn chat_completions_handler(
 
     // Upstream always streams; the caller chooses the downstream wire format.
     let streaming = request.stream;
-    let response_model = request.model.clone();
     match chat_completions::stream_chat_completions(
         &state.config,
         state.accounts.clone(),
@@ -543,10 +549,7 @@ async fn chat_completions_handler(
     {
         Ok(response_stream) => {
             if !streaming {
-                return Ok(chat_response::json_response(
-                    response_stream,
-                    response_model,
-                ));
+                return Ok(chat_response::json_response(response_stream));
             }
             info!("✅ Chat completion stream started successfully");
             // Convert the response stream to SSE
@@ -555,7 +558,7 @@ async fn chat_completions_handler(
                 while let Some(result) = events.next().await {
                     let complete = result.as_ref().is_ok_and(|event|
                         event.relay_terminal.is_none() && event.choices.iter().any(|choice|
-                            matches!(choice.finish_reason.as_deref(), Some("stop" | "tool_calls"))));
+                            matches!(choice.finish_reason.as_deref(), Some("stop" | "tool_calls" | "length"))));
                     yield match result {
                         Ok(event) => {
                             let json = serde_json::to_string(&event).unwrap_or_else(|e| {
@@ -614,7 +617,7 @@ mod tests {
     use tempfile::tempdir;
     use tower::ServiceExt;
 
-    fn write_test_account(root: &std::path::Path, slot: &str, account_id: &str) {
+    pub(crate) fn write_test_account(root: &std::path::Path, slot: &str, account_id: &str) {
         let home = root.join("accounts").join(slot);
         std::fs::create_dir_all(&home).unwrap();
         let claims = json!({"email":format!("{slot}@example.test"),"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}});
@@ -789,6 +792,12 @@ mod tests {
             json!({"source": "live", "slot": "primary"})
         );
         assert_eq!(models["data"][0]["id"], model_for("acct-primary"));
+        // Clients may prefer either compatibility field over the Codex default.
+        let row = &models["data"][0];
+        assert_eq!(row["context_window"], 272000);
+        assert_eq!(row["max_context_window"], 872000);
+        assert_eq!(row["context_length"], 872000);
+        assert_eq!(row["meta"]["n_ctx_train"], 872000);
         assert_eq!(models["data"][0]["service_tiers"][0]["id"], "priority");
         assert_eq!(models["data"][0]["additional_speed_tiers"], json!(["fast"]));
         let health = get_json(&app, "/health").await;
@@ -814,6 +823,11 @@ mod tests {
         );
         assert_eq!(models["data"].as_array().unwrap().len(), 1);
         assert_eq!(models["data"][0]["id"], model_for("acct-secondary"));
+        // The new subscription gives no maximum: never retain the old one.
+        let row = &models["data"][0];
+        assert!(row.get("max_context_window").is_none());
+        assert_eq!(row["context_length"], 272000);
+        assert_eq!(row["meta"]["n_ctx_train"], 272000);
         assert_eq!(models["data"][0]["service_tiers"], json!([]));
         assert_eq!(models["data"][0]["additional_speed_tiers"], json!([]));
         let health = get_json(&app, "/health").await;
@@ -920,7 +934,68 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn voice_author_requires_consistent_provider_evidence_in_json_and_sse() {
+        let _lever = chat_completions::test_lever_guard();
+        let model = "gpt-6.2-sol";
+        for (created, other, completed, want) in [
+            (json!({}), json!({}), json!({}), ""),
+            (json!({}), json!({"model":model}), json!({}), ""),
+            (json!({"model":model}), json!({}), json!({}), model),
+            (json!({}), json!({}), json!({"model":model}), model),
+            (json!({"model":"other"}), json!({}), json!({"model":model}), ""),
+            (json!({"id":"a","model":model}), json!({}), json!({"id":"b"}), ""),
+            (json!({}), json!({"model":"other"}), json!({"model":model}), ""),
+        ] {
+            let mut hidden = other;
+            hidden["type"] = json!("response.output_text.delta");
+            let events = [
+                json!({"type":"response.created","response":created}),
+                hidden,
+                json!({"type":"response.function_call_arguments.delta","delta":"{}"}),
+                json!({"type":"response.output_item.done","item":{
+                    "type":"function_call","call_id":"c","name":"send_voice","arguments":"{}"}}),
+                json!({"type":"response.completed","response":completed}),
+            ];
+            let payload: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+            let upstream = Router::new().fallback(axum::routing::any(move || {
+                let body = payload.clone();
+                async move { ([("content-type", "text/event-stream")], body) }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+            let root = tempdir().unwrap();
+            write_test_account(root.path(), "primary", "acct-primary");
+            for stream in [true, false] {
+                let (response, _) = http_post_mode(root.path(), format!("http://{addr}/responses"), stream).await;
+                let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                let final_packet: serde_json::Value = if stream {
+                    let mut chunks: Vec<serde_json::Value> = std::str::from_utf8(&bytes).unwrap()
+                        .lines().filter_map(|s| s.strip_prefix("data: "))
+                        .filter(|s| *s != "[DONE]").map(|s| serde_json::from_str(s).unwrap()).collect();
+                    let end = chunks.pop().unwrap();
+                    assert!(chunks.iter().any(|e| e["id"] == "relay-generation"));
+                    assert!(chunks.iter().all(|e| e["model"] == "" && e.get("relay_served_model").is_none()));
+                    end
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                assert_eq!(final_packet["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(final_packet.get("relay_served_model").and_then(serde_json::Value::as_str), (!want.is_empty()).then_some(want));
+                assert_eq!(final_packet["model"], want, "stream={stream}, events={events:?}");
+            }
+            chat_completions::set_test_upstream_url(None);
+            task.abort();
+        }
+    }
+
     async fn http_post(root: &std::path::Path, upstream_url: String) -> (Response, AccountRouter) {
+        http_post_mode(root, upstream_url, true).await
+    }
+
+    async fn http_post_mode(root: &std::path::Path, upstream_url: String, stream: bool) -> (Response, AccountRouter) {
         chat_completions::set_test_upstream_url(Some(upstream_url));
         let accounts = AccountRouter::load(root).await.unwrap();
         let app = app_router(AppState {
@@ -944,7 +1019,7 @@ mod tests {
             .uri("/chat/completions")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}],"stream":true})
+                json!({"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}],"stream":stream})
                     .to_string(),
             ))
             .unwrap();

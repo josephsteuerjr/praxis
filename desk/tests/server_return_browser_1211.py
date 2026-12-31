@@ -59,8 +59,17 @@ def forward(browser, origin, evidence, results):
             action = args['action']
             if action == 'transfer-scope':
                 return request.fulfill(json=LOCAL)
+            if action == 'probe':
+                return request.fulfill(json={'ok': False, 'existing': True, 'recoverable': True,
+                                             'message': 'Порт уже занят.'})
+            if action == 'recover-local':
+                return request.fulfill(json={'ok': True, 'message': 'Перенос отменён.'})
             if action == 'status':
-                return request.fulfill(json={'ok': True, 'pending': False, 'message': '', 'return': {'returned': False, 'phase': None}})
+                return request.fulfill(json={'ok': True, 'pending': True, 'host': 'example.invalid', 'message': '',
+                    'deployment': {'directory': '/opt/helene', 'project': 'helene'},
+                    'next_deployment': {'directory': '/opt/helene-next', 'project': 'helene-next',
+                                        'container': 'helene-next', 'port': 8094},
+                    'return': {'returned': True, 'phase': None}})
             raise AssertionError(action)
         return request.continue_()
     page.route('**/*', route)
@@ -70,7 +79,7 @@ def forward(browser, origin, evidence, results):
         page.locator('#toggle-rail').click()
         page.locator('[data-view="settings"]').click()
         page.get_by_role('heading', name='Имена', exact=True).first.wait_for()
-        tab = page.get_by_role('tab', name='Программа', exact=True)
+        tab = page.locator('.settings-tab[data-group="app"]')
         if tab.count():
             tab.click()
         placement = page.get_by_role('heading', name='Размещение агента', exact=True).locator('..')
@@ -79,9 +88,19 @@ def forward(browser, origin, evidence, results):
         heading.wait_for()
         switch = placement.get_by_role('switch', name='C:/Users/owner/site', exact=True)
         assert switch.get_attribute('aria-checked') == 'false'
+        page.wait_for_function("Array.from(document.querySelectorAll('details[open] input')).some(i=>i.value==='/opt/helene-next')")
+        assert placement.locator('details[open] input').evaluate_all("els=>els.some(i=>i.value==='helene-next')")
         assert not placement.get_by_role('button', name='Вернуть агента с сервера', exact=True).is_visible()
         heading.scroll_into_view_if_needed()
         page.screenshot(path=str(evidence / 'forward-review-390.png'))
+        placement.get_by_role('button', name='Проверить сервер', exact=True).click()
+        placement.get_by_text('Порт уже занят.', exact=True).wait_for()
+        recover = placement.get_by_role('button', name='Остановить серверную копию для возврата', exact=True)
+        assert not placement.get_by_role('button', name='Перенести и подключить', exact=True).is_visible()
+        placement.get_by_text('Начни перенос на компьютере', exact=False).wait_for()
+        recover.click()
+        placement.get_by_text('Перенос отменён.', exact=True).wait_for()
+        assert not recover.is_visible()
         assert not page.evaluate('document.documentElement.scrollWidth>innerWidth')
         assert not errors, errors
         results.append({'width': 390, 'forward_review': True, 'owner_folders_default_left': True, 'errors': errors})
@@ -123,6 +142,11 @@ def run(evidence):
                             return request.continue_()
                         body = request.request.post_data_json
                         command, args = body['command'], body.get('arguments', {})
+                        if command == 'switch_agent':
+                            assert args == {'id': 'main'}
+                            state['selected'] = args['id']
+                        if command == 'program_bootstrap' and state.get('selected'):
+                            state['reopened'] = body.get('agent')
                         if command == 'config_load':
                             return request.fulfill(json={'config': config, 'mtime_ns': '1', 'tree': 'C:/Fixture/data',
                                                          'path': 'C:/Fixture/helene.json', 'exe_dir': 'C:/Fixture'})
@@ -149,6 +173,9 @@ def run(evidence):
                             return request.fulfill(json=LOCAL)
                         if action == 'return-scope':
                             assert raw['expected_config'] == 'C:/Fixture/helene.json' and raw['host'] == 'fixture.example.org'
+                            if width == 1024 and not state.get('older'):
+                                state['older'] = True
+                                return request.fulfill(json={**SCOPE, 'compatible': False, 'version': '2.8.0'})
                             return request.fulfill(json={**SCOPE, 'code_scope': {
                                 'agents': ['peer'], 'binding': 'reviewed-code', 'stopped': width == 1024}})
                         if action == 'return':
@@ -172,7 +199,7 @@ def run(evidence):
                         page.locator('[data-view="settings"]').click()
                         # A window watching a server agent lists every card without the Programme tab.
                         page.get_by_role('heading', name='Имена', exact=True).first.wait_for()
-                        tab = page.get_by_role('tab', name='Программа', exact=True)
+                        tab = page.locator('.settings-tab[data-group="app"]')
                         if tab.count():
                             tab.click()
                         placement = page.get_by_role('heading', name='Размещение агента', exact=True).locator('..')
@@ -194,6 +221,10 @@ def run(evidence):
                             assert sent['projects'] == [{'path': PROJECTS[0], 'bring': True}, {'path': PROJECTS[1], 'bring': False}]
                         else:
                             assert screen.get_by_role('button', name='Вернуть агента', exact=True).is_disabled()
+                            if width == 1024:
+                                screen.get_by_role('button', name='Проверить, что вернётся', exact=True).click()
+                                screen.get_by_text('Сначала обнови приложение', exact=False).wait_for()
+                                assert screen.get_by_role('button', name='Вернуть агента', exact=True).is_disabled()
                             screen.get_by_role('button', name='Проверить, что вернётся', exact=True).click()
                             screen.get_by_text('Память, навыки и рабочая папка — файлов 5120', exact=False).wait_for()
                             screen.get_by_text('проект привязан к другому устройству', exact=False).wait_for(state='attached')
@@ -227,7 +258,7 @@ def run(evidence):
                             page.locator('#toggle-rail').click()
                             page.locator('[data-view="settings"]').click()
                             page.get_by_role('heading', name='Имена', exact=True).first.wait_for()
-                            tab = page.get_by_role('tab', name='Программа', exact=True)
+                            tab = page.locator('.settings-tab[data-group="app"]')
                             if tab.count():
                                 tab.click()
                             placement.get_by_role('button', name='Открыть управление сервером', exact=True).click()
@@ -241,7 +272,12 @@ def run(evidence):
                                 break
                             page.wait_for_timeout(100)
                         if profile_only:
-                            screen.get_by_text('Вернувшийся агент запущен.', exact=True).wait_for()
+                            for _ in range(100):
+                                if state.get('reopened'):
+                                    break
+                                page.wait_for_timeout(100)
+                            assert state.get('reopened') == 'main', state
+                            page.wait_for_selector('#app:not([hidden])')
                             assert not restarts
                         else:
                             assert restarts == [{'full': True}], restarts
