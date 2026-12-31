@@ -1,11 +1,13 @@
 """Opt-in audio recognition and defaults for explicitly requested clip reads."""
 from __future__ import annotations
 
+import io
 import logging
 import os
 from pathlib import Path
 import subprocess
 import uuid
+import wave
 from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
@@ -15,7 +17,7 @@ NAME = "perception.json"
 
 def _validate(value):
     if (type(value) is not dict or value.keys() != DEFAULT.keys()
-            or value["recognition"] not in ("whisper", "auto", "astra")
+            or value["recognition"] not in ("whisper", "auto", "astra", "codex")
             or type(value["video_audio"]) is not bool
             or type(value["video_frames"]) is not int or not 1 <= value["video_frames"] <= 12
             or not isinstance(value["revision"], str) or not value["revision"]):
@@ -66,7 +68,7 @@ def effective():
     except Exception:
         # Never enable forwarding on an unreadable or damaged preference file.
         log.warning("Настройки восприятия недоступны")
-        return dict(DEFAULT, video_audio=False)
+        return dict(DEFAULT, video_audio=False, recognition_unavailable=True)
 
 
 def _pcm(path):
@@ -125,8 +127,62 @@ def _astra(audio):
     return None
 
 
+def native_relay(base_url) -> bool:
+    try:
+        address = urlsplit(str(base_url))
+        return (address.scheme == 'http' and address.port in {5011, 5012}
+                and address.hostname in {'localhost', '127.0.0.1', 'host.docker.internal'}
+                and address.username is None and not address.query and not address.fragment
+                and address.path.rstrip('/') in {'', '/v1', '/v1/praxis-speed-v1'})
+    except ValueError:
+        return False
+
+
+def native_model(cfg=None) -> str:
+    """Role at admission, or a Desk snapshot. Never rotate or use the fallback leg."""
+    from codex_voice import MODELS
+    try:
+        if cfg is None:
+            import llm
+            cfg = llm._config()
+        role = cfg["roles"]["voice"]
+        model = role["model"]
+        if (role["framework"] == "openai" and model in MODELS
+                and native_relay(cfg["frameworks"]["openai"]["base_url"])):
+            return model
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        log.warning("Native voice route unavailable")
+    return ""
+
+
+def _codex_incoming(path):
+    """The relay must accept this exact route and recording or nothing is transcribed."""
+    from codex_voice import VoiceClient, VoiceError, require_model
+    try:
+        model = require_model(native_model())
+        samples = _pcm(path)
+        if not samples:
+            return ""
+        wav = io.BytesIO()
+        with wave.open(wav, "wb") as writer:
+            writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            writer.writeframes(samples)
+        text = VoiceClient().transcribe(model, wav.getvalue()).strip()
+        return "" if text == "[inaudible]" else text
+    except (VoiceError, OSError, subprocess.SubprocessError, wave.Error) as exc:
+        # A transport exception may include a body. Do not retain it or try another engine.
+        log.warning("Native speech input unavailable (%s)", type(exc).__name__)
+        return ""
+
+
 def transcribe_incoming(path, local, *, owner_dm):
-    mode = effective()["recognition"]
+    current = effective()
+    # Corrupt settings are not permission to change providers for a recording.
+    if current.get('recognition_unavailable'):
+        return ''
+    mode = current["recognition"]
+    if mode == "codex":
+        return _codex_incoming(path)
     if mode == "astra" or (mode == "auto" and owner_dm):
         try:
             audio = _pcm(path)

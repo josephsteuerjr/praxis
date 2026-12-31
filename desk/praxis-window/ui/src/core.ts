@@ -157,13 +157,15 @@ export function whenStateReady(): Promise<void> {
 
 async function watchLive() {
   try {
-    const rows = await api<Array<{ id: string; status: string; updated_at?: string; chat_title?: string; goal_head?: string; kind?: string }>>("/api/runs?limit=5&audience=all");
+    const rows = await api<Array<{ id: string; status: string; updated_at?: string; chat_title?: string; goal_head?: string; kind?: string }>>("/api/runs?limit=40&audience=work");
     const now = Date.now();
+    const owned = current?.runner?.alive ? current.runner.run : "";
     live = rows.find((row) => {
+      if (owned && row.id !== owned) return false;
       const at = Date.parse(row.updated_at || "");
       return row.status === "running" && Number.isFinite(at) && now - at >= -5000 && now - at < 10 * 60_000;
     }) ?? null;
-  } catch { /* прежняя запись о живом ходе остаётся */ }
+  } catch { live = null; }
 }
 
 export function onState(listener: () => void): () => void {
@@ -177,9 +179,11 @@ async function tick() {
     lastGood = Date.now();
     announce?.();
     // без квитанции читателя живой ход виден только в записях; а название живого хода — оттуда же
-    if (current.runner?.ever === false || current.runner?.busy) await watchLive();
+    if (current.runner?.ever === false || (current.runner?.alive && current.runner.busy)) await watchLive();
+    else live = null;
   } catch (error) {
-    if (!(error instanceof Offline)) throw error;
+    live = null;
+    if (!(error instanceof Offline)) current = null;
     if (lastGood && Date.now() - lastGood > 20_000 && current) {
       current = { ...current, level: "off", phrase: "Нет связи с Праксис" };
     } else if (!current) {

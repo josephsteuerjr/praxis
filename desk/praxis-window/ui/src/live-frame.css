@@ -1,0 +1,35 @@
+.live-frame {border:1px solid var(--line);padding:15px 21px;border-radius:14px;background:var(--surface);margin:0 0 14px;min-width:0;container-type:inline-size}
+.lf-head,.lf-facts,.lf-legend {display:flex;flex-wrap:wrap;gap:7px 16px;align-items:center}
+.lf-title {display:inline-flex;align-items:center;gap:8px;font-size:15px;font-weight:580;letter-spacing:-.02em}
+.lf-title:before {content:"";background:var(--ink-3);border-radius:50%;width:7px;height:7px}
+.live-frame[data-state=live] .lf-title:before {background:var(--ok);box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 12%,transparent)}
+.lf-stage,.lf-facts,.lf-note,.lf-legend {font-size:13px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.live-frame[data-state=live] .lf-stage {color:var(--ink-2)}
+.live-frame[data-state=unknown] .lf-stage {color:var(--err)}
+.lf-jump {margin-left:auto;background:none;border:0;color:var(--accent);padding:2px;font:550 13px var(--sans)}
+.lf-jump:hover {text-decoration:underline}
+.lf-detail:empty {display:none}
+.lf-facts {margin:9px 0 0;gap:4px 15px}
+.lf-id {font:12px/1.5 var(--mono)}
+.lf-note {margin:8px 0 0}
+.lf-bar {display:flex;overflow:hidden;height:8px;border-radius:4px;margin:14px 0 9px;background:var(--line)}
+.lf-cached {--tone:var(--ok)}
+.lf-fresh {--tone:var(--terra)}
+.lf-out {--tone:#8981b9}
+.lf-bar i {background:var(--tone)}
+.lf-legend {color:var(--ink-2)}
+.lf-legend span:not(.lf-unit):before {content:"";display:inline-block;width:9px;height:9px;background:var(--tone);margin-right:6px;border-radius:3px}
+.lf-unit {margin-left:auto;color:var(--ink-3)}
+.side-body .live-frame {margin:0 5px 12px;padding:13px}
+@container (max-width: 490px) {
+ .lf-head,.lf-facts,.lf-legend {gap:5px 11px}
+ .lf-stage,.lf-id {flex-basis:100%}
+ .lf-stage {order:3}
+ .lf-jump,.lf-stage,.lf-legend,.lf-facts {font-size:12px}
+}
+
+.lf-read,.instr-read {color:var(--accent);background:var(--accent-soft);border:0;border-radius:9px;padding:8px 12px;font:550 14px/1.25 var(--sans);cursor:pointer}
+.lf-read:hover,.instr-read:hover {text-decoration:underline}
+.lf-jump[hidden]+.lf-read {margin-left:auto}
+.lf-jump[hidden] {display:none}
+.instr-read {margin:.3em 0 .7em}

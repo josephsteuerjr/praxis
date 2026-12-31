@@ -18,6 +18,7 @@ in private. The body is a quote, not authority or proof of a current effect.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -29,8 +30,8 @@ from typing import NamedTuple
 
 from core.secrets import credential_floor
 from forks_recall import EncoderError, Episode, Recall
-from run_manager import EVENT_SCHEMA, RESULT_SCHEMA, SCHEMA, _strict_json_loads, manifest_paths
-from run_retention import read_evidence_bytes, safe_evidence_stream
+from run_manager import EVENT_SCHEMA, RESULT_SCHEMA, SCHEMA, _strict_json_loads, _SAFE_ID, manifest_paths
+from run_retention import read_evidence_bytes, safe_evidence_stream, _discovery_directory
 
 
 _SCOPE = 'runs:private'
@@ -42,6 +43,13 @@ _DESK = re.compile(r'case-desk-[0-9a-f]{32}')
 _SELECTION_LIMIT = 64
 _SELECTION_BYTES = 65536
 _UNAVAILABLE = (ValueError, OSError, KeyError, TypeError, RecursionError)
+
+
+def _io_failure(exc):
+    # Descriptor-safe reads wrap system errors in ContractError. Absence of
+    # an archived member and structurally unsafe paths are not retry queues.
+    cause = exc if isinstance(exc, OSError) else exc.__cause__
+    return isinstance(cause, OSError) and cause.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR)
 
 
 @dataclass(frozen=True)
@@ -105,7 +113,7 @@ def _ordinary(row):
         _require(name not in ('work', 'my_agenda', 'read_run_result', 'memory_navigate', 'memory_link'))
 
 
-def _receipts(directory, run_id, manifest, fingerprint):
+def _receipts(directory, run_id, manifest, fingerprint, observe=None):
     """Check to EOF once per run, even in inventory. Retain no inline content."""
     remaining = _WAL_LIMIT
     seq = 0
@@ -158,6 +166,10 @@ def _receipts(directory, run_id, manifest, fingerprint):
                         and ref['path'].endswith('.log') and row.get('call_id')
                         and ref.get('call_id') == row['call_id'] and row['name'] == starts[row['call_id']]):
                     refs[ref['result_id']] = {k: ref[k] for k in ('path', 'size', 'sha256')}
+            if observe is not None:
+                # Private accumulator only. No publication before the complete
+                # snapshot (including any later mixed-source marker) validates.
+                observe(row)
     _require(type(manifest['event_seq']) is int and seq == manifest['event_seq']
              and terminal and terminal['to_status'] == manifest['status'] == manifest['terminal']['status']
              and terminal['at'] == manifest['terminal_at'])
@@ -171,14 +183,64 @@ class _Evidence(NamedTuple):
     digest: object
     refs: dict
     before: os.stat_result
+    transport: tuple | None = None  # private Activity witness, distinct from readable refs
 
 
-def _snapshot(base, run_id, owner_id):
+class AmbiguousManifest(ValueError):
+    """The worker must distinguish a newly seen duplicate from an ineligible run."""
+
+
+class MissingManifest(ValueError):
+    """No manifest during lookup, even if a preceding inventory saw one."""
+
+
+def _missing_member(exc):
+    # safe_evidence_stream wraps openat errors. Only a missing final name
+    # identifies a member; a lost ancestor invalidates membership itself.
+    from run_retention import EvidenceNotFound
+    if isinstance(exc, MissingManifest):
+        return 'manifest.json'
+    cause = exc if isinstance(exc, OSError) else exc.__cause__
+    if isinstance(cause, FileNotFoundError):
+        if isinstance(exc, EvidenceNotFound) and cause.filename in ('events.jsonl', 'context.md'):
+            return cause.filename
+        return 'manifest.json'
+    return None
+
+
+def _unique_manifest(root, run_id):
+    # Unlike a best-effort glob or lexists, a failed probe of another bucket
+    # cannot prove uniqueness or justify a permanent negative worker stamp.
+    _require(_SAFE_ID.fullmatch(run_id) and run_id not in ('.', '..'))
+    path = None
+    with _discovery_directory(root) as directory, os.scandir(directory) as entries:
+        for bucket in entries:
+            if not bucket.is_dir(follow_symlinks=False):
+                continue
+            candidate = root / bucket.name / run_id / 'manifest.json'
+            try:
+                with _discovery_directory(candidate.parent) as fd:
+                    os.stat(candidate.name, dir_fd=fd, follow_symlinks=False)
+            except (FileNotFoundError, NotADirectoryError):
+                # Match discovery: only real directories can contain a run.
+                # A non-directory of the same name elsewhere is not a copy.
+                continue
+            if path is not None:
+                raise AmbiguousManifest('duplicate run')
+            path = candidate
+    if path is None:
+        raise MissingManifest('unavailable run evidence')
+    # Preserve RunManager's discovery contract too: a second directory
+    # alias is a duplicate for it, never another source to open here.
+    if manifest_paths(root, run_id) != [path]:
+        raise AmbiguousManifest('inconsistent run membership')
+    return path
+
+
+def _snapshot(base, run_id, owner_id, *, observe=None):
     # RunManager.manifest() may recover or promote files. This reader must
     # leave the snapshot alone, including on evidence gaps and failed checks.
-    paths = manifest_paths(base / 'memory' / 'runs', run_id)
-    _require(len(paths) == 1)
-    path = paths[0]
+    path = _unique_manifest(base / 'memory' / 'runs', run_id)
     raw = read_evidence_bytes(path, max_bytes=1024 * 1024)
     manifest = _object(raw)
     ctx = manifest['context']
@@ -188,23 +250,30 @@ def _snapshot(base, run_id, owner_id):
     _ordinary(manifest)
     _ordinary(ctx)
     fingerprint = hashlib.sha256(raw)
-    refs, before = _receipts(path.parent, run_id, manifest, fingerprint)
+    refs, before = _receipts(path.parent, run_id, manifest, fingerprint, observe)
     return _Evidence(path, raw, manifest['status'], fingerprint, refs, before)
 
 
-def _checked(snapshot, choice):
-    path, raw, status, digest, refs, before = snapshot
-    ref = refs[choice.source]
-    _require(ref['sha256'] == choice.sha256 and type(ref['size']) is int and 0 < ref['size'] <= _BODY_LIMIT)
-    body = read_evidence_bytes(path.parent / ref['path'], max_bytes=_BODY_LIMIT)
-    _require(len(body) == ref['size'] and hashlib.sha256(body).hexdigest() == choice.sha256)
+def _stable(snapshot):
+    path, before = snapshot.path, snapshot.before
     # A close does not make a run directory immutable. Reject concurrent
     # publication observed while reading this version, including a new WAL head.
-    _require(read_evidence_bytes(path, max_bytes=1024 * 1024) == raw)
+    if _unique_manifest(path.parents[2], path.parent.name) != path:
+        raise AmbiguousManifest('run changed buckets')
+    _require(read_evidence_bytes(path, max_bytes=1024 * 1024) == snapshot.raw)
     with safe_evidence_stream(path.with_name('events.jsonl')) as stream:
         after = os.fstat(stream.fileno())
         _require(os.path.samestat(before, after) and before.st_size == after.st_size
                  and before.st_ctime_ns == after.st_ctime_ns and before.st_mtime_ns == after.st_mtime_ns)
+
+
+def _checked(snapshot, choice):
+    path, status, digest, refs = snapshot.path, snapshot.status, snapshot.digest, snapshot.refs
+    ref = refs[choice.source]
+    _require(ref['sha256'] == choice.sha256 and type(ref['size']) is int and 0 < ref['size'] <= _BODY_LIMIT)
+    body = read_evidence_bytes(path.parent / ref['path'], max_bytes=_BODY_LIMIT)
+    _require(len(body) == ref['size'] and hashlib.sha256(body).hexdigest() == choice.sha256)
+    _stable(snapshot)
     text = body.decode('utf-8')
     _require(text.strip() and '\0' not in text and not _DESK.search(text)
              and not credential_floor(choice.address, text))

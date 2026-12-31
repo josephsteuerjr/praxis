@@ -66,6 +66,37 @@ class PhoneContract(unittest.IsolatedAsyncioTestCase):
         # devices, while the roster itself never embeds their private contents.
         payload=await self.client.get('/api/phone/forge/payload',params={'task_id':'code-fixture','unit_id':'worker-fixture','kind':'result','sha256':ref['sha256']},headers=self.headers)
         self.assertEqual(payload.status,200);self.assertIn('PRIVATE-PAYLOAD-CANARY',(await payload.json())['text'])
+
+    async def test_paired_phone_projects_only_the_safe_finish_reason(self):
+        (self.unit/'result.json').write_text(json.dumps({
+            'status':'stalled','stop_reason':'max_tokens','result':'PRIVATE-PAYLOAD-CANARY',
+        }))
+        response=await self.client.get('/api/phone/forge/tasks',headers=self.headers)
+        self.assertEqual(response.status,200)
+        body=await response.text()
+        self.assertNotIn('PRIVATE-PAYLOAD-CANARY',body)
+        page=json.loads(body)
+        self.assertFalse(page['active'])
+        row=next(row for row in page['recent'] if row['id']=='code-fixture')
+        self.assertEqual(row['activity_counts'],{'running':0,'waiting':0,'unresolved':0})
+        self.assertEqual(row['agents'][0]['finish_reason'],'max_tokens')
+
+    async def test_window_owner_resume_queues_exact_generation(self):
+        body = {'action': 'resume', 'task_id': 'code-fixture', 'agent_id': 'worker-fixture',
+                'expected_generation': 'g1', 'command_id': 'e'*32}
+        path = '/api/phone/forge/control'
+        denied = await self.client.post(path, headers=self.headers, json=body)
+        self.assertEqual(denied.status, 400)
+        owner = {'Cookie': 'desk_key=synthetic-owner'}
+        stale = await self.client.post(path, headers=owner, json={**body, 'expected_generation': 'g0'})
+        self.assertEqual(stale.status, 409)
+        accepted = await self.client.post(path, headers=owner, json=body)
+        self.assertEqual(accepted.status, 200)
+        self.assertEqual((await accepted.json())['state'], 'queued')
+        receipt = await self.client.get(path, headers=owner, params={'command_id': body['command_id']})
+        self.assertEqual(receipt.status, 200)
+        self.assertEqual((await receipt.json())['action'], 'resume')
+
     async def test_missing_worker_does_not_become_a_false_empty_team(self):
         p=self.unit/'request.json';old=p.read_bytes();p.unlink()
         try:

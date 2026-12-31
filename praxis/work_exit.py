@@ -41,14 +41,54 @@ def enabled():
     return cases.enabled() and os.getenv('PRAXIS_WORK_EXIT') == 'decision-v1'
 
 
-def guide():
+def _conversation(ctx):
+    return (getattr(ctx, 'kind', '') == 'chat_turn' and ctx.origin_chat_id
+            and ctx.origin_message_ids and ctx.principal_id != 'praxis:self')
+
+
+def after_reply(ctx):
+    """A second chance before end_turn, never a claim about what the reply meant."""
+    if not enabled() or not _conversation(ctx):
+        return ''
+    return ('[ПРОВЕРКА ПЕРЕД ВЫХОДОМ] Обещала продолжить после хода? Проверь ID и условие '
+            'возврата каждого дела. Если упустила новое обычное дело — work(action=accept) '
+            'сейчас, проверь квитанцию. Для связанного Forge проверь его собственный возврат. '
+            'Если не берёшь продолжение — прямо поправь обещание. '
+            'Не дублируй дело или ответ. note не разбудит.\n')
+
+
+def guide(ctx=None):
     if not enabled():
         return ''
-    return ('\n\n## Решение по делу\nДля обычного поручения work(action=accept, goal, next_move, '
-            'report_required=true или false в личке); slot различает несколько поручений. ' + CASE + '\n'
+    intro = ''
+    if _conversation(ctx):
+        report = ('Здесь явно выбери report_required=true, если обещаешь итог в эту личку, иначе false.'
+                  if cases.report_dm(ctx) else
+                  'Для обычного work здесь report_required=false: возврат без автоотчёта. Если нужен ответ, '
+                  'запиши кому и куда в next_move и отдельно проверь доставку.')
+        intro = ('\n\n## ДО ОБЕЩАНИЯ — ЗАРЕГИСТРИРУЙ ДЕЛО\n'
+                 'Если берёшься продолжить после хода (даже «сверю и организую проверку»), '
+                 'для нового дела можно сразу reply(text, commitment={goal, next_move, report_required}). '
+                 'Сначала запишется дело с возвратом после хода, затем уйдёт ответ. Если отправка не удалась, '
+                 'дело остаётся: проверь квитанцию, не создавай второе. Или сначала вызови отдельно '
+                 'work(action=accept, goal, next_move, wait_for=ready), потом обычный reply. '
+                 'Для срока — wait_for=time и when с зоной. ' + report + ' '
+                 'Для отдельного work дождись ok=true, проверь id, статус и условие возврата. '
+                 'Уже есть дело? Сверь его, не создавай второе. '
+                 + ('Для нового связанного Forge вместо work вызови напрямую coding_session(action=start, '
+                    'work.action=accept), проверь work.root_id. Для обещанного отчёта назначь возврат '
+                    'уже здесь (например linked_window на work.root_id), затем reply(text, linked_task_id=work.root_id) '
+                    'проверит долг и возврат без второго дела. '
+                    if work.enabled() else '') +
+                 'Вызывай reply и end_turn разными шагами, дождись квитанции. '
+                 'Обычный reply и end_turn(note=…) не назначают возврат. '
+                 'Если work недоступен, не обещай возврат без механизма. '
+                 'Просто разговор, запрос статуса или всё сделанное сейчас не требуют карточки.')
+    return (intro + '\n\n## Решение по делу\nДля обычного поручения work(action=accept, goal, next_move); '
+            'slot различает несколько поручений. ' + CASE + '\n'
             + (FORGE + '\n' if work.enabled() else '')
             + 'В next_move достаточно вопроса на потом, план исправления не нужен. Обычный wake не открывает карточку. '
-            + 'Заметка, ответ и завершение хода не меняют судьбу дела. Не закрывай ход до принятой квитанции. '
+            + 'Заметка, обычный ответ и завершение хода не меняют судьбу дела. Не закрывай ход до принятой квитанции. '
             'При завершении или ручной паузе: ' + WARNING)
 
 
@@ -106,7 +146,7 @@ def viable_wait(base, wait, *, pause=True):
             and (outcome.can_release_pause if pause else outcome.can_finish_wait))
 
 
-def _route(base, row):
+def _route(base, row, *, strict_schedule=False, recheck=False):
     import agent
     import tasks
     import work_return
@@ -131,7 +171,7 @@ def _route(base, row):
                and not t.get('claim') and t.get('author') == 'praxis' and not t.get('recur')
                and t.get('linked', {}).get('seal') == row['start_seal']
                and t['goal'].startswith('linked-window:' + row['root_id'] + ' ')
-               for t in tasks.list_open())
+               for t in tasks.list_open(strict=strict_schedule, missing_ok=not recheck))
 
 
 def _linked(base, ctx, root, *, source=False, follow=False, poll=0, notes=None):
@@ -249,8 +289,7 @@ def pending(base, ctx, manager, *, deciding=False, except_id=None, notes=None):
         if root == except_id:
             continue
         if kind == 'event':
-            address = [ctx.origin_chat_id, ctx.origin_message_ids] if ctx.origin_message_ids else [ctx.run_id]
-            wid = 'case-' + cases._digest([address, root])[:32]
+            wid = cases.case_id(ctx, root)
             problems.append(_case(base, ctx, wid, slot=root, notes=notes))
         else:
             problems.append(_linked(base, ctx, root, source=kind == 'accept', follow=kind in ('alarm', 'sender'),

@@ -81,6 +81,12 @@ SQLite в другой абсолютный путь: путь `PRAXIS_BASE` в�
 закрытых источников `python -m forks_run_review --help`; предварительно прочесть
 ограничения в модуле. Не выдавать инвентаризацию за разрешение использовать данные.
 
+Отдельный добровольный индекс действий для личного окна: `memory_navigate(corpus='activity',
+action='filter', query='after:model_completed outcome:failed')`, затем `trace` с адресом и
+версией из выдачи. Это порядок записанных событий, не доказательство причинности.
+Сначала прочесть «История действий» в ARCHITECTURE: доступ к метаданным и выбор
+оригиналов независимы. Установка кода сама по себе не запускает сбор метаданных.
+
 Проверки механизма: `python -B praxis_test.py -q test_forks_faults test_forks_admission
 test_forks_service test_forks_epoch_move`. Для проверки масштаба и прямой правки профиля
 см. `bench_increment.py` и `bench_documents.py` (синтетика, Linux, без живых доставок).

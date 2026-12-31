@@ -124,20 +124,54 @@ class Generations:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def submit(self, text, *, run_id, call_id, channel, selection, delivery=""):
+    @staticmethod
+    def _identity(run_id, call_id):
         if not run_id or not call_id:
             raise XttsError('missing_generation_provenance')
+        return hashlib.sha256(encoded({'run_id': run_id, 'call_id': call_id})).hexdigest()[:32]
+
+    def lookup(self, text, *, run_id, call_id, channel, delivery, provider, author):
+        """Resolve a committed tool call against its own immutable request, not today's profile."""
+        identity = self._identity(run_id, call_id)
+        with self.locked():
+            if not (self.directory(identity) / 'generation.json').exists():
+                return None
+            value = self._read(identity)
+        request = value['request']
+        original = request.get('provider', 'xtts')
+        if (value.get('channel') != channel or value.get('call_id') != call_id or
+                request['request_id'] != identity or request['run_id'] != run_id or
+                request['text'] != text or request.get('delivery', '') != delivery or
+                (provider and provider != original)):
+            raise XttsError('generation_conflict')
+        if original == 'codex' and (not author or request.get('author_model') != author):
+            raise XttsError('model_not_allowed')
+        return value
+
+    def submit(self, text, *, run_id, call_id, channel, selection, delivery=""):
+        identity = self._identity(run_id, call_id)
         if not isinstance(delivery, str):
             raise XttsError('fish_invalid_delivery')
-        if delivery and selection.get('provider') != 'fish':
+        provider = selection.get('provider', 'xtts')
+        if provider not in ('fish', 'xtts', 'codex') or ('author_model' in selection and provider != 'codex'):
+            raise XttsError('invalid_selection')
+        if delivery and provider != 'fish':
             raise XttsError('expressive_speech_requires_fish')
-        identity = hashlib.sha256(encoded({'run_id': run_id, 'call_id': call_id})).hexdigest()[:32]
+        options = {}
+        if provider == 'codex':
+            from codex_voice_producer import author_id
+            model = selection.get('author_model')
+            if selection.get('model_id') != author_id(model):
+                raise XttsError('profile_changed')
+            options = {'provider': 'codex', 'author_model': model}
+        elif provider == 'fish':
+            options = {'provider': 'fish', 'delivery': delivery}
         request = validate_intent({
             'schema': 'praxis.xtts.v1', 'request_id': identity, 'run_id': run_id,
             'text': text, 'model_id': selection.get('model_id'),
             'profile_id': selection.get('profile_id'),
             'target_chat_id': str(channel['chat_id']), 'scope': channel['scope'],
-            **({'provider': 'fish', 'delivery': delivery} if selection.get('provider') == 'fish' else {}),
+            **options,
         })
         immutable = {'request': request, 'call_id': call_id, 'channel': dict(channel)}
         with self.locked():
@@ -167,7 +201,8 @@ class Generations:
     def cancel(self, identity):
         with self.locked():
             value = self._read(identity)
-            if value['state'] in TERMINAL and not (value['state'] == 'unknown' and value.get('attempt_id')):
+            if value['state'] in TERMINAL and (value['request'].get('provider') == 'codex' or
+                    not (value['state'] == 'unknown' and value.get('attempt_id'))):
                 return value
             state = ('cancel_requested' if value['state'] in {'running', 'cancel_requested', 'unknown'}
                      else 'cancelled')
@@ -187,16 +222,28 @@ class Generations:
     def audio_path(self, identity):
         return self.directory(identity) / 'audio.ogg'
 
-    def complete(self, identity, metadata):
+    def complete(self, identity, metadata, *, attempt=None):
         with self.locked():
             value = self._read(identity)
+            if attempt is not None and value['attempt_id'] != attempt:
+                raise XttsError('generation_conflict')
             if value['state'] == 'cancel_requested':
+                if value['request'].get('provider') == 'codex':
+                    # Cancellation can win after the producer's last poll but
+                    # before publication. No remote cancellation RPC exists.
+                    return self._write({**value, 'state': 'unknown', 'error': 'remote_cancel_unconfirmed'})
                 return self._write({**value, 'state': 'cancelled'})
             if value['state'] != 'running':
                 raise XttsError('generation_not_running')
             request = value['request']
-            if request.get('provider') == 'fish' and metadata.get('provider') != 'fish':
+            if request.get('provider', 'xtts') != metadata.get('provider', 'xtts'):
                 raise XttsError('generation_integrity')
+            if request.get('provider') == 'codex':
+                from codex_voice_producer import CodexProfile, author_id
+                if (metadata.get('author_model') != request.get('author_model') or
+                        author_id(request.get('author_model')) != request['model_id'] or
+                        CodexProfile(metadata.get('voice')).profile_id != request['profile_id']):
+                    raise XttsError('generation_integrity')
             path = self.audio_path(identity)
             if (path.is_symlink() or not path.is_file() or not 32 < path.stat().st_size <= MAX_AUDIO
                     or metadata.get('bytes') != path.stat().st_size
@@ -213,7 +260,8 @@ class Generations:
             return self._write({**value, 'state': 'ready', 'result': {
                 key: metadata[key] for key in ('bytes', 'sha256', 'mime', 'model_id',
                                               'profile_id', 'audio_seconds', 'provider', 'provider_model',
-                                              'reference_id', 'input_utf8_bytes', 'provider_input_sha256') if key in metadata}})
+                                              'reference_id', 'input_utf8_bytes', 'provider_input_sha256',
+                                              'author_model', 'voice') if key in metadata}})
 
     def observation(self, value):
         result = {key: value[key] for key in ('generation_id', 'state', 'created_at', 'updated_at')}
@@ -224,12 +272,17 @@ class Generations:
         if value['request'].get('provider') == 'fish':
             result['provider'] = 'fish'
             result['performance_direction'] = value['request'].get('delivery', '')
+        if value['request'].get('provider') == 'codex':
+            result.update(provider='codex', author_model=value['request'].get('author_model'),
+                          remote_cancel_supported=False)
         if value['state'] == 'ready':
             result['audio'] = {**value['result'], 'path': str(self.audio_path(value['generation_id']))}
         return result
 
-    def execute(self, identity, client, *, owner):
+    def execute(self, identity, client=None, *, owner, client_factory=None):
         """One producer attempt. Normal completion of the originating run is irrelevant."""
+        if (client is None) == (client_factory is None):
+            raise TypeError('supply exactly one speech client or factory')
         attempt = uuid.uuid4().hex
         with self.locked():
             previous = self._read(identity)
@@ -243,25 +296,36 @@ class Generations:
             return current['state'] != 'running' or current['attempt_id'] != attempt
 
         try:
+            if client_factory is not None:
+                client = client_factory(value['request'])
             result = client.stream_intent({**value['request'], 'attempt_id': attempt},
                                         self.audio_path(identity), stopped=stopped)
-            return self.complete(identity, result)
+            return self.complete(identity, result, attempt=attempt)
         except Exception as exc:
             code = exc.code if isinstance(exc, XttsError) else type(exc).__name__
-            current = self.read(identity)
-            if current['attempt_id'] != attempt:
-                return current
-            if current['state'] == 'cancel_requested' or code in {'cancelled', 'voice_disabled'}:
-                # A closed local socket is not proof that the resident model stopped.
-                state = 'cancel_requested'
-            elif code in {'busy', 'warming', 'awaiting_voice'}:
-                state = 'queued'
-            elif code in {'unavailable', 'worker_disconnected', 'timeout', 'stream_disconnected'}:
-                state = 'unknown'
-            else:
-                state = 'failed'
-            return self.update(identity, state, expected={'running', 'cancel_requested'},
-                               error=code, retry_at=time.time() + 5)
+            # Recheck both the attempt and any concurrent cancel under the write lock.
+            with self.locked():
+                current = self._read(identity)
+                if current['attempt_id'] != attempt or current['state'] not in {'running', 'cancel_requested'}:
+                    return current
+                native = current['request'].get('provider') == 'codex'
+                if current['state'] == 'cancel_requested' or code == 'cancelled':
+                    # A closed local socket cannot confirm the remote outcome.
+                    if native:
+                        state, code = 'unknown', 'remote_cancel_unconfirmed'
+                    else:
+                        state = 'cancel_requested'
+                elif not native and code == 'voice_disabled':
+                    state = 'cancel_requested'
+                elif not native and code in {'busy', 'warming', 'awaiting_voice'}:
+                    state = 'queued'
+                elif code in {'unavailable', 'worker_disconnected', 'timeout', 'stream_disconnected',
+                              'bridge_stream_failed', 'bridge_timeout', 'voice_transport_error'}:
+                    state = 'unknown'
+                else:
+                    state = 'failed'
+                return self._write({**current, 'state': state, 'error': code, 'result_event_created': False,
+                                    **({'retry_at': time.time() + 5} if state == 'queued' else {})})
 
     def emit_result(self, identity):
         """Best-effort typed tool event; never a human chat message or send command."""
@@ -286,6 +350,9 @@ class Generations:
                 # Cancellation remains an outstanding capability command even
                 # after its producer dies. The clock must still send it and
                 # confirm quiescence; producer loss cannot erase that request.
-                if value['state'] == 'running' and not owner_alive(value.get('owner') or {}):
+                if (value['state'] == 'cancel_requested' and value['request'].get('provider') == 'codex'
+                        and not owner_alive(value.get('owner') or {})):
+                    recovered.append(self._write({**value, 'state': 'unknown', 'error': 'remote_cancel_unconfirmed'}))
+                elif value['state'] == 'running' and not owner_alive(value.get('owner') or {}):
                     recovered.append(self._write({**value, 'state': 'unknown', 'error': 'executor_lost'}))
             return recovered

@@ -56,6 +56,81 @@ TOOL = {
 }
 
 
+_ACCEPT = TOOL['input_schema']['properties']
+COMMITMENT = _field('object', 'Optional NEW case. Register before sending; on transport failure the case '
+                    'remains. Never use to duplicate linked work. Omit for an ordinary reply.',
+                    additionalProperties=False, required=['goal', 'next_move', 'report_required'],
+                    properties={**{k: _ACCEPT[k] for k in ('goal', 'next_move', 'report_required', 'slot', 'when')},
+                                'wait_for': _field('string', 'After this turn (default) or at when.',
+                                                   enum=['ready', 'time'])})
+
+
+def offer_reply(tool, linked):
+    schema = tool['input_schema']
+    props = dict(schema['properties'], commitment=COMMITMENT)
+    if linked:
+        props['linked_task_id'] = _field('string', 'Instead of commitment: verify the owed report and an '
+                                         'armed return of this turn’s linked Forge root before sending.')
+    return dict(tool, input_schema=dict(schema, properties=props))
+
+
+class Changed(ValueError):
+    """The previously selected commitment is no longer a basis for a new send."""
+
+
+def reply_id(ctx, args):
+    """Identity from the original call only. A late ACK is not a new registration."""
+    if args.get('linked_task_id') is not None:
+        return args['linked_task_id']
+    if isinstance(choice := args.get('commitment'), dict):
+        return work_cases.case_id(ctx, choice.get('slot') if choice.get('slot') is not None else '')
+    return None
+
+
+def check_reply(base, ctx, call, args, *, register=False):
+    """Register once before outbox preparation. The wire path can only read."""
+    import work_exit
+    import work_dispatch
+    import work_lifecycle as linked
+    import work_reporting
+    from tool_offerings import without_nulls
+
+    if (not work_exit.enabled() or not work_exit._conversation(ctx) or not call
+            or ctx.origin_chat_id != ctx.delivery_chat_id):
+        raise ValueError('need the original conversation and a durable reply with decision-v1')
+    if not work_dispatch.returns_enabled():
+        raise ValueError('automatic returns paused')
+    commitment, linked_task_id = args.get('commitment'), args.get('linked_task_id')
+    if linked_task_id is not None:
+        if (commitment is not None or not linked.enabled() or not isinstance(linked_task_id, str)
+                or not linked.ROOT.fullmatch(linked_task_id)):
+            raise ValueError('supply only linked_task_id for an accepted Forge case')
+        row = linked.read(base, linked_task_id)
+        if (not row or not linked.admit(row, ctx) or row['source_run'] != ctx.run_id
+                or work_reporting.state(row) != 'owed' or row['report']['decision_revision']
+                or not work_exit._route(base, row, strict_schedule=True, recheck=not register)):
+            raise Changed('check the original Forge promise and arm its return first')
+        return f'[work] {linked_task_id}: возврат проверен, отчёт остаётся за тобой.'
+    if (not isinstance(commitment, dict) or not commitment.keys() <= COMMITMENT['properties'].keys()
+            or type(commitment.get('report_required')) is not bool):
+        raise ValueError('commitment needs goal, next_move and explicit report_required')
+    choice = without_nulls(commitment)
+    mode = choice.get('wait_for', 'ready')
+    if mode not in COMMITMENT['properties']['wait_for']['enum']:
+        raise ValueError('choose ready or time')
+    if register:
+        row = work_cases.execute(ctx, 'accept', _call_id=call, **choice)
+    else:
+        row = work_cases.execute(ctx, 'show', work_id=reply_id(ctx, args))
+    c = row['continuity']
+    if (c['source']['run_id'] != ctx.run_id or c['source']['call_id'] != call
+            or c['accept_sha256'] != work_cases._digest(['accept', choice])
+            or row['revision'] != 1 or row['status'] not in ('ready', 'waiting') or row['frozen_by_her']):
+        raise Changed(f"{row['id']}: existing or changed case; inspect with work(show)")
+    return (f"[work] {row['id']} revision={row['revision']} wait_for={mode} "
+            f"report_required={str(c['report_required']).lower()}. Дело записано независимо от доставки.")
+
+
 def _json(value: dict) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 

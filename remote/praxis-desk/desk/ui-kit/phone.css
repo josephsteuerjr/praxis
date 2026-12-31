@@ -1360,5 +1360,9 @@ fieldset.phone-setting { border:0;margin:0; }
 #screen [data-brain-form] input { width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink);font:inherit; }
 
 /* Both phone surfaces retain readable navigation at 320 px. */
+.tabs {grid-template-columns:1fr .85fr 1fr max-content 1fr}
 .tabs .tab { min-width:0; padding-inline:3px; }
+@media(max-width:360px) {
+  .tabs .tab {font-size:10px;padding-inline:1px}
+}
 .tabs .tab > span { max-width:100%; overflow-wrap:anywhere; hyphens:auto; line-height:1.15; }

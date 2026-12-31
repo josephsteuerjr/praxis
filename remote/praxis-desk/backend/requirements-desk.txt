@@ -1,2 +1,3 @@
 # Зависимости пакета desk — объявлены в deskpkg.py (вид: server).
 aiohttp
+httpx==0.28.1

@@ -118,9 +118,24 @@ class BoundBattery(unittest.TestCase):
             forge_battery.bind(self.tid,self.rid,vid,self.plan['candidate_sha256'])
         self.assertFalse(forge_battery.status(self.tid,self.rid)['qualified'])
 
+    def test_stand_publishes_request_under_coordinator_mutex(self):
+        save = forge._atomic_json
+        locked = []
+        def capture(path, value):
+            if path.name == 'request.json' and value.get('status') == 'starting':
+                locked.append((forge._task_dir(self.tid)/'.mutation.lock').exists())
+            return save(path, value)
+        with mock.patch.object(forge, '_atomic_json', capture):
+            self.execute()
+        self.assertEqual(locked, [True])
+
     def test_actual_battery_attaches_exact_logs_to_fresh_critic_subject(self):
+        forge._save_task(dict(forge.get(self.tid), status='lost', lost_count=1))
         vid,unit=self.execute()
+        self.assertEqual(forge.get(self.tid)['status'], 'active')
+        forge._save_task(dict(forge.get(self.tid), status='lost', lost_count=2))
         bound=forge_battery.bind(self.tid,self.rid,vid,self.plan['candidate_sha256'])
+        self.assertEqual(forge.get(self.tid)['status'], 'active')
         self.assertTrue(bound['qualified']);self.assertGreater(bound['report']['tests_observed'],0)
         self.assertEqual(forge_battery.bind(self.tid,self.rid,vid,self.plan['candidate_sha256'])['report'],bound['report'])
         value=forge_review.prepare(self.tid,previous_review_id=self.rid)

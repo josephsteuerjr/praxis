@@ -4,6 +4,8 @@
 // Firefox по умолчанию браузер и «Установить» съедают заходы ещё до значка —
 // поэтому токен пары годится трижды (06.10), а манифест несёт его в start_url.
 import "./styles.css";
+import { openRequestBook } from "../../ui-kit/request-book";
+import { mountForge } from "./forge";
 import { setAudioPlayer } from '../../ui-kit/paper-audio';
 setAudioPlayer(() => import('wavesurfer.js').then(module => module.default));
 import { setAnimationPlayer } from '../../ui-kit/paper-media';
@@ -117,6 +119,8 @@ watchShellVersion();
 
 mountPhone(document.getElementById("app")!, {
   platform: "web",
+  forge: mountForge,
+  requests: openRequestBook,
   base,
   agentFallback: override?.agent || "Праксис",
   sign: "Праксис",
@@ -174,8 +178,4 @@ if ("serviceWorker" in navigator && location.protocol === "https:" && !base) {
   })();
 }
 
-import { installLegacyVoiceGroup } from "../../ui-kit/praxis-voice";
 import "../../ui-kit/praxis-voice.css";
-installLegacyVoiceGroup();
-import { installXTTSServiceControls } from '../../ui-kit/praxis-service';
-installXTTSServiceControls();

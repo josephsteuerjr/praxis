@@ -26,13 +26,13 @@ BLOCKER = "The archive owner must supply the missing reference snapshot."
 NOTICE = "Review found a discrepancy. Nothing installed. Please send the reference snapshot."
 
 
-def pending_review():
+def pending_review(verdict='findings', lead=None, *, target=ROOT):
     # Use the existing two-critic fixture under this pump's root. Only the
     # requests are live at registration; even cold repair must wait for results.
-    layout = SimpleNamespace(review=forge.TASKS_DIR / ROOT / "reviews" / evidence.RID,
+    layout = SimpleNamespace(review=forge.TASKS_DIR / target / "reviews" / evidence.RID,
                              child=forge.TASKS_DIR / evidence.CHILD)
-    with patch.object(evidence, "ROOT", ROOT):
-        event = evidence.ReceiptTest.review_event(layout, verdict="findings")
+    with patch.object(evidence, "ROOT", target):
+        event = evidence.ReceiptTest.review_event(layout, verdict=verdict, lead=lead)
     files = [layout.child / "agents" / uid / "result.json" for uid in evidence.CRITICS]
     files.append(layout.marker)
     for path in files:
@@ -131,6 +131,67 @@ class FiveReturns(unittest.TestCase):
         self.assertEqual(h.card()['phase'], 'dropped')
         asyncio.run(runner._fire_due_tasks())
         self.assertEqual([x[:3] for x in h.wire], [(42, 14026, body)])
+
+    def test_large_unrequested_review_preview_does_not_abort_or_prove_read(self):
+        h = self.h = reports.Reporting()
+        self.addCleanup(h.doCleanups)
+        h.setup_case(current_contract=True)
+        h.patch.setenv('PRAXIS_CONTINUITY', '1')
+        h.patch.setenv('PRAXIS_WORK_EXIT', 'decision-v1')
+        h.patch.setattr(agent.context_policy, 'inline_chars', lambda: 4000)
+        issue = dict(path='candidate/code.py', reason='start-' + 'x'*2300 + '-end')
+        def inspect():
+            self.assertTrue(pending_review('insufficient', issue)())
+            return _tool('coding_review', 'open', action='status', task_id=ROOT, review_id=evidence.RID)
+        def decide():
+            return h.renewed('drop', reason='Partial evidence only', report_text=NOTICE)
+        h.run_steps(inspect, _status, decide, h.report, h.end)
+        self.assertEqual(len(h.calls), 5, agent._runs().manifest(h.rid)['status'])
+        block, = work_return._tool_blocks(h.calls[1], 'open')
+        self.assertIn('review_leads', block)
+        self.assertNotIn(issue['reason'], block)
+        item, = [v for v in h.card()['results'].values() if v['fact']['kind'] == 'review']
+        self.assertFalse(work_return._poll_proof(agent._runs(), item['polls'][0], fact=item['fact']))
+        self.assertEqual(h.card()['phase'], 'dropped')
+        self.assertEqual(len(h.wire), 1)
+
+    def test_insufficient_return_opens_the_saved_issue_before_the_decision(self):
+        h = self.h = reports.Reporting()
+        self.addCleanup(h.doCleanups)
+        h.setup_case(current_contract=True)
+        h.patch.setenv('PRAXIS_CONTINUITY', '1')
+        issue = dict(path='candidate/code.py', reason='Missing receipt during confirmation')
+        publish = pending_review('insufficient', issue)
+        self.wait_for_next('Read the verdict', evidence.CHILD, evidence.CRITICS[0])
+        self.assertTrue(publish())
+        h.calls = []
+
+        def inspect():
+            self.assertIn('review_leads', str(h.calls[0]))
+            self.assertNotIn(issue['reason'], str(h.calls[0]))
+            self.assertFalse(bundle(h.calls[0])['outcomes'][0]['can_prove_criterion'])
+            return _tool('coding_review', 'open', action='status', task_id=ROOT, review_id=evidence.RID)
+
+        def verify_lead():
+            self.assertIn(issue['reason'], str(h.calls[-1]))
+            self.assertIn('insufficient', str(h.calls[-1]))
+            return _status()
+
+        def decide():
+            return h.renewed('drop', reason='Reproduced the reported issue', report_text=NOTICE)
+
+        def report():
+            decision = receipt(h.calls[-1], 'later-drop')
+            self.assertEqual(decision['action'], 'drop')
+            return h.report()
+
+        h.run_steps(inspect, verify_lead, decide, report, h.end)
+        self.assertEqual(len(h.calls), 5, work_return._tool_blocks(h.calls[-1], 'later-drop'))
+        self.assertEqual(h.card()['phase'], 'dropped')
+        self.assertEqual([x[:3] for x in h.wire], [(42, 14026, NOTICE)])
+        _tick()
+        self.assertEqual(len(h.wire), 1)
+        self.assertFalse(h.card()['claim'] or h.card()['waits'] or _pending())
 
     def test_findings_release_wait_not_promise(self):
         h = self.h = reports.Reporting()

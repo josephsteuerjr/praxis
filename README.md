@@ -54,7 +54,7 @@ See the [changelog](desk/CHANGELOG.md) and [memory and transfer guide](desk/docs
 ## Reading the source
 
 This branch combines Hélène 3.10.0 with the Praxis cloud snapshot from
-28 December 2026 UTC. For the exact sources of the published packages, use
+31 December 2026 UTC. For the exact sources of the published packages, use
 [the v3.10.0 tag](https://github.com/josephsteuerjr/praxis/tree/v3.10.0) or
 [the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v3.10.0/Helene-3.10.0-source.zip).
 
@@ -63,10 +63,10 @@ This branch combines Hélène 3.10.0 with the Praxis cloud snapshot from
 | [`desk/`](desk/) | Hélène desktop host, lifecycle, installer and interfaces |
 | [`desk/praxis-window/`](desk/praxis-window/) | The Praxis window for Windows: Electron shell, its page built from the phone UI kit, an optional proxy route where the server is not reachable directly |
 | [`helene/core/`](helene/core/) | Hélène engine adaptations over the shared base |
-| [`praxis/`](praxis/) | Live cloud Praxis engine, tools and schemas |
+| [`praxis/`](praxis/) | Cloud engine, [mail bot](praxis/mailroom_bot.py), tools and schemas; [server UI overlay](remote/praxis-atlanta/) |
 | [`remote/praxis-desk/`](remote/praxis-desk/) | Praxis server backend, Telegram MiniApp and PWA |
 | [`release/`](release/) | Hélène release kit and the [bundled Relay 1.6.0 sources](release/embedded-relay/) |
-| [`RELAY-SOURCE.json`](RELAY-SOURCE.json) | Separate cloud relay snapshot |
+| [`RELAY-SOURCE.json`](RELAY-SOURCE.json) | [Cloud Relay](praxis/relay/) and voice bridge |
 
 The desktop build starts with `praxis/` and applies `helene/core/` on top.
 The shared files in `main` include later cloud changes. See the

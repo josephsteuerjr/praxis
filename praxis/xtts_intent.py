@@ -40,7 +40,7 @@ def stage(spool, text, *, target_chat_id, scope, caption, run_id, health, genera
                              "profile_id": health.get("profile_id"), "run_id": run_id,
                              "target_chat_id": str(target_chat_id), "scope": scope,
                              **({'generation_id': generation_id} if generation_id else {}),
-                             **{k:v for k,v in (voice_options or {}).items() if k in ('provider','delivery')}})
+                             **{k:v for k,v in (voice_options or {}).items() if k in ('provider','delivery','author_model')}})
     with spool._lock:
         ref = spool._store_bytes(encoded(value), direction="outbound", kind="document",
                                   filename="speech-intent.json", chat_id=target_chat_id,
@@ -133,6 +133,9 @@ def commit(spool, item, source: Path, metadata: dict, *, stopped=lambda: False):
         audio = replace(audio, queue_id=item.queue_id, run_id=item.run_id,
                          reply_to_message_id=item.reply_to_message_id)
         try:
+            if request.get('generation_id') and (audio.sha256 != metadata.get('sha256') or
+                                                 audio.size != metadata.get('bytes')):
+                raise XttsError('generation_integrity')
             if stopped():
                 raise XttsError("cancelled")
             record["preparation"] = {"schema": SCHEMA, "intent_sha256": item.sha256,
@@ -156,6 +159,8 @@ def prepare(spool, item, client, *, stopped=lambda: False):
         raise XttsError("intent_no_longer_pending")
     spool.validate_outbound(item)
     request = read_intent(item.path)
+    if request.get('provider') == 'codex' or 'author_model' in request:
+        raise XttsError('invalid_intent')
     if request["request_id"] != item.queue_id or request["run_id"] != item.run_id:
         raise XttsError("intent_authority_mismatch")
     if stopped():
@@ -170,7 +175,7 @@ def prepare(spool, item, client, *, stopped=lambda: False):
         path.unlink(missing_ok=True)
 
 
-def prepare_generation(spool, item, store, *, stopped=lambda: False):
+def prepare_generation(spool, item, store, *, stopped=lambda: False, upload_receipt=None):
     """Attach an independently generated result to this distinct send intent."""
     from xtts_stream_upload import verify_request
     request = read_intent(item.path)
@@ -179,6 +184,9 @@ def prepare_generation(spool, item, store, *, stopped=lambda: False):
     if value['state'] != 'ready':
         raise XttsError('generation_' + value['state'])
     metadata = {**value['result'], 'request_id': item.queue_id, 'generation': value['attempt_id']}
+    if upload_receipt is not None and (upload_receipt.get('attempt_id') != value['attempt_id'] or
+                                       upload_receipt.get('sha256') != metadata['sha256']):
+        raise XttsError('generation_integrity')
     commit(spool, item, store.audio_path(value['generation_id']), metadata, stopped=stopped)
 
 

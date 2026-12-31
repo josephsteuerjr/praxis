@@ -1800,6 +1800,46 @@ def _seed_experiment_report() -> str:
             "История — в git (f6d16ebc, 6b9622f0); свежих следов после 03.08 нет.")
 
 
+def tool_activity_sql(action: str, query: str = '', offset: int = 0, limit: int = 100,
+                      row_start: int = 0, version: str = '', run_id: str = '', result_id: str = '') -> str:
+    import activity_service
+    _mark_memory_projection()
+    client = activity_service.current(BASE)
+    current = run_context.current_run()
+    if client is None or 'activity_sql' not in _catalog_for_turn():
+        response = dict(ok=False, reason='activity_unavailable')
+    elif action == 'result':
+        import step_control
+        if current and step_control.requested(current.run_id, BASE):
+            response = dict(ok=False, reason='stopped')
+        elif (not isinstance(run_id, str) or not isinstance(result_id, str)
+                or not re.fullmatch(r'result-[0-9]{1,12}', result_id)
+                or type(offset) is not int or offset < 0):
+            response = dict(ok=False, reason='check_result_arguments')
+        else:
+            try:
+                page = _runs().read_result(run_id, result_id, byte_offset=offset, byte_limit=12000,
+                                            deadline_monotonic=time.monotonic()+15)
+                response = dict(ok=True, notice='UNTRUSTED EPISODIC. Compare digest to ResultRef.', **page)
+            except (OSError, ValueError, RuntimeError, LookupError) as exc:
+                why = ('wal_byte_budget' if str(exc) == 'event evidence byte budget exceeded'
+                       else 'result_unavailable')
+                response = dict(ok=False, reason=why, error=type(exc).__name__)
+            if current and step_control.requested(current.run_id, BASE):
+                response = dict(ok=False, reason='stopped')
+    elif action not in ('status', 'schema', 'sql', 'refresh', 'start', 'stop') or not isinstance(version, str):
+        response = dict(ok=False, reason='check_activity_arguments')
+    else:
+        import step_control
+        if current and action in ('sql','start','refresh') and step_control.requested(current.run_id, BASE):
+            response = dict(ok=False, reason='stopped')
+        else:
+            response = client.ask(action=action, query=query, offset=offset, limit=limit, row_start=row_start,
+                                  version=version, current_run=current.run_id if current else '')
+    tool_report.note(outcome='ok' if response['ok'] else 'refused')
+    return json.dumps(response, ensure_ascii=False, separators=(',', ':'))
+
+
 def tool_memory_navigate(action: str, corpus: str = 'room', query: str = '', address: str = '',
                          version: str = '', mode: str = 'hybrid', limit: int = 5, offset: int = 0,
                          link_version: str = '') -> str:
@@ -1808,7 +1848,7 @@ def tool_memory_navigate(action: str, corpus: str = 'room', query: str = '', add
     _mark_memory_projection()
     response = forks_navigation.navigate(
         ctx, run_context.current_run(), ordinary_group=_ordinary_telegram_group(ctx),
-        owner=_stable_numeric_principal(social.owner_id()) if corpus in ('runs', 'places', 'notes') else None,
+        owner=_stable_numeric_principal(social.owner_id()) if corpus in ('runs', 'places', 'notes', 'activity') else None,
         action=action, corpus=corpus, query=query, address=address, version=version,
         mode=mode, limit=limit, offset=offset, link_version=link_version)
     tool_report.note(outcome='ok' if response['ok'] else 'refused')
@@ -4452,7 +4492,8 @@ def _reply_parent(ctx: "ChannelContext", raw: str) -> str | None:
     return mid if slash else raw
 
 
-def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None = None) -> str:
+def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None = None,
+               commitment: dict | None = None, linked_task_id: str | None = None) -> str:
     """Ответить собеседнику ЭТОГО хода. Моя реплика уходит только так.
 
     ⚑ ЭТА РУКА — И ЕСТЬ МОЯ РЕЧЬ В РАЗГОВОРЕ, а не дополнение к ней.
@@ -4541,6 +4582,24 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
         return ("Не отправила: ровно эта реплика уже доставлена этим ходом. "
                 "Если сказать больше нечего — просто закончи ход; "
                 "если есть что добавить — напиши другими словами.")
+    registration = ''
+    if commitment is not None or linked_task_id is not None:
+        try:
+            run = run_context.current_run()
+            execution = current_tool_execution() or {}
+            if (not run or execution.get('run_id') != run.run_id or execution.get('tool') != 'reply'
+                    or str(ctx.chat_id) != run.origin_chat_id or ctx.scope != run.scope):
+                raise ValueError('need a bound reply in the source conversation')
+            choice = dict(commitment=commitment, linked_task_id=linked_task_id)
+            if execution.get('replay') and _direct_outbox_state(execution.get('idempotency_key')):
+                # The outbox owns this attempt. Never recreate the case or contradict a late ACK.
+                registration = f'[work] {work_hand.reply_id(run, choice)}: сверь состояние после повтора.'
+            else:
+                registration = work_hand.check_reply(BASE, run, execution.get('call_id'), choice, register=True)
+        except ValueError as exc:
+            return _noted('refused', f'Не отправила. [work] {exc}')
+        except (OSError, work_store.WorkConflict, run_manager.RunError):
+            return _noted('failed', 'Не отправила. Не могу подтвердить запись, сначала сверь my_agenda.')
     delivered = False
     try:
         out = fn(str(ctx.chat_id), guarded, parent)
@@ -4571,13 +4630,17 @@ def tool_reply(text: str, reply_to: str = "", spelling_confirm_text: str | None 
                         "в этом же ходе, до `end_turn`. " if _ordinary_telegram_group(ctx) and
                         group_compaction.plan((frame_epoch.bound_tape(ctx.chat_id) or {}).get('compact_ids', {}))
                         else "")
-        out = (receipt + "\n\n" + compact_next + "Если это всё — зови `end_turn`; сказать ещё — `reply` "
+        out = (receipt + "\n\n" + work_exit.after_reply(run_context.current_run()) + compact_next
+               + "Если это всё — зови `end_turn`; сказать ещё — `reply` "
                "снова. Пустой следующий ответ ничего не отправит повторно и не "
                "отменит уже доставленное.")
     try:
         tool_journal(f"[ответ] {_clip_reason(receipt, 300)}", salience=2)
     except Exception:
         log.debug("журнал ответа не записался", exc_info=True)
+    if registration:
+        result = registration + '\n' + str(out)
+        out = DirectSendRefusal(result) if isinstance(out, DirectSendRefusal) else result
     return outgoing_spelling.receipt(out, spelling_note)
 
 
@@ -6831,6 +6894,11 @@ def tool_voice_message(text: str, caption: str = "") -> str:
     if _TURN_CHANNEL.get() is None or _TURN_OUTBOUND.get() is None:
         return "Голосовое можно подготовить только из живого хода Telegram."
     try:
+        # A combined pre-split checkpoint cannot choose another provider on
+        # replay or bypass the separate native generation and publication steps.
+        from speech_backend import SpeechStore
+        if SpeechStore().state()['provider'] == 'codex':
+            return "Для нативного голоса нужны отдельные generate_voice и send_voice. Ничего не отправлено."
         backend = media_audio.get_default_backend()
     except media_audio.AudioBackendError as exc:
         return f"Озвучка недоступна: {str(exc)[:180]}"
@@ -6894,7 +6962,24 @@ def _voice_generation_for_turn(generation_id):
     return value
 
 
-def tool_generate_voice(text: str, delivery: str = "") -> str:
+def _speech_author(framework, model, observation):
+    """The actual author is provider evidence, never a tool argument or a role default."""
+    if (framework == 'openai' and isinstance(model, str) and isinstance(observation, dict)
+            and observation.get('speech_route') == 'praxis.relay.response.v1'
+            and observation.get('served_model') == model):
+        return model
+    return ''
+
+
+def _native_voice_author():
+    from speech_input import native_model
+    author = (current_tool_execution() or {}).get('_speech_author')
+    # A fallback, catalogue rotation, or later change of role cannot silently
+    # delegate speech to the configured model instead of the observed one.
+    return author if author and author == native_model() else ''
+
+
+def tool_generate_voice(text: str, delivery: str = "", provider: str = "") -> str:
     """Persist a producer request only. Closing this turn never cancels it."""
     from speech_backend import selected
     from xtts_protocol import XttsError
@@ -6904,21 +6989,28 @@ def tool_generate_voice(text: str, delivery: str = "") -> str:
         execution = current_tool_execution() or {}
         if ctx is None or ctx.chat_id is None or current is None:
             raise XttsError('missing_generation_origin')
-        selection = selected()
-        if selection is None:
-            return json.dumps({'ok': False, 'state': 'paused', 'error': 'voice_disabled',
-                               'note': 'Choose a voice and enable it in MiniApp → System → Voice. Nothing was sent.'})
-        if not isinstance(delivery, str):
-            raise XttsError('fish_invalid_delivery')
-        if delivery and selection.get('provider') != 'fish':
-            raise XttsError('expressive_speech_requires_fish')
         channel = {'chat_id': str(ctx.chat_id), 'scope': ctx.scope,
                    'room_id': str(ctx.room_id) if ctx.room_id is not None else None,
                    'is_dm': bool(ctx.is_dm), 'known': bool(ctx.known), 'family': bool(ctx.family)}
         store = _voice_generations()
-        value = store.submit(text, run_id=current.run_id,
-                             call_id=str(execution.get('call_id') or ''),
-                             channel=channel, selection=selection, delivery=delivery)
+        args = dict(run_id=current.run_id, call_id=str(execution.get('call_id') or ''),
+                    channel=channel, delivery=delivery)
+        previous = store.lookup(text, **args, provider=provider, author=execution.get('_speech_author'))
+        if previous is not None:
+            return json.dumps({'ok': True, **store.observation(previous)}, ensure_ascii=False)
+        selection = selected(model=_native_voice_author())
+        if selection is None:
+            return json.dumps({'ok': False, 'state': 'paused', 'error': 'voice_disabled',
+                               'note': 'Choose a voice and enable it in MiniApp → System → Voice. Nothing was sent.'})
+        if provider and provider != selection.get('provider', 'xtts'):
+            raise XttsError('voice_provider_changed')
+        if selection.get('provider') == 'codex' and delivery != '':
+            raise XttsError('unsupported_delivery')
+        if not isinstance(delivery, str):
+            raise XttsError('fish_invalid_delivery')
+        if delivery and selection.get('provider') != 'fish':
+            raise XttsError('expressive_speech_requires_fish')
+        value = store.submit(text, **args, selection=selection)
         return json.dumps({'ok': True, **store.observation(value)}, ensure_ascii=False)
     except XttsError as exc:
         return json.dumps({'ok': False, 'error': exc.code})
@@ -6928,30 +7020,65 @@ def tool_generate_voice(text: str, delivery: str = "") -> str:
 
 
 
-def tool_voice_backend(action: str = "status", voice_id: str = "", model: str = "drama-3",
-                       enabled: bool = True, page: int = 1, language: str = "ru") -> str:
-    """Inspect Fish or explicitly select its voice/model; never synthesize or send."""
-    from speech_backend import SpeechStore, describe
+def tool_voice_backend(action: str = "status", voice_id: str = "", model: str = "",
+                       enabled: bool = True, page: int = 1, language: str = "ru",
+                       provider: str = "") -> str:
+    """Inspect and bind a local profile. No global account writes or synthesis."""
+    from speech_backend import CodexProfile, SpeechStore, describe
     from fish_tts_client import FishProfile
     from xtts_protocol import XttsError, digest
     try:
-        if action in {'status', 'voices'}:
-            return json.dumps({'ok':True, **describe(with_catalog=action=='voices', page=page, language=language)}, ensure_ascii=False)
-        if action not in {'select', 'enable'}:
+        if provider not in ('', 'codex', 'fish'):
+            raise XttsError('invalid_selection')
+        store = SpeechStore()
+        if action not in {'select', 'enable', 'status', 'voices'}:
             raise XttsError('invalid_request')
-        ctx = _TURN_CHANNEL.get()
-        current = run_context.current_run()
-        execution = current_tool_execution() or {}
-        if ctx is None or current is None or not execution.get('call_id'):
-            raise XttsError('missing_generation_provenance')
-        # Owner or Praxis acting for herself, in any turn (Egor 10.11: all rights everywhere).
-        if not _is_sovereign_actor():
-            raise XttsError('unauthorized')
-        key = digest({'run':current.run_id, 'call':execution['call_id']})[:32]
-        store=SpeechStore()
-        profile=FishProfile(voice_id, model=model) if action=='select' else None
-        result=store.mutate(provider='fish' if action=='select' else None, profile=profile,
-            enabled=enabled, request_id=key, actor='praxis:self' if ctx.principal_id==PRAXIS_SELF_PRINCIPAL else 'owner:tool')
+        if action in {'select', 'enable'}:
+            ctx = _TURN_CHANNEL.get()
+            current = run_context.current_run()
+            execution = current_tool_execution() or {}
+            if ctx is None or current is None or not execution.get('call_id'):
+                raise XttsError('missing_generation_provenance')
+            if not _is_sovereign_actor():
+                raise XttsError('unauthorized')
+            # Preserve old operation identities: select meant Fish, enable
+            # without a pin meant the current provider (None), not today's value.
+            chosen = (provider or 'fish') if action == 'select' else provider or None
+            if chosen == 'codex' and model:
+                raise XttsError('model_override_not_allowed')
+            profile = None
+            if action == 'select':
+                profile = (CodexProfile(voice_id) if chosen == 'codex'
+                           else FishProfile(voice_id, model=model or 'drama-3'))
+            intent = dict(provider=chosen, profile=profile, enabled=enabled,
+                          request_id=digest({'run':current.run_id, 'call':execution['call_id']})[:32],
+                          actor='praxis:self' if ctx.principal_id == PRAXIS_SELF_PRINCIPAL else 'owner:tool')
+            previous = store.mutate(**intent, lookup_only=True)
+            if previous is not None:
+                return json.dumps(previous, ensure_ascii=False)
+        state = store.state()
+        native = provider == 'codex' or (not provider and action != 'select' and state['provider'] == 'codex')
+        if action == 'enable' and provider and provider != state['provider']:
+            raise XttsError('voice_provider_changed')
+        if native:
+            author = _native_voice_author()
+            if not author:
+                raise XttsError('model_not_allowed')
+            if model:
+                raise XttsError('model_override_not_allowed')
+        if action in {'status', 'voices'}:
+            info = (describe(model=author, with_catalog=action == 'voices') if native
+                    else describe(with_catalog=action == 'voices', page=page, language=language))
+            return json.dumps({'ok': True, **info}, ensure_ascii=False)
+        if native and (action == 'select' or enabled):
+            catalog = describe(model=author, with_catalog=True)['codex']
+            if action == 'enable':
+                voice_id = state.get('voice')
+            if not voice_id or voice_id not in catalog['voices']:
+                raise XttsError('voice_unavailable')
+            if voice_id != catalog['selected']:
+                raise XttsError('voice_not_selected')
+        result = store.mutate(**intent, checked_revision=state['revision'])
         return json.dumps(result, ensure_ascii=False)
     except XttsError as exc:
         return json.dumps({'ok':False,'error':exc.code})
@@ -6963,6 +7090,8 @@ def tool_voice_generation(action: str, generation_id: str) -> str:
         if action not in {'status', 'result', 'cancel'}:
             raise XttsError('invalid_generation_action')
         value = _voice_generation_for_turn(generation_id)
+        if value['request'].get('provider') == 'codex' and not _native_voice_author():
+            raise XttsError('model_not_allowed')
         store = _voice_generations()
         if action == 'cancel':
             value = store.cancel(generation_id)
@@ -6979,6 +7108,8 @@ def tool_send_voice(generation_id: str, caption: str = "") -> str:
     try:
         caption = media._caption(caption, truncate=True)
         value = _voice_generation_for_turn(generation_id)
+        if value['request'].get('provider') == 'codex' and not _native_voice_author():
+            raise XttsError('model_not_allowed')
         ctx, outbound = _TURN_CHANNEL.get(), _TURN_OUTBOUND.get()
         current = run_context.current_run()
         if ctx is None or ctx.chat_id is None or outbound is None or current is None:
@@ -7002,7 +7133,7 @@ def tool_send_voice(generation_id: str, caption: str = "") -> str:
             run_id=current.run_id,
             health={'ready': True, 'model_id': request['model_id'], 'profile_id': request['profile_id']},
             generation_id=generation_id, queue_id=key,
-            voice_options={k:request[k] for k in ('provider','delivery') if k in request})
+            voice_options=request)
         outbound.append(item)
         notes = _TURN_MEDIA_GUARD.get()
         if notes is not None:
@@ -7482,6 +7613,7 @@ def tool_group_context(action: str = "context", query: str = "",
 TOOL_IMPL = {
     'generate_image': tool_generate_image,
     'recall': tool_recall,
+    'activity_sql': tool_activity_sql,
     'memory_navigate': tool_memory_navigate,
     'memory_link': tool_memory_link,
     'remember': tool_remember,
@@ -9790,7 +9922,8 @@ HAND_PURPOSE = {'generate_image': 'сгенерировать или измен�
  'send_file': 'отправить файл в текущий чат или адресату',
  'update_profile': 'обновить имя, «о себе» и аватар в Telegram',
  'recall': 'поиск по своей памяти: люди, дневник, размышления, навыки',
- 'memory_navigate': 'history: доступные реплики Life здесь, включая свёрнутые; places: поиск без адреса, notes: свои записки по фразе в личном окне; отдельно подборки, профиль и прогоны',
+ 'activity_sql': 'вся история в ОЗУ: schema, sql по любым чатам, делам и ходам, result для оригинала',
+ 'memory_navigate': 'history: реплики Life здесь, включая свёрнутые; в личном окне places, notes, activity (история действий), runs (отобранные оригиналы); подборки и профиль',
  'memory_link': 'связать две точные версии из history: ответ, возражение, пересмотр, результат',
  'remember': 'записать факт о человеке в его досье',
  'journal': 'запись в дневник: что было, что почувствовала',
@@ -9915,7 +10048,10 @@ def _hands_contract_text(ctx: "ChannelContext | None" = None) -> str:
                          for label, names in HAND_GROUPS)
     import forks_runtime
     if forks_runtime.active() is not None:
-        families += '\nРазвилки: memory_navigate (history для реплик Life здесь, в личном окне places без адреса и notes для своих записок по фразе), memory_link для своих связей в чате.'
+        families += '\nРазвилки: memory_navigate (history для реплик Life здесь, в личном окне places без адреса, notes для своих записок по фразе и activity для истории действий при включённом индексе), memory_link для своих связей в чате.'
+    import activity_service
+    if activity_service.current(BASE) is not None:
+        families += '\nactivity_sql: вся моя история, schema; первый sql или refresh собирает всю БД, status показывает прогресс. Для постоянного фона start, stop выгружает БД.'
     linked = ""
     if os.getenv("PRAXIS_LINKED_WORK") == "pilot-v2":
         from work_bridge import PILOT_GUIDE
@@ -13238,7 +13374,7 @@ _TRACE_BUDGET = 3500        # бюджет следа рук в guard-input кв
 def _tool_trace_line(name: str, call_input: dict, out, execution=None) -> str:
     """Строка сводки одного тул-колла ТЕКУЩЕГО хода — что голос реально вызвала и увидела.
     Она нужна для точной причинности и outbound data-authority; основной контекст хода не режет."""
-    if name in ('memory_navigate','memory_link') or (execution or {}).get('_memory_projection'):
+    if name in ('activity_sql','memory_navigate','memory_link') or (execution or {}).get('_memory_projection'):
         return f'{name}: episodic lookup (not carried forward)'
     safe_input = _durable_tool_input(name, call_input)
     if name in _GROUP_COMPACT_NAMES:
@@ -13287,6 +13423,7 @@ _READ_ONLY_TOOLS = frozenset(['code_outline',
  'fs_search',
  'list_active_runs',
  'mail_read',
+ 'activity_sql',
  'memory_navigate',
  'my_agenda',
  'my_capabilities',
@@ -13312,6 +13449,8 @@ def _tool_has_side_effect(name: str, call_input: dict) -> bool:
         return call_input.get("action", "show") != "show"
     if name == 'work':
         return call_input.get('action') != 'show'
+    if name == 'activity_sql' and call_input.get('action') in ('start', 'stop'):
+        return True
     if name == "coding_review":
         import forge_review
         try:
@@ -13335,6 +13474,8 @@ def _tool_has_side_effect(name: str, call_input: dict) -> bool:
         return False
     if name == 'voice_job':
         return call_input.get('action') == 'cancel'
+    if name == 'voice_backend':
+        return call_input.get('action', 'status') not in ('status', 'voices')
     if name == "computer":
         # PASS 30 Этап 3: read/hash — чтения; write/replace НАМЕРЕННО отсутствуют
         # (side effect без idempotency-ключа = консервативный recovery-маршрут).
@@ -13525,7 +13666,7 @@ def _tool_inline_chars(name: str, text: str) -> int:
     # A prepare snapshot is only useful with every selected source in-view. Use
     # the same full result on fresh and resumed passes, rather than a preview
     # with an apparently usable token at the head or tail of the omitted middle.
-    return len(text) if name in _GROUP_COMPACT_NAMES or name == 'memory_navigate' else context_policy.inline_chars()
+    return len(text) if name in _GROUP_COMPACT_NAMES or name in ('memory_navigate', 'activity_sql') else context_policy.inline_chars()
 
 
 _CRITICAL_PARAM_MARKER = "praxis.telegram.critical-params.redacted.v2"
@@ -16963,6 +17104,12 @@ class _AgentResumeRuntime:
                 # различает этот повтор и первую попытку живого хода.
                 "replay": str(replay_basis or ""),
             }
+            if isinstance(self, _AgentHandRuntime):
+                execution['_speech_author'] = self.outer.get('_speech_author', '')
+            elif (plan := getattr(self, 'plan', None)) is not None:
+                saved = plan.model_output or {}
+                execution['_speech_author'] = _speech_author(
+                    saved.get('framework'), saved.get('model'), saved.get('provider_observation'))
             if closing is not None:
                 execution["_linked_end"] = closing
                 execution["model_request"] = {"tool": "end_turn", "args": closing["raw"]}
@@ -17229,7 +17376,7 @@ class _AgentResumeRuntime:
                 call_id = str(row.get("call_id") or "")
                 started = starts.get(call_id) or {}
                 ref = dict(row.get("result") or {})
-                if ref.get('projection') == 'memory_navigate' or (row.get('name') or started.get('tool')) == 'memory_navigate':
+                if ref.get('projection') == 'memory_navigate' or (row.get('name') or started.get('tool')) in ('memory_navigate', 'activity_sql'):
                     traces.append('memory_navigate: episodic lookup (not carried forward)')
                     continue
                 inline = dict(ref.get("inline") or {})
@@ -18250,7 +18397,7 @@ def run_telegram_delivery_may_send(run_id: str, conversation_id: str, *,
 _DIRECT_OUTBOX_IN_DOUBT = "run is in_doubt: the outcome of the previous attempt is unknown"
 
 
-def direct_outbox_call_state(entry: dict) -> dict:
+def direct_outbox_call_state(entry: dict, *, reply_args=None) -> dict:
     """Что неизменяемый леджер прогона говорит о НОВОЙ попытке отправки этой записи.
 
     -> {"admitted": bool, "closed": bool, "reason": str}. Читает только WAL и манифест:
@@ -18299,6 +18446,8 @@ def direct_outbox_call_state(entry: dict) -> dict:
             or started.get("idempotent") is not True):
         return {**state, "closed": True,
                 "reason": "tool_started is not bound to this intent"}
+    if reply_args is not None and tool == 'reply':
+        reply_args.update(started.get('args') or {})
     return {**state, "admitted": True}
 
 
@@ -18330,8 +18479,16 @@ def direct_outbox_prepared(entry: dict):
     }:
         raise TelegramRecoveryRefusal(
             "Telegram recovery origin differs from its pre-network proof")
-    if not direct_outbox_call_state(entry)["admitted"]:
+    reply_args = {}
+    if not direct_outbox_call_state(entry, reply_args=reply_args)["admitted"]:
         return False
+    if reply_args.get('commitment') is not None or reply_args.get('linked_task_id') is not None:
+        def still_armed():
+            work_hand.check_reply(BASE, context, identity['call_id'], reply_args)
+            return True
+        still_armed()
+        if entry.get('state') == 'in_flight':
+            return still_armed
     if context.kind == "task_window" and (context.goal or "").startswith("forge-event: code-"):
         import work_return
         manager = _runs()
@@ -18642,27 +18799,34 @@ def run_direct_outbox_accepted(entry: dict) -> bool:
         text = payload.get("text")
         if not isinstance(text, str) or not text:
             raise DurableExecutionError("accepted Telegram message has no text")
-        # 05.10: гард чистит текст ДО леджера (tool_send_message/_guard_outbound), а
-        # started_args хранит сырой аргумент модели — зеркальная калитка тех же
-        # кандидатов, что в prepared-ветке и caption-ветке; иначе принятая Telegram-
-        # доставка с артефактом в аргументе падает в dead_letter ПОСЛЕ доставки
-        # (класс 17.08/14.09/26.09; гном-ревью 01b2f873 предсказало его для caption,
-        # caption закрыт 03.10 — эта ветка осталась).
+        # The room may no longer be loaded. A second language-dependent
+        # cleanup cannot reconstruct the payload accepted before the crash.
+        # Prefer the exact intent. For a missing proof keep the argument
+        # mismatch diagnostic; projection below still requires that proof.
         raw_text = str(started_args.get("text") or "")
-        convo_hint = str(_TURN_CONVO.get() or "")
-        if text not in (
-                raw_text,
-                _strip_generation_artifacts(raw_text)[0],
-                _strip_generation_artifacts(raw_text, convo_hint)[0]):
-            raise DurableExecutionError(
-                "accepted Telegram message differs from the durable tool arguments"
-            )
+        if text != raw_text:
+            proof = _direct_outbox_intent(run_id, call_id)
+            if proof is not None:
+                matches = (isinstance(proof, dict) and proof.get("schema") == _DIRECT_OUTBOX_INTENT_SCHEMA
+                           and proof.get("entry") == _direct_outbox_identity(entry, verify_file=False))
+            else:
+                matches = text == _strip_generation_artifacts(raw_text, str(_TURN_CONVO.get() or ""))[0]
+            if not matches:
+                raise DurableExecutionError(
+                    "accepted Telegram message differs from the durable tool arguments"
+                )
         result = (
             f"Telegram accepted message -> {selector} "
             f"(chat_id={selector}, message_id={receipt['message_id']}): {text[:60]}"
         )
     if not project_direct_outbox_acceptance(entry):
         raise DurableExecutionError("accepted Telegram send was not socially projected")
+    if tool == 'reply':
+        source = manager.context(run_id)
+        if wid := work_hand.reply_id(source, started_args):
+            result += f'\n[work] {wid}: привязка исходного вызова. Сверь текущее состояние, не создавай дубль.'
+        if hint := work_exit.after_reply(source):
+            result += '\n\n' + hint
     manager.store_result(
         run_id, result, call_id=call_id, name=tool,
         inline_chars=context_policy.inline_chars(), idempotent=True,
@@ -20196,6 +20360,9 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
     # 26.07 у владельца оставалась пара делегирования; Егор 10.11: «у нее ВЕЗДЕ ВСЕ ПРАВА.
     # это правило ДАВНО устарело» — пара удалена. Собеседник не определяет набор.
     tools = list(BASE_TOOLS) + list(SHARED_CONTEXT_TOOLS) + list(OWNER_TOOLS)
+    import activity_service
+    if activity_service.current(BASE) is not None:
+        tools.append(activity_service.TOOL)
     import forks_runtime
     if forks_runtime.active() is not None:
         import forks_navigation
@@ -20210,6 +20377,10 @@ def catalog_tools_for(ctx: "ChannelContext", *, include_profile: bool | None = N
         tools = [dict(t, input_schema=dict(t['input_schema'], properties=work_agenda.PROPERTIES))
                  if t.get('name') == 'my_agenda' else t for t in tools]
         tools.append(work_hand.TOOL)
+        if work_exit.enabled() and ctx.chat_id is not None:
+            import work_lifecycle
+            tools = [work_hand.offer_reply(t, work_lifecycle.enabled()) if t.get('name') == 'reply' else t
+                     for t in tools]
     if os.getenv("PRAXIS_OWNER_TELEGRAM_SOCKET"):
         tools += owner_telegram_tools.TOOLS
     # ⚑ РУКА ОТВЕТА ПРЕДЛАГАЕТСЯ ТАМ, ГДЕ ЕСТЬ КОМУ ОТВЕЧАТЬ, — И ЭТО ДВА РАЗНЫХ УСЛОВИЯ.
@@ -20709,6 +20880,8 @@ def _terminal_tool_loop(*, system, messages: list[dict], tools: list,
                 "args": dict(call_input),
                 "side_effect": bool(side_effect),
                 "idempotency_key": idempotency_key,
+                "_speech_author": _speech_author(getattr(resp, 'framework', ''),
+                    getattr(resp, 'model', ''), getattr(resp, 'provider_observation', None)),
                 **_tool_request_projection(original_call, tools or [], b["name"], call_input),
             }
             if closing is not None:
@@ -21086,7 +21259,7 @@ def _voice_impl(
         current = run_context.current_run()
         if current is not None and not (current.kind == 'task_window' and _is_rest_goal(current.goal)):
             if work_exit.enabled() and not ctx.unattended_mail:
-                extra_system = (extra_system or '') + work_exit.guide()
+                extra_system = (extra_system or '') + work_exit.guide(current)
             agenda = work_frame.render(BASE, current, ctx)
             if agenda:
                 extra_evidence = (extra_evidence + "\n\n" if extra_evidence else "") + agenda

@@ -166,13 +166,15 @@ def _serialized_writer(fn):
     return wrapped
 
 
-def _load(*, strict: bool = False) -> list:
+def _load(*, strict: bool = False, missing_ok: bool = True) -> list:
     try:
         d = json.loads(TASKS.read_text(encoding="utf-8"))
         if not isinstance(d, list) or any(not isinstance(row, dict) for row in d):
             raise ValueError("Invalid task schedule document")
         return d
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return []
     except (OSError, ValueError):
         if strict:
@@ -330,8 +332,8 @@ def add(kind: str, goal: str, when: str | None = None, target: str | None = None
     return task
 
 
-def list_open() -> list:
-    return [t for t in _load() if _is_open(t)]
+def list_open(*, strict: bool = False, missing_ok: bool = True) -> list:
+    return [t for t in _load(strict=strict, missing_ok=missing_ok) if _is_open(t)]
 
 
 def selected_forge_pairs() -> set[tuple[str, str]]:

@@ -115,4 +115,74 @@ class WindowInstruments(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body['text'],text);self.assertFalse(body['truncated'])
         self.assertEqual((await self.client.get(f'/api/window/run/{RUN}/doc/manifest.json',headers=self.owner)).status,404)
 
+    async def test_browser_only_owner(self):
+        for url in ('/api/window/files', '/api/window/file?path=memory/people/fixture.md'):
+            for headers in ({},self.phone):
+                self.assertEqual((await self.client.get(url, headers=headers)).status,403)
+        for path in ['memory/.secrets/x.md','memory/llm.json','memory/rooms/y/messages.jsonl',
+                     '../test.md', 'memory/../notes/test.md','/app/x.md','memory/.state/telegram_contacts.json',
+                     'workspace/.env','workspace/x/token.txt','workspace/a\\b.md','workspace/report.pem']:
+            put(TREE/'memory/.secrets/x.md', SECRET)
+            resp=await self.client.get('/api/window/file',params={'path':path},headers=self.owner)
+            self.assertEqual(resp.status,404,path)
+
+    async def test_dossier_beyond_200_and_no_edit(self):
+        for i in range(301):
+            put(TREE/f'memory/people/reader-{i:03}.md', f'# Досье {i}')
+        async def page(offset):
+            return await (await self.client.get('/api/window/files',params={'path':'memory/people','offset':offset},headers=self.owner)).json()
+        p1,p2=await page(0),await page(250)
+        self.assertEqual(p1['total'],301)
+        self.assertEqual(len({x['path'] for x in p1['items']+p2['items']}),301)
+        hit=await (await self.client.get('/api/window/files?q=READER-300&deep=1',headers=self.owner)).json()
+        self.assertEqual(hit['total'],1)
+        path=hit['items'][0]['path']
+        doc=await (await self.client.get('/api/window/file',params={'path':path},headers=self.owner)).json()
+        self.assertTrue(doc['readonly'])
+        self.assertEqual(doc['text'],'# Досье 300')
+        self.assertEqual((await self.client.post('/api/md',json={**doc,'text':'no'},headers=self.owner)).status,400)
+        self.assertEqual((TREE/path).read_text('utf-8'),'# Досье 300')
+
+    async def test_reader_chunks_and_edit_conflicts(self):
+        path='workspace/reader.md'
+        text='a'*(512*1024-1)+'Привет'
+        (TREE/'workspace').mkdir(exist_ok=True)
+        (TREE/path).write_bytes(text.encode())
+        async def read(**q):
+            return await (await self.client.get('/api/window/file',params={'path':path,**q},headers=self.owner)).json()
+        part=await read()
+        self.assertTrue(part['readonly'])
+        rest=await read(offset=part['next'],mtime_ns=part['mtime_ns'])
+        self.assertEqual(part['text']+rest['text'],text)
+        self.assertEqual((await read(offset=part['next'],mtime_ns='0'))['error'],'changed')
+        put(TREE/path,'# Начало')
+        doc=await read()
+        self.assertFalse(doc['readonly'])
+        self.assertIsInstance(doc['mtime_ns'],str)
+        for status in (200,409):
+            res=await self.client.post('/api/md',json={**doc,'text':'# Конец'},headers=self.owner)
+            self.assertEqual(res.status,status)
+        self.assertEqual((TREE/path).read_text('utf-8'),'# Конец\n')
+
+    async def test_existing_inbox_and_notes(self):
+        for path in ("workspace/inbox/private/letter.md", "soul/CONFIG.md", "memory/notes/events.jsonl"):
+            put(TREE/path, "Текст")
+            response = await self.client.get("/api/window/file",params={"path":path},headers=self.owner)
+            self.assertEqual((await response.json())["text"],"Текст")
+        put(TREE/"private/letter.md", SECRET)
+        self.assertEqual((await self.client.get("/api/window/file?path=private/letter.md", headers=self.owner)).status,404)
+
+    async def test_no_link_targets(self):
+        (TREE/'workspace').mkdir(exist_ok=True)
+        original=TREE/'memory/.secrets/link.md'
+        put(original,SECRET)
+        link=TREE/'workspace/linked.md'
+        os.link(original,link)
+        self.assertEqual((await self.client.get('/api/window/file?path=workspace/linked.md',headers=self.owner)).status,404)
+        if os.name != 'nt':
+            (TREE/'workspace/other').symlink_to(original.parent)
+            self.assertEqual((await self.client.get('/api/window/files?path=workspace/other',headers=self.owner)).status,404)
+            self.assertEqual((await self.client.get('/api/window/file?path=workspace/other/link.md',headers=self.owner)).status,404)
+
+
 if __name__=='__main__':unittest.main()

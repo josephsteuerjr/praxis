@@ -1,4 +1,7 @@
-"""Pure additive Fish assets for the currently serving phone UI.
+"""Add Fish to legacy phone bundles only. Current Desk builds include Fish.
+
+Do not inject archived extensions into a new build: old versions took over
+the entire voice section. The current module checks for the legacy list.
 
 Deployment separately verifies/backups exact installed bytes. Existing minified
 entry content is preserved; its new alias lets the existing version watcher see

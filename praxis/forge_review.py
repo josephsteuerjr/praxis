@@ -422,6 +422,21 @@ def _same_verification(task_id, verification, roots, manifests, paths):
                     for log in report['logs']))
 
 
+def _resume_work(task_id):
+    # Under the coordinator mutex. The preparation itself is activity:
+    # don't leave a durable reservation with a lost parent on interruption.
+    forge._revive_if_lost(task_id)
+    status = (forge.get(task_id) or {}).get('status')
+    if status == 'lost' or status not in forge.LIVE_TASK_STATUSES:
+        raise RuntimeError('review coordinator not available for publication')
+
+
+def _publish_work(directory, record):
+    """New coordinator activity only. Polls and replay of an old reservation don't count."""
+    _resume_work(record['task_id'])
+    runtime.atomic_json(directory/'record.json', record)
+
+
 def prepare(task_id,*,criteria='',previous_review_id='',paths=None,merge_id=''):
     task,root,error=forge._task_root(task_id)
     if error:raise PreflightRefusal(error)
@@ -456,7 +471,7 @@ def prepare(task_id,*,criteria='',previous_review_id='',paths=None,merge_id=''):
                 'kind':'review','previous_review_id':previous_review_id,'merge_id':merge_id,
                 'sources':{s:str(p) for s,p in roots.items()},'selected_paths':paths,
                 'source_identities':{s:_root_identity(p) for s,p in roots.items()}}
-        runtime.atomic_json(directory/'record.json',record)
+        _publish_work(directory, record)
     return status(task_id,review_id)
 
 
@@ -487,7 +502,7 @@ def start(task_id,review_id,*,critics=1,max_iters=0,model=''):
         # fresh set of critics; readback retains unknown/partial admission.
         record['review_task_id']=tid
         record['units']=[{'id':'agent-'+uuid.uuid4().hex[:8],'status':'reserved'} for _ in range(critics)]
-        runtime.atomic_json(directory/'record.json',record)
+        _publish_work(directory, record)
     # The assignment, unlike a protocol-wide prompt change, replays verbatim
     # for already issued reviews (whose candidate could be the draft).
     brief = 'Review frozen subject ' + record['subject_sha256']
@@ -531,7 +546,22 @@ def _critic_path(record, uid):
     return forge._unit_dir(tid, "agents", uid)
 
 
-def _critic_outcome(record, subject, *, lost_notes=None):
+def _retry_leads(saved, result, subject_sha):
+    # A final response can follow a rejected note. Never let a damaged
+    # diagnostic change the canonical report or its publication identity.
+    from forge_review_windows import DIFF_PROTOCOLS, stamp
+    book = (saved or {}).get('review_book')
+    if (isinstance(book, dict) and isinstance(book.get('retry_findings'), list)
+            and book['retry_findings'] and book.get('subject_sha256') == subject_sha
+            and saved.get('generation') == result.get('generation') and book.get('protocol') in DIFF_PROTOCOLS):
+        try:
+            if stamp(saved)['review_chain_sha256'] == result.get('review_chain_sha256'):
+                return book['retry_findings']
+        except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+            return None
+
+
+def _critic_outcome(record, subject, *, lost_notes=None, leads=None):
     """Project each critic with the same Stop evidence as the linked reader."""
     critics, guards = [], []
     expected = required_files(subject)
@@ -592,6 +622,16 @@ def _critic_outcome(record, subject, *, lost_notes=None):
 
             value = critic_report(uid, execution, sha, result, record["subject_sha256"], expected, reads)
             # Keep diagnostics outside the published, content-addressed outcome.
+            # The signed-off answer can be insufficient even when the working
+            # book identified a specific issue. Preserve both, including for v5.
+            if leads is not None and execution == 'done' and value['verdict'] != 'clear':
+                notes = {name: result[name] for name in ('review_findings', 'review_questions')
+                         if isinstance(result.get(name), list) and result[name]}
+                if provisional := _retry_leads(saved, result, record['subject_sha256']):
+                    notes['retry_findings'] = provisional
+                if notes:
+                    leads[uid] = dict(result_sha256=sha, source='critic working notes, not a verdict',
+                                      independently_verified=False, **notes)
             if (lost_notes is not None and saved and execution in {'lost', 'stopped', 'error'}
                     and not result.get('partial_review')):
                 from forge_review_windows import interrupted
@@ -615,6 +655,8 @@ def _critic_outcome(record, subject, *, lost_notes=None):
             pass
         if lost_notes is not None:
             lost_notes.pop(critics[index]["unit_id"], None)
+        if leads is not None:
+            leads.pop(critics[index]['unit_id'], None)
         critics[index] = dict(unit_id=critics[index]["unit_id"], execution="unknown",
                               result_sha256="", verdict="insufficient", error="critic changed during review")
     return review_result(record, critics), len(expected)
@@ -651,10 +693,11 @@ def status(task_id,review_id):
             stale.append('verification')
             verification=dict(verification, qualified=False, state='stale')
     disposition = runtime._read(directory/'author-disposition.json',None)
-    lost_notes = {}
-    report, expected_files = _critic_outcome(record, subject, lost_notes=lost_notes)
+    lost_notes, leads = {}, {}
+    report, expected_files = _critic_outcome(record, subject, lost_notes=lost_notes, leads=leads)
     verdicts, outcome = report['critics'], report['verdict']
-    return {**record,'verdict':outcome,'critics':verdicts,'scope':subject['scope'],
+    return {**({'review_leads':leads} if leads else {}),
+            **record,'verdict':outcome,'critics':verdicts,'scope':subject['scope'],
             **({'unverified_checkpoint_notes':lost_notes} if lost_notes else {}),
             **({'proposal':subject['proposal']} if subject['scope']=='proposal diff' else {}),
             'expected_files':expected_files,'stale_sources':stale,'current_eligibility':'stale' if stale else 'current',
@@ -846,7 +889,7 @@ def prepare_merge(task_id,base,local,incoming,*,criteria=''):
                 'source_identities':{s:_root_identity(p) for s,p in roots.items()},
                 'input_sha256':digest(encoded(manifests)),'criteria':criteria,'conflicts':conflicts,
                 'resolved':[],'finished':False,'created':forge._now(),'merge_task_id':'','unit_id':''}
-        runtime.atomic_json(directory/'record.json',record)
+        _publish_work(directory, record)
     return status(task_id,review_id)
 
 
@@ -883,7 +926,7 @@ def start_merge(task_id,merge_id,*,max_iters=0,model=''):
         bound.update(coordinator_task_id=task_id,coordinator_review_id=merge_id)
         forge._save_task(bound)
         record['merge_task_id']=tid;record['unit_id']='agent-'+uuid.uuid4().hex[:8]
-        runtime.atomic_json(directory/'record.json',record)
+        _publish_work(directory, record)
     forge.agent(tid,'spawn',agent_id=record['unit_id'],role='worker',model=model,max_iters=max_iters,
                 brief='Resolve isolated A/L/B/M candidate. '+record['criteria'])
     return status(task_id,merge_id)

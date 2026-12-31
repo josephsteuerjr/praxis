@@ -5,7 +5,7 @@ type Service = { available:boolean; active_state:string; sub_state:string; pid:n
 type Reply = { accepted?:boolean; changed?:boolean; service?:Service };
 type Action = 'start'|'stop';
 
-export function mountXTTSService(root:HTMLElement):()=>void {
+export function mountXTTSService(root:HTMLElement, request=praxisAPI):()=>void {
   const aborter=new AbortController();
   let disposed=false,busy=false,timer:number|undefined,state:Service|undefined;
   let pending:Action|undefined,pendingAt=0,readVersion=0,confirmation:HTMLDialogElement|undefined;
@@ -37,7 +37,7 @@ export function mountXTTSService(root:HTMLElement):()=>void {
   async function refresh() {
     const version=++readVersion;
     try {
-      const result=await praxisAPI<Service>('/api/xtts/service',undefined,aborter.signal);
+      const result=await request<Service>('/api/xtts/service',undefined,aborter.signal);
       if(disposed||version!==readVersion)return;state=result;paint();
     } catch {
       if(disposed||version!==readVersion)return;state=undefined;paint();note.textContent='Не удалось проверить службу. Обновите состояние.';
@@ -57,7 +57,7 @@ export function mountXTTSService(root:HTMLElement):()=>void {
       if(disposed)return;
       readVersion++;
       note.textContent='Передаю просьбу…';
-      const result=await praxisAPI<Reply>('/api/xtts/service',{action},aborter.signal);
+      const result=await request<Reply>('/api/xtts/service',{action},aborter.signal);
       if(disposed)return;
       readVersion++;
       pending=action;pendingAt=Date.now();if(result.service)state=result.service;

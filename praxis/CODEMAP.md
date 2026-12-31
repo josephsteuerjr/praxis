@@ -1,4 +1,12 @@
+## История действий в ОЗУ (сервер, Activity 5)
+
+- `agent.py`: рука `activity_sql` и проекция результата. `forks_service.runner` → `activity_service.py`: один дочерний процесс, канал, выбор разового или фонового обхода и остановка. `activity_ram.py`: SQLite в памяти, версии, дельты и сверка оригиналов. `activity_query.py`: чтение и страницы. `activity_runs.py`: журналы, попытки, тела. `activity_work.py`: дела, будильники, Forge и квитанции. `activity_life.py`: разговоры, почта, записи и свёртки. `bench_activity_ram.py`: вымышленный архив и пример SQL. Проверки `test_activity_{bridge,life,query,ram,runs,work}.py`. Прежний `memory_navigate` ниже независим.
+
+- `activity_traces.py`: независимые журналы поверх WAL, включая след моделей и отдельные попытки Forge.
+
 ## Развилки (опциональный режим сервера)
+
+- `forks_activity.py`: производный каталог и разрешение; `forks_activity_worker.py`: фоновая сверка runner. `forks_activity_facts.py`: структурные события и адреса; `forks_activity_scope.py`: подтверждение личного окна; `forks_activity_query.py`: ручная навигация по метаданным `activity`; `forks_activity_read.py`: переходы по отобранным `runs`. `bench_activity.py`: синтетика; проверки `test_activity_*.py`, `test_forks_activity*.py`.
 
 - `forks_dated.py`: однократное разрешение исторических ревизий на закрытой копии и проверка квитанции при восстановлении.
 - `forks_file_view.py`: выбор версии Life и показ спора из квитанции после возврата на файлы. `test_forks_return_view.py`, `test_bootguard_forks_return.py`.
@@ -43,7 +51,8 @@
 - `work_return.needs_decision`, `work_bridge.result_page` — повторные чтения, страницы и решение; `work_lifecycle` — ручная пауза Forge; `tasks.add` — происхождение обычного напоминания. Сквозные сценарии: `test_decision27.py`.
 
 - `work_reporting._reconciled_release`: основание решения после отказа вложенного опроса и закрытия старой попытки (`test_nested_return.py`).
-- `work_exit.py` (кандидат) — выбор по карточкам хода, подсказка перед выходом, проверка исчерпания; `agent.py` — кадр, закрывающие вызовы, текст и восстановление. `work_bridge.py`, `forge.py`, `mtproto_runner.py` привязывают точные ID; `work_store.py` хранит автора решения старого будильника. Проверки: `test_work_exit.py`, `test_work_five_returns.py`.
+- `agent.tool_reply` и `work_hand.check_reply` — выбор нового дела или проверка связанного Forge до отправки. `agent.direct_outbox_prepared`, `mtproto_runner._require_direct_outbox_proof` — повторная сверка, `run_direct_outbox_accepted` — поздняя квитанция. `test_reply_commitment.py`.
+- `work_exit.py` — регистрация до обещания, напоминание после ответа, выбор по карточкам хода и проверка исчерпания; `agent.py` — кадр, возврат `reply`, закрывающие вызовы, текст и восстановление. `work_bridge.py`, `forge.py`, `mtproto_runner.py` привязывают точные ID; `work_store.py` хранит автора решения старого будильника. Проверки: `test_work_exit.py`, `test_work_five_returns.py`.
 
 - `agent.tool_remind_self`, `tasks`, `mtproto_runner._fire_linked_window` — одноразовый личный возврат на связи; `test_work_linked_window.py` проверяет также паузу и слова владельца.
 - `work_closing.report_tail` различает отзыв и отправку; `test_linked_report_basis.py`, `test_linked_poll_recovery.py`, `test_work_notice_input.py` проверяют порядок чтения, решения и отправки.
@@ -51,7 +60,8 @@
 - `work_frame.py` — срез дел для входа модели; `agenda_forge.linked_summary` и `work_agenda` — адресная проверка источника. `test_work_frame.py`, `test_work_chat.py`, `test_agenda_forge_dm.py`.
 - `work_bridge`, `work_cases`, `work_lifecycle`, `work_reporting`, `work_delivery` — выбор отчёта и промежуточная доставка. `test_work_reporting_choice.py`, `test_work_blocker_notice.py`, `test_work_five_returns.py`.
 - `work_lifecycle.wait_effect`, `work_barrier`, `work_return` — смысл ожидания и проверка при возобновлении. `test_linked_wait_pause.py`.
-- `forge_review_windows`, `forge_review_worker`, `forge_outcome` — протокол v5 и чтение старых проверок. `test_forge_review_rechecks.py`, `test_forge_review_stop.py`.
+- `forge_review_windows`, `forge_review_worker`, `forge_review_chain`, `forge_outcome` — протокол v6, перечитывание и воспроизведение v1–v5. `test_forge_review_view.py`, `test_forge_review_rechecks.py`, `test_forge_review_stop.py`.
+- `forge_activity.review_trace` — время работы по связанным ревью; `core.subagents.review_line` — адрес замечаний при возврате. `test_forge_wake.py`, `test_work_five_returns.py`.
 - `forge_review_diff.py` — точный diff и контекст предложения; `test_forge_review_diff.py`.
 - `_praxis_battery.py` — совместный режим `praxis_test_parallel.py --battery`. Полная опись и исходы: `test_praxis_battery.py`. Сверка прошлых запусков: `test_selfdev_shared_uid.py`.
 - `test_forge_delegate_results.py`, `test_forge_loaned_slots.py` — страницы ответов и одновременная передача мест.

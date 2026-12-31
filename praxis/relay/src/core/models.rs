@@ -19,6 +19,7 @@ use url::Url;
 // 0.153.0 and is the identifier OpenAI published.
 pub const FALLBACK_MODELS: &[&str] = &[
     "gpt-6-astra",
+    "gpt-6.3-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -37,6 +38,9 @@ pub const FALLBACK_MODELS: &[&str] = &[
 /// A 20 MiB image expands to roughly 26.7 MiB when base64 encoded, so 32 MiB
 /// leaves room for the surrounding JSON while still bounding relay memory use.
 pub const MAX_CHAT_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
+/// A single canonical WAV shares the body limit with text and video frames.
+pub const MAX_AUDIO_SECONDS: usize = 600;
 
 /// Relay-level limits are intentionally tighter than the upstream API limits.
 /// Telegram albums contain at most ten items, so twenty images still leaves
@@ -61,12 +65,12 @@ pub fn is_fallback_model(model: &str) -> bool {
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<Message>,
-    #[serde(default)]
+    #[serde(default = "legacy_stream")]
     pub stream: bool,
     #[serde(default)]
     pub temperature: Option<f64>,
-    #[serde(default)]
-    pub max_tokens: Option<u32>,
+    #[serde(default, alias = "max_completion_tokens")]
+    pub max_tokens: Option<std::num::NonZeroU32>,
     #[serde(default)]
     pub tools: Vec<Tool>,
     // Optional per-request knobs: reasoning depth and upstream cache affinity.
@@ -74,8 +78,47 @@ pub struct ChatRequest {
     // derived conversation affinity), so old clients keep byte-identical payloads.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    // Only the versioned speed route populates this internal value.
+    #[serde(skip)]
+    pub service_tier: Option<ServiceTier>,
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum ServiceTier {
+    #[serde(rename = "fast", alias = "priority")]
+    Fast,
+    #[serde(rename = "ultrafast")]
+    Ultrafast,
+}
+
+impl ServiceTier {
+    pub fn codex_wire(self) -> &'static str {
+        match self {
+            Self::Fast => "priority",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SpeedChatRequest {
+    #[serde(flatten)]
+    request: ChatRequest,
+    service_tier: ServiceTier,
+}
+
+impl From<SpeedChatRequest> for ChatRequest {
+    fn from(speed: SpeedChatRequest) -> Self {
+        Self { service_tier: Some(speed.service_tier), ..speed.request }
+    }
+}
+
+// Existing Praxis clients may omit stream and consume SSE. Only an
+// explicit false opts into the standalone relay's JSON response.
+fn legacy_stream() -> bool {
+    true
 }
 
 impl ChatRequest {
@@ -124,6 +167,7 @@ impl ChatRequest {
             }
         }
 
+        let mut audio_seen = false;
         let mut image_count = 0usize;
 
         for (message_index, message) in self.messages.iter().enumerate() {
@@ -139,6 +183,18 @@ impl ChatRequest {
             }
 
             for (part_index, part) in parts.iter().enumerate() {
+                if let MessageContentPart::InputAudio { input_audio } = part {
+                    let param = format!("messages[{message_index}].content[{part_index}].input_audio");
+                    if message.role != "user" || audio_seen {
+                        return Err(RequestValidationError::new(
+                            param,
+                            "only one input_audio part is supported, in a user message",
+                        ));
+                    }
+                    audio_seen = true;
+                    input_audio.validate().map_err(|why| RequestValidationError::new(param, why))?;
+                    continue;
+                }
                 let MessageContentPart::ImageUrl { image_url } = part else {
                     continue;
                 };
@@ -217,7 +273,7 @@ impl Message {
                 .iter()
                 .filter_map(|part| match part {
                     MessageContentPart::Text { text } => Some(text.as_str()),
-                    MessageContentPart::ImageUrl { .. } => None,
+                    MessageContentPart::ImageUrl { .. } | MessageContentPart::InputAudio { .. } => None,
                 })
                 .collect(),
         }
@@ -234,13 +290,89 @@ pub enum MessageContent {
     Parts(Vec<MessageContentPart>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum MessageContentPart {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrlContent },
+    #[serde(rename = "input_audio")]
+    InputAudio { input_audio: InputAudioContent },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputAudioContent {
+    pub data: String,
+    pub format: String,
+}
+
+impl InputAudioContent {
+    /// Canonical PCM only. No external URL, playlist, metadata or extra chunks.
+    fn validate(&self) -> Result<(), &'static str> {
+        self.decode_wav().map(drop)
+    }
+
+    pub(crate) fn decode_wav(&self) -> Result<Vec<u8>, &'static str> {
+        const LIMIT: usize = 44 + MAX_AUDIO_SECONDS * 16000 * 2;
+        if self.format != "wav" || self.data.len() > LIMIT.div_ceil(3) * 4 {
+            return Err("expected at most 600 seconds of mono PCM16 16 kHz wav");
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.data)
+            .map_err(|_| "invalid input_audio base64")?;
+        let n = bytes.len();
+        if !(46..=LIMIT).contains(&n) || !n.is_multiple_of(2)
+            || &bytes[..4] != b"RIFF"
+            || bytes[4..8] != ((n - 8) as u32).to_le_bytes()
+            || &bytes[8..16] != b"WAVEfmt "
+            || bytes[16..20] != 16u32.to_le_bytes()
+            || bytes[20..24] != [1, 0, 1, 0]
+            || bytes[24..28] != 16000u32.to_le_bytes()
+            || bytes[28..32] != 32000u32.to_le_bytes()
+            || bytes[32..36] != [2, 0, 16, 0]
+            || &bytes[36..40] != b"data"
+            || bytes[40..44] != ((n - 44) as u32).to_le_bytes()
+        {
+            return Err("expected canonical mono PCM16 16 kHz wav");
+        }
+        Ok(bytes)
+    }
+}
+
+// Compatible clients may attach Anthropic-style cache metadata to content
+// blocks. Codex has no equivalent for those hints: consume this known field
+// without retaining or forwarding it. Keep all other fields strict and avoid
+// normalizing the whole request through Value (which would lose duplicate-field
+// errors in the surrounding typed request). The public/serialized model stays
+// unchanged, so existing renderers and callers have exactly the same contract.
+impl<'de> Deserialize<'de> for MessageContentPart {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", deny_unknown_fields)]
+        enum Wire {
+            #[serde(rename = "text")]
+            Text {
+                text: String,
+                #[serde(rename = "cache_control")]
+                _cache_control: Option<serde::de::IgnoredAny>,
+            },
+            #[serde(rename = "input_audio")]
+            InputAudio { input_audio: InputAudioContent },
+            #[serde(rename = "image_url")]
+            ImageUrl {
+                image_url: ImageUrlContent,
+                #[serde(rename = "cache_control")]
+                _cache_control: Option<serde::de::IgnoredAny>,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Text { text, .. } => Self::Text { text },
+            Wire::InputAudio { input_audio } => Self::InputAudio { input_audio },
+            Wire::ImageUrl { image_url, .. } => Self::ImageUrl { image_url },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -382,7 +514,7 @@ fn validate_data_image_url(image_url: &str, max_decoded_bytes: usize) -> Result<
 
 /// Strict relay input union. Hosted search remains a Responses tool and must
 /// never be surfaced to clients as a function call they are expected to run.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Tool {
     Function {
@@ -399,6 +531,42 @@ pub enum Tool {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search_context_size: Option<WebSearchContextSize>,
     },
+}
+
+// Accept the same optional metadata on tool declarations without walking into
+// function schemas or arguments, where cache_control can be a real property.
+impl<'de> Deserialize<'de> for Tool {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum Wire {
+            Function {
+                function: Function,
+                #[serde(rename = "cache_control")]
+                _cache_control: Option<serde::de::IgnoredAny>,
+            },
+            WebSearch {
+                max_uses: Option<u32>,
+                external_web_access: Option<bool>,
+                search_context_size: Option<WebSearchContextSize>,
+                #[serde(rename = "cache_control")]
+                _cache_control: Option<serde::de::IgnoredAny>,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Function { function, .. } => Self::Function { function },
+            Wire::WebSearch {
+                max_uses,
+                external_web_access,
+                search_context_size,
+                ..
+            } => Self::WebSearch {
+                max_uses,
+                external_web_access,
+                search_context_size,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -460,6 +628,15 @@ pub struct Usage {
     pub prompt_tokens_details: Option<PromptTokensDetails>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogTier {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
@@ -472,18 +649,23 @@ pub struct Model {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// llama.cpp spelling of `context_window`, read by local-model client lanes.
+    /// Largest positive window advertised by Codex, not necessarily its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_window: Option<u64>,
-    /// `{"n_ctx_train": ...}`: the llama-cpp-python field the same lanes read first.
+    /// `{"n_ctx_train": ...}` mirrors `context_length` for llama-cpp-python clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_modalities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<String>,
+    /// None is unknown; Some(empty) explicitly advertises no additional tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tiers: Option<Vec<CatalogTier>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_speed_tiers: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning_effort: Option<String>,
     /// The slug the backend suggests instead, when it marks this one superseded.
@@ -495,6 +677,22 @@ pub struct Model {
 pub struct ModelList {
     pub object: String,
     pub data: Vec<Model>,
+    /// Relay-only provenance beside the two OpenAI fields, in the spirit of
+    /// `relay_account` on `/v1/limits`: which source the list is served from
+    /// and which account slot's credentials fetched it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_catalog: Option<CatalogProvenance>,
+}
+
+/// Where a served model list came from (see `core::catalog`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogProvenance {
+    /// `live`, `stale`, `fallback` or `static`.
+    pub source: String,
+    /// The account slot whose lease fetched the backend answer being served --
+    /// after a failover that is the standby, not the slot active when the fetch
+    /// began. `null` for the built-in list, which no subscription produced.
+    pub slot: Option<String>,
 }
 
 /// Машинное имя того, ЧЕМ кончился ход, — рядом с чанком, а не вместо него.
@@ -542,6 +740,9 @@ pub struct RelayTerminalAttempt {
 // Response events for streaming
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseEvent {
+    /// Local SSE framing for a validated final envelope, including an output limit.
+    #[serde(skip)]
+    pub completed: bool,
     pub id: String,
     pub object: String,
     pub created: i64,
@@ -561,6 +762,8 @@ pub struct ResponseEvent {
     /// Content-free optional progress; old clients ignore empty choices.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub relay_generation: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,11 +797,92 @@ mod tests {
         .expect("request fixture should deserialize")
     }
 
+    fn wav(n: usize) -> Vec<u8> {
+        let mut b = b"RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\x00\x7d\0\0\x02\0\x10\0data....".to_vec();
+        assert_eq!(b.len(), 44);
+        b[4..8].copy_from_slice(&((n + 36) as u32).to_le_bytes());
+        b[40..44].copy_from_slice(&(n as u32).to_le_bytes());
+        b.resize(n + 44, 0);
+        b
+    }
+
+    fn audio_part(bytes: &[u8]) -> serde_json::Value {
+        json!({"type":"input_audio","input_audio":{
+            "format":"wav","data":base64::engine::general_purpose::STANDARD.encode(bytes)
+        }})
+    }
+
+    #[test]
+    fn one_user_wav_and_no_payload_in_text() {
+        let a = audio_part(&wav(3200));
+        let req = request_with("gpt-6.3-astra", "user", json!([a, {"type":"text","text":"listen"}]));
+        req.validate_content().unwrap();
+        assert_eq!(req.messages[0].text_content(), "listen");
+        for role in ["tool", "assistant", "system", "developer"] {
+            assert!(request_with("x", role, json!([a])).validate_content().is_err());
+        }
+        let mut dup = req.clone();
+        dup.messages.push(req.messages[0].clone());
+        assert!(dup.validate_content().is_err());
+    }
+
+    #[test]
+    fn wav_bounds_and_consistency() {
+        let valid = |b: &[u8]| request_with("x", "user", json!([audio_part(b)])).validate_content().is_ok();
+        assert!(valid(&wav(960000)));
+        assert!(valid(&wav(19200000)));
+        for size in [0, 1, 3, 19200002] {
+            assert!(!valid(&wav(size)));
+        }
+        for i in 0..44 {
+            let mut b = wav(8);
+            b[i] ^= 1;
+            assert!(!valid(&b));
+        }
+        for data in ["", "***", "https://example.com", "AA=="] {
+            let mut a = audio_part(&wav(8));
+            a["input_audio"]["data"] = json!(data);
+            assert!(request_with("x","user",json!([a])).validate_content().is_err());
+        }
+        let mut a = audio_part(&wav(8));
+        a["input_audio"]["format"] = json!("mp3");
+        assert!(request_with("x","user",json!([a])).validate_content().is_err());
+        a["input_audio"]["url"] = json!("file:///local");
+        assert!(serde_json::from_value::<MessageContentPart>(a).is_err());
+    }
+
     fn data_url(mime: &str, bytes: &[u8]) -> String {
         format!(
             "data:{mime};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(bytes)
         )
+    }
+
+    #[test]
+    fn only_known_cache_hints_are_consumed_and_schema_fields_survive() {
+        for mut raw in [
+            json!({"type":"text", "text":"hello"}),
+            json!({"type":"image_url", "image_url":{"url":"https://example.com/test.png"}}),
+        ] {
+            let original = raw.clone();
+            raw["cache_control"] = json!({"type":"ephemeral"});
+            let part: MessageContentPart = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(serde_json::to_value(part).unwrap(), original);
+            raw["extra"] = json!(true);
+            assert!(serde_json::from_value::<MessageContentPart>(raw).is_err());
+        }
+        for mut raw in [
+            json!({"type":"function","function":{"name":"inspect","description":"check",
+                "parameters":{"type":"object","properties":{"cache_control":{"type":"string"}}}}}),
+            json!({"type":"web_search", "max_uses":2}),
+        ] {
+            let original = raw.clone();
+            raw["cache_control"] = json!({"type":"ephemeral"});
+            let tool: Tool = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(serde_json::to_value(tool).unwrap(), original);
+            raw["other"] = json!(false);
+            assert!(serde_json::from_value::<Tool>(raw).is_err());
+        }
     }
 
     #[test]
@@ -608,6 +892,7 @@ mod tests {
         }
         // The identifier OpenAI published; a rename upstream must fail here first.
         assert!(is_fallback_model("gpt-6-astra"));
+        assert!(is_fallback_model("gpt-6.3-astra"));
         // The bare aliases stay rejected: the backend rejects them, and letting
         // them in only moves the failure somewhere more confusing.
         assert!(!is_fallback_model("gpt-5.6"));
@@ -644,6 +929,8 @@ mod tests {
             meta: None,
             input_modalities: Vec::new(),
             reasoning_efforts: Vec::new(),
+            service_tiers: None,
+            additional_speed_tiers: None,
             default_reasoning_effort: None,
             upgrade: None,
         };

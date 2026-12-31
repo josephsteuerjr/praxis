@@ -523,12 +523,14 @@ def snapshot(*, domain: str | None = None) -> dict:
     # in the cache key, just like the web-search config in _fingerprint.
     if not selfdev.POLICY_FILE.exists():
         selfdev.policy()
-    fp = (_fingerprint(), domain)
+    # With web search off, limits() may itself create or migrate llm.json.
+    # Key the snapshot by the limit we actually read, even across a racing edit.
+    lim = llm.limits()
+    fp = (_fingerprint(), domain, lim.max_tool_iters)
     if _CACHE["fp"] == fp and _CACHE["snap"] is not None:
         return _CACHE["snap"]
     import agent
     tools = _tool_summary(full=True)
-    lim = llm.limits()
     snap = {
         "tools": tools,
         "brain": llm.snapshot(),

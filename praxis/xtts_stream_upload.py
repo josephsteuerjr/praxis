@@ -19,16 +19,18 @@ def verify_request(request, generation):
     if request.get('generation_id') != generation.get('generation_id'):
         raise XttsError('generation_conflict')
     source = generation['request']
-    for key in ('text', 'model_id', 'profile_id', 'scope', 'target_chat_id', 'provider', 'delivery'):
+    for key in ('text', 'model_id', 'profile_id', 'scope', 'target_chat_id', 'provider', 'delivery', 'author_model'):
         if source.get(key) != request.get(key):
             raise XttsError('generation_authority_mismatch')
 
 
-async def upload(client, store, request, *, stopped=lambda: False, part_size=PART_SIZE):
+async def upload(client, store, request, *, stopped=lambda: False, part_size=PART_SIZE,
+                 receipt=None, audio_max_bytes=MAX_AUDIO):
     from telethon.tl import functions, types
     if part_size <= 0 or part_size % 1024 or 524288 % part_size:
         raise ValueError('invalid MTProto part size')
     identity = request['generation_id']
+    limit = min(MAX_AUDIO, audio_max_bytes)
     file_id = secrets.randbits(63) or 1
     offset = 0
     index = 0
@@ -50,8 +52,16 @@ async def upload(client, store, request, *, stopped=lambda: False, part_size=PAR
     async def send_part(raw, total_parts):
         if stopped():
             raise XttsError('cancelled')
-        accepted = await client(functions.upload.SaveBigFilePartRequest(
-            file_id=file_id, file_part=index, file_total_parts=total_parts, bytes=raw))
+        part = functions.upload.SaveBigFilePartRequest(
+            file_id=file_id, file_part=index, file_total_parts=total_parts, bytes=raw)
+        try:
+            accepted = await client(part)
+        except (TimeoutError, ConnectionError):
+            # Retry this unpublished part once, never the entire job or sendMedia.
+            await asyncio.sleep(.5)
+            if stopped():
+                raise XttsError('cancelled')
+            accepted = await client(part)
         if not accepted:
             raise XttsError('stream_upload_refused')
 
@@ -71,10 +81,14 @@ async def upload(client, store, request, *, stopped=lambda: False, part_size=PAR
         if state not in {'running', 'ready'}:
             await asyncio.sleep(.1)
             continue
+        # A finished generation can exceed this spool's configured audio limit.
+        # Reject it before the first RPC; enforce the same limit as a stream grows.
+        if state == 'ready' and value['result']['bytes'] > limit:
+            raise XttsError('oversized_audio')
         raw = await asyncio.to_thread(read_chunk, part_size - len(pending))
         if raw:
             offset += len(raw)
-            if offset > MAX_AUDIO:
+            if offset > limit:
                 raise XttsError('oversized_audio')
             checksum.update(raw)
             pending.extend(raw)
@@ -93,6 +107,8 @@ async def upload(client, store, request, *, stopped=lambda: False, part_size=PAR
         # Telegram requires a final empty part when EOF lies on a part boundary.
         count = math.ceil(offset / part_size)
         await send_part(bytes(pending), count)
+        if receipt is not None:
+            receipt.update(attempt_id=attempt, sha256=checksum.hexdigest())
         return types.InputMediaUploadedDocument(
             file=types.InputFileBig(id=file_id, parts=count, name='voice.ogg'),
             mime_type='audio/ogg', attributes=[

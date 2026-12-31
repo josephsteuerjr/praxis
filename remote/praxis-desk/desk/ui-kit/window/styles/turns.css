@@ -426,7 +426,7 @@ button.st-line:hover {
 .tool-tabs { display:flex; flex-wrap:wrap; gap:2px; padding:5px 0 9px; border-bottom:1px solid var(--line); }
 .tool-tabs [role=tab] { white-space:nowrap; border:1px solid transparent; background:transparent; border-radius:8px; padding:7px 7px; font:11px/1.4 var(--sans); color:var(--ink-2); cursor:pointer; }
 .tool-tabs .tab-short { display:none; }
-@media (max-width:480px) { .tool-tabs [role=tab] { padding:7px 4px; } .tool-tabs .tab-long { display:none; } .tool-tabs .tab-short { display:inline; } }
+@media (max-width:480px) { .tool-tabs [role=tab] { padding:7px 2px; } .tool-tabs .tab-long { display:none; } .tool-tabs .tab-short { display:inline; } }
 .tool-tabs [aria-selected=true] { background:var(--ctrl-hover); border-color:var(--line); color:var(--ink); }
 .tool-tabs [role=tab]:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 .tool-trace [hidden] { display:none!important; }

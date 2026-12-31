@@ -62,7 +62,7 @@ class ReceiptTest(unittest.TestCase):
              task_id=ROOT, agent_id=WORKER, status="succeeded", forge_status="done", role="worker",
              started_at="T0", finished_at="T1", generation=self.generation, result_sha256=self.result_sha))
 
-    def review_event(self, verdict="findings"):
+    def review_event(self, verdict="findings", *, lead=None):
         path = str(self.review)
         frozen = self.review / "candidate/code.py"
         frozen.parent.mkdir(parents=True, exist_ok=True)
@@ -83,8 +83,12 @@ class ReceiptTest(unittest.TestCase):
             where = self.child / "agents" / uid
             save(where / "request.json", dict(id=uid, task_id=CHILD, role="reviewer", root=path, self_review=meta))
             report = dict(subject_sha256=sub, verdict=verdict, summary="Отчёт", coverage=["candidate/code.py"])
+            extra = {}
+            if lead is not None:
+                report.update(findings=[], coverage=[])
+                extra['review_findings'] = [lead]
             proof = save(where / "result.json", dict(status="done", finished="T1", self_review=True,
-                         subject_sha256=sub, result=json.dumps(report)))
+                         subject_sha256=sub, result=json.dumps(report), **extra))
             save(where / "review-reads.json", {"candidate/code.py": {"complete": True}})
             if verdict == "clear":
                 from test_forge_review_windows import clear_fixture

@@ -14,10 +14,13 @@ import threading
 import time
 import uuid
 
+from codex_voice import VoiceClient, VoiceError, require_model
+from codex_voice_producer import CodexProfile, CodexProducer, author_id
 from fish_tts_client import FishError, FishProfile, FishTTSClient
 from xtts_protocol import HEX, REQUEST_ID, XttsError, digest, encoded
 
 _LOCK = threading.RLock()
+_NO_TURN = object()
 
 
 def root():
@@ -71,9 +74,12 @@ class SpeechStore:
         if not path.exists() and not path.is_symlink():return None
         value=_read(path)
         if (value.get('schema')!='praxis.speech.selection.v1' or
-                value.get('provider') not in {'fish','xtts'} or type(value.get('enabled')) is not bool or
+                value.get('provider') not in ('fish','xtts','codex') or type(value.get('enabled')) is not bool or
                 not isinstance(value.get('revision'),str)):
             raise XttsError('invalid_selection')
+        if value['provider']=='codex':
+            if CodexProfile(value.get('voice')).profile_id!=value.get('profile_id'):
+                raise XttsError('profile_changed')
         last=value.get('last_operation')
         if last is not None and (not isinstance(last,dict) or
                 not REQUEST_ID.fullmatch(str(last.get('request_id') or '')) or
@@ -88,7 +94,8 @@ class SpeechStore:
             config=self._config()
             if config is not None:
                 self._recover_operation(config)
-                if config['provider']=='fish':return {k:v for k,v in config.items() if k!='last_operation'}
+                if config['provider'] in ('fish','codex'):
+                    return {k:v for k,v in config.items() if k!='last_operation'}
         from xtts_tts_client import selected as xtts_selected
         legacy=xtts_selected()
         return {**{k:v for k,v in (legacy or {}).items() if k not in {'schema','revision'}},
@@ -110,8 +117,16 @@ class SpeechStore:
         if profile.profile_id!=identity:raise XttsError('profile_changed')
         return profile
 
+    def codex_profile(self,identity):
+        if not isinstance(identity,str) or not HEX.fullmatch(identity):raise XttsError('invalid_profile')
+        value=_read(self._directory('codex_profiles')/(identity+'.json'))
+        profile=CodexProfile(value.get('voice'))
+        if profile.profile_id!=identity or asdict(profile)!=value:raise XttsError('profile_changed')
+        return profile
+
     def retain_profile(self,profile):
-        path=self._directory('profiles')/(profile.profile_id+'.json')
+        directory='codex_profiles' if isinstance(profile,CodexProfile) else 'profiles'
+        path=self._directory(directory)/(profile.profile_id+'.json')
         if path.exists():
             if _read(path)!=asdict(profile):raise XttsError('profile_changed')
         else:_write(path,asdict(profile))
@@ -139,9 +154,12 @@ class SpeechStore:
             stream.flush();os.fsync(stream.fileno())
 
     def mutate(self,*,provider=None,profile=None,enabled=True,expected_revision=None,
-               request_id,actor):
+               request_id,actor,checked_voice=None,checked_revision=None,lookup_only=False):
+        """Replay before mutable admission. Only a caller-supplied revision is intent;
+        a snapshot taken to guard a catalogue lookup is not part of its identity.
+        """
         if not isinstance(request_id,str) or not REQUEST_ID.fullmatch(request_id):raise XttsError('invalid_request_id')
-        if type(enabled) is not bool or provider not in {None,'fish','xtts'}:raise XttsError('invalid_selection')
+        if type(enabled) is not bool or provider not in (None,'fish','xtts','codex'):raise XttsError('invalid_selection')
         if not isinstance(actor,str) or not actor:raise XttsError('missing_generation_provenance')
         intent={'provider':provider,'profile':asdict(profile) if profile else None,'enabled':enabled,
                 'expected_revision':expected_revision,'actor':actor}
@@ -152,19 +170,35 @@ class SpeechStore:
             receipt_path=self._directory('operations')/(request_id+'.json')
             if receipt_path.exists():
                 receipt=_read(receipt_path)
-                if receipt['fingerprint']!=fingerprint:raise XttsError('voice_conflict')
+                if receipt.get('request_id')!=request_id or receipt.get('fingerprint')!=fingerprint:
+                    raise XttsError('voice_conflict')
                 return receipt['result']
+            if lookup_only:return None
             revision=current['revision'] if current else 'legacy-xtts'
             if expected_revision is not None and expected_revision!=revision:raise XttsError('config_changed')
+            if checked_revision is not None and checked_revision!=revision:raise XttsError('config_changed')
             chosen=provider or (current['provider'] if current else 'xtts')
             new={'schema':'praxis.speech.selection.v1','provider':chosen,'enabled':enabled,
                  'revision':uuid.uuid4().hex,'at':time.time(),'actor':actor}
-            if chosen=='fish':
+            if chosen=='codex':
+                if profile is None:
+                    if not current or current['provider']!='codex':raise XttsError('voice_not_configured')
+                    # Check the result of the remote catalogue read under the
+                    # writer lock, without changing the saved operation identity.
+                    if checked_voice is not None and current['voice']!=checked_voice:
+                        raise XttsError('config_changed')
+                    profile=self.codex_profile(current['profile_id'])
+                if not isinstance(profile,CodexProfile):raise XttsError('invalid_profile')
+                self.retain_profile(profile)
+                new.update(profile.selection())
+            elif chosen=='fish':
                 if profile is None:
                     if not current or current['provider']!='fish':raise XttsError('voice_not_configured')
                     profile=self.profile(current['profile_id'])
+                if not isinstance(profile,FishProfile):raise XttsError('invalid_profile')
                 self.retain_profile(profile)
                 new.update(profile.selection(),reference_id=profile.reference_id,model=profile.model)
+            elif profile is not None:raise XttsError('invalid_profile')
             result={**new,'ok':True}
             receipt={'request_id':request_id,'fingerprint':fingerprint,'result':result}
             # The last operation is part of the same atomic configuration write.
@@ -175,7 +209,8 @@ class SpeechStore:
             return result
 
 
-def selected():
+def selected(*,model=_NO_TURN):
+    """Without a turn only inspect the pause gate; Codex submission needs an author."""
     store=SpeechStore()
     with store.locked():config=store._config()
     if config is None or config['provider']=='xtts':
@@ -183,6 +218,10 @@ def selected():
         from xtts_tts_client import selected as xtts_selected
         return xtts_selected()
     if not config['enabled']:return None
+    if config['provider']=='codex':
+        profile=store.codex_profile(config['profile_id'])
+        if model is _NO_TURN:return profile.selection()
+        return {**profile.selection(),'author_model':model,'model_id':author_id(model)}
     profile=store.profile(config['profile_id'])
     if profile.model_id!=config.get('model_id'):raise XttsError('profile_changed')
     return {**profile.selection(),'reference_id':profile.reference_id,'model':profile.model}
@@ -198,6 +237,11 @@ class RoutedClient:
 
 def client_for(request,output_dir,*,timeout=None):
     provider=request.get('provider','xtts')
+    if provider=='codex':
+        # Lookup occurs inside the claimed attempt so a missing voice, encoder
+        # or key records a terminal result instead of looping in the queue.
+        return RoutedClient(CodexProducer(SpeechStore()))
+    if 'author_model' in request:raise XttsError('invalid_selection')
     if provider=='xtts':
         from xtts_tts_client import XttsTTSClient
         return RoutedClient(XttsTTSClient(output_dir,timeout=timeout))
@@ -207,8 +251,22 @@ def client_for(request,output_dir,*,timeout=None):
     return RoutedClient(FishTTSClient(output_dir,profile,timeout=30 if timeout is None else timeout))
 
 
-def describe(*,with_catalog=False,page=1,language='ru',store=None,client=None):
+def describe(*,with_catalog=False,page=1,language='ru',store=None,client=None,model=_NO_TURN):
     state=(store or SpeechStore()).state()
+    if model is not _NO_TURN:
+        # A native status/catalog request never probes an unrelated provider.
+        try:
+            require_model(model)
+            info={'configured':False,'remote_cancel_supported':False}
+            try:voice=client or VoiceClient()
+            except VoiceError as exc:
+                if with_catalog:raise
+                info['error']=exc.code
+            else:
+                info['configured']=True
+                if with_catalog:info.update(voice.voices(model))
+            return {'selection':state,'providers':['codex'],'codex':info}
+        except VoiceError as exc:raise XttsError(exc.code) from None
     client=client or FishTTSClient(root())
     result={'selection':state,'providers':['xtts','fish'],
             'fish':{'configured':client.key_file.is_file(),'models':['drama-3','s2.1-pro'],

@@ -31,6 +31,21 @@ def invalidate():
 
 
 _warm_started = False
+_hints = (None, ())
+
+
+def _remember(tree, page):
+    # Hints only. Never reuse liveness from an old roster on the phone.
+    global _hints
+    names = tuple(t["id"] for t in page.get("active", []) if t.get("id") and any(
+        a.get("status") in {"running", "queued", "waiting", "pending"} for a in t.get("agents", [])))
+    _hints = (tree.resolve(), names[:32])
+
+
+def candidates(tree):
+    root, names = _hints
+    return names if root == tree.resolve() else ()
+
 
 
 def _warm():
@@ -38,8 +53,7 @@ def _warm():
     try:
         from . import readers
         tree = Path(readers.tree())
-        forge_reader.activity(tree, 30, "")
-        forge_reader.activity(tree, 20, "")
+        activity(tree, 20, "")
     except Exception:          # a warm-up is only an optimisation; requests report their own errors
         pass
 
@@ -88,6 +102,7 @@ def activity(tree: Path, limit=20, cursor=''):
         if current and entry.value is not None and now < entry.expires:
             return copy.deepcopy(entry.value)
         value = forge_reader.activity(tree, limit, cursor)
+        _remember(tree, value)
         # Keep the original observed_at/liveness evidence; a cache hit does not
         # fabricate a fresh observation or remove unresolved participants.
         with _lock:

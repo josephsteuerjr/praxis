@@ -1,0 +1,12 @@
+
+/* Вход с телефона */
+#gate{overflow-y:auto;align-items:flex-start;padding: max(24px,env(safe-area-inset-top)) max(22px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(22px,env(safe-area-inset-left))}
+.gate-card{margin-block:auto;min-width:0}
+.gate-card h1{font-size:clamp(22px,6.4vw,26px);text-wrap:balance}
+.gate-card p{line-height:1.43;text-wrap:pretty}
+.gate-input{font-size:16px;min-height:48px;border-radius:5px 5px 0 0}
+.gate-actions .btn{flex:1 0 auto;min-height:46px;text-align:center;border-radius:5px;transition:opacity .15s}
+.gate-actions .btn:disabled{opacity:.6}
+.gate-actions .btn:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+.gate-err{font:14px/1.45 system-ui,sans-serif}
+@media(max-width:360px){.gate-actions{flex-direction:column}}

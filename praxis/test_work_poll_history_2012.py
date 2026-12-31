@@ -145,6 +145,27 @@ def test_worker_version_during_render(pump, monkeypatch, target, mode):
     assert not any(i["polls"] for i in work.read(agent.BASE, target)["results"].values())
 
 
+@pytest.mark.parametrize('first_loss', [True, False])
+def test_foreign_review_preview_interrupted_history(pump, monkeypatch, first_loss):
+    from test_work_five_returns import pending_review, evidence
+    _prepare(monkeypatch, OTHER)
+    monkeypatch.setattr(agent.context_policy, 'inline_chars', lambda: 4000)
+    def first(m):
+        assert pending_review('insufficient', dict(path='candidate/code.py', reason='x'*2300), target=OTHER)()
+        return _tool('coding_review', 'read-b', action='status', task_id=OTHER, review_id=evidence.RID)
+    model = _Model(first, _lost if first_loss else lambda m: _status('after-b'), _lost, _later)
+    monkeypatch.setattr(agent.llm, 'chat', model)
+    _tick()
+    assert len(model.requests) == (2 if first_loss else 3)
+    block, = wr._tool_blocks(model.requests[1]['messages'], 'read-b')
+    assert 'review_leads' in block and 'x'*2300 not in block
+    manager = _reopen(monkeypatch, model)
+    row = work.read(agent.BASE, OTHER)
+    item, = row['results'].values()
+    assert not wr._poll_proof(manager, item['polls'][0], fact=item['fact'])
+    assert bool(row.get('reconciliation')) is first_loss
+
+
 @pytest.mark.parametrize("profile", [False, True])
 @pytest.mark.parametrize("target,wait", [(ROOT, True), (ROOT, False), (OTHER, False)])
 @pytest.mark.parametrize("loss", ["first", "history", "new-read", "new-result"])

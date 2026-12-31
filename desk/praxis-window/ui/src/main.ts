@@ -6,10 +6,14 @@
 import "../../ui-kit/phone.css";
 import "./shell.css";
 import "./views.css";
+import "./desktop.css";
+import "./reader.css";
+import { btn, caption, glyph, places, shortcuts } from "./library";
 import { applyTheme, readTheme, saveTheme, type Theme } from "../../ui-kit/dom";
 import * as look from "../../ui-kit/window/look";
 import { phoneActions } from "../../ui-kit/phone-actions";
 import { agentState, gate, lull, onState, setNavigator, shell, startStateLoop, statePhrase, wake, whenStateReady, type View } from "./core";
+import { frameMonitor } from "./live-frame";
 import * as now from "./views/now";
 import * as chats from "./views/chats";
 import * as tasks from "./views/tasks";
@@ -26,8 +30,8 @@ const SECTIONS: Section[] = [
   { id: "tasks", label: "Задачи", kicker: "Намеченное, доска, субагенты", icon: '<path d="M7 3.5h6a1 1 0 0 1 1 1v12l-4-2.2-4 2.2v-12a1 1 0 0 1 1-1Z"/>', side: true },
   { id: "wakes", label: "Пробуждения", kicker: "Когда она проснётся и что делала", icon: '<circle cx="10" cy="11" r="6.2"/><path d="M10 7.6V11l2.2 1.6M4.4 3.6 2.8 5.2M15.6 3.6l1.6 1.6"/>', side: true },
   { id: "instruments", label: "Приборы", kicker: "Что читает модель и что записал харнесс", icon: '<path d="M3.5 14.5a6.5 6.5 0 1 1 13 0"/><path d="M10 14.5 12.8 9M3 14.5h14"/>', side: false },
-  { id: "files", label: "Файлы", kicker: "Её память и навыки", icon: '<path d="M5 3.5h7l3 3V16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M11.8 3.8v3h3M6.7 10h6.6M6.7 13h4.5"/>', side: true },
-  { id: "system", label: "Система", kicker: "Управление, службы, это окно", icon: '<circle cx="10" cy="10" r="2.6"/><path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M4.9 15.1l1.4-1.4M13.7 6.3l-1.4-1.4"/>', side: true },
+  { id: "files", label: caption("all"), kicker: caption("library"), icon: '<path d="M5 3.5h7l3 3V16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M11.8 3.8v3h3M6.7 10h6.6M6.7 13h4.5"/>', side: false },
+  { id: "system", label: caption("settings"), kicker: "Управление, службы, это окно", icon: '<circle cx="10" cy="10" r="2.6"/><path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M4.9 15.1l1.4-1.4M13.7 6.3l-1.4-1.4"/>', side: true },
 ];
 
 interface Screen {
@@ -54,7 +58,13 @@ const railState = document.getElementById("rail-state") as HTMLElement;
 const build = document.getElementById("rail-build") as HTMLElement;
 const railButton = document.getElementById("toggle-rail") as HTMLButtonElement;
 const panelButton = document.getElementById("toggle-panel") as HTMLButtonElement;
+const quick = document.createElement("div");
+quick.className="window-quick";
+quick.append(btn(caption("files")+" · Ctrl+6","all",()=>show("files")),
+  btn(caption("people"),"people",()=>{intent=places.people;show("files");}));
+panelButton.before(quick);
 
+const placeFrame = frameMonitor();
 let current: View = "now";
 let sideActions: ReturnType<typeof phoneActions> | undefined;
 let intent: unknown = undefined;
@@ -170,6 +180,7 @@ function syncSide(): void {
   // Панель хода одна на всё окно: скрытая — спит (её блок нельзя останавливать среди опроса),
   // показанная — просыпается и сразу перечитывает ход.
   if (on) mountSide();
+  placeFrame(current === "now" ? home("now").host : on ? sideInner : null);
   if (on) wake(sideInner); else lull(sideInner);
 }
 narrow.addEventListener("change", syncSide);
@@ -183,9 +194,11 @@ function show(name: View): void {
   app.dataset.view = name;
   app.classList.toggle("with-side", section.side);
   kicker.textContent = section.kicker;
-  title.textContent = section.label;
-  for (const item of nav.querySelectorAll<HTMLElement>(".rail-item[data-view]"))
+  title.textContent = name === "files" ? caption("files") : section.label;
+  for (const item of rail.querySelectorAll<HTMLElement>(".rail-item[data-view]"))
     item.setAttribute("aria-current", item.dataset.view === name ? "page" : "false");
+  if (name !== "files") for (const link of rail.querySelectorAll("[data-dir]")) link.removeAttribute("aria-current");
+  quick.hidden = name === "files";
   const wanted = intent;
   intent = undefined;
   const mine = ensure(name);
@@ -226,6 +239,7 @@ function mountSide(): void {
 function paintState(): void {
   const phrase = statePhrase(agentState());
   railPhrase.textContent = phrase;
+  railPhrase.title = phrase;
   railState.dataset.level = !agentState() ? "off" : phrase.startsWith("Ведёт") ? "live" : phrase.startsWith("На связи") ? "ok" : phrase.startsWith("Подключ") ? "off" : "warn";
 }
 
@@ -237,9 +251,31 @@ function buildNav(): void {
     button.dataset.view = section.id;
     button.setAttribute("aria-current", String(section.id === "now"));
     button.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true">${section.icon}</svg><span>${section.label}</span>${shell() ? `<kbd>Ctrl+${index + 1}</kbd>` : ""}`;
-    button.addEventListener("click", () => show(section.id));
+    button.addEventListener("click", () => {
+      if (section.id === "files") intent = "";
+      show(section.id);
+    });
     button.addEventListener("pointerenter", () => warm(section.id));
-    nav.append(button);
+    if (section.id === "files") {
+      const library = document.getElementById("rail-library")!;
+      const label = document.createElement("div");
+      label.className = "rail-label";
+      label.textContent = caption("library");
+      library.append(label);
+      for (const key of shortcuts) {
+        const link = key === "all" ? button : document.createElement("button");
+        link.type = "button";
+        link.className = "rail-item";
+        link.dataset.dir = places[key];
+        link.innerHTML = glyph(key);
+        const text = document.createElement("span");
+        text.textContent = caption(key);
+        link.append(text);
+        if (key !== "all") link.onclick = () => { intent = places[key]; show("files"); };
+        library.append(link);
+      }
+    } else if (section.id === "system") document.getElementById("rail-settings")!.append(button);
+    else nav.append(button);
   });
 }
 
@@ -249,7 +285,7 @@ function paintChrome(): void {
   if (!host) return;
   const dark = document.documentElement.dataset.theme === "dark" || (readTheme() === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
   const styles = getComputedStyle(document.documentElement);
-  host.titleBar({ color: styles.getPropertyValue("--ground").trim() || (dark ? "#1a1815" : "#fdfcfa"),
+  host.titleBar({ color: styles.getPropertyValue("--paper").trim() || (dark ? "#1a1815" : "#fdfcfa"),
     symbolColor: styles.getPropertyValue("--ink").trim() || (dark ? "#efe9df" : "#262320") });
 }
 
@@ -259,13 +295,17 @@ function themeCycle(): void {
   const next = order[(order.indexOf(readTheme()) + 1) % order.length];
   saveTheme(next);
   applyTheme(next);
-  document.getElementById("rail-theme-label")!.textContent = THEME[next];
+  document.getElementById("rail-theme")!.title = document.getElementById("rail-theme-label")!.textContent = THEME[next];
   void paintChrome();
 }
 
+// Keep custom palettes and the existing appearance controls, including their previews.
+Object.assign(look.PAPER_DAY.find(p=>p.id==="light")!,{color:"#f8f7f4"});
+Object.assign(look.PAPER_NIGHT.find(p=>p.id==="coal")!,{color:"#201e1b"});
+Object.assign(look.ACCENTS.find(p=>p.id==="terra")!,{fill:"#d97757",inkDay:"#a7512e",inkNight:"#e59b79"});
 applyTheme(readTheme());
 look.apply(look.load());
-document.getElementById("rail-theme-label")!.textContent = THEME[readTheme()];
+document.getElementById("rail-theme")!.title = document.getElementById("rail-theme-label")!.textContent = THEME[readTheme()];
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => void paintChrome());
 document.getElementById("rail-theme")!.addEventListener("click", themeCycle);
 
@@ -291,7 +331,7 @@ document.addEventListener("keydown", (event) => {
 
 async function paintShell(): Promise<void> {
   const host = shell();
-  if (!host) { build.textContent = "страница открыта в браузере · оболочка программы недоступна"; return; }
+  if (!host) { build.textContent = ""; return; }
   document.documentElement.classList.add("native");
   host.onMaximized(() => void paintChrome());
   const settings = await host.settings();
@@ -300,6 +340,15 @@ async function paintShell(): Promise<void> {
 }
 
 onState(paintState);
+document.querySelector(".side-title")!.textContent = caption("actions");
+const letter = document.getElementById("new-letter")!;
+letter.innerHTML = glyph("write");
+letter.append(caption("write"));
+letter.onclick = () => {
+  intent = {room: "window"};
+  show("chats");
+  document.querySelector<HTMLTextAreaElement>(".chat-composer textarea")?.focus();
+};
 buildNav();
 labelRail();
 // После Ctrl+R/F5 раздел остаётся тем же; при запуске программы окно открывается на «Сейчас».

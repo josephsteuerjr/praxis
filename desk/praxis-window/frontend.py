@@ -1,9 +1,7 @@
 """Build the window's page from her phone UI kit and this folder's `ui/`.
 
-The kit is taken from Git: the published commit whose `remote/praxis-desk/desk/ui-kit`
-is, byte for byte, the kit her deployed phone was built from (checked against the
-mirror on the server on 2026-11-23). Nothing is patched on the way: her modules are
-used as they are, and the window is only this folder's own layout on top of them.
+The kit is taken from the pinned phone source commit in Git. The request
+reader and native speech panel are shared with the current phone source.
 
     python frontend.py <checkout> ui.zip [--modules <node_modules>] [--check-only]
 
@@ -25,7 +23,7 @@ import tarfile
 import tempfile
 import zipfile
 
-RELEASE = "b950005"                       # public main; its remote/praxis-desk is her mirror
+RELEASE = "54ac05e284bb3993b26e0719a85c8045c94d1cc7"
 KIT = "remote/praxis-desk/desk/ui-kit"
 DEPS = ["desk/remote/package.json", "desk/remote/package-lock.json"]   # the kit's dependencies
 CONFIG = 'window.DESK_CONFIG={base:"",key:"",local_agent:false,product:"Праксис",agent:"Праксис"};\n'
@@ -62,9 +60,20 @@ def build(source, output, modules=None, check_only=False, log=print):
         kit = root / "remote" / "praxis-desk" / "desk" / "ui-kit"
         (root / "desk").mkdir()
         shutil.move(kit, root / "desk" / "ui-kit")
+        # These components have one source for both personal Praxis clients.
+        for name in ("request-book.ts", "request-scroll.ts", "request-parse.ts", "request-paper.ts",
+                     "request-book.css", "codex-speech.ts", "codex-speech.css"):
+            shutil.copyfile(HERE.parents[1] / KIT / name, root / "desk" / "ui-kit" / name)
         window = root / "desk" / "window"
         shutil.copytree(UI, window, ignore=shutil.ignore_patterns("node_modules", "dist"))
         (window / "config.js").write_text(CONFIG, encoding="utf-8")
+        # This private desktop uses the shared reviewed UI registry. Ship only its own entries.
+        labels = {}
+        for lang in ("ru", "en", "fr", "zh"):
+            catalog = json.loads((HERE.parent / "lang" / f"{lang}.json").read_text(encoding="utf-8"))
+            labels[lang] = {key.split(".", 1)[1]: value for key, value in catalog.items()
+                            if key.startswith("praxis_window.")}
+        (window / "src/window-labels.json").write_text(json.dumps(labels, ensure_ascii=False), encoding="utf-8")
         # Зависимости — те же, что у её набора на RELEASE: их список и замок тоже берутся из Git.
         # Готовые подходят, когда стоят рядом с таким же замком; иначе ставятся во временном дереве.
         raw = subprocess.check_output(["git", "-C", str(source), "archive", RELEASE, *DEPS])

@@ -206,13 +206,26 @@ def _atomic_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
             pass
 
 
+# Installed only by an opted-in runner. No imports, SQL or evidence reads on
+# behalf of its activity catalogue here; the manifest is itself the durable hint.
+_activity_notice: Callable[[Path], None] | None = None
+
+
 def _atomic_json(path: Path, data: dict) -> None:
     raw = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _atomic_bytes(path, raw)
-    # Opt-in offline discovery only. A recap, promotion or crash-tail replay
+    # A recap, promotion or crash-tail replay
     # can replace an already terminal manifest. Never gate a run on its hint.
-    if (os.name == 'posix' and path.name == 'manifest.json' and data.get('status') in ('done', 'failed')
-            and os.path.lexists(path.parent.parent.parent.parent / '.state' / 'forks-run-watch')):
+    if os.name != 'posix' or path.name != 'manifest.json' or data.get('status') not in ('done', 'failed'):
+        return
+    notice = _activity_notice
+    if notice is not None:
+        try:
+            notice(path)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning('Activity hint lost; periodic reconciliation will retry')
+    if os.path.lexists(path.parent.parent.parent.parent / '.state' / 'forks-run-watch'):
         try:
             from forks_run_review import note_closed
             note_closed(path, data)

@@ -361,6 +361,11 @@ def accepted_in(rid):
     return enabled() and any(row['continuity']['source']['run_id'] == rid for row in rows())
 
 
+def case_id(ctx, slot=''):
+    address = [ctx.origin_chat_id, ctx.origin_message_ids] if ctx.origin_message_ids else [ctx.run_id]
+    return 'case-' + _digest([address, slot])[:32]
+
+
 def execute(ctx, action, *, _call_id='', **kwargs) -> dict:
     """Exact replay returns the current card, never another decision or report."""
     _check(enabled() and isinstance(ctx, RunContext), 'continuity disabled or no bound run')
@@ -376,8 +381,7 @@ def execute(ctx, action, *, _call_id='', **kwargs) -> dict:
     if action == 'accept':
         # A redelivered message can have a new run/call. Distinct intentions from
         # one trigger need explicit slots; edited arguments are not fresh assent.
-        address = [ctx.origin_chat_id, ctx.origin_message_ids] if ctx.origin_message_ids else [ctx.run_id]
-        wid = 'case-' + _digest([address, args.get('slot', '')])[:32]
+        wid = case_id(ctx, args.get('slot', ''))
     else:
         wid = args.get('work_id', '')
         _check((store._dir(wid) / 'TASK.md').is_file(), 'case unavailable')
@@ -405,6 +409,8 @@ def execute(ctx, action, *, _call_id='', **kwargs) -> dict:
             c = row['continuity']
             if action == 'accept':
                 _check(c['accept_sha256'] == request, 'slot already taken; revise or use another slot')
+                # A crash can leave a visible replacement before its directory sync.
+                sync_directory(directory)
                 return row
             if key in c['decisions']:
                 _check(c['decisions'][key] == request, 'call changed on replay')

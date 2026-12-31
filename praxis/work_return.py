@@ -1048,6 +1048,8 @@ def _supplement_text(supplement):
     if json.loads(supplement["bundle"]).get("barrier_id"):
         note = ("\nСобраны все результаты, которых ты ждала для этого шага. Сверь каждый исход. "
                 "Они входят в этот личный ход один раз. Решение по делу остаётся за тобой.\n")
+    from core.subagents import review_line
+    note += ''.join(line + '\n' for p in payloads if (line := review_line(p)))
     return (note + "[receipts Forge events: schema in each record]\n"
             + json.dumps(payloads, ensure_ascii=False, separators=(",", ":"))
             + "\n" + SUPPLEMENT_MARK + supplement["bundle"])
@@ -1208,6 +1210,11 @@ def _answered_projection(manager, inline, fact, calls, request):
     return False
 
 
+def _review_preview(saved, inline, fact):
+    return (inline['origin']['tool'] == 'coding_review' and fact['kind'] == 'review'
+            and saved is not None and saved.ref['inline']['truncated'])
+
+
 def _inline_results(row, messages, manager, run_id, *, before=None, covered=None):
     """For admission and uncertainty, include every read in this tape, even a reread."""
     for key, item in row["results"].items():
@@ -1225,6 +1232,12 @@ def _inline_results(row, messages, manager, run_id, *, before=None, covered=None
                 # but neither partial form proves a full poll.
                 saved = _poll_artifact(manager, origin)
                 preview = inline.get("preview_only")
+                # The host can shorten a valid full review *after* poll() has
+                # recorded it. Admit just that exact ResultRef as a preview,
+                # never as a complete read. Keep the durable poll unchanged.
+                if key not in covered and _review_preview(saved, inline, item['fact']):
+                    preview = True
+                    inline = dict(inline, preview_only=True)
                 work._check(item["fact"]["key"] == key and item["fact"]["root"] == row["root_id"]
                             and _exact_projection(saved, inline, item["fact"], messages, before)
                             and (preview or (key in covered and saved.ref["inline"]["truncated"])),
@@ -1835,7 +1848,8 @@ def _foreign_pending(manager, row, key):
         for cid, (_, request, output) in calls.items():
             if output is None and cid in started and _tool_blocks(
                     _artifact(path, request)["messages"], origin["call_id"]):
-                if inline.get("preview_only") and _answered_projection(manager, inline, item["fact"], calls, request):
+                preview = inline.get('preview_only') or _review_preview(_poll_artifact(manager, origin), inline, item['fact'])
+                if preview and _answered_projection(manager, inline, item["fact"], calls, request):
                     continue
                 # A concurrent pump must wait for the result. Do not leave
                 # a permanent problem on a healthy, still active request.

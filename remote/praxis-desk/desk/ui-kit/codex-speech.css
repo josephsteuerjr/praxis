@@ -1,0 +1,23 @@
+/* Shared by the phone and Window. Borrow the surrounding paper and theme. */
+.codex-speech {font:400 14px/1.5 var(--sans);color:var(--ink);overflow-wrap:anywhere;min-width:0}
+.codex-speech [hidden],.codex-speech p:empty {display:none!important}
+.codex-speech .cs-row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.codex-speech .cs-row>div {flex:1;min-width:100px}
+.codex-speech .cs-row span,.codex-speech p,.codex-speech label {color:var(--ink-2);font-size:13px}
+.codex-speech strong {display:block;font:550 24px/1.25 var(--serif);margin-top:4px}
+.codex-speech p {margin:8px 0 12px}
+.codex-speech p.cs-error {color:var(--err);font-weight:500}
+.codex-speech p[data-cs-model] {font:12px/1.5 var(--mono);margin-bottom:0}
+.codex-speech :is(button,summary) {cursor:pointer;min-height:44px;box-sizing:border-box}
+.codex-speech summary {padding-block:12px;font-weight:550}
+.codex-speech details {border-top:1px solid var(--line);margin-top:12px}
+.codex-speech details p {margin-top:0}
+.codex-speech [data-cs-form] label {display:block;margin:16px 0 8px;font:500 14px/1.5 var(--sans);color:var(--ink)}
+.codex-speech [data-cs-form] label textarea,#praxis-voice-group .codex-speech textarea {box-sizing:border-box;display:block;width:100%;margin:6px 0 0;padding:10px 12px;border:1px solid var(--ink-3);border-radius:var(--radius,12px);background:var(--surface);color:var(--ink);font:400 16px/1.4 var(--sans);resize:vertical}
+.codex-speech audio {width:100%;margin:12px 0 0}
+.codex-speech button,#system-details .codex-speech button {display:block;border-radius:var(--radius,12px);border:1px solid var(--ink-3);background:transparent;color:var(--ink);font:550 14px/1.35 var(--sans);padding:10px 14px;white-space:normal;overflow-wrap:anywhere}
+.codex-speech button:not([data-cs-refresh]) {width:100%;margin-block:12px}
+.codex-speech button[data-cs-bind],#system-details .codex-speech button[data-cs-bind] {background:var(--accent);background:color-mix(in srgb,var(--accent) 86%,var(--ink));border-color:transparent;color:var(--accent-ink)}
+.codex-speech button:disabled {opacity:.55;cursor:default}
+.codex-speech :is(button,textarea,summary,audio):focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+@media (hover:hover) {.codex-speech button:enabled:hover {box-shadow:inset 0 0 0 2px var(--ink)}}

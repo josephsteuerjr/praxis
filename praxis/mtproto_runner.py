@@ -1124,6 +1124,9 @@ _MEDIA_SENDING: set[str] = set()
 # The independent retry clock may only pick them up after that boundary.
 _MEDIA_HANDOFFS: set[str] = set()
 _SPEECH_PREPARING: dict[str, asyncio.Task] = {}
+# The ledger may be readable but temporarily unwritable. While this process
+# holds a failed write, retry only the disposition, never the upload itself.
+_SPEECH_WRITES: dict[str, tuple[bool, str]] = {}
 _VOICE_GENERATING: dict[str, asyncio.Task] = {}
 _VOICE_RESULT_TASK: asyncio.Task | None = None
 _PREUPLOADED_SPEECH: dict[str, tuple[str, object]] = {}
@@ -6464,6 +6467,10 @@ def _require_direct_outbox_proof(entry: dict, *, final: bool = False):
             _report_prepared(entry)
             return lambda: _report_prepared(entry)
         prepared = agent.direct_outbox_prepared(dict(entry))
+    except agent.work_hand.Changed as exc:
+        if final:
+            raise agent.DurableSideEffectPending(key, 'reply commitment changed before send') from exc
+        raise DirectOutboxUnsendable('reply commitment changed; inspect the original case') from exc
     except Exception as exc:
         if isinstance(exc, agent.TelegramRecoveryRefusal) and not final:
             raise
@@ -7614,7 +7621,7 @@ class _BackgroundDeliveryHeld(Exception):
 
 async def _send_turn_media(entity, item: media_core.OutboundMedia, *,
                            ctx: agent.ChannelContext, reply_to=None,
-                           state_chat_id: str | None = None) -> dict | None:
+                           state_chat_id: str | None = None, speech_intent: bool = False) -> dict | None:
     """Return a Telegram acceptance receipt; persistence failures never cause a resend."""
     import xtts_intent
     if xtts_intent.is_intent(item):
@@ -7643,6 +7650,11 @@ async def _send_turn_media(entity, item: media_core.OutboundMedia, *,
                     queue_id=item.queue_id, scope=ctx.scope):
                 raise _BackgroundDeliveryHeld(
                     f"media replay authority changed before SendMediaRequest [{item.queue_id}]")
+            # The uploadable artifact no longer carries the intent MIME. Lookup
+            # or upload may have lasted long enough for an independent pause.
+            if speech_intent and not await asyncio.to_thread(
+                    agent.run_speech_preparation_allowed, item.run_id, item.queue_id):
+                raise _BackgroundDeliveryHeld(f"speech held before SendMediaRequest [{item.queue_id}]")
 
         sent, random_id = await _send_file_idempotent(
             entity, item, reply_to=media_reply_to, before_send=before_send,
@@ -7701,6 +7713,21 @@ async def _send_turn_media(entity, item: media_core.OutboundMedia, *,
     return receipt
 
 
+async def _flush_speech_write(spool, item):
+    import xtts_intent
+    retry, code = _SPEECH_WRITES[item.queue_id]
+    try:
+        if retry:
+            await asyncio.to_thread(xtts_intent.defer, spool, item, code)
+        else:
+            await asyncio.to_thread(spool.fail, item.queue_id, only_unprepared=True,
+                                    reason='Speech preparation: ' + code)
+    except OSError:
+        log.warning('speech disposition not saved queue_id=%s', item.queue_id)
+    else:
+        _SPEECH_WRITES.pop(item.queue_id, None)
+
+
 async def _prepare_speech_in_background(entity, item, *, ctx, reply_to, state_chat_id):
     """Prepare admitted speech outside ONE_MIND; reuse canonical media delivery."""
     import threading
@@ -7714,22 +7741,32 @@ async def _prepare_speech_in_background(entity, item, *, ctx, reply_to, state_ch
         return abort.is_set() or not agent.run_speech_preparation_allowed(item.run_id, item.queue_id)
 
     try:
+        if item.queue_id in _SPEECH_WRITES:
+            await _flush_speech_write(spool, item)
+            return
         if stopped():
             return
         request = await asyncio.to_thread(xtts_intent.read_intent, item.path)
         preuploaded = None
+        upload_receipt = {}
         if request.get('generation_id'):
             from xtts_generations import Generations
             from xtts_stream_upload import upload
             store = Generations()
-            preuploaded = await upload(client, store, request, stopped=stopped)
-            await asyncio.to_thread(xtts_intent.prepare_generation, spool, item, store, stopped=stopped)
+            preuploaded = await upload(client, store, request, stopped=stopped, receipt=upload_receipt,
+                                       audio_max_bytes=spool.audio_max_bytes)
+            await asyncio.to_thread(xtts_intent.prepare_generation, spool, item, store,
+                                    stopped=stopped, upload_receipt=upload_receipt)
         else:
+            if request.get('provider') == 'codex' or 'author_model' in request:
+                raise XttsError('invalid_intent')
             speech_client = XttsTTSClient(agent.media_audio.get_default_backend().config.output_dir)
             await asyncio.to_thread(xtts_intent.prepare, spool, item, speech_client, stopped=stopped)
         actual = await asyncio.to_thread(xtts_intent.prepared, spool, item)
         if actual is None or stopped():
             return
+        if preuploaded is not None and upload_receipt['sha256'] != actual.sha256:
+            raise XttsError('generation_integrity')
         await asyncio.to_thread(agent.run_speech_prepared, item, actual)
         if preuploaded is not None:
             _PREUPLOADED_SPEECH[item.queue_id] = (actual.sha256, preuploaded)
@@ -7742,17 +7779,24 @@ async def _prepare_speech_in_background(entity, item, *, ctx, reply_to, state_ch
         if not stopped():
             await _attempt_queued_media(entity, item, ctx=ctx, reply_to=reply_to,
                                         state_chat_id=state_chat_id)
-    except XttsError as exc:
-        if exc.code in {"busy", "unavailable", "timeout", "cancelled", "warming", "awaiting_voice", "voice_disabled", 'stream_restart'}:
-            await asyncio.to_thread(xtts_intent.defer, spool, item, exc.code)
-        else:
-            await asyncio.to_thread(spool.fail, item.queue_id, reason="XTTS preparation: " + exc.code)
     except asyncio.CancelledError:
         abort.set()
         raise
-    except Exception:
-        log.warning("speech preparation unavailable queue_id=%s", item.queue_id)
-        await asyncio.to_thread(xtts_intent.defer, spool, item, "unavailable")
+    except Exception as exc:
+        # Explicit producer waits alone get unbounded backoff. A failed part RPC
+        # or local staging error must not restart a TTL-protected upload forever.
+        if isinstance(exc, XttsError) and exc.code in {
+                "busy", "unavailable", "timeout", "cancelled", "warming", "awaiting_voice",
+                "voice_disabled", "stream_restart"}:
+            _SPEECH_WRITES[item.queue_id] = (True, exc.code)
+        elif not await asyncio.to_thread(stopped):
+            code = exc.code if isinstance(exc, XttsError) else type(exc).__name__
+            log.warning("speech worker error queue_id=%s code=%s", item.queue_id, code)
+            # A committed attachment belongs to normal delivery/reconciliation,
+            # even if archiving or bookkeeping failed after commit.
+            _SPEECH_WRITES[item.queue_id] = (False, code)
+        if item.queue_id in _SPEECH_WRITES:
+            await _flush_speech_write(spool, item)
     finally:
         abort.set()
         _SPEECH_PREPARING.pop(item.queue_id, None)
@@ -7767,10 +7811,18 @@ async def _attempt_queued_media(entity, item: media_core.OutboundMedia, *,
     """One in-flight upload per queue id; acknowledge the queue only after success."""
     import xtts_intent
     upload_item = item
-    if xtts_intent.is_intent(item):
+    speech_intent = xtts_intent.is_intent(item)
+    if speech_intent:
+        # A long pause may have consumed the entire spool TTL. Keep the intent
+        # and its attachment through producer waits, retry backoff and preflight;
+        # scheduling a worker does not mean preparation has finished.
+        if held_queue_ids is not None:
+            held_queue_ids.add(item.queue_id)
         if not await asyncio.to_thread(agent.run_speech_preparation_allowed, item.run_id, item.queue_id):
             return False
         upload_item = await asyncio.to_thread(xtts_intent.prepared, _media_spool(), item)
+        if upload_item is not None:
+            _SPEECH_WRITES.pop(item.queue_id, None)
         if upload_item is None:
             if item.queue_id not in _SPEECH_PREPARING:
                 can_retry = await asyncio.to_thread(xtts_intent.retry_ready, _media_spool(), item)
@@ -7788,7 +7840,7 @@ async def _attempt_queued_media(entity, item: media_core.OutboundMedia, *,
         if receipt is None:
             if not await asyncio.to_thread(spool.ready, item.queue_id):
                 return False
-            if xtts_intent.is_intent(item):
+            if speech_intent:
                 try:
                     await asyncio.to_thread(agent.run_speech_prepared, item, upload_item)
                 except Exception:
@@ -7799,7 +7851,7 @@ async def _attempt_queued_media(entity, item: media_core.OutboundMedia, *,
             try:
                 receipt = await _send_turn_media(
                     entity, upload_item, ctx=ctx, reply_to=reply_to,
-                    state_chat_id=state_chat_id,
+                    state_chat_id=state_chat_id, speech_intent=speech_intent,
                 )
             except _BackgroundDeliveryHeld:
                 # The scanner already passed its earlier gates; this exact hold
@@ -7809,6 +7861,11 @@ async def _attempt_queued_media(entity, item: media_core.OutboundMedia, *,
                 log.info("queued media replay held before the wire [%s]", item.queue_id)
                 return False
         if receipt is None:
+            # A pause can race even a *failed* upload/lookup, which never
+            # reaches before_send. Only unheld transport failures use normal TTL.
+            if speech_intent and held_queue_ids is not None and await asyncio.to_thread(
+                    agent.run_speech_preparation_allowed, item.run_id, item.queue_id):
+                held_queue_ids.discard(item.queue_id)
             return False
 
         # Telegram has accepted the stable random_id.  From this point onward
@@ -11782,6 +11839,10 @@ def _sync_reply(chat_id, text, reply_to="") -> str:
             reason = (f"{type(exc).__name__}: {str(exc)[:200]}; retry journal failed: "
                       f"{type(journal_exc).__name__}: {str(journal_exc)[:120]}")
         if permanent:
+            if isinstance(exc.__cause__, agent.work_hand.Changed):
+                # Local withdrawal, not a Telegram refusal. Use the actual ledger
+                # outcome (including uncertainty of any previous attempt).
+                raise
             if agent.delivery_refusal_kind(exc) == "shape":
                 return agent.DirectSendRefusal(
                     f"не отправила: Telegram отверг само сообщение — {type(exc).__name__}. "
@@ -14098,13 +14159,13 @@ async def _forge_wake_once() -> None:
 
 async def _run_voice_generation(identity):
     from xtts_generations import Generations, process_owner
-    from xtts_tts_client import XttsTTSClient
     store = Generations()
     try:
         from speech_backend import client_for
-        request = (await asyncio.to_thread(store.read, identity))['request']
-        speech = client_for(request, store.directory(identity), timeout=None)
-        await asyncio.to_thread(store.execute, identity, speech, owner=process_owner())
+        # Claim before opening the immutable profile. A missing historical
+        # profile must fail this job, not monopolise the oldest queue slot.
+        await asyncio.to_thread(store.execute, identity, owner=process_owner(),
+                                client_factory=lambda request: client_for(request, store.directory(identity)))
         await asyncio.to_thread(store.emit_result, identity)
     except Exception:
         log.warning('background speech producer failed id=%s', identity, exc_info=True)
@@ -14193,16 +14254,24 @@ async def _voice_jobs_once():
     store = Generations()
     await asyncio.to_thread(store.recover_lost)
     rows = await asyncio.to_thread(store.list)
-    enabled = await asyncio.to_thread(selected)
+    try:
+        enabled = await asyncio.to_thread(selected)
+    except (OSError, RuntimeError):
+        # A broken selection cannot authorize synthesis or suppress terminal events.
+        log.warning('speech selection unavailable', exc_info=True)
+        enabled = None
     for value in rows:
         identity = value['generation_id']
         if value['state'] in TERMINAL:
             await asyncio.to_thread(store.emit_result, identity)
         elif value['state'] == 'cancel_requested' and identity not in _VOICE_GENERATING:
-            from xtts_tts_client import XttsTTSClient
+            if value['request'].get('provider') == 'codex':
+                # The producer polls this durable flag. Relay has no remote
+                # cancellation/status RPC; recover_lost settles a lost attempt.
+                continue
             from speech_backend import client_for
-            speech = client_for(value['request'], store.directory(identity), timeout=2)
             try:
+                speech = client_for(value['request'], store.directory(identity), timeout=2)
                 await asyncio.to_thread(speech.cancel, value['attempt_id'])
                 status = await asyncio.to_thread(speech.synthesis_status, value['attempt_id'])
                 if status.get('active') is False and status.get('cancel_requested') is True:

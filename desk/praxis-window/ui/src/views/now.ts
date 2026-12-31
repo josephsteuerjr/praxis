@@ -45,6 +45,7 @@ export function mount(root: HTMLElement, tools: HTMLElement): void {
   stop.hidden = true;
   const verdict = note("");
   verdict.hidden = true;
+  write.classList.add("write-now");
   tools.append(write, stop);
   head.append(verdict);
 

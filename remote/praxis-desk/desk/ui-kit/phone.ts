@@ -20,6 +20,7 @@ import { artifactBytes, browserSave } from "./paper-transfer";
 import { phoneSettings } from './phone-settings';
 import { phoneActions } from './phone-actions';
 import { mountPraxisControl } from './praxis-control';
+import { systemLayout, mountSpeech } from './phone-speech';
 import { mountPaperSelects } from './paper-select';
 import { apply as applyLook,load as loadLook } from './window/look';
 
@@ -91,6 +92,9 @@ export interface PhoneAuth {
 export interface PhoneOptions {
   auth: PhoneAuth;
   platform: "web" | "telegram";
+  requests?: (read:<T>(path:string, signal:AbortSignal)=>Promise<T>)=>void;
+  forge?: (screen: HTMLElement, request: <T>(path:string, body?:unknown, signal?:AbortSignal)=>Promise<T>,
+           scope:()=>string) => { pause():void; resume():void; close():void; back():boolean };
   base?: string;
   agentFallback?: string;
   sign?: string;
@@ -455,6 +459,14 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     const f = foreign() ? foreignPhrase() : { level: state.level, phrase: state.phrase };
     topState.dataset.level = f.level;
     topPhrase.textContent = f.phrase;
+    const activity=screen.querySelector<HTMLElement>('[data-system-state]');
+    if(activity){
+      const current=liveRun();
+      activity.textContent=current?runLabel(current):state.runner?.busy?'Идёт ход':
+        state.next_wake?'Пробуждение в '+(fmtTime(state.next_wake)||state.next_wake):
+        state.runner?.alive?'Нет активного хода':'Состояние и история ходов';
+      activity.dataset.level=current?'live':f.level;
+    }
     const nowTab = tabsNav.querySelector<HTMLElement>('.tab[data-tab="now"]');
     nowTab?.querySelector(".live-mark")?.remove();
     if (liveRun()) nowTab?.append(el("span", "live-mark"));
@@ -485,6 +497,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     const view = screen.querySelector<HTMLPreElement>("#sys-log");
     const say = (text: string, bad = false) => {
       if (!note) return;
+      spot.closest('.task-row')?.append(note);
       note.className = bad ? "err" : "muted";
       note.textContent = text;
     };
@@ -540,7 +553,14 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       try {
         const answer = await post<{ ok: boolean; note: string }>("/api/containers/restart", { name: boxName });
         say(answer.note, !answer.ok);
-        if (answer.ok) setTimeout(() => void renderSystem(), 3000);
+        if(answer.ok)setTimeout(async()=>{
+          if(!spot.isConnected)return;
+          const data=await scoped<{containers?:Array<{name:string;status:string;up:boolean}>}>('/api/containers','containers');
+          const box=spot.closest<HTMLElement>('[data-box]');
+          const current=data?.containers?.find(c=>c.name===box?.dataset.box);
+          const status=box?.querySelector('span');
+          if(current&&status){status.textContent=current.status;status.className=current.up?'muted':'err'}
+        },3000);
       } catch (e) {
         say(e instanceof Denied ? "перезапуск этому телефону не разрешён" : "не дошло", true);
       }
@@ -567,19 +587,44 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
           ? role === "images" ? answer.note || "настройки изображений сохранены"
             : `${role}: ${Object.entries(fields).map(([k, v]) => `${k}=${v || "—"}`).join(", ")}. ${answer.note || ""}`
           : answer.note || "не вышло", !answer.ok);
-        if (answer.ok) setTimeout(() => void renderSystem(), 1500);
+        if(answer.ok){
+          form?.querySelectorAll<HTMLInputElement|HTMLSelectElement>('[data-f]').forEach(input=>{
+            const key=input.dataset.f||''; if(key in fields) input.dataset.was=String(fields[key]);
+          });
+          if(role==='voice'&&form?.isConnected){
+            const saved=(key:string)=>form.querySelector<HTMLElement>(`[data-f="${key}"]`)?.dataset.was;
+            form.querySelector('.task-head .muted')!.textContent=`${saved('framework')} · ${saved('model')}`;
+            const roles=screen.querySelectorAll('[data-thinking] [data-brain-form]');
+            if(roles[0]===form&&!screen.querySelector('[data-brain-form="main"]')){
+              screen.querySelector('[data-hint="thinking"]')!.textContent=saved('model')||'';
+            }
+            form.dispatchEvent(new Event('voice-role-change',{bubbles:true}));
+          }
+          if(role==='images'&&form){
+            screen.querySelector('[data-hint="images"]')!.textContent=
+              form.querySelector<HTMLSelectElement>('[data-f="enabled"]')?.value==='true'?
+                form.querySelector<HTMLInputElement>('[data-f="model"]')!.value:'Генерация выключена';
+          }
+        }
       } catch (e) {
         say(e instanceof Denied ? "смена модели этому телефону не разрешена" : "не дошло", true);
       }
     }
   });
 
+  let forgeView: ReturnType<NonNullable<PhoneOptions["forge"]>> | undefined;
   function render() {
+    forgeView?.close();
+    forgeView = undefined;
     if(tab!=="now")nowView?.stop();
     const my = ++gen;
     const guard = () => my === gen;
     if (tab === "now") void renderNow(guard);
     else if (tab === "chats") void (room ? renderRoom(guard) : renderChats(guard));
+    else if (tab === "tasks" && opts.forge) {
+      forgeView = opts.forge(screen, settingsRequest, () => base + "\n" + key);
+      if (sheetKind || document.hidden) forgeView.pause();
+    }
     else if (tab === "tasks") void renderTasks(guard);
     else if (tab === "system") void renderSystem(guard);
     else void renderWakes(guard);
@@ -594,8 +639,14 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       nowView?.stop();nowRoot=el('section');
       const usage=el('section','now-usage');usage.innerHTML=usageShell(true);
       screen.replaceChildren(usage,nowRoot);mountUsage(usage,api);
+      if(opts.requests){
+        const launch=el("button","rq-launch","Запрос к модели");
+        launch.type="button";launch.append(el("span","","Ход и шаг →"));
+        launch.onclick=()=>opts.requests?.(<T>(path:string,signal:AbortSignal)=>settingsRequest<T>(path,undefined,signal));
+        screen.prepend(launch);
+      }
       nowView=phoneActions(nowRoot,settingsRequest,()=>base+'\n'+key,
-        undefined,{history:true,onReset:(id,status)=>{
+        undefined,{history:true,onAgents:opts.forge ? () => showTab("tasks") : undefined,onReset:(id,status)=>{
           runs=runs.map(run=>run.id===id?{...run,status}:run);
           if(state?.runner?.run===id)state={...state,runner:{...state.runner,busy:false,run:''}};
           paintTop();
@@ -916,6 +967,8 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     if (!force && row.dataset.serviceView === key) return;
     row.dataset.serviceView = key;
     row.innerHTML = ownerTelegramBody(state);
+    const hint=row.closest('details')?.querySelector('[data-hint="telegram"]');
+    if(hint)hint.textContent=row.querySelector('[data-service-state]')?.textContent||'Подключение аккаунта';
   }
 
   let ownerTelegramRefreshRow: HTMLElement | null = null;
@@ -943,11 +996,29 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     if(!guard())return;
     const revision=++systemEpoch;
     disposePraxisControl?.();disposePraxisControl=undefined;
-    screen.innerHTML = `<div class="system-heading"><h1>Система</h1><button type="button" class="settings-link" data-open-agent-settings>Настройки</button></div><section class="task-row" id="praxis-control"></section><section class="task-row" data-owner-telegram-row hidden></section><div id="system-details"><div class="empty">читаю…</div></div>`;
+    screen.innerHTML=systemLayout();
+    paintTop();
+    screen.querySelector<HTMLButtonElement>('[data-activity]')!.onclick=()=>showTab("now");
     const target=screen.querySelector<HTMLElement>('#praxis-control')!;
     const details=screen.querySelector<HTMLElement>('#system-details')!;
-    disposePraxisControl=mountPraxisControl(target,async<T>(path:string,body?:unknown)=>
-      body===undefined?api<T>(path):post<T>(path,body));
+    const disposeControl=mountPraxisControl(target,settingsRequest);
+    const disposeSpeech=mountSpeech(details,async<T>(path:string,body?:unknown,signal?:AbortSignal)=>{
+      const response=await fetch(base+path,{
+        method:body===undefined?'GET':'POST',cache:'no-store',credentials:'include',signal,
+        headers:{...(key?{Authorization:'Bearer '+key}:{}),...(body===undefined?{}:{'Content-Type':'application/json'})},
+        body:body===undefined?undefined:JSON.stringify(body)
+      });
+      // Paired devices have access to all speech routes. A Desk 403 means the
+      // connection was denied, unlike a provider error inside a JSON reply.
+      if(response.status===403){
+        if(!signal?.aborted&&revision===systemEpoch&&details.isConnected)accessLost();
+        throw new Error('unauthorized');
+      }
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error||'unavailable');
+      return result as T;
+    });
+    disposePraxisControl=()=>{disposeControl();disposeSpeech()};
     const [boxes, brain, models, ownerTelegram] = await Promise.all([
       scoped<{ available: boolean; why: string; containers: Array<{ name: string; up: boolean; status: string; image: string }> }>("/api/containers", "containers"),
       scoped<{ ok: boolean; note?: string; roles?: Record<string, Record<string, string>>; frameworks?: Record<string, unknown>; images?: Record<string, string | boolean>; image_models?: string[] }>("/api/brain", "brain"),
@@ -960,14 +1031,8 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       paintOwnerTelegram(ownerRow, ownerTelegram);
       ownerRow.hidden = false;
     }
-    if (!boxes || !boxes.available) {
-      details.innerHTML = `<p class="muted" id="sys-note" style="padding:0 14px"></p>` +
-        (closed.has("containers")
-          ? notGiven("Система")
-          : `<div class="empty">${esc(boxes?.why || "управление контейнерами рядом с этим каналом не объявлено")}</div>`);
-      return;
-    }
-    const containers = boxes.containers.filter(c => c.name !== "praxis-owner-telegram");
+    ownerRow.closest<HTMLDetailsElement>('details')!.hidden=ownerRow.hidden;
+    const containers = (boxes?.available ? boxes.containers : []).filter(c => c.name !== "praxis-owner-telegram");
     const rows = containers
       .map(
         (c) => `<div class="task-row" data-box="${esc(c.name)}">
@@ -1028,12 +1093,13 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       ${field("Фон", imageSelect("background", [["opaque", "Обычный"], ["transparent", "Прозрачный"], ["auto", "Автоматически"]]))}
       <div class="actions"><button type="button" class="chip" data-brain-apply="images">Применить</button></div>
     </div>` : "";
-    details.innerHTML =
-      `<div class="screen-title">Контейнеры <span class="n">${containers.length}</span></div>${rows}` +
-      `<p class="muted" style="padding:0 14px">Идёт мимо агента: перезапуск нужен тогда, когда он не отвечает.</p>` +
-      `<div class="screen-title">Мозг</div>${brainRows}${imageRows}` +
-      `<p class="muted" id="sys-note" style="padding:0 14px"></p>` +
-      `<pre class="mono" id="sys-log" style="padding:0 14px;white-space:pre-wrap;overflow:auto;max-height:50vh" hidden></pre>`;
+    details.querySelector('[data-containers]')!.innerHTML=rows||(
+      closed.has("containers")?notGiven("Контейнеры"):`<div class="empty">${esc(boxes?.why||"Список контейнеров недоступен")}</div>`);
+    details.querySelector('[data-thinking]')!.innerHTML=brainRows;
+    details.querySelector('[data-images]')!.innerHTML=imageRows||'<div class="empty">Настройки изображений недоступны</div>';
+    details.querySelector('[data-hint="images"]')!.textContent=brain?.ok ? (imageConfig.enabled?imageValue('model'):'Генерация выключена'):'Нет данных';
+    const current=brain?.roles?.main?.model||Object.values(brain?.roles||{})[0]?.model;
+    if(current)details.querySelector('[data-hint="thinking"]')!.textContent=current;
   }
 
   async function renderTasks(guard: () => boolean = () => tab === "tasks") {
@@ -1111,7 +1177,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
   function openDialog(kind:'settings',title:string) {
     const opening=++sheetEpoch;clearTimeout(sheetCloseTimer);
     dialogFocus=document.activeElement instanceof HTMLElement?document.activeElement:null;
-    nowView?.stop();sheetKind=kind;sheet.classList.add('phone-dialog');
+    forgeView?.pause();nowView?.stop();sheetKind=kind;sheet.classList.add('phone-dialog');
     sheet.setAttribute('role','dialog');sheet.setAttribute('aria-modal','true');sheet.setAttribute('aria-label',title);
     sheetHead.replaceChildren(el('span','',title));
     const close=el('button','phone-dialog-close','×') as HTMLButtonElement;close.type='button';close.setAttribute('aria-label','Закрыть '+title.toLowerCase());close.addEventListener('click',closeSheet);sheetHead.append(close);
@@ -1119,12 +1185,16 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
   }
   function openSettings() {
     openDialog('settings','Настройки');
-    if(!settingsRoot){settingsRoot=el('div');phoneSettings(settingsRoot,settingsRequest,()=>{closeSheet();showTab("system")})}
+    if(!settingsRoot){settingsRoot=el('div');phoneSettings(settingsRoot,settingsRequest,(voice)=>{
+      closeSheet();showTab("system");
+      const section=screen.querySelector<HTMLDetailsElement>('#praxis-voice-group');
+      if(voice&&section){section.open=true;section.scrollIntoView({block:"start"});}
+    })}
     sheetBody.replaceChildren(settingsRoot);
   }
   function openSheet() {
     const opening=++sheetEpoch;clearTimeout(sheetCloseTimer);
-    nowView?.stop();sheet.classList.remove('phone-dialog');sheet.removeAttribute('aria-modal');sheet.removeAttribute('role');
+    forgeView?.pause();nowView?.stop();sheet.classList.remove('phone-dialog');sheet.removeAttribute('aria-modal');sheet.removeAttribute('role');
     sheetKind = "more";
     veil.hidden = false;
     sheet.hidden = false;
@@ -1154,6 +1224,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     }, 220);
     opts.onSheet?.(false);
     if(tab==='now'&&running&&!document.hidden)nowView?.start();
+    if(running&&!document.hidden)forgeView?.resume();
   }
   veil.addEventListener("click", () => { if(sheetKind==='more')closeSheet(); });
   root.addEventListener('keydown',event=>{
@@ -1380,6 +1451,9 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
   }
 
   function accessLost() {
+    disposePraxisControl?.();disposePraxisControl=undefined;
+    if(tab==='system'){++systemEpoch;screen.replaceChildren()}
+    forgeView?.close(); forgeView = undefined;
     nowView?.stop();
     running = false;
     clearTimeout(feedTimer);
@@ -1399,6 +1473,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
   function enter() {
     pairBox.hidden = true;
     running = true;
+    if(tab==='system'&&!disposePraxisControl)showTab('system');
     liveTries = 0;
     openLive();
     stateDelay = STATE_MIN;
@@ -1408,6 +1483,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
       paintTop();
       void loadRooms();
       if(tab==='now')showTab("now");
+      else if(tab==='tasks' && !forgeView)showTab('tasks');
     });
   }
 
@@ -1459,6 +1535,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      forgeView?.pause();
       nowView?.stop();
       clearTimeout(feedTimer);
       clearTimeout(stateTimer);
@@ -1471,6 +1548,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
     openLive();
     bumpState();
     void tickRuns();
+    if (!sheetKind) forgeView?.resume();
     if (tab === "now") void renderNow();
     bumpFeed();
   });
@@ -1485,6 +1563,7 @@ export function mountPhone(root: HTMLElement, opts: PhoneOptions): PhoneApp {
         closeSheet();
         return true;
       }
+      if (forgeView?.back()) return true;
       if (tab === "chats" && room) {
         room = "";
         composer.hidden = true;

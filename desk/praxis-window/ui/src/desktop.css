@@ -1,0 +1,140 @@
+/* Colours, rail, controls and composition from Hélène 3.5.1, claude-layout.css.
+   Native Windows buttons occupy the first 46px of the rightmost column. */
+:root, :root[data-theme="light"] {
+  --paper: var(--u-paper-day, #f8f7f4);
+  --surface: #fdfcf9; --surface-2: #f0ede7;
+  --ink: #28251f; --ink-2: #514b42; --ink-3: #70675b; --muted: #6f665b;
+  --accent: var(--u-accent-day,#a7512e); --accent-ink: #fff;
+  --ok: #46734a; --err: #a44635;
+}
+:root[data-theme="dark"] {
+  --paper: var(--u-paper-night, #201e1b); --surface: #292622; --surface-2: #332f29;
+  --ink: #eee9e1; --ink-2: #d0c7ba; --ink-3: #b4a89b; --muted: #b4a89b;
+  --accent: var(--u-accent-night,#e59b79); --accent-ink: #28251f;
+  --ok: #91b895; --err: #e5927f;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: var(--u-paper-night, #201e1b); --surface: #292622; --surface-2: #332f29;
+    --ink: #eee9e1; --ink-2: #d0c7ba; --ink-3: #b4a89b; --muted: #b4a89b;
+    --accent: var(--u-accent-night,#e59b79); --accent-ink: #28251f;
+    --ok: #91b895; --err: #e5927f;
+  }
+}
+:root, :root[data-theme] {
+  --ground: var(--paper); --panel: var(--paper); --terra: var(--u-terra,#d97757);
+  --accent-soft: color-mix(in srgb, var(--terra) 13%, transparent);
+  --line: color-mix(in srgb, var(--ink) 11%, transparent);
+  --line-strong: color-mix(in srgb, var(--ink) 21%, transparent);
+  --line-ink: color-mix(in srgb, var(--ink) 16%, var(--paper));
+  --ctrl-hover: color-mix(in srgb, var(--ink) 6%, transparent);
+  --gust: color-mix(in srgb, var(--ink) 4%, transparent);
+  --shadow: 0 3px 16px rgb(40 37 31 / 4%); --grain: 0;
+  --hand: var(--sans);
+}
+body, #app.window { background:var(--paper); color:var(--ink); }
+#app.window {
+  --hand-line:0; --head-h:55px; --side-w:340px; --t-body:14px; --t-lead:16px;
+  --t-h1:28px; --t-h2:21px; --t-h3:17px; --t-h4:16px; font:14px/1.5 var(--sans);
+}
+#app.window [hidden] {display:none !important}
+#app.window button { -webkit-app-region: no-drag; cursor:pointer }
+#app.window button:disabled {cursor:default}
+#app.window :focus-visible {outline:2px solid var(--accent); outline-offset:-2px}
+.line-icon {width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex:none}
+#rail {padding:0 11px 10px; overflow:hidden}
+#rail .rail-sign {display:flex;gap:8px;align-items:center;padding:0 9px;height:var(--head-h);flex:none;font:600 16px/1 var(--sans);letter-spacing:-.03em}
+.rail-sign svg {width:26px; height:26px; color:var(--accent)}
+.new-letter {display:flex;gap:10px;align-items:center;background:var(--surface);border:1px solid var(--line-strong);
+  padding:0 12px;border-radius:10px;min-height:39px;margin:4px 0 14px;font:500 13.5px var(--sans);color:var(--ink);box-shadow:0 1px 3px #28251f08}
+.new-letter:hover {background:var(--surface-2)}
+.rail-scroll {flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-app-region:no-drag}
+#rail .rail-item {min-height:36px;font-size:14px;gap:11px}
+#rail .rail-item svg {width:18px;height:18px}
+#rail .rail-item[aria-current=page] {color:var(--ink);background:var(--accent-soft)}
+#rail .rail-item[aria-current=page] svg {color:var(--accent)}
+#rail .rail-item kbd {position:absolute;right:8px;background:var(--paper);padding:2px 4px;border-radius:4px;color:var(--ink-3)}
+#rail .rail-item {position:relative}
+.rail-foot {border-top:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1fr) 38px;align-items:center}
+#rail-build, #rail-theme-label {display:none}
+#rail-theme {justify-content:center;padding:6px}
+#rail-state {grid-column:1/-1;align-items:center;padding:4px 11px 8px;font-size:12px;line-height:1.5;-webkit-app-region:no-drag}
+#rail-phrase {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#rail-state .state-dot {margin:0;flex:none}
+#rail-library {margin:16px 0 12px;padding-top:12px;border-top:1px solid var(--line)}
+.rail-label {font:500 12px/1.5 var(--sans);padding:2px 12px 6px;color:var(--ink-3)}
+#rail-context {display:none}
+#app[data-view=chats] #rail-context {order:1;display:flex;flex:1; min-height:120px}
+#app[data-view=chats] .rail-scroll {display:flex;flex-direction:column}
+#app[data-view=chats] #rail-library {order:0;margin:2px 0 6px;border:0;padding:0}
+#app[data-view=chats] #rail-library > :not([data-view=files],[data-dir="memory/people"]) {display:none}
+#rail .chat-side {border:0;flex:1;min-width:0;padding:10px 0 0;overflow:hidden;border-top:1px solid var(--line);margin-top:10px}
+#rail .chat-list {min-height:0;overflow:auto}
+#rail .chat-list .room {flex:none;display:flex;align-items:center;min-height:35px;padding:7px 9px;border:0;color:var(--ink-2);background:none;gap:8px}
+#rail .room:hover {background:var(--ctrl-hover)}
+#rail .room[aria-current=true] {background:var(--accent-soft);color:var(--ink)}
+#rail .room .room-name {font:400 13.5px/1.35 var(--sans);letter-spacing:0;-webkit-text-stroke:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#rail .room-count {font-size:11px;flex:none;padding:0}
+#rail .room .dot {width:6px;height:6px;flex:none}
+#app.window .top {display:flex;align-items:center;gap:10px;padding-left:12px}
+#app.window .top-title, .side-title, .chat-head .chat-title {font:550 15px/1.45 var(--sans);letter-spacing:0}
+#top-kicker {display:none}
+#app.window .top-tools>div {display:flex;align-items:center;gap:8px}
+#app.window:not(.rail-collapsed) .write-now {display:none}
+#app.window .side-head {padding-left:18px}
+#app.window .view-host:is([data-view=now],[data-view=tasks],[data-view=wakes],[data-view=system]) {width:100%;max-width:1320px;margin-inline:auto;padding-top:24px}
+#app.window .section-title,#app.window .card>h3,.now-usage .usage-summary-title {font-weight:550;letter-spacing:-.01em}
+#app.window .card {box-shadow:none;border:1px solid var(--line);border-radius:13px}
+#app.window .now-phrase, #app.window .wake-when {font:500 clamp(22px,2vw,32px)/1.25 var(--sans);letter-spacing:-.035em}
+.now-head {padding:4px 0 17px}
+.now-facts {gap:8px;margin-top:12px}
+.now-facts .pill {padding:0 11px 0 0;background:none;border:none;border-radius:0;border-right:1px solid var(--line-strong);color:var(--ink-3);font:13px/1.45 var(--sans)}
+.now-facts .pill:last-child {border:0}
+#app .now-usage .usage-summary {padding:18px 22px;background:var(--surface);border:1px solid var(--line);border-radius:14px}
+#app .now-actions .phone-actions {padding-top:20px}
+#app.window .chat-columns {grid-template-columns:minmax(0,1fr)}
+#app .chat-head {min-height:44px;padding:10px 28px;border:0}
+#app .chat-feed {padding:8px max(26px,calc((100% - 760px)/2)) 24px}
+#app .chat-feed .msg {max-width:100%;font-size:16px;display:block;border:0;background:transparent;box-shadow:none;padding:0;margin:16px 0 26px}
+#app .chat-feed .msg.from-owner {width:fit-content;margin-left:auto;max-width:86%}
+#app .chat-feed .msg.from-owner .msg-body {background:var(--surface);border:1px solid var(--line);padding:11px 16px;border-radius:15px 15px 3px 15px}
+#app .chat-feed .msg-head {margin:0 0 5px;color:var(--ink-3)}
+#app .chat-feed .msg.from-owner .msg-head {justify-content:flex-end}
+#app .chat-feed .who-hand {font:500 12px var(--sans);letter-spacing:0}
+#app .chat-feed .msg-body {font:400 16px/1.65 var(--sans);color:var(--ink)}
+#app .chat-turns {padding-inline:max(26px,calc((100% - 760px)/2));border:0}
+#app .chat-composer {position:static;padding:9px max(22px,calc((100% - 760px)/2)) 24px;background:none;border:none;box-shadow:none}
+#app .chat-composer .composer-row {display:flex;align-items:center;gap:12px;padding:8px 12px 8px 18px;border:1px solid var(--line-strong);border-radius:21px;background:var(--surface);box-shadow:0 2px var(--line-strong)}
+#app .chat-composer .composer-row:focus-within {border-color:var(--ink-3)}
+#app.window .chat-composer textarea:focus-visible {outline:0}
+#app .chat-composer textarea {flex:1;min-width:0;border:0;box-shadow:none;outline:none;background:none;padding:9px 0;font:16px/1.4 var(--sans);resize:none}
+#app .chat-composer button.send {width:33px;height:33px;border-radius:50%;background:var(--terra);color:#271c16;border:none;flex:none}
+@media(max-width:860px){
+  #app.window {--rail-w:188px;--pad-x:14px}
+  #rail .rail-item {font-size:13px;gap:7px}
+  .new-letter {font-size:12px;gap:6px;padding-left:8px}
+  .cards,.grid2,.sys-grid {grid-template-columns:minmax(0,1fr)}
+}
+@media(prefers-reduced-motion:reduce){#app.window *,#app.window{animation:none!important;transition:none!important}}
+
+#app.window .now-usage .card:has(.usage-summary) {border:0;background:none}
+#app .side-body .phone-agents {display:none}
+#app.window .chat-list .room {font-family:var(--sans)}
+#app .chat-menu {margin-right:8px}
+#app[data-view=chats] .chat-head {display:none}
+#app .chat-feed {padding-top:24px}
+#app .chat-composer .composer-target:empty {display:none}
+#app.window .chat-composer .composer-row:focus-within {box-shadow:0 1px var(--accent);border-color:var(--accent)}
+#app .rail-scroll .chat-side {min-height:0}
+@media(max-height:690px) {
+  #rail .rail-item {min-height:31px;font-size:13px;padding-block:5px}
+  #rail .rail-sign {height:45px}
+  #rail-library {margin:8px 0;padding-top:6px}
+  #rail .new-letter {margin-bottom:7px}
+}
+
+.window-quick {display:flex;align-items:center;gap:3px;-webkit-app-region:no-drag}
+.window-quick .lib-btn {color:var(--ink-3)}
+#app.window .instruments article.md,#app.window .tasks article.md {font-size:16px;line-height:1.65;overflow-wrap:anywhere}
+#app .chat-feed .msg.agent .msg-body {font-size:max(16px,var(--u-feed-base,16px))}
+@media(max-width:780px){#app .window-quick {display:none}}

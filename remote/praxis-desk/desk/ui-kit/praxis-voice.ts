@@ -34,12 +34,13 @@ async function api<T>(path:string,body?:unknown,signal?:AbortSignal):Promise<T> 
 }
 export { api as praxisAPI };
 
-export function mountVoicePanel(root:HTMLElement):()=>void {
+export function mountVoicePanel(root:HTMLElement, onSelect?:(enabled:boolean)=>Promise<void>, apiRequest=api):()=>void {
   let disposed=false, state:State|undefined, timer:number|undefined, signature='', choosing=false, choiceCancelled=false;
   let preview='', previewVersion=0, sample:File|Blob|undefined, sampleURL='', playingURL='';
   let recorder:MediaRecorder|undefined, stream:MediaStream|undefined, recordTimer:number|undefined;
   let recording=false;
   const aborter=new AbortController();
+  const api=apiRequest;
   root.innerHTML=`<h2 class="screen-title">Голос <span class="muted">XTTS</span></h2>
     <div class="xtts-body"><p class="muted">Какие реплики озвучить, Праксис решает сама. Здесь — её голос.</p>
       <div class="xtts-status" aria-live="polite">Проверяю голосовую службу…</div>
@@ -65,7 +66,7 @@ export function mountVoicePanel(root:HTMLElement):()=>void {
   const updatePower=()=>{
     if(!state)return;
     const button=find<HTMLButtonElement>('[data-power]');
-    button.textContent=choosing?'Отменить выбор':state.enabled?'Приостановить озвучку':'Включить озвучку';
+    button.textContent=choosing?'Отменить выбор':state.enabled?'Приостановить XTTS':'Включить XTTS';
     button.disabled=!state.available||(!state.enabled&&!choosing&&!state.selected_voice);
   };
   function renderVoices(force=false) {
@@ -88,7 +89,7 @@ export function mountVoicePanel(root:HTMLElement):()=>void {
       if(disposed)return;state=result;
       const selected=state.voices.find(v=>v.id===state?.selected_voice);
       find<HTMLElement>('.xtts-status').textContent=!state.available?'Голосовая служба недоступна.':!state.model_ready?'Голосовая модель прогревается…':
-        `${state.enabled?'Озвучка включена':'Озвучка приостановлена'} · ${selected?selected.name:'голос пока не выбран'}. ${state.busy?'Готовится звук.':'Модель готова.'}`;
+        `${state.enabled?'XTTS включён':'XTTS на паузе'} · ${selected?selected.name:'голос пока не выбран'}. ${state.busy?'Готовится звук.':'Модель готова.'}`;
       renderVoices();updatePower();
     } catch(error) {if(!disposed)notice(explain(error),true);}
   }
@@ -133,7 +134,11 @@ export function mountVoicePanel(root:HTMLElement):()=>void {
       const id=uid();const body=voice?{kind:'select',voice_id:voice.id,profile_id:voice.profile_id,model_id:voice.model_id}:
         {kind:'enable'};
       await api('/api/xtts/jobs',{...body,request_id:id,expected_revision:state.selection_revision},aborter.signal);
-      await waitJob(id);notice('Голос выбран. Праксис сможет озвучивать им свои реплики.');
+      await waitJob(id);
+      if(disposed)return;
+      if(choiceCancelled)return;
+      if(onSelect)await onSelect(true);
+      notice('Голос XTTS выбран.');
     } catch(error) {if(!disposed)notice(choiceCancelled?'Озвучка приостановлена.':explain(error),!choiceCancelled);}
     finally {choosing=false;await refresh();updatePower();renderVoices();}
   }
@@ -141,7 +146,8 @@ export function mountVoicePanel(root:HTMLElement):()=>void {
     if(!state)return;
     if(state.enabled||choosing) {
       await api('/api/xtts/enabled',{enabled:false,request_id:uid()},aborter.signal);
-      choiceCancelled=choosing;notice('Озвучка приостановлена. Предпрослушивание доступно.');await refresh();
+      choiceCancelled=choosing;notice('XTTS на паузе. Пробы доступны.');await refresh();
+      await onSelect?.(false);
     } else await select();
   }
   async function remove(voice:Voice) {
@@ -151,6 +157,7 @@ export function mountVoicePanel(root:HTMLElement):()=>void {
     if(active&&state?.enabled)await api('/api/xtts/enabled',{enabled:false,request_id:uid()},aborter.signal);
     const result=await api<Job>(`/api/xtts/voices/${voice.id}/delete`,{request_id:uid()},aborter.signal);
     await waitJob(result.id);notice('Голос и образец удалены.');await refresh();
+    if(active)await onSelect?.(false);
   }
   function setSample(value:File|Blob,label:string) {
     if(value.size>8*1024*1024){notice(errors.reference_too_large,true);return;}

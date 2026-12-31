@@ -935,6 +935,85 @@ class TestLostTaskReaperWakesHer(unittest.TestCase):
         self.assertIn("coding_session(finish)", recap, "рычаги названы")
         self.assertEqual(forge.reconcile_lost_tasks(), 0, "второй раз не будит")
 
+    def _old_review(self):
+        age = forge.TASK_ABANDONED_SEC + 3600
+        parent = self._task('code-12341234', age)
+        d = parent/'reviews'/'review-0123456789abcdef'
+        meta = dict(schema=1, root=str(d), subject_sha256='b' * 64)
+        child = self._task('code-22222222', age, coordinator_task_id=parent.name,
+                           coordinator_review_id=d.name, root=str(d), self_review=meta)
+        unit = child/'agents'/'agent-12345678'
+        forge._atomic_json(d/'record.json', dict(kind='review', task_id=parent.name, id=d.name,
+                           review_task_id=child.name, units=[dict(id=unit.name)], subject_sha256='b' * 64))
+        forge._atomic_json(unit/'request.json', dict(id=unit.name, task_id=child.name, role='reviewer',
+                           root=str(d), self_review=meta, supervisor_pid=12345, supervisor_started_at='T'))
+        self._age_out(parent, age)
+        self._age_out(child, age)
+        return parent, child, unit
+
+    def test_review_activity_counts_but_not_its_lost_label_or_liveness(self):
+        parent, child, unit = self._old_review()
+        with mock.patch.object(forge, '_pid_alive', return_value=True):
+            self.assertEqual(forge.reconcile_lost_tasks(), 0)
+        forge._atomic_json(unit/'result.json', dict(status='done'))
+        self.assertEqual(forge.reconcile_lost_tasks(), 0)
+        self.assertEqual(forge.get(parent.name)['status'], 'active')
+        self._age_out(child, forge.TASK_ABANDONED_SEC + 3600)
+        forge._atomic_json(unit/'liveness.json', dict(state='exited'))
+        self.assertEqual(forge.reconcile_lost_tasks(), 2)
+        self.assertEqual(forge.get(parent.name)['status'], 'lost')
+        self.assertEqual(forge.reconcile_lost_tasks(), 0)
+
+    def test_foreign_critic_does_not_refresh_its_apparent_parent(self):
+        parent, child, unit = self._old_review()
+        forge._save_task(dict(forge.get(child.name), coordinator_task_id='code-99999999'))
+        forge._atomic_json(unit/'result.json', dict(status='done'))
+        self.assertEqual(forge.reconcile_lost_tasks(), 1)
+        self.assertEqual(forge.get(parent.name)['status'], 'lost')
+
+    def test_child_publishes_during_the_idle_check(self):
+        import forge_activity
+        parent, child, unit = self._old_review()
+
+        def finish(path):
+            self.assertEqual(path, unit)
+            forge._atomic_json(unit/'result.json', dict(status='done'))
+            return {'status': 'done'}
+
+        with mock.patch.object(forge, '_unit_state', side_effect=finish):
+            now = time.time()
+            self.assertLess(now - forge_activity.review_trace(parent.name, now), 5)
+
+    def test_merge_and_stand_refresh_only_their_own_coordinator(self):
+        import forge_activity
+        age = forge.TASK_ABANDONED_SEC + 3600
+        parent = self._task('code-12341234', age)
+        d = parent/'reviews'/'merge-0123456789abcdef'
+        meta = dict(schema=1, root=str(d), input_sha256='e' * 64)
+        child = self._task('code-22222222', age, coordinator_task_id=parent.name,
+                           coordinator_review_id=d.name, root=str(d), source_update=meta)
+        stand = self._task('code-33333333', age, coordinator_task_id=parent.name,
+                           coordinator_review_id=d.name, root=str(d/'verification'/'work'))
+        unit = child/'agents'/'agent-12345678'
+        check = stand/'verifications'/'verify-aaaaaaaa'
+        forge._atomic_json(d/'record.json', dict(kind='merge', task_id=parent.name, id=d.name,
+                           merge_task_id=child.name, unit_id=unit.name, input_sha256='e' * 64,
+                           verification=dict(root=forge.get(stand.name)['root'], task_id=stand.name)))
+        forge._atomic_json(unit/'request.json', dict(id=unit.name, task_id=child.name,
+                           root=str(d), source_update=meta))
+        forge._atomic_json(check/'request.json', dict(id=check.name, task_id=stand.name,
+                           root=forge.get(stand.name)['root']))
+        self._age_out(parent, age)
+        for current in (unit, check):
+            self._age_out(child, age)
+            self._age_out(stand, age)
+            forge._atomic_json(current/'result.json', dict(status='done'))
+            self.assertEqual(forge_activity.review_trace(parent.name, time.time()),
+                             (current/'result.json').stat().st_mtime)
+        self._age_out(stand, age)
+        forge._atomic_json(d/'verification'/'report.json', dict(status='passed'))
+        self.assertLess(time.time() - forge_activity.review_trace(parent.name, time.time()), 5)
+
     def test_a_task_that_is_merely_young_is_left_alone(self):
         """Граница: 10 минут не дотянув до порога — это не брошенная задача."""
         self._task("code-fresh", forge.TASK_ABANDONED_SEC - 600)

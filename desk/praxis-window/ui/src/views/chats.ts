@@ -7,7 +7,7 @@ import { artifactCaption, mediaDescriptor, mountPaperMedia, paperMediaHTML } fro
 import { mountActionSteps, type RunDetail } from "../../../ui-kit/window/panel";
 import { toast } from "../../../ui-kit/dom";
 import { esc, fmtDay, fmtTime, fmtTs, md } from "../../../ui-kit/text";
-import { agentState, AGENT, artifactUrl, el, gate, listToggle, why } from "../core";
+import { agentState, AGENT, artifactUrl, el, gate, why } from "../core";
 
 setAudioPlayer(() => import("wavesurfer.js").then((module) => module.default));
 
@@ -21,7 +21,13 @@ interface Turn { run_id: string; ts?: number; kind?: string; run_label?: string;
 const WINDOW = "window";
 const windowish = (key: string) => key === WINDOW || key === "pult" || /^window-[0-9a-f]{8}$/.test(key);
 const TICK = 6000;             // так же часто, как её телефон перечитывает ленту
+let selectRoom: ((key: string) => void) | undefined;
 let wanted = "";               // комната, которую попросили открыть извне
+
+export function wake() {
+  const active = document.querySelector(".chat-title");
+  if (active) document.getElementById("top-title")!.textContent = active.textContent;
+}
 
 export function mount(root: HTMLElement): void {
   // Её канал через ворота раздела: скрытый раздел не опрашивает сервер, показанный — перечитывает сразу.
@@ -36,14 +42,12 @@ export function mount(root: HTMLElement): void {
   search.autocomplete = "off";
   search.setAttribute("aria-label", "Найти комнату");
   const columns = el("div", "chat-columns");
-  // Список комнат сворачивается кнопкой; открытая комната остаётся открытой.
-  const listButton = listToggle("praxis.window.chatList", "список комнат", columns);
   const heading = el("header", "chat-head");
   const headMain = el("div", "chat-head-main");
   const title = el("h2", "chat-title");
   const meta = el("p", "muted chat-meta");
   headMain.append(title, meta);
-  heading.append(listButton, headMain);
+  heading.append(headMain);
   const feed = el("div", "chat-feed feed-in");
   feed.setAttribute("role", "log");
   feed.setAttribute("aria-label", "Переписка");
@@ -65,7 +69,8 @@ export function mount(root: HTMLElement): void {
   roomBox.append(heading, feed, turnsBox, composer);
   const side = el("aside", "chat-side");
   side.append(search, list);
-  columns.append(side, roomBox);
+  document.getElementById("rail-context")!.append(side);
+  columns.append(roomBox);
   root.append(columns);
 
   mountPaperMedia(roomBox, {
@@ -136,7 +141,7 @@ export function mount(root: HTMLElement): void {
       const sender = m.outgoing ? AGENT : system ? AGENT : m.sender_name || "?";
       const showName = !m.outgoing && !system && !here && sender !== state?.owner;
       const own = !m.outgoing && !system && showName;
-      const cls = own ? "own" : system ? "system" + (m.kind === "silence" ? " silence" : "") : m.outgoing ? "agent" : "";
+      const cls = here && !system && !m.outgoing ? "from-owner" : own ? "own" : system ? "system" + (m.kind === "silence" ? " silence" : "") : m.outgoing ? "agent" : "";
       const topic = m.topic_title && !/__topic__/.test(peer) ? ` <span class="badge">${esc(m.topic_title)}</span>` : "";
       const head = m.outgoing
         ? `<span class="who-hand">${esc(AGENT)}</span><span>${fmtTime(m.timestamp)}</span>`
@@ -214,6 +219,7 @@ export function mount(root: HTMLElement): void {
     delete turnsBox.dataset.signature;
     turnsBox.replaceChildren();
     title.textContent = roomName;
+    if (!root.hidden) wake();
     meta.textContent = key === WINDOW ? "Комната окна: здесь она читает то, что написали вы." : "";
     syncComposer();
     paintList();
@@ -243,8 +249,7 @@ export function mount(root: HTMLElement): void {
   });
   say.addEventListener("input", () => { say.style.height = "auto"; say.style.height = Math.min(say.scrollHeight, 160) + "px"; });
   search.addEventListener("input", paintList);
-  // Список открыли кнопкой — искать по нему можно сразу.
-  listButton.addEventListener("click", () => { if (!columns.classList.contains("no-list")) search.focus({ preventScroll: true }); });
+  selectRoom = key => void open(key);
 
   title.textContent = roomName;
   syncComposer();
@@ -270,6 +275,5 @@ async function apiBytes(url: string): Promise<Blob> {
 export function focus(intent: unknown): void {
   const key = intent && typeof intent === "object" ? String((intent as { room?: unknown }).room || "") : "";
   if (!key) return;
-  const button = document.querySelector<HTMLElement>(`#view .chat-list .room[data-key="${CSS.escape(key)}"]`);
-  if (button) button.click();
+  if (selectRoom) selectRoom(key); else wanted = key;
 }

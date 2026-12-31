@@ -29,10 +29,11 @@ Praxis is not only on the server.
 
 ## Build and check
 
-`npm ci` and `npm run build` separately in `desk/miniapp` and `desk/mobile`. The deployed
-bundles then get the Fish voice extension applied to each output with
-[`praxis/fish_miniapp_patch.py`](../../praxis/fish_miniapp_patch.py), preserving the PWA
-manifest identity. Backend regressions run from `backend/` as separate processes:
+`npm ci` and `npm run build` separately in `desk/miniapp` and `desk/mobile`. Deploy the
+fresh outputs, preserving the PWA manifest identity. Both include their own Fish panel
+in `ui-kit/phone-speech.ts`. **Do not apply `praxis/fish_miniapp_patch.py` or carry over
+old script tags**: the extension is only for legacy bundles without a provider picker.
+Backend regressions run from `backend/` as separate processes:
 `python -B -m unittest -q test_steps_outcome`, `test_steps_phone_receipts`,
 `test_praxis_phone`, `test_praxis_controls`, `test_forge_snapshot`.
 

@@ -144,6 +144,26 @@ def runner():
         if store is not None:
             import forks_semantic
             forks_semantic.start(store)
+        # The full history has its own lifecycle, independent of Life's disk
+        # mode. It is not started by mailbot, maintenance or schema inspection.
+        mode = os.getenv('PRAXIS_ACTIVITY_RAM')
+        if mode in ('1', 'choice'):
+            import activity_service
+            try:
+                stack.enter_context(activity_service.running(_root().parent, lazy=mode == 'choice'))
+                logging.getLogger('praxis-life').info('Activity SQL ready mode=%s', mode)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logging.getLogger('praxis-life').warning('Activity RAM unavailable (%s)', type(exc).__name__)
+        # Independent legacy grant: don't disable an existing operator's
+        # worker or silently grant it when the RAM catalogue is requested.
+        if store is not None:
+            try:
+                import forks_activity_worker
+                forks_activity_worker.start(store)
+            except Exception as exc:
+                # Optional even for an enrolled profile. Never block runner
+                # admission or print configuration, paths or source material.
+                logging.getLogger('praxis-life').warning('Activity worker unavailable (%s)', type(exc).__name__)
         yield store
 
 

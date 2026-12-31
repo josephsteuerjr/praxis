@@ -102,8 +102,4 @@ const app = mountPhone(document.getElementById("app")!, {
 
 tg?.BackButton.onClick(() => app.back());
 
-import { installLegacyVoiceGroup } from "../../ui-kit/praxis-voice";
 import "../../ui-kit/praxis-voice.css";
-installLegacyVoiceGroup();
-import { installXTTSServiceControls } from '../../ui-kit/praxis-service';
-installXTTSServiceControls();

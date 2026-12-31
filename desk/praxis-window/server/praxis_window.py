@@ -3,16 +3,16 @@
 Read-only. Everything here comes from records the harness already wrote — the
 run's event journal, its context and recap, and a fixed list of state journals
 under memory/.state. Nothing is used for a decision and nothing is written.
-A paired phone never reaches these routes: they are not in the device list of
-the channel, so only the owner key opens them. Journals that hold contact
+Only the owner reaches /api/window. A paired device uses its existing run
+result scope for a filtered reading view. Journals that hold contact
 lists, credentials or device state are deliberately not in the list.
 """
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import os
+import re
 import stat
 from functools import lru_cache
 from pathlib import Path
@@ -21,7 +21,6 @@ from . import readers
 
 _EVENTS = 8000                      # newest events of a run that are examined
 _EVENT_BYTES = 64 * 1024 * 1024
-_FRAME_MAX = 12 * 1024 * 1024       # a recorded model input larger than this is reported, not read
 _DOC_MAX = 400_000
 _TEXT = 600                         # longest string carried out of a journal row or an event
 _ITEMS = 40                         # longest list carried out whole
@@ -273,7 +272,7 @@ def timeline(run_id):
             order.append(call_id)
         if kind == "model_started":
             call.update(at=at, seq=seq, role=row.get("role"), messages=row.get("message_count"), tools=row.get("tool_count"))
-        elif kind == "model_input":
+        elif kind in ("model_input", "model_input_fallback"):
             call["input"] = _ref(row)
             call["frame"] = _frame_meta(row.get("metadata"))
         elif kind == "model_preparation_timing":
@@ -311,40 +310,116 @@ def timeline(run_id):
     }
 
 
+def _natural(value):
+    return type(value) is int and 0 <= value <= 2**53 - 1
+
+
+def _frame_head(run_id, folder, manifest):
+    """Latest model attempt of this run only. A missing input never borrows a previous one."""
+    out = {"state": "live", "run": run_id, "seq": manifest.get("event_seq")}
+    lines = readers.tail_lines(folder / "events.jsonl", 512, max_bytes=2 * 1024 * 1024)
+    if not lines:
+        return {"state": "unknown"}
+    events = []
+    for line in reversed(lines):
+        row = json.loads(line)
+        if not isinstance(row, dict) or row.get("run_id") != run_id:
+            return {"state": "unknown"}
+        if not events and row.get("seq") != out["seq"]:
+            return {"state": "changing"}
+        if row.get("kind") == "status_changed":
+            if row.get("to_status") != "running":
+                return {"state": "changing"}
+            break   # never reach across a pause or resume
+        events.append(row)
+    last = next((r for r in events if r.get("kind") in {
+        "model_started", "model_input", "model_progress", "model_failed",
+        "model_completed", "model_input_fallback", "model_output"}), None)
+    if not last:
+        return out
+    cid = last.get("call_id")
+    if not isinstance(cid, str) or not re.fullmatch(r"model-[a-f0-9]{32}", cid):
+        return {"state": "unknown"}
+    # model_input can precede model_started. Count only records of the same call.
+    rows = {}
+    for row in events:
+        if row.get("call_id") == cid:
+            rows.setdefault(row.get("kind"), row)
+    started = rows.get("model_started") or {}
+    source = rows.get("model_input_fallback") or rows.get("model_input") or {}
+    ref = source.get("result") or {}
+    end = rows.get("model_completed") or {}
+    meta = source.get("metadata") or {}
+    continuation = meta.get("frame_continuation") or {}
+    point = (started or source or last).get("at")
+    if point:
+        out["at"] = dt.datetime.fromisoformat(point).isoformat()
+    out.update(call=cid, stage="failed" if "model_failed" in rows else "completed" if end
+               else "generating" if started else "preparing",
+               input=bool(source and ref.get("run_id") == run_id and ref.get("result_id")),
+               fallback="model_input_fallback" in rows)
+    for key, value in (("messages", started.get("message_count")), ("tools", started.get("tool_count")),
+                       ("bytes", ref.get("size")), ("reused", continuation.get("reused_messages")),
+                       ("history", continuation.get("history_messages"))):
+        if _natural(value):
+            out[key] = value
+    usage = end.get("usage") or {}
+    out["usage"] = {k: usage[k] for k in ("in", "out", "cache_read") if _natural(usage.get(k))}
+    progress = _generation((rows.get("model_progress") or {}).get("metrics")) or {}
+    if not end and "argument_bytes" in progress:
+        out["argument_bytes"] = progress["argument_bytes"]
+    return out
+
+
+def live_frame():
+    """No texts, tool arguments, raw metadata, raw errors or historical fallbacks."""
+    try:
+        runner = readers.reader_status()
+        if runner["ever"]:
+            if not runner["alive"]:
+                return {"state": "unknown"}
+            if not runner["busy"] or runner["run"] == "sleep":
+                return {"state": "idle"}
+            run_id = runner["run"]
+        else:
+            # Praxis usually has no desk_inbox heartbeat. Use the same work
+            # manifests as its live step list, and exclude operator probes.
+            now = dt.datetime.now(dt.timezone.utc)
+            active = []
+            for item in readers.list_runs(40, with_titles=False, audience="work"):
+                if item["status"] != "running" or item.get("terminal_status"):
+                    continue
+                updated = dt.datetime.fromisoformat(item["updated_at"])
+                if -5 <= (now - updated).total_seconds() < 600:
+                    active.append((updated, item["id"]))
+            if not active:
+                return {"state": "idle"}
+            run_id = max(active)[1]
+        folder = readers.run_dir(run_id)
+        if folder is None or folder.resolve() != folder.absolute():
+            return {"state": "unknown"}
+        path = folder / "manifest.json"
+        if path.is_symlink() or (folder / "events.jsonl").is_symlink():
+            return {"state": "unknown"}
+        before = path.stat()
+        manifest = readers._load_json(path)
+        ctx = manifest.get("context") or {}
+        if (ctx.get("run_id") != run_id or readers._operator(ctx) or not _natural(manifest.get("event_seq"))
+                or manifest.get("status") != "running" or (manifest.get("terminal") or {}).get("status")):
+            return {"state": "changing"}
+        value = _frame_head(run_id, folder, manifest)
+        after = path.stat()
+        if (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
+            return {"state": "changing"}
+        return value
+    except (ValueError, TypeError, OSError, KeyError, OverflowError, RecursionError, AttributeError):
+        return {"state": "unknown"}
+
+
 def frame(run_id, call_id):
-    """The exact input a model call received, verified against the digest the harness recorded."""
-    folder = readers.run_dir(run_id)
-    if folder is None or not call_id:
-        return None
-    for row in _rows(folder):
-        if row.get("kind") == "model_input" and row.get("call_id") == call_id:
-            break
-    else:
-        return None
-    ref = row.get("result") if isinstance(row.get("result"), dict) else {}
-    path = readers._result_file(folder, ref)
-    out = {"call_id": call_id, "at": row.get("at"), "result_id": str(ref.get("result_id") or ""),
-           "recorded_bytes": ref.get("size"), "sha256": ref.get("sha256"), "frame": _frame_meta(row.get("metadata"))}
-    if path is None:
-        return {**out, "available": False, "reason": "missing"}
-    try:
-        if path.stat().st_size > _FRAME_MAX:
-            return {**out, "available": False, "reason": "large"}
-        raw = path.read_bytes()
-    except OSError:
-        return {**out, "available": False, "reason": "unreadable"}
-    out["bytes"] = len(raw)
-    out["verified"] = hashlib.sha256(raw).hexdigest() == ref.get("sha256")
-    if not out["verified"]:
-        return {**out, "available": False, "reason": "integrity"}
-    try:
-        data = json.loads(raw)
-    except (UnicodeDecodeError, ValueError):
-        return {**out, "available": False, "reason": "format"}
-    if not (isinstance(data, dict) and isinstance(data.get("messages"), list)):
-        return {**out, "available": False, "reason": "format"}
-    return {**out, "available": True, "system": data.get("system"), "messages": data["messages"],
-            "tools": data.get("tools") if isinstance(data.get("tools"), list) else []}
+    """Legacy owner endpoint. Prefer the replacement if this call was revised before dispatch."""
+    from . import request_reader
+    return request_reader.read(run_id, call_id, False, legacy=True)
 
 
 def document(run_id, name):
@@ -364,7 +439,8 @@ def document(run_id, name):
 # ------------------------------------------------------------------ routes
 
 def routes(Route):
-    """Five owner-only reads, added to the channel's one route table."""
+    """Owner-only reads, added to the channel's one route table."""
+    from . import window_files, request_reader
     import asyncio
     from aiohttp import web
 
@@ -389,6 +465,9 @@ def routes(Route):
     async def timeline_route(call):
         return await one(call, lambda: timeline(call.match["run_id"]), "нет такого хода")
 
+    async def live_route(call):
+        return await asyncio.to_thread(live_frame)
+
     async def frame_route(call):
         return await one(call, lambda: frame(call.match["run_id"], call.query.get("call") or ""),
                          "нет записи входа для этого вызова")
@@ -397,9 +476,10 @@ def routes(Route):
         return await one(call, lambda: document(call.match["run_id"], call.match["name"]), "нет такого документа")
 
     return (
+        Route("GET", "/api/window/live-frame", live_route, private=True),
         Route("GET", "/api/window/journals", journals_route),
         Route("GET", "/api/window/journal/{name}", journal_route),
         Route("GET", "/api/window/run/{run_id}", timeline_route),
-        Route("GET", "/api/window/run/{run_id}/frame", frame_route),
+        Route("GET", "/api/window/run/{run_id}/frame", frame_route, private=True),
         Route("GET", "/api/window/run/{run_id}/doc/{name}", document_route),
-    )
+    ) + window_files.routes(Route) + request_reader.routes(Route, live_frame)

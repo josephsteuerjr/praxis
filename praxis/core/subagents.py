@@ -216,13 +216,22 @@ def _mark(payload: dict) -> str:
     return "⚡" if payload.get("priority") == "urgent" else "•"
 
 
-def _unit_line(payload: dict) -> str:
-    if payload.get('schema')=='praxis.forge-review-result.v1':
+def review_line(payload: dict) -> str:
+    if (payload.get('schema') == 'praxis.forge-review-result.v1' or
+            payload.get('schema') == 'praxis.linked-result.v1' and payload.get('role') == 'review'):
+        hint = (" При insufficient проверь и review_leads: замечание можно воспроизвести "
+                "до повтора ревью. Заметки не доказывают дефект." if payload.get('verdict') == 'insufficient' else '')
         return (f"{_mark(payload)} Независимое ревью {payload.get('review_id')} задачи {payload.get('task_id')}: "
                 f"{payload.get('verdict')}; exact subject {payload.get('subject_sha256')}. "
                 "Полные отдельные отчёты: coding_review(action='status', task_id='"
                 +str(payload.get('task_id'))+"', review_id='"+str(payload.get('review_id'))+
-                "'). Это наблюдаемый результат критиков, не авторское принятие и не разрешение на деплой.")
+                "'). Это наблюдаемый результат критиков, не авторское принятие и не разрешение на деплой." + hint)
+    return ''
+
+
+def _unit_line(payload: dict) -> str:
+    if review := review_line(payload):
+        return review
     status = str(payload.get("status") or "")
     role = str(payload.get("role") or "")
     # `lost` у юнита — супервизор умер, не оставив result.json. Контракт кладёт это в

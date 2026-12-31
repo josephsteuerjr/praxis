@@ -180,13 +180,22 @@ beyond that frozen desktop code.
 
 ## Current cloud Praxis mirror
 
-`praxis/` mirrors 1092 selected files from the running server mount at
-`e2acfc6cacd26a2b3e69057eee397f0800673359` on 28 December 2026 UTC.
-[CORE-SOURCE.json](CORE-SOURCE.json) records source and mirror hashes, executable
-modes, line endings, anonymized comments and retained desktop additions.
-The snapshot excludes private state, runtime gitlinks, unpublished proposals
-and the server's Git history. The frame counter now distinguishes the hot Life selection from grouped history blocks.
-Use `v3.8.1` to reproduce the corresponding desktop packages, not `main`.
+31 December 2026 UTC. [The core manifest](CORE-SOURCE.json) binds 1133 selected
+files at `be1823d36e30ab5fa0a5e87023d387df4061ec5c`. The main process and
+[mailroom bot](praxis/mailroom_bot.py) share the same source mount. The mail bot
+entry file was already current. This snapshot includes Forge review changes,
+commitments, activity queries and the Codex speech client. Private state, identity,
+operator settings and history are excluded. The manifest distinguishes server
+bytes, normalized or anonymized mirror bytes and retained desktop additions.
+
+[Cloud Relay](praxis/relay/) now publishes the largest advertised positive window
+in `context_length` and `meta.n_ctx_train`, keeping both original Codex fields.
+[Deployment binding](RELAY-SOURCE.json). This is separate from the desktop relay.
+
+[Desk](remote/praxis-desk/SOURCE.json) includes the phone source and points to
+[the window](desk/praxis-window/). The [Atlanta overlay](remote/praxis-atlanta/)
+can be built from `praxis/` without changing that base. Use LF source bytes for
+its checksum checks. Use `v3.10.0`, not `main`, to reproduce the desktop release.
 
 ## Historical desk and desktop bindings from 30 November 2026
 

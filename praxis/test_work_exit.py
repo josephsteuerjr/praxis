@@ -38,6 +38,119 @@ def tick():
     asyncio.run(work_dispatch.tick(runner))
 
 
+def test_register_before_promise_and_return_after_restart(bench, monkeypatch):
+    configure(monkeypatch)
+    channel = agent.ChannelContext(chat_id='555', principal_id=555, is_dm=True, owner=False,
+                                   known=False, origin_message_id=88, origin_text='Проверишь архив?')
+    frames, wire, diary = [], [], []
+    def model(*a, **kw):
+        frames.append((str(kw['system']), str(kw['messages'][-1]), {t.get('name') for t in kw['tools']}))
+        if len(frames) == 1:
+            return _tool('work', 'accept-1', action='accept', goal='Проверить архив',
+                         next_move='Сверить дерево, ответить в чат 555', wait_for='ready', report_required=False)
+        if len(frames) == 2:
+            return _tool('reply', 'answer', text='Сверю дерево.')
+        if len(frames) == 3:
+            return _tool('end_turn', 'close', outcome='done')
+        if len(frames) == 4:
+            wid = run_context.current_run().work_id
+            return _tool('work', 'resolve', action='finish', work_id=wid,
+                         revision=work_store.card(wid)['revision'], evidence='Дерево сверено')
+        return _tool('end_turn', 'close-window', outcome='done')
+    def send(chat, text, parent):
+        wire.append((chat, text))
+        return 'Отправила: message_id=89'
+    monkeypatch.setitem(agent._TELETHON, 'reply', send)
+    monkeypatch.setattr(agent, 'tool_journal', lambda text, **kw: diary.append(text))
+    monkeypatch.setattr(agent.llm, 'chat', model)
+    turn = agent.voice_turn_envelope('555', channel.origin_text, 'Сосед', ctx=channel)
+    assert bench.context(turn.run_id).scope == 'unknown'
+    assert not turn.failed and len(frames) == 3
+    assert 'ДО ОБЕЩАНИЯ' in frames[0][0] and 'без автоотчёта' in frames[0][0]
+    assert 'work' in frames[0][2] and channel.origin_text in frames[0][1]
+    wid, = work_store.task_ids()
+    assert wid in frames[1][1] and work_store.card(wid)['status'] == 'ready'
+    hint = 'ПРОВЕРКА ПЕРЕД ВЫХОДОМ'
+    assert hint in frames[2][1] and frames[2][1].index(hint) < frames[2][1].index('зови `end_turn`')
+    assert any('message_id=89' in line for line in diary) and hint not in str(diary)
+    # The runner settles the empty outbound envelope after a spoken reply.
+    tick()
+    assert not work_store.card(wid)['run_ids']
+    assert agent.run_delivery_completed(turn.run_id, silent=True)
+    reopened = run_manager.RunManager(bench.base)
+    monkeypatch.setattr(agent, '_runs', lambda: reopened)
+    tick()
+    tick()
+    row = work_store.card(wid)
+    assert row['status'] == 'done' and len(row['run_ids']) == 1 and len(frames) == 5
+    assert 'ДО ОБЕЩАНИЯ' not in frames[3][0]
+    assert wire == [('555', 'Сверю дерево.')]
+
+
+def test_repair_after_reply_despite_unrelated_card(bench, monkeypatch):
+    unrelated = ordinary(monkeypatch, bench)
+    channel = agent.ChannelContext(chat_id='555', principal_id=555, is_dm=True, owner=False,
+                                   known=False, origin_message_id=89, origin_text='Когда проверишь?')
+    frames, wire = [], []
+    args = dict(action='accept', goal='Сверить дерево', next_move='Взять копию', wait_for='ready')
+    def model(*a, **kw):
+        frames.append(str(kw['messages'][-1]))
+        if len(frames) == 1:
+            return _tool('reply', 'answer', text='Проверю позже.')
+        if len(frames) == 2:
+            return _tool('work', 'invalid', **args, report_required=True)
+        if len(frames) == 3:
+            assert work_store.task_ids() == [unrelated]
+            return _tool('work', 'repair', **args, report_required=False)
+        return _tool('end_turn', 'close', outcome='done')
+    monkeypatch.setitem(agent._TELETHON, 'reply', lambda chat, text, parent: wire.append(text) or 'message_id=90')
+    monkeypatch.setattr(agent.llm, 'chat', model)
+    turn = agent.voice_turn_envelope('555', channel.origin_text, 'Сосед', ctx=channel)
+    assert not turn.failed and len(frames) == 4
+    assert 'ПРОВЕРКА ПЕРЕД ВЫХОДОМ' in frames[1] and unrelated not in str(frames)
+    assert 'report needs the original Telegram DM' in frames[2]
+    wid, = set(work_store.task_ids()) - {unrelated}
+    assert wid in frames[3] and work_store.card(wid)['status'] == 'ready'
+    assert wire == ['Проверю позже.'] and agent.run_delivery_completed(turn.run_id, silent=True)
+
+
+def test_late_reply_receipt_also_prompts_once(bench, monkeypatch):
+    import telegram_outbox
+    configure(monkeypatch)
+    channel = agent.ChannelContext(chat_id='555', principal_id=555, is_dm=True, owner=False,
+                                   origin_message_id=97, origin_text='Когда?')
+    ctx = agent._create_durable_run(ctx=channel, kind='chat_turn', goal='Check', conversation='Когда?')
+    rid = ctx.run_id
+    key = f'telegram-outbox:{rid}:tool:late'
+    bench.start_tool(rid, 'late', 'reply', {'text': 'Завтра'}, side_effect=True, idempotency_key=key)
+    bench.transition(rid, 'paused', expected='running')
+    random_id = telegram_outbox.stable_random_id(key)
+    entry = dict(state='accepted', key=key, kind='text', run_id=rid, call_id='late', purpose='tool:reply',
+                 peer_id=555, topic_id=None, reply_to=None, random_id=random_id, payload=dict(text='Завтра'),
+                 receipt=dict(message_id=98, random_id=random_id))
+    monkeypatch.setattr(agent, 'project_direct_outbox_acceptance', lambda e: True)
+    assert agent.run_direct_outbox_accepted(entry) and agent.run_direct_outbox_accepted(entry)
+    event, = [e for e in bench.iter_events(rid) if e['kind'] == 'tool_result']
+    assert 'ПРОВЕРКА ПЕРЕД ВЫХОДОМ' in event['result']['inline']['head']
+    assert entry['payload'] == {'text': 'Завтра'}
+
+
+def test_status_is_not_a_commitment(bench, monkeypatch):
+    configure(monkeypatch)
+    channel = agent.ChannelContext(chat_id='42', principal_id=42, is_dm=True, owner=True,
+                                   origin_message_id=31, origin_text='Что уже проверено?')
+    inputs = []
+    def model(*a, **kw):
+        inputs.append(str(kw['system']))
+        return _tool('end_turn', 'close', outcome='done', note='Обсудили: «проверю позже»')
+    monkeypatch.setattr(agent.llm, 'chat', model)
+    turn = agent.voice_turn_envelope('42', channel.origin_text, 'Егор', ctx=channel)
+    assert not turn.failed and len(inputs) == 1 and not work_store.task_ids()
+    assert 'Здесь явно выбери report_required=true' in inputs[0]
+    monkeypatch.delenv('PRAXIS_WORK_EXIT')
+    assert not work_exit.guide(bench.context(turn.run_id)) and not work_exit.after_reply(bench.context(turn.run_id))
+
+
 def test_ordinary_exit(bench, monkeypatch):
     wid = ordinary(monkeypatch, bench)
     calls = []

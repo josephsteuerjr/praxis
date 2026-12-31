@@ -149,12 +149,18 @@ def replay(directory, subject, request, state, *, raw=Path.read_bytes):
             # R16 may recover after the durable usage receipt but before the model_result event.
             w.require(generation != state["generation"] or pending, "review result event missing")
         check_pair(directory, state, original, answer, n, messages, raw=raw)
-        w.require(final is None and book["no_progress"] < w.NO_PROGRESS, "review continued past its boundary")
+        w.require(final is None and (book["no_progress"] < w.NO_PROGRESS or w.at_stall_verdict(book)),
+                  "review continued past its boundary")
         if n > len(steps):
             break
         compact = step.get("compact_retry", False)
+        view = step.get('view')
+        if protocol == w.CURRENT and step['cap']:
+            w.require(type(view) is list and len(view) == 2, 'missing review view')
+        else:
+            w.require('view' not in step, 'unexpected review view')
         book, messages, cap = w.transition(subject, book, messages, answer, source,
-                                            cap=step["cap"], compact=compact)
+                                            cap=step["cap"], compact=compact, view=view)
         w.require(compact is bool(cap and book.get("compact_retry")), "invalid retry trace selection")
         if not cap:
             final = answer["text"].strip()

@@ -2,17 +2,24 @@
 
 TOOLS = [
     {'name':'voice_backend',
-     'description':'Inspect the actual speech provider, Fish API balance and voices, or explicitly select a Fish voice/model or enable/pause speech. This never generates audio or sends a message. Fish delivery directions are performance cues rather than spoken text; Drama 3 supports Russian directions and word-level delivery tags. A remote cancellation cannot be confirmed by closing a local HTTP response.',
+     'description': ('Inspect speech status, list voices, bind a voice locally, or pause/resume speech. '
+         'Use provider=codex explicitly for native ChatGPT voices. First request voices, then select '
+         'with voice_id equal to codex.selected in codex.voices. A different account voice requires '
+         'an operator change; this tool does not change account settings. The actual native author '
+         'model is checked automatically; do not specify model for Codex. No synthesis or message is sent. '
+         'Fish supports its own models and expressive directions.'),
      'input_schema':{'type':'object','properties':{
-         'action':{'type':'string','enum':['status','voices','select','enable'],'description':'Read actual status or catalogue, explicitly choose a Fish voice/model, or enable/pause speech.'},
-         'voice_id':{'type':'string','description':'Exact voice ID from the Fish catalogue; required for select.'},'model':{'type':'string','description':'Fish model, e.g. drama-3 for expressive direction or s2.1-pro.'},
+         'action':{'type':'string','enum':['status','voices','select','enable'],'description':'Read status or catalogue, select a profile, or enable/pause the current profile.'},
+         'provider':{'type':'string','enum':['codex','fish'],'description':'Specify explicitly. A select without provider retains historical Fish semantics.'},
+         'voice_id':{'type':'string','description':'Exact voice ID from the requested catalogue; required for select.'},'model':{'type':'string','description':'Fish only: e.g. drama-3 for expressive direction or s2.1-pro.'},
          'enabled':{'type':'boolean','description':'Whether speech is enabled after select or enable; false pauses speech.'},
          'page':{'type':'integer','minimum':1,'description':'One-based voice catalogue page.'},
          'language':{'type':'string','description':'Catalogue language filter, e.g. ru for Russian voices.'}},'required':['action']}},
     {'name': 'generate_voice',
      'description': (
          'Start background speech generation and return its generation ID immediately. '
-         'Choose the exact words to voice. Optional delivery is a free-form performance direction for Fish: '
+         'Choose the exact words to voice. Use provider=codex to require the selected native profile; '
+         'plain text only, no delivery instructions or tags for Codex. Optional delivery is a free-form performance direction for Fish: '
          'emotion, intent, pacing, emphasis, pauses, laughter or whisper; Russian directions work with Drama 3. '
          'Inline [directions] apply where placed; Drama 3 also supports <whisper>, <emphasis>, <soft>, <fast>, '
          '<slow>, <stress>, <forceful> around selected words. Use voice_backend to inspect/select provider and voice. '
@@ -24,6 +31,7 @@ TOOLS = [
          'send action. Generation has no imposed overall deadline or automatic result expiry.'),
      'input_schema': {'type': 'object', 'properties': {
          'text': {'type': 'string', 'description': 'Speech script; optional inline Fish performance cues are not spoken words.'},
+         'provider': {'type': 'string', 'enum': ['codex', 'fish'], 'description': 'Require this selected provider. A mismatch fails rather than switching.'},
          'delivery': {'type': 'string', 'description': 'Optional free-form direction for the performance, separate from spoken words. No fixed emotion list.'},
      }, 'required': ['text']}},
     {'name': 'voice_job',

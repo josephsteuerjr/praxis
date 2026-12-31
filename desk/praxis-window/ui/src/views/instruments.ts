@@ -90,7 +90,13 @@ export function mount(root: HTMLElement): Dispose | undefined {
     columns.append(side, detail);
     node.append(columns);
     const run = mountRun(detail);
-    openRun = (pick) => run.show(pick);
+    openRun = (pick) => {
+      show("run");
+      selected = pick.id;
+      for (const item of list.querySelectorAll<HTMLElement>("[data-run]"))
+        item.setAttribute("aria-current", String(item.dataset.run === pick.id));
+      run.show(pick);
+    };
 
     let runs: Run[] = [];
     let selected = "";
@@ -139,6 +145,7 @@ export function mount(root: HTMLElement): Dispose | undefined {
       more.hidden = runs.length < PAGE;
     };
     const load = async (reset: boolean) => {
+      if (reset) selected = "";
       if (!alive || busy) return;
       busy = true;
       more.disabled = true;
@@ -150,8 +157,7 @@ export function mount(root: HTMLElement): Dispose | undefined {
         if (!alive || mine !== version) return;
         if (reset) {
           runs = [];
-          selected = "";
-          detail.replaceChildren(el("p", "muted", "Выберите ход слева."));
+          if (!selected) detail.replaceChildren(el("p", "muted", "Выберите ход слева."));
         }
         const known = new Set(runs.map((item) => item.id));
         runs = [...runs, ...page.slice(0, PAGE).filter((item) => !known.has(item.id))];
@@ -189,9 +195,13 @@ export function focus(intent: unknown): void {
   const id = intent && typeof intent === "object" ? String((intent as { run?: unknown }).run || "") : "";
   if (!id) return;
   const inList = document.querySelector<HTMLElement>(`#view .instr-list [data-run="${CSS.escape(id)}"]`);
-  if (inList) { inList.click(); return; }
+  const call = String((intent as { call?: unknown }).call || "");
+  if (inList && !call) {
+    document.querySelector<HTMLElement>('.instr-tabs [data-tab="run"]')?.click();
+    inList.click(); return;
+  }
   // хода нет в показанном списке — открыть его напрямую; название придёт из журнала хода
   const created = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)/.exec(id.slice(4));
   const stamp = created ? `${created[1]}-${created[2]}-${created[3]}T${created[4]}:${created[5]}:${created[6]}Z` : "";
-  openRun?.({ id, label: "", kind: "", chat: "", created: stamp });
+  openRun?.({ id, call, label: "", kind: "", chat: "", created: stamp });
 }

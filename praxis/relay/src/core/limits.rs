@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use crate::core::account_router::{AccountLease, AccountRouter};
+use crate::core::account_router::{AccountLease, AccountRouter, QuotaReset};
 
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CACHE_TTL: Duration = Duration::from_secs(60);
@@ -27,6 +27,7 @@ pub struct LimitsCache {
 }
 
 struct CachedLimits {
+    account_id: String,
     fetched: Instant,
     value: Value,
 }
@@ -43,7 +44,8 @@ impl LimitsCache {
         // before returning so the whole relay, not just this caller, observes
         // the standby as active.
         if subscription_exhausted(&value) && router.account_count() > 1 {
-            match router.switch_after_quota(&serving).await {
+            let reset = exhausted_window_reset(&value, Utc::now().timestamp());
+            match router.switch_after_quota(&serving, reset).await {
                 Ok(standby) => {
                     serving = standby;
                     value = self.get_for_account(&serving).await?;
@@ -68,7 +70,7 @@ impl LimitsCache {
         // status-page burst from fanning out into several upstream requests.
         let mut guard = self.inner.lock().await;
         if let Some(cached) = guard.get(&account.slot) {
-            if cached.fetched.elapsed() < CACHE_TTL {
+            if cached.account_id == account.account_id && cached.fetched.elapsed() < CACHE_TTL {
                 return Ok(cached.value.clone());
             }
         }
@@ -77,6 +79,7 @@ impl LimitsCache {
         guard.insert(
             account.slot.clone(),
             CachedLimits {
+                account_id: account.account_id.clone(),
                 fetched: Instant::now(),
                 value: value.clone(),
             },
@@ -130,6 +133,42 @@ pub fn subscription_exhausted(value: &Value) -> bool {
             .and_then(|rate| rate.get("allowed"))
             .and_then(Value::as_bool)
             == Some(false)
+}
+
+/// The reset of the window that ran out, when the usage document attributes the
+/// exhaustion; otherwise nothing, and the router keeps its configured cooldown.
+///
+/// `limit_reached` and `allowed` speak for the whole subscription, not for one
+/// window, so a window is blamed only when it reports itself full (`used_percent`
+/// of 100 or more). The subscription opens when the last full window resets, so
+/// every full window must name a usable reset. A refusal with no full window, or a
+/// full window without a usable reset, is ambiguous.
+fn exhausted_window_reset(value: &Value, now: i64) -> QuotaReset {
+    let rate = value.get("rate_limit");
+    let mut binding: Option<(u64, QuotaReset)> = None;
+    for name in ["primary_window", "secondary_window"] {
+        let Some(window) = rate.and_then(|rate| rate.get(name)) else {
+            continue;
+        };
+        let full = window
+            .get("used_percent")
+            .and_then(Value::as_f64)
+            .is_some_and(|used| used >= 100.0);
+        if !full {
+            continue;
+        }
+        let reset = QuotaReset {
+            resets_at: window.get("reset_at").and_then(Value::as_i64),
+            resets_in_seconds: window.get("reset_after_seconds").and_then(Value::as_i64),
+        };
+        let Some(seconds) = reset.seconds_after(now) else {
+            return QuotaReset::default();
+        };
+        if binding.is_none_or(|(latest, _)| seconds > latest) {
+            binding = Some((seconds, reset));
+        }
+    }
+    binding.map(|(_, reset)| reset).unwrap_or_default()
 }
 
 fn normalized_window(value: Option<&Value>) -> Value {
@@ -346,5 +385,18 @@ mod tests {
             "rate_limit": {"allowed": true, "limit_reached": false}
         })));
         assert!(!subscription_exhausted(&json!({})));
+    }
+
+    #[test]
+    fn only_an_attributed_full_window_controls_parking() {
+        let mut body = json!({"rate_limit":{
+            "primary_window":{"used_percent":100,"reset_at":1700},
+            "secondary_window":{"used_percent":99,"reset_after_seconds":7200}
+        }});
+        assert_eq!(exhausted_window_reset(&body, 1000).seconds_after(1000), Some(700));
+        body["rate_limit"]["secondary_window"]["used_percent"] = json!(100);
+        assert_eq!(exhausted_window_reset(&body, 1000).seconds_after(1000), Some(7200));
+        body["rate_limit"]["primary_window"]["reset_at"] = json!(900);
+        assert_eq!(exhausted_window_reset(&body, 1000), QuotaReset::default());
     }
 }

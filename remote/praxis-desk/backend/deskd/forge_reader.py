@@ -23,7 +23,11 @@ _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _RECORDS = {"result": "result.json", "request": "request.json"}
 _MAX_RECORD = 16 * 1024 * 1024
 _RESULT_CACHE: dict[str, tuple[tuple, dict, dict]] = {}
-_TERMINAL = frozenset({'done', 'completed', 'cancelled', 'canceled', 'stopped', 'failed', 'error', 'lost', 'abandoned', 'closed'})
+_TERMINAL = frozenset({'done', 'completed', 'cancelled', 'canceled', 'stopped', 'failed', 'error',
+                       'stalled', 'timed_out', 'passed', 'passed_with_skips', 'stale', 'lost', 'abandoned', 'closed'})
+_WAITING = frozenset({'queued', 'pending', 'paused', 'waiting'})
+_IN_PROGRESS = _WAITING | {'starting', 'running', 'finishing'}
+MODEL_RECOVERY_REASONS = ('empty_response', 'provider_refused', 'provider_blocked', 'torn_response', 'max_tokens')
 
 
 class ReadError(ValueError):
@@ -149,7 +153,9 @@ def _result(folder: Path) -> tuple[dict, dict | None]:
         return {}, None
     except (OSError, ValueError, UnicodeError) as exc:
         raise ReadError(f"Forge result unreadable: {exc}", 503) from exc
-    small = {k: value[k] for k in ("status", "role", "model", "finished", "diff_ref", "files_ref", "checks_ref", "review_ref") if k in value}
+    small = {k: value[k] for k in ("status", "role", "model", "finished", "stop_reason", "iters_used", "iters_max",
+                                   "continuation_available",
+                                   "diff_ref", "files_ref", "checks_ref", "review_ref") if k in value}
     ref = {"kind": "result", "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
     if len(_RESULT_CACHE) >= 1024:
         _RESULT_CACHE.pop(next(iter(_RESULT_CACHE)), None)
@@ -166,8 +172,27 @@ def _payload_refs(result: dict) -> dict:
     return out
 
 
+def _finish_reason(status: str, result: dict) -> str:
+    reason = result.get('stop_reason')
+    if status in ('stalled', 'error') and reason in MODEL_RECOVERY_REASONS:
+        return reason
+    if status == 'timed_out':
+        return 'timeout'
+    if status == 'stalled':
+        used, limit = result.get('iters_used'), result.get('iters_max')
+        if type(used) is int and type(limit) is int and 0 < limit <= used:
+            return 'iteration_limit'
+        return 'incomplete'
+    if status == 'error' and reason == 'provider_route_changed':
+        return 'provider_route_changed'
+    return ''
+
+
 _UNIT_MEMORY: dict[str, tuple[tuple, str]] = {}      # folder -> (what it was computed from, answer as JSON)
-_UNIT_LIMIT = 8000
+# The personal archive passed 10k units. A FIFO smaller than one sweep
+# evicts every entry before reuse. Also bound the retained projection size.
+_UNIT_LIMIT = 16384
+_UNIT_MAX_CHARS = 8192
 _UNIT_LIVE_WINDOW = 90.0                             # > the 15 s that can make a participant "running"
 _UNIT_TASK_FILES = ('task.json', 'events.jsonl')
 
@@ -218,6 +243,8 @@ def _unit(folder: Path, task_id: str) -> dict:
             text = json.dumps(value, ensure_ascii=False)
         except (TypeError, ValueError):
             return value              # not plain data: do not remember it
+        if len(text) > _UNIT_MAX_CHARS:
+            return value
         if len(_UNIT_MEMORY) >= _UNIT_LIMIT:
             _UNIT_MEMORY.pop(next(iter(_UNIT_MEMORY)), None)
         _UNIT_MEMORY[key] = ((stamp, task_id), text)
@@ -263,14 +290,16 @@ def _unit_read(folder: Path, task_id: str) -> dict:
         row = _read(folder, path.name)
         if (ref and row.get("result_sha256") == ref["sha256"]
                 and row.get("child_unit_id") == folder.name
-                and str(row.get("parent_unit_id") or "") == str(request.get("parent_unit_id") or "")
                 and row.get("disposition") in {"integrated", "irrelevant", "deferred"}):
             receipts.append(row)
         else:
             stale += 1
     # New revisions retain previous receipts; chronological revision wins.
     receipts.sort(key=lambda r: (int(r.get("revision") or 0), str(r.get("at") or r.get("created") or "")))
-    current = receipts[-1].get("disposition") if receipts else None
+    try:
+        child_custody = _read(folder, "child-custody.json") if folder.parent.name == "agents" else {}
+    except ReadError:
+        child_custody = None
     observation = {k: progress[k] for k in ("generation", "phase", "iteration", "model", "tool", "call_id", "observed_at", "seq", "status") if k in progress}
     # This record is published by Forge's process owner. A phase/timestamp or
     # terminal result alone is not a fresh probe of the worker's OS identity.
@@ -286,10 +315,24 @@ def _unit_read(folder: Path, task_id: str) -> dict:
         observed=dt.datetime.fromisoformat(str(liveness.get('observed_at')).replace('Z','+00:00'))
         fresh=-5<=(dt.datetime.now(dt.timezone.utc)-observed).total_seconds()<15
     except (ValueError,TypeError):fresh=False
-    effective = ('stop_pending' if unresolved else str(result.get('status') or 'unknown') if result else
+    result_status = str(result.get('status') or '')
+    # A partial result can still say running after the writer exits. Running
+    # requires a current observation bound to this request's process identity.
+    if result_status in _IN_PROGRESS:
+        result_status = ''
+    waiting = progress.get('phase') == 'waiting'
+    if liveness['state'] == 'exited' and progress.get('phase') in {'tool', 'waiting'}:
+        # A dead process cannot still retry a model call. Retain the distinct
+        # durable wait only while its exact child-wait binding is current.
+        handoff = _read(folder, 'handoff.json')
+        wait = handoff.get('wait') or {}
+        waiting = (handoff.get('state') in {'waiting', 'returned'} and bool(handoff.get('child_unit_id'))
+                   and isinstance(wait, dict) and progress.get('tool') == 'delegate'
+                   and all(progress.get(key) and progress[key] == wait.get(key) for key in ('generation', 'call_id')))
+    effective = ('stop_pending' if unresolved else result_status if result_status else
                  'lost' if recovery else
                  'paused' if request.get('status') == 'paused' else
-                 'waiting' if progress.get('phase') == 'waiting' else
+                 'waiting' if waiting else
                  'queued' if request.get('status') == 'queued' else
                  'running' if fresh and liveness.get('state')=='alive' and request.get('status') in ('starting','running','finishing') else 'unknown')
     process=request.get('process_identity') or {}
@@ -299,6 +342,8 @@ def _unit_read(folder: Path, task_id: str) -> dict:
         "model": progress.get("model") or request.get("model") or result.get("model"),
         "subtask": request.get("brief") or request.get("goal") or "",
         "status": effective,
+        "finish_reason": _finish_reason(effective, result),
+        "continuation_available": effective in ('stalled', 'error') and result.get("continuation_available") is True,
         "request_status": str(request.get("status") or ""),
         "custody": "recovered" if recovery else "unresolved_stop" if unresolved else "result" if result else "unknown",
         "recovery": {'proven':bool(recovery),'witness_present':(folder/forge_recovery.HISTORY_WITNESS).is_file()},
@@ -308,7 +353,10 @@ def _unit_read(folder: Path, task_id: str) -> dict:
         "observation": observation, "process_liveness": liveness['state'], "liveness": liveness,
         "result_ref": ref, "request_ref": _ref(folder, "request"),
         "dispositions": [{k: r.get(k) for k in ("parent_unit_id", "disposition", "result_sha256", "revision")} for r in receipts],
-        "current_disposition": current, "stale_dispositions": stale,
+        "current_disposition": None, "stale_dispositions": stale,
+        "_child_custody": child_custody,
+        "_custody_request": [request.get("task_id"), request.get("root"), request.get("role"),
+                             request.get("child_custody_from"), request.get("child_custody_id")],
         "payload_refs": _payload_refs(result),
         "stop": {k: stop[k] for k in ("state", "at", "finished") if k in stop},
     }
@@ -316,6 +364,35 @@ def _unit_read(folder: Path, task_id: str) -> dict:
 
 def _ancestry(agents: list[dict]) -> list[dict]:
     by_id = {r["id"]: r for r in agents}
+    links = {r["id"]: r.pop("_child_custody") for r in agents}
+    bindings = {r["id"]: r.pop("_custody_request") for r in agents}
+    for row in agents:
+        original = parent = row["parent_unit_id"]
+        owners = {parent}
+        while parent and parent in by_id:
+            receipt = links[parent]
+            if receipt == {}:
+                break
+            target = receipt.get("to_unit_id") if isinstance(receipt, dict) else None
+            if (not isinstance(target, str) or target in owners or target == row["id"]
+                    or target not in bindings or receipt.get("schema") != 1
+                    or receipt.get("task_id") != bindings[parent][0] or receipt.get("from_unit_id") != parent
+                    or not receipt.get("generation") or not receipt.get("custody_id")
+                    or bindings[target][:3] != bindings[parent][:3]
+                    or bindings[target][3:] != [parent, receipt["custody_id"]]):
+                row["ancestry_unknown"] = True
+                break
+            parent = target
+            owners.add(parent)
+        if parent != original:
+            row.update(parent_unit_id=parent, original_parent_unit_id=original)
+        observed = row["dispositions"]
+        receipts = [d for d in observed if str(d.get("parent_unit_id") or "") in owners]
+        row["stale_dispositions"] += len(observed) - len(receipts)
+        row["dispositions"] = receipts
+        if receipts:
+            row["current_disposition"] = receipts[-1]["disposition"]
+
     def order(row):
         seen, parent, depth = {row["id"]}, row["parent_unit_id"], 0
         while parent:
@@ -328,6 +405,21 @@ def _ancestry(agents: list[dict]) -> list[dict]:
         row["depth"] = depth
         return depth, str(row.get("created") or ""), row["id"]
     return sorted(agents, key=order)
+
+
+def _activity_counts(agents: list[dict], recovery_units: list[dict]) -> dict:
+    counts = {'running': 0, 'waiting': 0, 'unresolved': len(recovery_units)}
+    for unit in agents:
+        status = unit['status']
+        if unit['custody'] == 'recovered' or status in _TERMINAL:
+            continue
+        if status == 'running':
+            counts['running'] += 1
+        elif status in _WAITING:
+            counts['waiting'] += 1
+        else:
+            counts['unresolved'] += 1
+    return counts
 
 
 def task_detail(tree: Path, task_id: str) -> dict:
@@ -354,7 +446,9 @@ def task_detail(tree: Path, task_id: str) -> dict:
             "finished": max([str(task.get('finished') or '')] + [str(unit.get('finished') or '') for unit in agents]),
             "priority": task.get("priority"), "control": _read(folder, "control.json"),
             "max_active_workers": task.get("max_active_workers"),
-            "agents": _ancestry(agents), "recovery_units": recovery_units, "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "agents": _ancestry(agents), "recovery_units": recovery_units,
+            "activity_counts": _activity_counts(agents, recovery_units),
+            "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "process_liveness": "not_probed"}
 
 
@@ -399,7 +493,7 @@ def activity(tree: Path, limit: int = 20, cursor: str = '') -> dict:
         row = task_detail(tree, folder.name)
         if not row['agents'] and not row.get('recovery_units'):
             continue
-        if row.get('recovery_units') or any(unit['custody']!='recovered' and unit['status'] not in _TERMINAL for unit in row['agents']):
+        if any(row['activity_counts'].values()):
             active.append(row)
         else:
             recent.append(row)

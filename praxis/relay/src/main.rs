@@ -7,14 +7,15 @@ use axum::{
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio_stream::StreamExt;
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 // Modules
+mod chat_response;
 mod core;
 mod login;
+mod voice;
 #[cfg(target_family = "windows")]
 mod tray;
 
@@ -23,7 +24,7 @@ use core::catalog::ModelCatalog;
 use core::chat_completions;
 use core::config::Config;
 use core::limits::LimitsCache;
-use core::models::{ChatRequest, MAX_CHAT_REQUEST_BYTES};
+use core::models::{ChatRequest, SpeedChatRequest, MAX_CHAT_REQUEST_BYTES};
 use login::lib::CodexAuth;
 
 // For CLI menu
@@ -286,6 +287,7 @@ fn get_user_choice() -> String {
 }
 
 fn app_router(app_state: AppState) -> Router {
+    let voice_routes = voice::router(&app_state.accounts);
     Router::new()
         .route(
             "/chat/completions",
@@ -294,6 +296,10 @@ fn app_router(app_state: AppState) -> Router {
         .route(
             "/v1/chat/completions",
             post(chat_completions_handler).layer(DefaultBodyLimit::max(MAX_CHAT_REQUEST_BYTES)),
+        )
+        .route(
+            "/v1/praxis-speed-v1/chat/completions",
+            post(speed_chat_completions_handler).layer(DefaultBodyLimit::max(MAX_CHAT_REQUEST_BYTES)),
         )
         .route("/v1/models", get(models_handler))
         .route(
@@ -325,6 +331,15 @@ fn app_router(app_state: AppState) -> Router {
         .route("/health", get(health_handler))
         .layer(CorsLayer::permissive())
         .with_state(app_state)
+        // Server-to-server only. Don't apply general browser CORS to voice.
+        .merge(voice_routes)
+}
+
+fn relay_port() -> u16 {
+    std::env::var("RELAY_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .unwrap_or(5011)
 }
 
 async fn run_server() -> anyhow::Result<()> {
@@ -350,11 +365,13 @@ async fn run_server() -> anyhow::Result<()> {
     let client = core::network::client()?;
     // Before any upstream call: the presented Codex version gates the model catalog.
     chat_completions::resolve_codex_cli_version(&client).await;
+    let catalog = ModelCatalog::from_env();
+    let accounts = accounts.with_catalog(catalog.clone());
     let app_state = AppState {
         config,
         accounts,
         limits: LimitsCache::default(),
-        catalog: ModelCatalog::from_env(),
+        catalog,
         client,
     };
 
@@ -364,10 +381,7 @@ async fn run_server() -> anyhow::Result<()> {
     // Configure server.  Loopback only, deliberately; RELAY_PORT rescues the
     // rare machine where 5011 is already taken (Рё СЌС‚Рѕ СЂСѓС‡РєР° `relay.port`
     // РІ helene.json: РѕР±РѕР»РѕС‡РєР° HГ©lГЁne РїРѕРґРЅРёРјР°РµС‚ СЂРµР»Рµ РёРјРµРЅРЅРѕ С‚Р°Рє).
-    let port = std::env::var("RELAY_PORT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u16>().ok())
-        .unwrap_or(5011);
+    let port = relay_port();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     info!("Server listening on {}", addr);
 
@@ -649,6 +663,11 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
             "active_slot": state.accounts.active_slot().await,
             "configured_slots": state.accounts.account_count(),
         },
+        "chat_limits": {
+            "max_request_bytes": MAX_CHAT_REQUEST_BYTES,
+            "max_audio_seconds": core::models::MAX_AUDIO_SECONDS,
+            "max_image_parts": core::models::MAX_IMAGE_PARTS_PER_REQUEST,
+        },
         "model_catalog": state.catalog.status().await,
         "codex_client_version": chat_completions::codex_cli_version(),
     });
@@ -670,7 +689,9 @@ async fn models_handler(State(mut state): State<AppState>) -> Response {
         .model_list(&state.accounts, &state.client)
         .await;
     info!("вњ… Returning {} available models", list.data.len());
-    Json(list).into_response()
+    let mut response = Json(list).into_response();
+    response.headers_mut().insert("x-praxis-relay-service-tier", "1".parse().unwrap());
+    response
 }
 
 async fn limits_handler(State(state): State<AppState>) -> Response {
@@ -903,6 +924,14 @@ async fn image_handler(
     (reply.status, reply.headers, Json(reply.body)).into_response()
 }
 
+async fn speed_chat_completions_handler(
+    state: State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<SpeedChatRequest>, JsonRejection>,
+) -> Result<Response, StatusCode> {
+    chat_completions_handler(state, headers, payload.map(|Json(request)| Json(request.into()))).await
+}
+
 async fn chat_completions_handler(
     State(mut state): State<AppState>,
     headers: HeaderMap,
@@ -1034,6 +1063,7 @@ async fn chat_completions_handler(
             .into_response());
     }
 
+    let stream = request.stream;
     // Process the chat completion
     match chat_completions::stream_chat_completions(
         &state.config,
@@ -1044,30 +1074,35 @@ async fn chat_completions_handler(
     .await
     {
         Ok(response_stream) => {
+            if !stream {
+                return Ok(chat_response::json_response(response_stream));
+            }
             info!("вњ… Chat completion stream started successfully");
             // Convert the response stream to SSE
-            let sse_stream = response_stream.map(|result| {
-                    match result {
-                        Ok(event) => {
-                            let json = serde_json::to_string(&event).unwrap_or_else(|e| {
-                                error!("Failed to serialize event: {}", e);
-                                r#"{"error": "Failed to serialize event"}"#.to_string()
-                            });
-                            Ok::<Event, Box<dyn std::error::Error + Send + Sync>>(Event::default().data(json))
-                        }
+            let sse_stream = futures::StreamExt::flat_map(response_stream, |result| {
+                let (json, completed) = match result {
+                    Ok(event) => match serde_json::to_string(&event) {
+                        Ok(json) => (json, event.completed),
                         Err(e) => {
-                            error!("Stream error: {}", e);
-                            let error_json = serde_json::to_string(&serde_json::json!({
-                                "error": {
-                                    "message": format!("Stream error: {}", e),
-                                    "type": "stream_error",
-                                    "code": "stream_error"
-                                }
-                            })).unwrap_or_else(|_| r#"{"error":{"message":"Failed to format error","type":"format_error","code":"format_error"}}"#.to_string());
-                            Ok::<Event, Box<dyn std::error::Error + Send + Sync>>(Event::default().data(error_json))
+                            error!("Failed to serialize event: {}", e);
+                            (r#"{"error":"Failed to serialize event"}"#.to_string(), false)
                         }
+                    },
+                    Err(e) => {
+                        error!("Stream error: {}", e);
+                        let message = serde_json::json!({"error": {
+                            "message": format!("Stream error: {}", e),
+                            "type": "stream_error",
+                            "code": "stream_error"
+                        }});
+                        (message.to_string(), false)
                     }
-                });
+                };
+                // EOF, a cancelled producer or an error cannot manufacture success.
+                let frame = Ok::<Event, std::convert::Infallible>(Event::default().data(json));
+                let done = completed.then(|| Ok(Event::default().data("[DONE]")));
+                futures::stream::iter(std::iter::once(frame).chain(done))
+            });
 
             Ok(axum::response::Sse::new(sse_stream).into_response())
         }
@@ -1100,7 +1135,7 @@ mod tests {
     use tempfile::tempdir;
     use tower::ServiceExt;
 
-    fn write_test_account(root: &std::path::Path, slot: &str, account_id: &str) {
+    pub(crate) fn write_test_account(root: &std::path::Path, slot: &str, account_id: &str) {
         let home = root.join("accounts").join(slot);
         std::fs::create_dir_all(&home).unwrap();
         let claims = json!({"email":format!("{slot}@example.test"),"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}});
@@ -1234,7 +1269,123 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn relay_finish_http_done_is_after_the_final_choice_and_never_on_error() {
+        let _lever = chat_completions::test_lever_guard();
+        for (kind, finish) in [("message", "stop"), ("function_call", "tool_calls"), ("torn", "error")] {
+            let item = if kind == "function_call" {
+                json!({"type":"function_call","call_id":"c","name":"read","arguments":"{}"})
+            } else {
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]})
+            };
+            let mut payload = format!("data: {}\n\n", json!({"type":"response.output_item.done","item":item}));
+            if kind != "torn" {
+                payload.push_str("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.6-sol\"}}\n\n");
+            }
+            let upstream = Router::new().fallback(axum::routing::any(move || {
+                let body = payload.clone();
+                async move { ([("content-type","text/event-stream")],body) }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+            let root = tempdir().unwrap();
+            write_test_account(root.path(), "primary", "acct-primary");
+            let (response, _) = http_post(root.path(), format!("http://{addr}/responses")).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            let (single, _) = http_post_mode(root.path(), format!("http://{addr}/responses"), false).await;
+            assert_eq!(single.headers()["content-type"], "application/json");
+            let json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(single.into_body(), 65536).await.unwrap()).unwrap();
+            let choice = &json["choices"][0];
+            assert_eq!(choice["finish_reason"], finish);
+            match kind {
+                "function_call" => assert_eq!(choice["message"]["tool_calls"][0]["id"], "c"),
+                "message" => assert_eq!(choice["message"]["content"], "ok"),
+                _ => {
+                    assert!(json["error"].is_object());
+                    assert!(choice["message"]["content"].is_null());
+                    assert!(choice["message"]["tool_calls"].is_null());
+                }
+            }
+            chat_completions::set_test_upstream_url(None);
+            task.abort();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let mut frames: Vec<_> = text.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+            if kind != "torn" {
+                assert_eq!(frames.pop(), Some("[DONE]"));
+            }
+            let chunks: Vec<serde_json::Value> = frames.iter()
+                .map(|s| serde_json::from_str(s).unwrap()).collect();
+            assert!(chunks.iter().all(|c| c.get("completed").is_none()));
+            assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], finish);
+            assert_eq!(chunks.iter().filter(|c| c["choices"][0]["finish_reason"].is_string()).count(), 1);
+        }
+    }
+
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn voice_author_requires_consistent_provider_evidence_in_json_and_sse() {
+        let _lever = chat_completions::test_lever_guard();
+        let model = "gpt-6.2-sol";
+        for (created, other, completed, want) in [
+            (json!({}), json!({}), json!({}), ""),
+            (json!({}), json!({"model":model}), json!({}), ""),
+            (json!({"model":model}), json!({}), json!({}), model),
+            (json!({}), json!({}), json!({"model":model}), model),
+            (json!({"model":"other"}), json!({}), json!({"model":model}), ""),
+            (json!({"id":"a","model":model}), json!({}), json!({"id":"b"}), ""),
+            (json!({}), json!({"model":"other"}), json!({"model":model}), ""),
+        ] {
+            let mut hidden = other;
+            hidden["type"] = json!("response.output_text.delta");
+            let events = [
+                json!({"type":"response.created","response":created}),
+                hidden,
+                json!({"type":"response.function_call_arguments.delta","delta":"{}"}),
+                json!({"type":"response.output_item.done","item":{
+                    "type":"function_call","call_id":"c","name":"send_voice","arguments":"{}"}}),
+                json!({"type":"response.completed","response":completed}),
+            ];
+            let payload: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+            let upstream = Router::new().fallback(axum::routing::any(move || {
+                let body = payload.clone();
+                async move { ([("content-type", "text/event-stream")], body) }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+            let root = tempdir().unwrap();
+            write_test_account(root.path(), "primary", "acct-primary");
+            for stream in [true, false] {
+                let (response, _) = http_post_mode(root.path(), format!("http://{addr}/responses"), stream).await;
+                let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                let final_packet: serde_json::Value = if stream {
+                    let mut chunks: Vec<serde_json::Value> = std::str::from_utf8(&bytes).unwrap()
+                        .lines().filter_map(|s| s.strip_prefix("data: "))
+                        .filter(|s| *s != "[DONE]").map(|s| serde_json::from_str(s).unwrap()).collect();
+                    let end = chunks.pop().unwrap();
+                    assert!(chunks.iter().any(|e| e["id"] == "relay-generation"));
+                    assert!(chunks.iter().all(|e| e["model"] == ""));
+                    end
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                assert_eq!(final_packet["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(final_packet["model"], want, "stream={stream}, events={events:?}");
+            }
+            chat_completions::set_test_upstream_url(None);
+            task.abort();
+        }
+    }
+
     async fn http_post(root: &std::path::Path, upstream_url: String) -> (Response, AccountRouter) {
+        http_post_mode(root, upstream_url, true).await
+    }
+
+    async fn http_post_mode(root: &std::path::Path, upstream_url: String, stream: bool) -> (Response, AccountRouter) {
         chat_completions::set_test_upstream_url(Some(upstream_url));
         let accounts = AccountRouter::load(root).await.unwrap();
         let app = app_router(AppState {
@@ -1257,7 +1408,7 @@ mod tests {
             .uri("/chat/completions")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]})
+                json!({"model":"gpt-5.6-sol","stream":stream,"messages":[{"role":"user","content":"hello"}]})
                     .to_string(),
             ))
             .unwrap();

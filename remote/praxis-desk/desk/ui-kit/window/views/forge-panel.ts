@@ -7,6 +7,8 @@ export interface ForgeRef { kind: "payload" | "result" | "request"; sha256: stri
 export interface ForgeUnit {
   id: string; parent_unit_id?: string; depth?: number; ancestry_unknown?: boolean;
   role?: string; model?: string; subtask?: string; status?: string; request_status?: string;
+  finish_reason?: string;
+  continuation_available?: boolean;
   custody?: string; current_disposition?: string; stale_dispositions?: number;
   recovery?: {proven?: boolean; witness_present?: boolean};
   history_diagnostic?: {code?: string; line?: number; offset?: number; journal_sha256?: string; record_sha256?: string};
@@ -15,16 +17,22 @@ export interface ForgeUnit {
   result_ref?: ForgeRef; request_ref?: ForgeRef; payload_refs?: Record<string, ForgeRef>;
   liveness?: {state: string; observed_at?: string; basis?: string}; process_liveness?: string;
 }
-export interface ForgeTask { id: string; kind?: string; goal?: string; status?: string; agents: ForgeUnit[]; max_active_workers?: number; control?: {action?: string}; recovery_units?: {id:string; kind:string; status:string; history_diagnostic?:ForgeUnit['history_diagnostic']}[] }
-interface EventRow { seq: number; kind: string; at?: string; tool?: string; generation?: string; iteration?: number; call_id?: string; input_ref?: ForgeRef; output_ref?: ForgeRef; receipt?: ExecutionReceipt; outcome?: string; target?: string; error?: string }
+interface ActivityCounts { running: number; waiting: number; unresolved: number }
+export interface ForgeTask { id: string; kind?: string; goal?: string; status?: string; agents: ForgeUnit[]; max_active_workers?: number; control?: {action?: string}; recovery_units?: {id:string; kind:string; status:string; history_diagnostic?:ForgeUnit['history_diagnostic']}[]; activity_counts?: ActivityCounts }
+interface EventRow { seq: number; kind: string; at?: string; tool?: string; generation?: string; iteration?: number; call_id?: string; input_ref?: ForgeRef; output_ref?: ForgeRef; receipt?: ExecutionReceipt; executions?: ExecutionReceipt[]; outcome?: string; target?: string; error?: string; reason?: string; retry?: boolean }
 interface EventPage { events: EventRow[]; next_offset: number; next_after_seq: number; has_more: boolean; pending_tail?: boolean; generation: string }
 interface PayloadPage { sha256: string; text: string; offset: number; total_chars: number; next_offset: number | null }
 interface ActivityPage { active: ForgeTask[]; recent: ForgeTask[]; next_cursor: string | null }
-interface PanelOptions { compact?: boolean; readOnly?: boolean; recovery?: boolean; scope?: () => string; onPlans?: () => void }
+interface PanelOptions { collapsed?: boolean; single?: boolean; compact?: boolean; readOnly?: boolean; recovery?: boolean; scope?: () => string; onPlans?: () => void }
 interface Command { command_id: string; state: string; task_id?: string; agent_id?: string; action?: string; host_binding?: string; reason?: string; result?: unknown }
 type Read = <T>(path: string, signal: AbortSignal, body?: unknown) => Promise<T>;
 
-const STATUS: Record<string, string> = { stalled: "требует внимания", active: "в работе", running: "выполняется", queued: "в очереди", pending: "в очереди", done: "завершено", completed: "завершено", paused: "на паузе", waiting: "ожидает", stop_pending: "остановка не подтверждена", lost: "связь потеряна", cancelled: "отменено", stopped: "остановлено", failed: "ошибка", error: "ошибка", unknown: "состояние не подтверждено", abandoned: "оставлено", awaiting_acceptance: "ждёт приёмки" };
+const STATUS: Record<string, string> = { stalled: "работа не завершена", timed_out: "истекло время", active: "в работе", running: "выполняется", queued: "в очереди", pending: "в очереди", done: "завершено", completed: "завершено", paused: "на паузе", waiting: "ожидает", stop_pending: "остановка не подтверждена", lost: "связь потеряна", cancelled: "отменено", stopped: "остановлено", failed: "ошибка", error: "ошибка", unknown: "состояние не подтверждено", abandoned: "оставлено", awaiting_acceptance: "ждёт приёмки" };
+const FINISH: Record<string, string> = { iteration_limit: "исчерпан лимит шагов", max_tokens: "достигнут лимит ответа", timeout: "истекло время", incomplete: "работа не завершена", provider_route_changed: "сменился маршрут модели",
+  empty_response: "пустой ответ модели", torn_response: "ответ модели оборвался",
+  provider_refused: "провайдер временно отказал", provider_blocked: "провайдер недоступен" };
+const TERMINAL = new Set(['done', 'completed', 'cancelled', 'canceled', 'stopped', 'failed', 'error', 'stalled', 'timed_out', 'passed', 'passed_with_skips', 'stale', 'lost', 'abandoned', 'closed']);
+const WAITING = new Set(['queued', 'pending', 'paused', 'waiting']);
 const PHASE: Record<string, string> = { starting: "начало", model: "ожидание модели", tool: "инструмент", waiting: "ожидание", finishing: "сохранение результата", finished: "результат сохранён", ready: "граница продолжения", stopped: "остановка по записи", error: "ошибка по записи", checkpoint: "контрольная точка", queued: "очередь" };
 const ACCEPTED: Record<string, string> = { integrated: "принят", irrelevant: "не нужен", deferred: "отложен" };
 const label = (v = "") => STATUS[v] || v || "нет записи";
@@ -38,11 +46,27 @@ const button = (title: string, action: () => void) => {
 const query = (path: string, data: Record<string, string | number>) => path + "?" + new URLSearchParams(Object.entries(data).map(([k,v]) => [k, String(v)]));
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const shortGoal = (text: string, limit = 130) => { const chars = Array.from(text.split('\n')[0]); return chars.slice(0, limit).join('') + (chars.length > limit ? '…' : ''); };
+function hasLiveProcess(unit: ForgeUnit): boolean {
+  const age = Date.now() - Date.parse(unit.liveness?.observed_at || '');
+  return unit.liveness?.state === 'alive' && age >= -5000 && age < 15000;
+}
+function activityFor(task: ForgeTask): ActivityCounts {
+  if (task.activity_counts) return task.activity_counts;
+  // During a frontend/backend rollout an older server may only have unit records.
+  const counts = {running: 0, waiting: 0, unresolved: task.recovery_units?.length || 0};
+  for (const unit of task.agents) {
+    const status = unit.status || 'unknown';
+    if (unit.custody === 'recovered' || TERMINAL.has(status)) continue;
+    if (status === 'running' && hasLiveProcess(unit)) counts.running++;
+    else if (WAITING.has(status)) counts.waiting++;
+    else counts.unresolved++;
+  }
+  return counts;
+}
 function unitDuration(unit: ForgeUnit): string {
   if (!unit.started || !Number.isFinite(unit.started)) return '';
   const observed=Date.parse(unit.liveness?.observed_at || unit.observation?.observed_at || '');
-  const live=unit.liveness?.state==='alive' && Number.isFinite(observed) && Date.now()-observed>=-5000 && Date.now()-observed<15000;
-  const end=unit.finished ? Date.parse(unit.finished) : live ? Date.now() : observed;
+  const end=unit.finished ? Date.parse(unit.finished) : hasLiveProcess(unit) ? Date.now() : observed;
   if (!Number.isFinite(end)) return '';
   const seconds=Math.max(0,Math.floor(end/1000-unit.started));
   return seconds<60 ? `${seconds} с` : `${Math.floor(seconds/60)} мин ${seconds%60} с`;
@@ -74,7 +98,17 @@ interface TaskView { details: HTMLDetailsElement; title: HTMLElement; state: HTM
 /** Exported controller is also the production-fragment test seam. */
 export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2500, options: PanelOptions = {}) {
   const message = el("p", "muted", "Читаю записи Forge…"); message.setAttribute("role", "status");
-  const teams = el("div", "forge-teams");
+  function group(kind: string, name: string) {
+    const section = el('section', 'forge-group'); section.dataset.activity = kind; section.hidden = true;
+    const teams = el('div', 'forge-teams');
+    section.append(el('h4', 'forge-group-title', name), teams);
+    return {section, teams};
+  }
+  const groups = {
+    running: group('running', 'В работе'),
+    waiting: group('waiting', 'Ожидают'),
+    unresolved: group('unresolved', 'Требуют сверки'),
+  };
   const recentTeams = el("div", "forge-teams forge-recent-teams");
   const activeReviews=el('div','forge-reviewers'),recentReviews=el('div','forge-reviewers');
   const renderActiveReviews=workActivity(activeReviews,{heading:false}),renderRecentReviews=workActivity(recentReviews,{heading:false});
@@ -87,20 +121,22 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
   const heading = el("div", "forge-heading"); heading.append(el("h3", "section-title", options.compact ? 'Субагенты' : "Команды разработки"), refreshButton);
   if (options.onPlans) heading.append(button('Все планы →', options.onPlans));
   root.className += options.compact ? ' forge-compact' : '';
-  root.replaceChildren(heading, message, teams,activeReviews, recent);
+  root.replaceChildren(heading, message, groups.running.section, groups.waiting.section, groups.unresolved.section, activeReviews, recent);
   const tasks = new Map<string, TaskView>();
   const controllers = new Set<AbortController>();
   let running = false, epoch = 0, timer: ReturnType<typeof setTimeout> | undefined, busy = false;
   const getScope = options.scope || (() => JSON.stringify([cfg.base, cfg.key, cfg.agent]));
-  let scope = getScope(), activeRows: ForgeTask[] = [], recentRows: ForgeTask[] = [], nextCursor: string | null = null, recentBusy = false;
+  let scope = getScope(), activeRows: ForgeTask[] = [], recentRows: ForgeTask[] = [], nextCursor: string | null = null,
+    recentBusy = false, recentPaged = false;
   let reviewers:Reviewer[]=[],recentReviewers:Reviewer[]=[],reviewCursor:string|null=null,reviewHead:string|undefined,reviewBusy=false;
   let forgeError='',recentError='',reviewError='',forgeLoaded=false;
   const pending = new Map<string, { command: Command; feedback: HTMLElement }>();
   const valid = (captured: number) => running && captured === epoch && scope === getScope() && root.isConnected;
   function resetScope() {
     epoch++; for (const controller of controllers) controller.abort(); controllers.clear();
-    scope = getScope(); tasks.clear(); pending.clear(); teams.replaceChildren(); recentTeams.replaceChildren();
-    activeRows = []; recentRows = []; nextCursor = null; next.hidden = true; recentBusy = false; busy = false;
+    scope = getScope(); tasks.clear(); pending.clear(); recentTeams.replaceChildren();
+    for (const {section, teams} of Object.values(groups)) { section.hidden = true; teams.replaceChildren(); }
+    activeRows = []; recentRows = []; nextCursor = null; next.hidden = true; recentBusy = false; recentPaged = false; busy = false;
     reviewers=[];recentReviewers=[];reviewCursor=null;reviewHead=undefined;reviewBusy=false;reviewNext.hidden=true;renderActiveReviews({});renderRecentReviews({});
     forgeError='';recentError='';reviewError='';forgeLoaded=false;recent.hidden=true;recent.open=false;
     message.textContent = 'Читаю записи выбранного агента…';
@@ -279,6 +315,7 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
           if(['tool_result','tool_failed'].includes(row.kind)){
             action.data.finished_at=row.at;action.data.status=row.kind==='tool_failed'?'failed':'received';
             action.data.outcome=row.outcome||'unknown';action.data.target=row.target;action.data.error=row.error;
+            if(row.executions?.length && !action.data.operations?.length)action.data.operations=row.executions;
           }
           if(row.input_ref?.sha256)action.input={...row.input_ref,kind:'payload'};
           if(row.output_ref?.sha256)action.output={...row.output_ref,kind:'payload'};
@@ -288,15 +325,16 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
         // «Думает» — служебная граница перед ответом модели; ответ сам несёт время и текст.
         if (row.kind === 'model_start') continue;
         const event = ({generation_started:'Запуск участника',model_result:'Ответ модели',completion_deferred:'Продолжает работу',
-          control_stopped:'Остановлен по просьбе',model_transport_error:'Сбой связи с моделью',result_published:'Итог опубликован',
-          tool_start:'Вызов',tool_result:'Результат'} as Record<string,string>)[row.kind] || row.kind;
+          control_stopped:'Остановлен по просьбе',model_transport_error:FINISH[row.reason || ''] || 'Сбой связи с моделью',
+          model_response_truncated:'Ответ оборван лимитом',model_recovery_stopped:'Сохранена точка продолжения',
+          result_published:'Итог опубликован',tool_start:'Вызов',tool_result:'Результат'} as Record<string,string>)[row.kind] || row.kind;
         const time = row.at ? new Date(row.at).toLocaleTimeString('ru-RU', {hour:'2-digit',minute:'2-digit'}) : '';
-        const failed = row.kind === 'model_transport_error';
+        const failed = row.kind === 'model_transport_error' || row.kind === 'model_recovery_stopped';
         const ref = row.output_ref?.sha256 ? row.output_ref : row.input_ref?.sha256 ? row.input_ref : undefined;
         const item = document.createElement(ref ? 'details' : 'div') as HTMLElement;
         item.className = `forge-event forge-note st${failed ? ' is-failed' : ''}`;
         const line = el(ref ? 'summary' : 'div', 'st-line');
-        line.append(el('span', 'st-label', `${row.tool ? (ACTIONS[row.tool] || row.tool) + ' · ' : ''}${event}`), el('span', 'st-duration', time));
+        line.append(el('span', 'st-label', `${row.tool ? (ACTIONS[row.tool] || row.tool) + ' · ' : ''}${event}${row.retry ? ' · повтор запланирован' : ''}`), el('span', 'st-duration', time));
         item.append(line);
         if (row.error) item.append(el('div', 'st-err', row.error));
         if (ref) {
@@ -366,16 +404,19 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
     }
     view.unit = unit; view.task = task;
     view.details.style.marginLeft = Math.min(unit.depth || 0, 4) * (options.compact ? 8 : 14) + "px";
+    const status = !task.activity_counts && unit.status === 'running' && !hasLiveProcess(unit) ? 'unknown' : unit.status;
+    const statusText = (FINISH[unit.finish_reason || ''] || label(status)) +
+      (unit.continuation_available ? ' · точка продолжения сохранена' : '');
     view.title.textContent = `${unit.role || "участник"} · ${unit.model || "модель не записана"}` +
-      (options.compact ? '' : ' · ' + label(unit.status));
+      (options.compact ? '' : ' · ' + statusText);
     view.goalSummary.textContent = unit.role==='reviewer' ? `Ревью · ${unit.model || unit.id}` : shortGoal(unit.subtask || 'Подзадача не записана.', 85);
     view.goalSummary.title = unit.subtask || 'Подзадача не записана.';
     const acceptance=(task.kind || 'work')==='work' && unit.status==='done' && unit.result_ref
       ? unit.current_disposition ? ACCEPTED[unit.current_disposition] : 'ждёт решения агента' : '';
-    view.stateSummary.textContent = acceptance || label(unit.status);
+    view.stateSummary.textContent = acceptance || statusText;
     view.stateSummary.title = view.stateSummary.textContent;
     view.elapsed.textContent=unitDuration(unit);view.elapsed.title='Время от запуска процесса';
-    view.stateSummary.setAttribute('data-state', unit.status || 'unknown');
+    view.stateSummary.setAttribute('data-state', status || 'unknown');
     const o = unit.observation || {};
     const live = unit.liveness;
     const liveText = live?.state === 'alive' ? 'процесс наблюдался живым' : live?.state === 'exited' ? 'выход процесса наблюдался' : live?.state === 'not_started' ? 'процесс ещё не запускался' : 'живость процесса неизвестна';
@@ -407,7 +448,10 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
     let view = tasks.get(task.id);
     if (!view) {
       const details = document.createElement("details"); details.className = "fold forge-task";
-      details.open = !!options.compact;
+      details.open = !!options.compact && !options.collapsed;
+      if (options.collapsed) details.addEventListener("toggle", () => {
+        if (details.open && running && !busy) void refresh();
+      });
       const summary = document.createElement("summary"), title = el("b"), state = el("span", "muted"), goal = el("p", "forge-brief");
       const body = el("div", "fold-body"), actions = el("div"), commands = el("div", "muted forge-command"), units = el("div");
       summary.append(title, state);
@@ -422,13 +466,17 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
     if (view.details.parentNode !== host) host.append(view.details);
     view.task = task;
     view.title.textContent = options.compact ? shortGoal(task.goal || task.id) : (task.goal || task.id).split("\n")[0];
-    view.state.textContent = ` · ${label(task.status)}${task.control?.action === "pause" ? " · допуск на паузе" : ""}`+(task.agents.length?` · участников ${task.agents.length}`:'')+(task.recovery_units?.length?` · неподтверждённых исполнений ${task.recovery_units.length}`:'');
+    const counts = activityFor(task);
+    const taskState = task.status === 'active' && !counts.running ? 'задача открыта' : label(task.status);
+    view.state.textContent = ` · ${taskState}${task.control?.action === "pause" ? " · допуск на паузе" : ""}`+(task.agents.length?` · участников ${task.agents.length}`:'')+(counts.unresolved?` · неподтверждённых исполнений ${counts.unresolved}`:'');
     view.goal.textContent = task.goal || task.id;
     view.recovery.hidden=!task.recovery_units?.length;
-    view.recovery.textContent=(task.recovery_units||[]).map(row=>{
+    const recoveryDetails=(task.recovery_units||[]).map(row=>{
       const d=row.history_diagnostic;
       return `${row.kind} · ${row.id}: завершение исполнения не подтверждено`+(d?`\n${d.code||'История требует проверки'}${d.line!==undefined?' · строка '+d.line:''}${d.offset!==undefined?' · байт '+d.offset:''}${d.journal_sha256?'\nSHA-256 журнала: '+d.journal_sha256:''}`:'');
     }).join('\n\n');
+    view.recovery.textContent = options.compact && !task.agents.length && recoveryDetails
+      ? `${shortGoal(task.goal || task.id)}\n${recoveryDetails}` : recoveryDetails;
     if ((!options.compact||options.recovery) && !view.controls.firstChild) controls(() => [view!.task, undefined], view.controls);
     const present = new Set(task.agents.map(a => a.id));
     for (const [id, unit] of view.views) if (!present.has(id)) { unit.details.remove(); view.views.delete(id); }
@@ -444,7 +492,14 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
     const rows = [...activeRows, ...recentRows.filter(t => !activeRows.some(a => a.id === t.id))];
     const present = new Set(rows.map(t => t.id));
     for (const [id, view] of tasks) if (!present.has(id)) { view.details.remove(); tasks.delete(id); }
-    for (const task of activeRows) updateTask(task, teams);
+    const visible = new Set<keyof typeof groups>();
+    for (const task of activeRows) {
+      const {running, unresolved} = activityFor(task);
+      const kind = running ? 'running' : unresolved ? 'unresolved' : 'waiting';
+      visible.add(kind);
+      updateTask(task, groups[kind].teams);
+    }
+    for (const kind of Object.keys(groups) as (keyof typeof groups)[]) groups[kind].section.hidden = !visible.has(kind);
     for (const task of recentRows) if (!activeRows.some(a => a.id === task.id)) updateTask(task, recentTeams);
     next.hidden = !nextCursor;
     paintReviewers();
@@ -454,12 +509,17 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
     const external=(rows:Reviewer[])=>rows.filter(row=>!row.task_id||!row.unit_id||!known.has(row.task_id+'/'+row.unit_id));
     const current=external(reviewers),finishedReviews=external(recentReviewers);renderActiveReviews({reviewers:current});renderRecentReviews({reviewers:finishedReviews});
     reviewNext.hidden=!reviewCursor;
-    const participants=activeRows.reduce((n,task)=>n+task.agents.length,0)+current.length;
-    const unresolved=activeRows.reduce((n,task)=>n+(task.recovery_units?.length||0),0);
+    const counts = activeRows.map(activityFor);
+    const runningCount = counts.reduce((total, row) => total + row.running, 0);
+    const waitingCount = counts.reduce((total, row) => total + row.waiting, 0);
+    const reviewCount = counts.filter(row => row.unresolved).length;
+    const headline = [`В работе: ${runningCount}`, waitingCount ? `Ожидают: ${waitingCount}` : '',
+      reviewCount ? `Команд для сверки: ${reviewCount}` : ''].filter(Boolean).join(' · ');
     const completed=recentRows.filter(task=>!activeRows.some(active=>active.id===task.id)).reduce((n,task)=>n+task.agents.length,0)+finishedReviews.length;
     recent.hidden=completed===0;recentSummary.textContent=`Завершённые субагенты · ${completed}${nextCursor||reviewCursor?'+':''}`;
     if(recent.hidden)recent.open=false;
-    message.textContent=[forgeError,recentError,reviewError].filter(Boolean).join(' ') || (!forgeLoaded?'Читаю записи Forge…':participants?`${participants} участников`:unresolved?`Исполнений с неподтверждённым завершением: ${unresolved}`:completed?'':'Субагентов пока нет.');
+    else if(options.single)recent.open=true;
+    message.textContent=[forgeError,recentError,reviewError].filter(Boolean).join(' ') || (!forgeLoaded?'Читаю записи Forge…':activeRows.length ? headline : completed || current.length ? '' : 'Субагентов пока нет.');
     message.hidden=!message.textContent;
   }
   async function loadReviewRecent() {
@@ -480,7 +540,7 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
       const page = await request<ActivityPage>(query('/api/forge/tasks', {view: 'active', cursor, limit: 20}));
       if (!valid(captured)) return;
       recentRows.push(...page.recent.filter(row => !recentRows.some(old => old.id === row.id)));
-      nextCursor = page.next_cursor; recentError='';paintTasks();
+      nextCursor = page.next_cursor; recentPaged = true; recentError='';paintTasks();
     } catch (e) { if (valid(captured)) {recentError = 'Не удалось прочитать завершённые: ' + errorText(e);paintReviewers();} }
     finally { if (captured === epoch) { recentBusy = false; next.disabled = false; } }
   }
@@ -494,10 +554,16 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
       if (!valid(captured)) return;
       if (!Array.isArray(page.active) || !Array.isArray(page.recent)) throw Error("Некорректный список Forge");
       forgeError='';forgeLoaded=true;
-      activeRows = page.active;
+      const activeIds = new Set(page.active.filter(t => Object.values(activityFor(t)).some(Boolean)).map(t => t.id));
+      activeRows = page.active.filter(task => activeIds.has(task.id));
       const current = new Map(page.recent.map(t => [t.id, t]));
-      recentRows = [...page.recent, ...recentRows.filter(t => !current.has(t.id) && !activeRows.some(a => a.id === t.id))];
-      if (!nextCursor || recentRows.length <= page.recent.length) nextCursor = page.next_cursor;
+      const overlapsArchive = recentRows.some(task => current.has(task.id));
+      for (const task of page.active) if (!activeIds.has(task.id)) current.set(task.id, task);
+      recentRows = [...current.values(), ...recentRows.filter(t => !current.has(t.id) && !activeIds.has(t.id))];
+      if (!recentPaged || (page.recent.length && !overlapsArchive)) {
+        nextCursor = page.next_cursor;
+        recentPaged = false;
+      }
       paintTasks();
       for (const task of [...activeRows, ...recentRows]) {
         const view = tasks.get(task.id)!;
@@ -520,12 +586,17 @@ export function forgePanel(root: HTMLElement, read: Read = readForge, pollMs = 2
     } catch (e) {
       if (valid(captured)) {forgeError = "Не удалось обновить Forge: " + errorText(e) + (tasks.size ? ". Предыдущие записи сохранены." : "");paintReviewers();}
     } finally {
-      if (captured === epoch) { busy = false; if (running && root.isConnected) timer = setTimeout(() => void refresh(), pollMs); }
+      if (captured === epoch) {
+        busy = false;
+        const updating = activeRows.some(task => { const row = activityFor(task); return row.running || row.waiting; });
+        if (running && root.isConnected) timer = setTimeout(() => void refresh(), updating || pending.size || forgeError ? pollMs : Math.max(pollMs, 10000));
+      }
     }
   }
   return {
     start() { if (scope !== getScope()) resetScope(); if (running) { void refresh(); return; } running = true; epoch++; busy = false; void refresh(); },
-    stop() { running = false; epoch++; clearTimeout(timer); for (const controller of controllers) controller.abort(); controllers.clear(); busy = false; },
+    stop() { running = false; epoch++; clearTimeout(timer); for (const controller of controllers) controller.abort(); controllers.clear();
+      busy = false; recentBusy = false; next.disabled = false; },
     refresh,
     setReviewers(value:WorkActivity) {
       if(scope!==getScope())resetScope();

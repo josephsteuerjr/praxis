@@ -1,9 +1,9 @@
 // «Система»: всё, чем владелец управляет с её телефона, и само окно.
-// Управление Пракс, служба XTTS и её голос — её же блоки (те, что стоят на телефоне);
+// Управление Пракс и её голос — её же блоки (те, что стоят на телефоне);
 // контейнеры, мозг, изображения, телефонные пары, вид и настройки окна — здесь.
 import { mountPraxisControl } from "../../../ui-kit/praxis-control";
-import { mountXTTSService } from "../../../ui-kit/praxis-service";
-import { mountVoicePanel } from "../../../ui-kit/praxis-voice";
+import { mountCodexSpeech } from "../../../ui-kit/codex-speech";
+import { mountRecognition } from "./recognition";
 import { lookCard } from "../../../ui-kit/window/look";
 import { esc, fmtDay, fmtTime } from "../../../ui-kit/text";
 import { receipt, toast } from "../../../ui-kit/dom";
@@ -42,23 +42,26 @@ function cardOf(title: string, hint: string, cls = ""): HTMLElement {
   return box;
 }
 
-// Её блоки XTTS и голоса опрашивают её сервер своим ходом, а не через канал раздела. Пока
-// «Система» скрыта, они сняты (их последнее состояние остаётся на месте), показана — стоят снова.
-let services: Array<() => void> = [];
-let serviceHome: { service: HTMLElement; voice: HTMLElement } | null = null;
+// Предварительная загрузка скрытой «Системы» не должна обращаться к голосовому реле.
+let startSpeech: (() => () => void) | undefined;
+let stopSpeech: (() => void) | undefined;
+let refreshNeeded = false;
 let refreshers: Array<() => void> = [];     // что перечитать при показе (состояние служб и устройств)
 
-/** С «Системы» ушли: опросы служб останавливаются, карточки — остаются как были. */
+/** Не оставляем за экраном ни пробный звук, ни запрос на его создание. */
 export function sleep(): void {
-  for (const off of services.splice(0)) off();
+  stopSpeech?.();
+  stopSpeech = undefined;
+  refreshNeeded = true;
 }
 
 /** «Система» показана: службы встают и читаются заново, карточки состояния обновляются на месте —
  *  сразу, не дожидаясь щелчка. */
 export function wake(): void {
-  if (services.length || !serviceHome) return;
-  services = [mountXTTSService(serviceHome.service), mountVoicePanel(serviceHome.voice)];
-  for (const refresh of refreshers) refresh();
+  if (stopSpeech || !startSpeech) return;
+  stopSpeech = startSpeech();
+  if (refreshNeeded) for (const refresh of refreshers) refresh();
+  refreshNeeded = false;
 }
 
 export function mount(root: HTMLElement): void {
@@ -164,9 +167,18 @@ export function mount(root: HTMLElement): void {
 
   // ---- мозг: модель, фреймворк, запасная и усилие — по роли; изображения
   const brainBox = cardOf("Мозг", "Модели её ролей. Ключи провайдеров сюда не попадают — только модели, фреймворки и усилие. Уходит лишь то, что изменили.", "wide");
+  const voiceModel = () => brainBox.querySelector<HTMLInputElement>('[data-brain-form="voice"] [data-f="model"]');
+  const modelLink = chip("Настроить модель voice", () => {
+    const model = voiceModel();
+    model?.focus({ preventScroll: true });
+    model?.scrollIntoView({ block: "center" });
+  });
   const loadBrain = async () => {
+    modelLink.hidden = true;
     const body = el("div", "sys-body");
-    brainBox.querySelector(".sys-body")?.replaceWith(body);
+    const previous = brainBox.querySelector(".sys-body");
+    if (previous) previous.replaceWith(body);
+    else brainBox.append(body);
     let brain: Brain;
     let models: Models;
     try {
@@ -194,14 +206,15 @@ export function mount(root: HTMLElement): void {
         field("Модель", input("model", value(spec, "model")))
         + field("Фреймворк", select("framework", frameworks, value(spec, "framework")))
         + field("Запасная модель", input("fallback_model", value(spec, "fallback_model"), "пусто — без запасной"))
-        + field("Фреймворк запасной", select("fallback_framework", ["", ...frameworks], value(spec, "fallback_framework"))))
-        + field("Усилие", select("reasoning_effort", EFFORTS, value(spec, "reasoning_effort")))).join("")}
+        + field("Фреймворк запасной", select("fallback_framework", ["", ...frameworks], value(spec, "fallback_framework")))
+        + field("Усилие", select("reasoning_effort", EFFORTS, value(spec, "reasoning_effort"))))).join("")}
         ${form("images", "Изображения <span class=\"muted\">генерация и правка через реле</span>",
           field("Генерация", choice("enabled", [["true", "Включена"], ["false", "Выключена"]]))
           + field("Модель", input("model", String(images.model ?? "")))
           + field("Качество", choice("quality", [["auto", "Автоматически"], ["low", "Черновик"], ["medium", "Среднее"], ["high", "Высокое"]]))
           + field("Размер", input("size", String(images.size ?? ""), "auto или 1024x1024"))
           + field("Фон", choice("background", [["opaque", "Обычный"], ["transparent", "Прозрачный"], ["auto", "Автоматически"]])))}</div>`;
+    modelLink.hidden = !voiceModel();
     for (const item of body.querySelectorAll<HTMLFormElement>("[data-brain-form]")) {
       item.addEventListener("submit", async (event: SubmitEvent) => {
         event.preventDefault();
@@ -215,7 +228,10 @@ export function mount(root: HTMLElement): void {
         try {
           const answer = await post<Box>("/api/brain", { role: item.dataset.brainForm, fields });
           receipt(note, answer.note || "Применено.", answer.ok === false ? "err" : "ok");
-          if (answer.ok !== false) await loadBrain();
+          if (answer.ok !== false) {
+            if (item.dataset.brainForm === "voice" && stopSpeech) refreshVoice();
+            await loadBrain();
+          }
         } catch (error) { receipt(note, why(error), "err"); }
         button.disabled = false;
       });
@@ -266,11 +282,26 @@ export function mount(root: HTMLElement): void {
   refreshers.push(() => void paintDevices().catch(() => undefined));
   phones.append(phoneBody);
 
-  // ---- её большие блоки: служба XTTS, голос, вид окна
-  const service = cardOf("", "", "plain");
-  const voice = cardOf("", "", "plain wide");
-  serviceHome = { service, voice };
-  services = [mountXTTSService(service), mountVoicePanel(voice)];
+  // ---- речь: озвучка и распознавание включаются независимо друг от друга
+  const speech = el("div", "cards wide sys-speech");
+  const voice = cardOf("Голос Праксис", "", "sys-voice");
+  const incoming = cardOf("Голосовые сообщения", "", "sys-recognition");
+  const voiceBody = el("div"), incomingBody = el("div");
+  voice.append(voiceBody);
+  const route = el("div", "sys-voice-route");
+  route.append(el("p", "field-hint", "От роли voice зависит доступ к распознаванию через Codex и пробе голоса ChatGPT. Она не выбирает движок распознавания или озвучки."), modelLink);
+  incoming.append(incomingBody, route);
+  speech.append(voice, incoming);
+  let stopVoice: (() => void) | undefined;
+  const refreshVoice = () => {
+    stopVoice?.();
+    stopVoice = mountCodexSpeech(voiceBody, g.request);
+  };
+  startSpeech = () => {
+    refreshVoice();
+    const stopInput = mountRecognition(incomingBody, g.request);
+    return () => { stopVoice?.(); stopVoice = undefined; stopInput(); };
+  };
   const look = cardOf("Вид", "Бумага, акцент, фактура, крупность текста и физика прокрутки — на все экраны. Применяется сразу.", "wide look");
   look.append(lookCard());
 
@@ -364,6 +395,6 @@ export function mount(root: HTMLElement): void {
   }
 
   const grid = el("div", "cards sys-grid");
-  grid.append(control, telegram, containers, service, brainBox, phones, voice, look, own);
+  grid.append(control, telegram, speech, containers, brainBox, phones, look, own);
   root.append(grid);
 }

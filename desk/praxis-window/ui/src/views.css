@@ -83,7 +83,6 @@
 }
 
 .chat-columns,
-.file-columns,
 .instr-columns-run {
   display: grid;
   grid-template-columns: minmax(280px, 304px) minmax(0, 1fr);
@@ -92,19 +91,16 @@
 }
 
 .chat-columns.no-list,
-.file-columns.no-list,
 .instr-columns-run.no-list {
   grid-template-columns: minmax(0, 1fr);
 }
 
 .chat-columns.no-list .chat-side,
-.file-columns.no-list .file-side,
 .instr-columns-run.no-list .instr-side {
   display: none;
 }
 
 .chat-side,
-.file-side,
 .instr-side {
   display: flex;
   flex-direction: column;
@@ -127,7 +123,6 @@
 }
 
 .chat-list,
-.file-tree,
 .instr-list {
   display: flex;
   flex-direction: column;
@@ -160,16 +155,14 @@
   color: var(--ink);
 }
 
-.chat-room,
-.file-reader {
+.chat-room {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
 }
 
-.chat-head,
-.file-head {
+.chat-head {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -431,225 +424,6 @@
   padding-left: 4px;
 }
 
-/* ---------- «Файлы» ---------- */
-
-/* Дерево: группа и вложенные папки — свёрнутые строки со стрелкой и счётчиком; глубина — отступ.
-   Ветка открытого файла раскрыта сама; точка у свёрнутой папки — открытый файл лежит в ней. */
-.file-tree .file-group {
-  margin: 2px 0;
-}
-
-.file-tree .file-group > summary {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 34px;
-  padding: 6px 10px 6px calc(10px + var(--depth, 0) * 16px);
-  border-radius: 9px;
-  font: 400 13.5px/1.35 var(--sans);
-  letter-spacing: 0;
-  text-transform: none;
-  color: var(--ink-2);
-  cursor: pointer;
-  list-style: none;
-}
-
-.file-tree > .file-group > summary {
-  font-weight: 500;
-  color: var(--ink);
-}
-
-.file-tree .file-group > summary::-webkit-details-marker {
-  display: none;
-}
-
-.file-tree .file-group > summary::before {
-  content: "";
-  flex: none;
-  width: 7px;
-  height: 7px;
-  margin-top: -3px;
-  border-right: 1.5px solid var(--muted);
-  border-bottom: 1.5px solid var(--muted);
-  transform: rotate(-45deg);
-  transition: transform 0.15s ease, margin-top 0.15s ease;
-}
-
-.file-tree .file-group[open] > summary::before {
-  margin-top: 2px;
-  transform: rotate(45deg);
-}
-
-.file-tree .file-group > summary:hover {
-  background: var(--ctrl-hover);
-  color: var(--ink);
-}
-
-.file-tree .file-group > summary .n {
-  margin-left: auto;
-  font: 12px var(--mono);
-  color: var(--muted);
-}
-
-.file-folder-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.file-tree .file-group:not([open]).has-current > summary {
-  color: var(--ink);
-}
-
-.file-tree .file-group:not([open]).has-current > summary > .file-folder-name::after {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-left: 8px;
-  border-radius: 50%;
-  background: var(--accent);
-  vertical-align: 2px;
-}
-
-/* Файл внутри папки стоит на одной линии с её строкой */
-.file-tree .file-group .file {
-  padding-left: calc(10px + (var(--depth, 0) + 1) * 16px);
-}
-
-.file-tree .file {
-  flex-wrap: wrap;
-  gap: 1px 10px;
-}
-
-/* Подпись над группой из одного файла и над совпадениями поиска */
-.file-caption {
-  margin: 10px 10px 2px;
-  font: 500 11px/1.4 var(--sans);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--muted);
-}
-
-/* Путь до файла — второй строкой, только в плоском списке поиска */
-.file-where {
-  flex-basis: 100%;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.file {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  width: 100%;
-  min-height: 34px;
-  padding: 7px 10px;
-  border: 1px solid transparent;
-  border-radius: 9px;
-  background: none;
-  color: var(--ink-2);
-  font: 400 var(--t-body)/1.35 var(--sans);
-  text-align: left;
-}
-
-.file:hover {
-  background: var(--ctrl-hover);
-  color: var(--ink);
-}
-
-.file.chosen {
-  background: var(--surface);
-  border-color: var(--line);
-  color: var(--ink);
-}
-
-.file.readonly .file-name::after {
-  content: " · подписан";
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.file-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.file-when {
-  font: 12px var(--mono);
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.file-path {
-  margin: 0;
-  font: 500 13.5px/1.4 var(--mono);
-  overflow-wrap: anywhere;
-}
-
-.file-meta {
-  margin: 1px 0 0;
-  font-size: 13px;
-  line-height: 1.4;
-}
-
-.file-head-main {
-  flex: 1;
-  min-width: 0;
-}
-
-.file-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.file-body {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 18px 28px 44px;
-}
-
-.file-paper {
-  max-width: 800px;
-  background: transparent;
-  border: 0;
-  padding: 0;
-  font-size: var(--t-lead);
-  line-height: 1.7;
-}
-
-.file-paper h1,
-.file-paper h2,
-.file-paper h3 {
-  line-height: 1.3;
-}
-
-.file-edit {
-  width: 100%;
-  height: 100%;
-  min-height: 320px;
-  resize: none;
-  padding: 16px 18px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 13px;
-  line-height: 1.6;
-}
-
 /* ---------- «Система» ---------- */
 
 .sys-grid {
@@ -660,6 +434,35 @@
 
 .sys-grid > .wide {
   grid-column: 1 / -1;
+}
+
+.sys-grid .sys-speech {
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
+}
+
+.sys-speech .sys-field {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.sys-speech .sys-voice-route {
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+}
+
+.sys-speech .codex-speech button {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font: 500 13px/1.4 var(--sans);
+}
+
+.sys-speech .codex-speech button:not([data-cs-bind]) {
+  border-color: var(--line-strong);
+}
+
+.sys-speech .codex-speech button:enabled:hover {
+  box-shadow: none;
+  border-color: var(--ink-3);
 }
 
 .sys-card > h3 {
@@ -1414,8 +1217,7 @@ table tr.quiet td {
 
 @media (max-width: 1179px) {
   .chat-columns,
-  .file-columns,
-  .instr-columns-run {
+    .instr-columns-run {
     grid-template-columns: minmax(250px, 280px) minmax(0, 1fr);
   }
 

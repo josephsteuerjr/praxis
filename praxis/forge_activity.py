@@ -1,4 +1,4 @@
-"""Read-only view for tool responses. Never a source of review or merge eligibility."""
+"""Activity for tools and the idle check. Never a source of review or merge eligibility."""
 from __future__ import annotations
 
 import json
@@ -53,6 +53,79 @@ def _latest(task_id, root):
 _UNAVAILABLE = (ValueError, KeyError, TypeError, OSError, AttributeError, RuntimeError)
 
 
+def _linked_units(task_id, folder, record):
+    """Follow only mutual links to the frozen subject, merger or verification stand."""
+    for key, kind in (('review_task_id', 'agents'), ('merge_task_id', 'agents'), ('verification', 'verifications')):
+        try:
+            plan = record.get('verification') or {}
+            tid = plan.get('task_id') if key == 'verification' else record.get(key)
+            if not tid or tid == task_id or not re.fullmatch(r'code-[0-9a-f]{8}', tid):
+                continue
+            child_dir = forge._task_dir(tid)
+            if any(path.is_symlink() for path in (child_dir, child_dir/'task.json', child_dir/kind)):
+                continue
+            child = forge.get(tid)
+            root = str(folder/'verification'/'work') if key == 'verification' else str(folder)
+            if (not child or child['id'] != tid or child['root'] != root or
+                    child['coordinator_task_id'] != task_id or child['coordinator_review_id'] != record['id']):
+                continue
+            if key == 'review_task_id':
+                if record['kind'] != 'review' or child['self_review']['subject_sha256'] != record['subject_sha256']:
+                    continue
+                units = [u['id'] for u in record['units']]
+            elif key == 'merge_task_id':
+                if record['kind'] != 'merge' or child['source_update']['input_sha256'] != record['input_sha256']:
+                    continue
+                units = [record['unit_id']]
+            else:
+                if plan['root'] != root:
+                    continue
+                units = [u.name for u in (child_dir/kind).glob('verify-*')]
+            for uid in units:
+                if not re.fullmatch(('verify' if kind == 'verifications' else 'agent') + '-[a-f0-9]{8}', uid):
+                    continue
+                unit = child_dir/kind/uid
+                if unit.is_symlink() or (unit/'request.json').is_symlink():
+                    continue
+                req = forge._read_json(unit/'request.json')
+                if not isinstance(req, dict) or (req.get('task_id'), req.get('root'), req.get('id')) != (tid, root, uid):
+                    continue
+                if key == 'review_task_id' and not review.critic_assignment(child, req, uid):
+                    continue
+                if key == 'merge_task_id' and req.get('source_update') != child['source_update']:
+                    continue
+                yield unit, req
+        except _UNAVAILABLE:
+            continue
+
+
+def review_trace(task_id, now):
+    # Neither a repaired completion marker nor the child's own lost event
+    # constitutes work. Do not validate a whole tree just to date a trace.
+    latest = 0.0
+    for path in (forge._task_dir(task_id)/'reviews').glob('*/record.json'):
+        try:
+            if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+                continue
+            folder, record = review._record(task_id, path.parent.name)
+            latest = max(latest, path.stat().st_mtime)
+            report = folder/'verification'/'report.json'
+            if record.get('verification') and not report.parent.is_symlink() and not report.is_symlink() and report.is_file():
+                latest = max(latest, report.stat().st_mtime)
+            for unit, req in _linked_units(task_id, folder, record):
+                # The child can publish while the parent lock is held. Inspect
+                # the durable traces after, not before, observing its exit.
+                if (not (unit/'result.json').exists() and req.get('supervisor_pid')
+                        and forge._unit_state(unit).get('status') == 'running'):
+                    return now
+                latest = max(latest, forge._unit_last_trace(unit))
+                if now - latest < forge.TASK_ABANDONED_SEC:
+                    return latest
+        except _UNAVAILABLE:
+            continue
+    return latest
+
+
 def _stand(task_id, review_id):
     """Check both directions and the fixed export root. Never prepare or bind a plan."""
     try:
@@ -100,6 +173,13 @@ def for_status(task_id, review_id, value):
             "tested_and_reviewed": value["tested_and_reviewed"]}
     view["hint"] = ("Runs do not grant eligibility. Use coding_verify poll with the matching "
                     "task_id and verification_id. verification_plan can create a stand.")
+    if value.get('review_leads'):
+        view['review_note_count'] = sum(len(row.get('review_findings', []))
+                                        for row in value['review_leads'].values())
+        view['rejected_note_finding_count'] = sum(len(row.get('retry_findings', []))
+                                                  for row in value['review_leads'].values())
+        view['hint'] = ('Check review_leads against the source before repeating a review. '
+                        'These are leads, not confirmed defects or CLEAR. ' + view['hint'])
     return {"verification_activity": view, **{k: v for k, v in value.items() if k != "verification_activity"}}
 
 

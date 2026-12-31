@@ -772,6 +772,9 @@ class Call:
     body: Any              # разобранный JSON тела POST/DELETE или None
     local: bool            # запрос с этой машины (петля)
     role: str              # owner | device
+    # Only handlers which explicitly opt in abandon work on HTTP disconnect.
+    # The tunnel instead cancels its in-flight tasks when the socket closes.
+    disconnected: Callable[[], bool] = lambda: False
 
 
 @dataclasses.dataclass
@@ -1322,7 +1325,8 @@ def _http_handler(route: Route):
             body = await _json_body(source)
         call = Call(match=dict(request.match_info),
                     query={k: request.query.get(k) for k in request.query},
-                    body=body, local=_is_loopback(request), role=_role(request))
+                    body=body, local=_is_loopback(request), role=_role(request),
+                    disconnected=lambda: request.transport is None)
         result = await route.handler(call)
         if isinstance(result, web.StreamResponse):
             return result

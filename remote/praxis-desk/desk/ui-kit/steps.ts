@@ -66,7 +66,7 @@ export interface RunDetail {
 
 export interface ExecutionReceipt {
   handler?: string; kind?: string; command?: string; argv?: string[]; requested_argv?: string[];
-  cwd?: string; pid?: number; status?: string; exit_code?: number; error?: string;
+  cwd?: string; requested_cwd?: string; cwd_space?: string; pid?: number; status?: string; exit_code?: number; error?: string;
 }
 
 export interface StepsOptions {
@@ -248,17 +248,27 @@ const RECEIPT_STATE: Record<string, string> = {
   launch_failed: 'запуск не состоялся', running: 'выполняется', failed: 'ошибка', cancelled: 'отменено', started: 'запущен',
 };
 
+const CWD_SPACES: Record<string, string> = {praxis_container: 'Контейнер Праксис', praxis_runtime: 'Среда Праксис',
+  host: 'Хост', windows: 'Windows'};
+
 /** One receipt as the command it records: Python call, process line or bare harness note. */
 export function executionText(r: ExecutionReceipt, args: unknown): { title: string; code: string; meta: string } {
-  const meta = [r.exit_code != null ? '' : RECEIPT_STATE[r.status || ''] || r.status, r.exit_code != null ? `exit ${r.exit_code}` : '',
-    r.pid != null ? `PID ${r.pid}` : '', r.error || ''].filter(Boolean).join(' · ');
+  const launchFailed = r.status === 'launch_failed' ||
+    (r.kind === 'process' && r.status === 'error' && !r.cwd && !!r.requested_cwd && r.exit_code === -1);
+  const space = CWD_SPACES[r.cwd_space || ''] || '';
+  const location = r.requested_cwd ? `Запрошенный каталог ${r.requested_cwd}` : '';
+  const exit = launchFailed ? undefined : r.exit_code;
+  const status = launchFailed ? 'launch_failed' : r.status;
+  const meta = [exit != null ? '' : RECEIPT_STATE[status || ''] || status, exit != null ? `exit ${exit}` : '',
+    r.pid != null ? `PID ${r.pid}` : '', space, location, r.error || ''].filter(Boolean).join(' · ');
   if (r.argv?.length || r.requested_argv?.length) {
     const argv = r.argv?.length ? r.argv : r.requested_argv!;
     const line = argv.map(shellQuote).join(' ');
-    return { title: r.argv?.length ? 'Процесс' : 'Попытка запуска (процесс не стартовал)',
+    return { title: r.argv?.length && !launchFailed ? 'Процесс' : 'Попытка запуска (процесс не стартовал)',
       code: (r.cwd ? `$ cd ${shellQuote(r.cwd)}\n` : '') + '$ ' + line, meta };
   }
-  if (r.command) return { title: 'Команда', code: (r.cwd ? `$ cd ${shellQuote(r.cwd)}\n` : '') + '$ ' + r.command, meta };
+  if (r.command) return { title: launchFailed ? 'Попытка запуска команды' : 'Команда',
+    code: (r.cwd ? `$ cd ${shellQuote(r.cwd)}\n` : '') + '$ ' + r.command, meta };
   if (r.handler && (r.kind || 'python') === 'python') return { title: 'Вызов Python', code: pythonCall(r.handler, args), meta };
   return { title: 'Исполнение харнесса', code: pretty(r), meta };
 }

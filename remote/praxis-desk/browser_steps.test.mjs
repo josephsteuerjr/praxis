@@ -1,13 +1,14 @@
 import {createRequire} from 'node:module';import {createServer} from 'node:http';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
-const {chromium}=createRequire(process.env.PLAYWRIGHT_PACKAGE || '/work/browser/package.json')('playwright');
+const {chromium}=createRequire(process.env.PLAYWRIGHT_PACKAGE || '/work/browser/package.json')(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const artifacts=process.env.ARTIFACTS || '/work/revision4';
+const port=Number(process.env.BROWSER_PORT || '38945');
 const server=createServer(async(req,res)=>{try{const name=req.url==='/test.js'?'test.js':req.url==='/test.css'?'test.css':null;
   res.setHeader('Content-Type',(name?.endsWith('.js')?'text/javascript':name?'text/css':'text/html')+'; charset=utf-8');res.end(name?await fs.readFile((process.env.TEST_DIST || artifacts+'/test-dist')+'/'+name):'<html><head><meta charset="utf-8"><link rel="stylesheet" href="/test.css"></head><body><main id="root"></main><script type="module" src="/test.js"></script></body></html>');}catch{res.writeHead(404);res.end()}});
-await new Promise(r=>server.listen(38945,'127.0.0.1',r));
-const browser=await chromium.launch({headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});const errors=[],checks=[];let page;
+await new Promise(r=>server.listen(port,'127.0.0.1',r));
+const browser=await chromium.launch({headless:true,executablePath:process.env.BROWSER_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage']});const errors=[],checks=[];let page;
 try {
  page=await browser.newPage({viewport:{width:390,height:844},reducedMotion:'reduce'});page.on('pageerror',e=>errors.push(e.message));
- await page.goto('http://127.0.0.1:38945');await page.waitForFunction(()=>!!window.stepsTest);
+ await page.goto(`http://127.0.0.1:${port}`);await page.waitForFunction(()=>!!window.stepsTest);
  const summaries=await page.evaluate(()=>{
    const t=window.stepsTest,base={tool:'edit',args:{path:'test.py'},at:'2026-11-10T00:00:00Z',finished_at:'2026-11-10T00:00:02Z',status:'received',result:{head:'{}'}};
    return ['ok','confirmed','refused','failed','partial','in_doubt','unknown','surprise'].map(outcome=>t.toolSummary({...base,outcome}));
@@ -74,7 +75,7 @@ try {
  await agents.locator(':scope > summary').click();await page.waitForTimeout(100);const reads=await page.evaluate(()=>window.rosterReads);
  await page.evaluate(()=>{window.phone.stop();window.phone.start()});await page.waitForTimeout(2700);
  assert.equal(await agents.evaluate(e=>e.open),false);assert.equal(await page.evaluate(()=>window.rosterReads),reads);
- await page.screenshot({path:'/work/revision4/fixture-disclosures-390.png'});await page.evaluate(()=>window.phone.stop());
+ await page.screenshot({path:artifacts+'/fixture-disclosures-390.png'});await page.evaluate(()=>window.phone.stop());
  checks.push('turns_before_lazy_independent_agents_late_response_polling_keyboard_resume');
  await page.evaluate(()=>{
    document.querySelector('#root').replaceChildren();window.scope='pages';window.pageFail=true;window.pageDelay=false;window.pageRequests=[];
@@ -116,19 +117,26 @@ try {
  await page.evaluate(()=>{
    document.querySelector('#root').replaceChildren();const ref={kind:'payload',sha256:'a'.repeat(64)},out={kind:'payload',sha256:'b'.repeat(64)};
    const task={id:'t',status:'active',goal:'Общая цель',agents:[{id:'u',role:'worker',status:'done',subtask:'Подробная задача участника занимает всю ширину, а не узкую колонку',observation:{generation:'g'}}]};
-   const events=[{seq:1,kind:'tool_start',input_ref:ref},{seq:2,kind:'tool_dispatch',receipt:{handler:'worker.run',status:'entered'}},{seq:3,kind:'tool_execution',receipt:{kind:'process',argv:['python','-c','print(1)'],exit_code:1}},{seq:4,kind:'tool_model_response'},{seq:5,kind:'tool_result',output_ref:out,outcome:'failed'}].map((e,i)=>({...e,tool:'run',call_id:'call',generation:'g',iteration:1,at:`2026-11-10T00:00:0${i}Z`}));
+   const command={kind:'process',argv:['python','-c','print(1)'],exit_code:1,
+     cwd:'/app/workspace/fixture',cwd_space:'praxis_container'};
+   const events=[{seq:1,kind:'tool_start',input_ref:ref},{seq:2,kind:'tool_dispatch',receipt:{handler:'worker.run',status:'entered'}},
+     {seq:3,kind:'tool_model_response'},{seq:4,kind:'tool_result',output_ref:out,outcome:'failed',executions:[command]}]
+     .map((e,i)=>({...e,tool:'run',call_id:'call',generation:'g',iteration:1,at:`2026-11-10T00:00:0${i}Z`}));
    window.forge=window.stepsTest.forgePanel(document.querySelector('#root'),async path=>{
      if(path.includes('/tasks'))return await new Promise(resolve=>{window.resolveRoster=()=>resolve({active:[task],recent:[],next_cursor:null})});
-     if(path.includes('/events'))return {events,next_offset:5,next_after_seq:5,has_more:false,generation:'g'};
+     if(path.includes('/events'))return {events,next_offset:events.length,next_after_seq:events.length,has_more:false,generation:'g'};
      const q=new URL(path,'http://local').searchParams,sha=q.get('sha256'),text=sha===ref.sha256?'{"command":"print(1)"}':'{"error":"fixture failure"}';
      return {sha256:sha,offset:0,text,total_chars:Array.from(text).length,next_offset:null};
    },60000,{compact:true,readOnly:true});window.forge.start();window.forge.setReviewers({});
  });
  assert.equal(await page.locator('.forge-recent').isVisible(),false);assert.match(await page.locator('#root > [role=status]').innerText(),/Читаю записи/);assert.equal(await page.locator('.forge-unit').count(),0);await page.evaluate(()=>window.resolveRoster());checks.push('forge_loading_waits_for_roster');
- assert.equal(await page.locator('.forge-recent').isVisible(),false);
+ await page.locator('.forge-recent > summary').click();
  await page.locator('.forge-unit > summary').click();await page.locator('.forge-action').waitFor();assert.equal(await page.locator('.forge-action').count(),1);
  await page.locator('.forge-action > summary').click();await page.waitForFunction(()=>document.querySelector('.forge-action-payload')?.textContent.includes('print(1)'));
- await page.getByRole('tab',{name:'Исполнение',exact:true}).click();assert.match(await page.getByRole('tabpanel').innerText(),/python/);
+ await page.getByRole('tab',{name:'Исполнение',exact:true}).click();
+ const execution=await page.getByRole('tabpanel').innerText();
+ assert.match(execution,/python/);assert.match(execution,/Контейнер Праксис/);assert.match(execution,/\/app\/workspace\/fixture/);
+ await page.screenshot({path:artifacts+'/fixture-forge-cwd-390.png',fullPage:true});
  await page.getByRole('tab',{name:'JSON-ответ',exact:true}).click();await page.waitForFunction(()=>document.querySelector('[data-trace-panel="response"]')?.textContent.includes('fixture failure'));
  assert.equal(await page.getByRole('tab',{name:'JSON-ответ',exact:true}).getAttribute('aria-selected'),'true');assert.match(await page.getByRole('tabpanel').innerText(),/fixture failure/);
  assert.match(await page.locator('.forge-action > summary').innerText(),/exit 1/);assert.equal(await page.locator('[data-command]').count(),0);checks.push('forge_grouping_commands_per_action_payloads');
@@ -142,6 +150,61 @@ try {
  await page.evaluate(async()=>{window.finishedRows=[{id:'past',status:'done',agents:[{id:'done',status:'done',subtask:'Completed work'}]}];await window.forge.refresh()});
  assert.equal(await page.locator('.forge-recent').isVisible(),true);assert.equal(await page.locator('.forge-recent > summary').innerText(),'Завершённые субагенты · 1');assert.equal(await page.locator('#root > [role=status]').isVisible(),false);
  await page.locator('.forge-recent > summary').click();assert.equal(await page.locator('.forge-unit').isVisible(),true);await page.evaluate(()=>window.forge.stop());checks.push('forge_archive_hidden_until_real_records_and_accurate_label');
+
+ await page.evaluate(()=>{
+   const root=document.querySelector('#root');
+   const counts=(running,waiting,unresolved)=>({running,waiting,unresolved});
+   const verification={id:'verify-orphan',kind:'verifications',status:'unknown'};
+   const uncertain=Array.from({length:14},(_,i)=>({id:`orphan-${i}`,status:'done',goal:`Сверка ${i+1}`,
+     activity_counts:counts(0,0,1),recovery_units:i===0?[verification]:[],
+     agents:i===0?[]:[{id:'exited',status:'unknown',subtask:`Участник ${i+1}`,liveness:{state:'exited'}}]}));
+   const finished={id:'capped',status:'done',activity_counts:counts(0,0,0),agents:[{id:'capped',status:'stalled',finish_reason:'iteration_limit',subtask:'Работа дошла до лимита'}]};
+   window.forgePage={active:uncertain,recent:[finished],next_cursor:null};
+   window.forge=window.stepsTest.forgePanel(root,async()=>window.forgePage,60000,{compact:true,readOnly:true});window.forge.start();
+ });
+ await page.getByText('В работе: 0 · Команд для сверки: 14',{exact:true}).waitFor();
+ assert.equal(await page.locator('.forge-group[data-activity="unresolved"] .forge-task').count(),14);
+ assert.equal(await page.locator('.forge-group[data-activity="running"]').isVisible(),false);
+ assert.match(await page.locator('.forge-group[data-activity="unresolved"] .forge-task').first().innerText(),/Сверка 1/);
+ await page.locator('.forge-recent > summary').click();
+ assert.match(await page.locator('.forge-recent .forge-unit-status').innerText(),/лимит шагов/);
+ await page.evaluate(()=>window.scrollTo(0,0));
+ await page.screenshot({path:artifacts+'/fixture-forge-status-390.png',fullPage:true});
+ await page.evaluate(async()=>{
+   const task=window.forgePage.active[1];
+   task.agents=[{id:'exited',status:'running',subtask:'Участник возобновился',liveness:{state:'alive',observed_at:new Date().toISOString()}}];
+   task.activity_counts={running:1,waiting:0,unresolved:0};
+   window.forgePage.active.push({id:'waiting',activity_counts:{running:0,waiting:1,unresolved:0},agents:[{id:'queued',status:'queued'}]});
+   await window.forge.refresh();
+ });
+ await page.getByText('В работе: 1 · Ожидают: 1 · Команд для сверки: 13',{exact:true}).waitFor();
+ assert.equal(await page.locator('.forge-group[data-activity="running"] .forge-task').count(),1);
+ assert.equal(await page.locator('.forge-group[data-activity="waiting"] .forge-task').count(),1);
+ assert.equal(await page.locator('.forge-group[data-activity="unresolved"] .forge-task').count(),13);
+ assert.equal(await page.locator('.forge-recent').evaluate(node=>node.open),true);
+ await page.evaluate(()=>window.forge.stop());checks.push('forge_running_waiting_reconciliation_and_terminal_history');
+ await page.evaluate(()=>{
+   const root=document.querySelector('#root');
+   const task={id:'model-recovery',status:'active',goal:'Проверить возобновление',
+     agents:[{id:'cut',status:'error',finish_reason:'torn_response',continuation_available:true,
+       subtask:'Проверить результат',observation:{generation:'recovery'}}]};
+   const payload={kind:'payload',sha256:'c'.repeat(64)},text='Сохранённый фрагмент модели';
+   window.forge=window.stepsTest.forgePanel(root,async path=>{
+     if(path.includes('/tasks'))return {active:[],recent:[task],next_cursor:null};
+     if(path.includes('/events'))return {next_offset:2,next_after_seq:2,has_more:false,generation:'recovery',events:[
+       {seq:1,kind:'model_response_truncated',reason:'max_tokens',retry:true,output_ref:payload},
+       {seq:2,kind:'model_recovery_stopped',reason:'torn_response',output_ref:payload},
+     ]};
+     return {sha256:payload.sha256,offset:0,text,total_chars:Array.from(text).length,next_offset:null};
+   },60000,{compact:true,readOnly:true});window.forge.start();
+ });
+ await page.locator('.forge-recent > summary').click();
+ await page.getByText('ответ модели оборвался · точка продолжения сохранена',{exact:true}).click();
+ await page.getByText('Ответ оборван лимитом · повтор запланирован',{exact:true}).click();
+ await page.getByText('Сохранённый фрагмент модели',{exact:true}).waitFor();
+ await page.getByText('Сохранена точка продолжения',{exact:true}).waitFor();
+ await page.screenshot({path:artifacts+'/fixture-forge-model-recovery-390.png',fullPage:true});
+ await page.evaluate(()=>window.forge.stop());checks.push('forge_model_retry_and_saved_partial');
  const shells=await page.evaluate(()=>['ios','tdesktop','macos','weba',undefined].map((platform,i)=>{
    const events={};let requests=0,exits=0;const tg={initData:'fixture',platform,colorScheme:'light',viewportHeight:700,isFullscreen:i<2,safeAreaInset:{top:24},contentSafeAreaInset:{top:32},ready(){},expand(){},requestFullscreen(){requests++},exitFullscreen(){exits++;tg.isFullscreen=false},isVersionAtLeast(){return true},onEvent(n,f){events[n]=f},BackButton:{show(){},hide(){},onClick(){}}};
    window.stepsTest.mountTelegramShell(tg);return {requests,exits,fullscreen:document.documentElement.dataset.fullscreen,top:document.documentElement.style.getPropertyValue('--app-safe-top')};

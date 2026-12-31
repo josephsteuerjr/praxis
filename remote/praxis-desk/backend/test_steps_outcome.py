@@ -5,11 +5,11 @@ for a success and for a refusal alike. The journal (tool_report) already knew wh
 """
 import json, os, tempfile, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _TEMP = tempfile.TemporaryDirectory()
 TREE = Path(_TEMP.name) / 'tree'
 TREE.mkdir()
-os.environ['HELENE_TREE'] = str(TREE)
 from deskd import readers  # noqa: E402
 
 RUN = 'run-20261110T120000000000Z-abcdef12'
@@ -29,6 +29,10 @@ def _result(call, name, metadata):
 
 
 class StepOutcome(unittest.TestCase):
+    def setUp(self):
+        # Other desk suites use their own temporary tree in the same process.
+        self.enterContext(patch.dict(os.environ, {"HELENE_TREE": str(TREE)}))
+
     def test_outcome_target_and_nested_reach_the_card(self):
         _write_run([
             {'kind': 'model_started', 'call_id': 'm1', 'at': '2026-11-10T12:00:00Z', 'seq': 1},

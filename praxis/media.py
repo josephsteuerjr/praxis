@@ -1996,8 +1996,8 @@ class MediaSpool:
             self._claimed.discard(wanted)
             return True
 
-    def fail(self, queue_id: str, *, reason: str) -> bool:
-        """Terminally stop a pending upload that must never be retried."""
+    def fail(self, queue_id: str, *, reason: str, only_unprepared: bool = False) -> bool:
+        """Stop a pending upload; a late preparation failure must not undo a commit."""
 
         wanted = str(queue_id or "")
         with self._lock, self._ledger_guard():
@@ -2006,6 +2006,8 @@ class MediaSpool:
                 return False
             record = self._read_record_locked(path)
             if record.get("state") != "pending":
+                return False
+            if only_unprepared and record.get("preparation") is not None:
                 return False
             self._terminal_record_locked(record, "failed", reason=str(reason or "stopped"))
             self._queue = deque(item for item in self._queue if item.queue_id != wanted)
@@ -2080,8 +2082,16 @@ class MediaSpool:
         removed: list[Path] = []
         with self._lock, self._ledger_guard():
             self._reload_ledger_locked()
-            held_paths = {item.path for item in self._queue
-                          if item.queue_id in (held_queue_ids or ())}
+            held_paths = set()
+            for item in self._queue:
+                if item.queue_id in (held_queue_ids or ()):
+                    held_paths.add(item.path)
+                    # A held speech intent and its already prepared attachment
+                    # form one pending delivery. Losing either breaks resume.
+                    import xtts_intent
+                    if xtts_intent.is_intent(item):
+                        record = self._read_record_locked(self._record_path(item.queue_id))
+                        held_paths.update(xtts_intent.attachment_paths(record, self.root))
             for direction in ("inbound", "outbound"):
                 top = self.root / direction
                 if not top.exists():

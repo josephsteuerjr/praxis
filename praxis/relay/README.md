@@ -12,6 +12,56 @@ your behalf.
 
 Русская памятка по запуску — [ПАМЯТКА.md](ПАМЯТКА.md).
 
+## Private candidate: native voice
+
+These three **server-to-server** routes are not covered by the placeholder key above.
+Set a fresh, random `PRAXIS_VOICE_KEY` (32–256 printable ASCII bytes without spaces,
+distinct from `RELAY_API_KEY` and `RELAY_ADMIN_KEY`) in Relay, the trusted client and
+the [loopback bridge](bridge/README.md). Restart to reload. Missing or invalid
+configuration leaves voice disabled (503). Keep both listeners in the same private
+network namespace. Reserve `127.0.0.1:5027` for the bridge or set
+`PRAXIS_VOICE_BRIDGE_PORT` on both sides. Do not expose either port or this key to a browser.
+
+POST JSON with `Authorization: Bearer <PRAXIS_VOICE_KEY>`, no Origin or query string.
+`model` identifies the eligible **author** (`gpt-6.2-sol`, `gpt-6.2-astra` or
+`gpt-6.3-astra`), not a switch for the native media model. Only trusted callers can
+attest authorship. For tool turns require a successful `tool_calls` finish and a
+matching, nonempty `model` on that final SSE chunk or the aggregated JSON response.
+Relay checks the provider's response envelopes within the winning attempt. Missing
+or inconsistent identity yields `model: ""`, never the requested model. Progress
+and provisional deltas do not attest authorship. The legacy untyped `error` finish
+still echoes the requested route for compatibility; it cannot commit tools.
+
+- `/v1/voice/transcribe` — `{model,wav}` → `{text}`. Standard base64 canonical PCM16LE
+  mono WAV, 16 kHz, 1 sample to 600 seconds. Relay uses its active subscription and
+  current outbound route for a single [Codex dictation](https://github.com/openai/codex/blob/cfbdbdcc/codex-rs/backend-client/src/client.rs)
+  multipart `file` POST to `https://chatgpt.com/backend-api/transcribe` (180 s timeout,
+  64 KiB reply limit). Partial HTTP responses and blank transcripts are failures.
+  A local duration limit is not a provider guarantee.
+- `/v1/voice/voices` — `{model}` → `{voices,selected}` via the bridge's Codex account.
+- `/v1/voice/speech` — `{model,voice,text}` (nonblank, ≤3000 UTF-8 bytes) → NDJSON
+  `audio` frames (`pcm` = base64 PCM16LE mono 24 kHz), then `done` or `error`.
+  Selection must match the bridge account. No account setting is changed here.
+  Treat partial output as failed. Closing the response drops Relay's upstream read;
+  this does not prove a provider stopped. No redirect, fallback engine or replay.
+
+Before releasing speech the bridge checks each rendered phrase with **one additional
+dictation request** to Relay, over loopback (`RELAY_PORT`, default `5011`, on both
+sides). This sends the generated audio to the active Relay subscription, which can
+be a different account from the bridge's. It uses quota even for previews and can
+reject correct speech if dictation differs. Do not enable this route unless both
+accounts are suitable for that content. Keep `/transcribe` independently reachable
+while `/speech` is pending; it does not call the bridge.
+
+Offline check from this directory: `cargo test --locked -j 1 -- --test-threads=1`.
+For integration with local fakes only, use a disposable voice key, unset
+`RELAY_ACCOUNT_STATE_FILE`, and set distinct `PRAXIS_FIXTURE_RELAY_PORT`,
+`PRAXIS_FIXTURE_STT_PORT` (fake `/backend-api/transcribe`), `PRAXIS_VOICE_BRIDGE_PORT`.
+Run `cargo test --locked -j 1 voice::tests::fixture_router -- --ignored --exact --nocapture`
+with stdin held open. Wait for `VOICE_FIXTURE_READY`; send a byte or close stdin to stop.
+This test-only voice router creates synthetic accounts. Production `serve` is **not**
+a test harness and uses real subscriptions.
+
 ## Why it is more than a proxy
 
 - **It meets clients where they are.** Chat Completions answers with and without the `/v1`

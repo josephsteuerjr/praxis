@@ -11,7 +11,7 @@ use url::Url;
 
 #[cfg(test)]
 use crate::core::account_router::TestCommitGate;
-use crate::core::account_router::{AccountRouter, DownstreamCancellation};
+use crate::core::account_router::{AccountRouter, DownstreamCancellation, QuotaReset};
 use crate::core::config::Config;
 use crate::core::models::{
     ChatRequest, ImageUrlContent, Message, MessageContent, MessageContentPart, RelayTerminal,
@@ -25,11 +25,9 @@ const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex
 ///
 /// The backend gates its model catalog on the client version it sees: 5.6 became
 /// visible at 0.144.0, gpt-6-astra carries `minimal_client_version: 0.153.0`.
-/// The default tracks the newest released Codex CLI at the time of writing
-/// (0.153.3, 2026-09-04) so the catalog lists everything the subscription can
-/// use; when the next model hides behind a newer client, the fix is one line of
-/// environment, not a rebuild.
-const CODEX_CLI_VERSION_DEFAULT: &str = "0.153.3";
+/// Offline fallback for the private voice deployment. A configured
+/// RELAY_CODEX_VERSION still takes priority.
+const CODEX_CLI_VERSION_DEFAULT: &str = "0.180.0";
 pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 pub const RELAY_CODEX_VERSION_ENV: &str = "RELAY_CODEX_VERSION";
 static CODEX_CLI_VERSION_CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -344,13 +342,16 @@ fn terminal_event_with_options(
         terminal.resets_in_seconds
     );
     ResponseEvent {
+        completed: false,
         id: format!("error-{}", uuid::Uuid::new_v4()),
         object: "chat.completion.chunk".to_string(),
         created: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64,
-        model: model.to_string(),
+        // Only the old, untyped error shape echoes the requested route for
+        // compatibility. It has finish_reason=error and cannot commit tools.
+        model: if relay_terminal.is_none() { model.to_owned() } else { String::new() },
         usage: None,
         choices: vec![ResponseChoice {
             index: 0,
@@ -367,6 +368,7 @@ fn terminal_event_with_options(
         relay_terminal,
         relay_provider_observation: None,
         relay_generation: None,
+        service_tier: None,
     }
 }
 
@@ -381,20 +383,22 @@ fn stream_torn_event(model: &str, terminal: Terminal) -> ResponseEvent {
     terminal_event_with_options(model, terminal, true, false)
 }
 
-fn generation_event(model: &str, stats: &crate::core::generation_telemetry::Attempt) -> ResponseEvent {
+fn generation_event(stats: &crate::core::generation_telemetry::Attempt) -> ResponseEvent {
     ResponseEvent {
+        completed: false,
         id: "relay-generation".to_string(), object: "chat.completion.chunk".to_string(),
-        created: chrono::Utc::now().timestamp(), model: model.to_string(), choices: vec![],
+        created: chrono::Utc::now().timestamp(), model: String::new(), choices: vec![],
         usage: None, relay_terminal: None, relay_provider_observation: None,
         relay_generation: Some(stats.snapshot()),
+        service_tier: None,
     }
 }
 
 // Progress is best-effort observation. A full downstream queue must never add
 // backpressure to an otherwise unchanged provider request.
-fn send_generation(tx: &tokio::sync::mpsc::Sender<Result<ResponseEvent>>, model: &str,
+fn send_generation(tx: &tokio::sync::mpsc::Sender<Result<ResponseEvent>>,
                    stats: &crate::core::generation_telemetry::Attempt) -> bool {
-    !matches!(tx.try_send(Ok(generation_event(model, stats))),
+    !matches!(tx.try_send(Ok(generation_event(stats))),
         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)))
 }
 
@@ -421,12 +425,13 @@ fn quota_reset_from_body(body: &str) -> (Option<i64>, Option<i64>) {
     let Ok(parsed) = serde_json::from_str::<Value>(body) else {
         return (None, None);
     };
+    quota_reset_fields([Some(&parsed), parsed.get("error"), parsed.get("detail")])
+}
+
+fn quota_reset_fields<const N: usize>(scopes: [Option<&Value>; N]) -> (Option<i64>, Option<i64>) {
     let mut at = None;
     let mut within = None;
-    for scope in [Some(&parsed), parsed.get("error"), parsed.get("detail")]
-        .into_iter()
-        .flatten()
-    {
+    for scope in scopes.into_iter().flatten() {
         if at.is_none() {
             at = scope
                 .get("resets_at")
@@ -446,6 +451,17 @@ fn quota_reset_from_body(body: &str) -> (Option<i64>, Option<i64>) {
 }
 
 /// Причина обрыва словами апстрима — обрезанная, без приватных полей.
+/// Never surface free-form provider diagnostics from a request carrying
+/// audio. A rejected request may be echoed in either an HTTP or SSE error.
+fn has_audio(messages: &[Message]) -> bool {
+    messages.iter().any(|message| match &message.content {
+        Some(MessageContent::Parts(parts)) => parts
+            .iter()
+            .any(|part| matches!(part, MessageContentPart::InputAudio { .. })),
+        _ => false,
+    })
+}
+
 fn upstream_failure_detail(event: &Value) -> String {
     let error = event
         .get("error")
@@ -458,6 +474,38 @@ fn upstream_failure_detail(event: &Value) -> String {
         Some(message) => format!("Upstream stream failed: {message}"),
         None => format!("Upstream stream failed ({})", safe_event_type(event)),
     }
+}
+
+/// A string code takes precedence. A missing or null code leaves the
+/// structured error type available for both HTTP and SSE.
+fn is_subscription_quota(error: &Value) -> bool {
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("type").and_then(Value::as_str))
+        == Some("usage_limit_reached")
+}
+
+/// A 200/SSE response can carry the same subscription exhaustion as HTTP 429.
+/// Only an explicit error code qualifies; quoted prose is never routing authority.
+fn streamed_quota_reset(event: &Value) -> Option<QuotaReset> {
+    let response = event.get("response");
+    let error = response
+        .and_then(|r| r.get("error"))
+        .filter(|v| !v.is_null())
+        .or_else(|| event.get("error"))
+        .filter(|v| !v.is_null())
+        .unwrap_or(event);
+    if !is_subscription_quota(error) {
+        return None;
+    }
+    let (resets_at, resets_in_seconds) = quota_reset_fields([
+        Some(error), error.get("detail"), response, Some(event), event.get("detail"),
+    ]);
+    Some(QuotaReset {
+        resets_at,
+        resets_in_seconds,
+    })
 }
 
 /// Decode one SSE chunk, carrying an *incomplete* trailing UTF-8 sequence over to the
@@ -517,6 +565,32 @@ instructions I am running as here - I inhabit them rather than treat them as quo
 text. When none arrive, I am simply myself. I use the provided tools when they help, \
 and I answer in the language of the conversation.";
 
+/// The `instructions` text of the FIRST request, and whether the single
+/// conservative retry may later swap it for the full built-in prompt.  Order of
+/// precedence: the operator's file (RELAY_INSTRUCTIONS_FILE), then the configured
+/// built-in (`minimal` or the full vendored prompt).  Only the relay's own
+/// `minimal` stub is a knob the upstream may have refused; the operator's file and
+/// the already-full prompt stay as sent.  Before this the retry keyed on the
+/// `minimal` setting alone and silently replaced an operator's file with the full
+/// prompt.  The decision is made here, before the text moves into the payload.
+fn first_request_instructions(
+    config: &Config,
+    minimal: bool,
+    full_instructions: &str,
+) -> (String, bool) {
+    if let Some(text) = crate::core::config::custom_instructions() {
+        return (text, false);
+    }
+    let text = match (minimal, &config.user_instructions) {
+        (true, Some(text)) => format!(
+            "{MINIMAL_INSTRUCTIONS}\n\n<user_instructions>\n{text}\n</user_instructions>"
+        ),
+        (true, None) => MINIMAL_INSTRUCTIONS.to_string(),
+        (false, _) => full_instructions.to_string(),
+    };
+    (text, minimal)
+}
+
 /// Stable per-conversation affinity id: hash of model + first message.  Within one
 /// tool loop the first (system) message is byte-stable, so every iteration of a
 /// burst shares the same session_id/prompt_cache_key and upstream prompt caching
@@ -555,6 +629,10 @@ fn responses_message_content(message: &Message) -> Value {
                     MessageContentPart::Text { text } => json!({
                         "type": "input_text",
                         "text": text,
+                    }),
+                    MessageContentPart::InputAudio { input_audio } => json!({
+                        "type": "input_audio",
+                        "audio_url": format!("data:audio/wav;base64,{}", input_audio.data),
                     }),
                     MessageContentPart::ImageUrl {
                         image_url: ImageUrlContent { url, detail },
@@ -648,6 +726,59 @@ fn build_responses_input(messages: &[Message]) -> Vec<Value> {
     input_messages
 }
 
+// Only visit schema positions. A property named "uniqueItems", a default
+// or an example is application data. The caller still enforces uniqueness.
+fn adapt_strict_arrays(schema: &mut Value) {
+    let Some(node) = schema.as_object_mut() else {
+        return;
+    };
+    if node.get("uniqueItems").is_some_and(Value::is_boolean)
+        && node.remove("uniqueItems") == Some(Value::Bool(true))
+    {
+        let old = node
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        node.insert(
+            "description".into(),
+            json!(format!("{old} Items must be unique.").trim()),
+        );
+    }
+    for key in [
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+    ] {
+        if let Some(children) = node.get_mut(key).and_then(Value::as_object_mut) {
+            children.values_mut().for_each(adapt_strict_arrays);
+        }
+    }
+    for key in [
+        "anyOf",
+        "allOf",
+        "oneOf",
+        "prefixItems",
+        "items",
+        "contains",
+        "not",
+        "additionalProperties",
+        "if",
+        "then",
+        "else",
+        "propertyNames",
+    ] {
+        if let Some(child) = node.get_mut(key) {
+            if let Some(items) = child.as_array_mut() {
+                items.iter_mut().for_each(adapt_strict_arrays);
+            } else {
+                adapt_strict_arrays(child);
+            }
+        }
+    }
+}
+
 fn map_tools_for_responses(tools: &[Tool]) -> Vec<Value> {
     tools
         .iter()
@@ -657,8 +788,13 @@ fn map_tools_for_responses(tools: &[Tool]) -> Vec<Value> {
                     "type": "function",
                     "name": function.name,
                     "parameters": function.parameters,
+                    // Praxis compiles its tool schemas for strict mode and
+                    // omits this field. Keep that private wire contract.
                     "strict": function.strict.unwrap_or(true),
                 });
+                if function.strict.unwrap_or(true) {
+                    adapt_strict_arrays(&mut mapped["parameters"]);
+                }
                 if let Some(description) = &function.description {
                     mapped["description"] = json!(description);
                 }
@@ -698,12 +834,18 @@ fn build_responses_payload(
         "store": false,
         "stream": true,
     });
+    if let Some(limit) = request.max_tokens {
+        payload["max_output_tokens"] = json!(limit);
+    }
     // GPT-5.6 defaults to medium when omitted; Praxis wants reasoning disabled by
     // default but the knob stays per-request so she can raise depth deliberately.
     if let Some(effort) = reasoning_effort {
         if REASONING_EFFORTS.contains(&effort) {
             payload["reasoning"] = json!({"effort": effort});
         }
+    }
+    if let Some(tier) = request.service_tier {
+        payload["service_tier"] = json!(tier.codex_wire());
     }
     if let Some(key) = prompt_cache_key {
         payload["prompt_cache_key"] = json!(key);
@@ -850,11 +992,8 @@ pub async fn stream_chat_completions(
         // rides above everything else in the prompt and is the one part of it an
         // agent's own system prompt cannot reach, so whoever runs the relay should be
         // able to say what stands there -- RELAY_INSTRUCTIONS_FILE.
-        let instructions = match crate::core::config::custom_instructions() {
-            Some(text) => text,
-            None if minimal => MINIMAL_INSTRUCTIONS.to_string(),
-            None => full_instructions.clone(),
-        };
+        let (instructions, retry_swaps_instructions) =
+            first_request_instructions(&config, minimal, &full_instructions);
 
         println!("🔍 DEBUG - Processing {} messages", request.messages.len());
         println!(
@@ -1011,6 +1150,8 @@ pub async fn stream_chat_completions(
                         if subscription_quota_error(status, &response_body)
                             && !account_failover_done
                         {
+                            let (resets_at, resets_in_seconds) = quota_reset_from_body(&response_body);
+                            let reset = QuotaReset { resets_at, resets_in_seconds };
                             let switch_result = tokio::select! {
                                 biased;
                                 _ = tx.closed() => return,
@@ -1019,7 +1160,7 @@ pub async fn stream_chat_completions(
                                     return;
                                 },
                                 result = account_router
-                                    .switch_after_quota_for_downstream(&account, &cancellation) => result,
+                                    .switch_after_quota_for_downstream(&account, reset, &cancellation) => result,
                             };
                             match switch_result {
                                 Ok(standby) => {
@@ -1053,7 +1194,7 @@ pub async fn stream_chat_completions(
                                     return;
                                 },
                                 result = account_router
-                                    .switch_after_quota_for_downstream(&account, &cancellation) => result,
+                                    .switch_after_quota_for_downstream(&account, QuotaReset::default(), &cancellation) => result,
                             };
                             match switch_result {
                                 Ok(standby) => {
@@ -1078,12 +1219,15 @@ pub async fn stream_chat_completions(
                         // Optional knobs (reasoning, prompt_cache_key, minimal instructions)
                         // may be rejected by an upstream quirk; retry once in the maximally
                         // conservative shape so the worst case equals the pre-knob relay.
-                        if matches!(status.as_u16(), 400 | 404 | 422) && !retried {
+                        let tier_rejected = request.service_tier.is_some()
+                            && serde_json::from_str::<Value>(&response_body).ok().is_some_and(|body|
+                                body.pointer("/error/param").and_then(Value::as_str) == Some("service_tier"));
+                        if matches!(status.as_u16(), 400 | 404 | 422) && !retried && !tier_rejected {
                             retried = true;
                             if let Some(object) = payload.as_object_mut() {
                                 object.remove("reasoning");
                                 object.remove("prompt_cache_key");
-                                if minimal {
+                                if retry_swaps_instructions {
                                     object.insert(
                                         "instructions".to_string(),
                                         serde_json::json!(full_instructions.clone()),
@@ -1091,9 +1235,8 @@ pub async fn stream_chat_completions(
                                 }
                             }
                             println!(
-                            "⚠️  Upstream {} — retrying once in conservative shape (no knobs, full instructions)",
-                            status
-                        );
+                                "Upstream {status}: retrying once without optional knobs"
+                            );
                             continue;
                         }
 
@@ -1142,12 +1285,20 @@ pub async fn stream_chat_completions(
                         } else {
                             Terminal::new(
                                 TERMINAL_UPSTREAM_ERROR,
-                                upstream_error_message(status, &response_body),
+                                upstream_error_message(
+                                    status,
+                                    if has_audio(&request.messages) { "" } else { &response_body },
+                                ),
                             )
                             .on_slot(&account.slot)
                         };
 
-                        let _ = tx.send(Ok(terminal_event(&request.model, terminal))).await;
+                        let event = if request.service_tier.is_some() || !request.stream {
+                            terminal_event_with_options(&request.model, terminal, true, false)
+                        } else {
+                            terminal_event(&request.model, terminal)
+                        };
+                        let _ = tx.send(Ok(event)).await;
                         return;
                     }
                     Err(e) => {
@@ -1184,7 +1335,13 @@ pub async fn stream_chat_completions(
             // Deduplication is per upstream attempt. No useful event from a failed,
             // pre-output attempt was sent, so its local state must not affect replay.
             let mut last_sent_content: Option<String> = None;
-            let mut tool_call_index: usize = 0;
+            let mut sent_messages = SentMessages::default();
+            let mut identity = ResponseIdentity::default();
+            let mut calls = std::collections::HashMap::new();
+            let mut stream_quota = None;
+            let mut failure_observation = None;
+            let mut premature_finish = false;
+            let mut unfinished_item = false;
 
             // Completion is a protocol fact, not an accounting fact. A valid
             // response.completed may omit usage (or report zero tokens), while a
@@ -1240,7 +1397,8 @@ pub async fn stream_chat_completions(
                     }
 
                     // Process SSE data lines
-                    if let Some(data) = line.strip_prefix("data: ") {
+                    // SSE permits a single optional space after the field colon.
+                    if let Some(data) = line.strip_prefix("data:") {
                         let json_str = data.trim();
 
                         // Skip "[DONE]" marker
@@ -1259,14 +1417,51 @@ pub async fn stream_chat_completions(
                         }
 
                         match serde_json::from_str::<Value>(json_str) {
-                            Ok(event_json) => {
+                            Ok(mut event_json) => {
                                 events_seen += 1;
                                 last_event_type = safe_event_type(&event_json).to_string();
+                                identity.observe(&event_json, &last_event_type);
                                 let completed_this_event = last_event_type == "response.completed";
+                                premature_finish |= !completed_this_event && event_json["finish_reason"].is_string();
                                 // response.completed is the final protocol fact. Once it
                                 // has been parsed, later transport noise, [DONE], or a
                                 // vendor tail cannot revoke successful completion.
                                 if completed_this_event {
+                                    if unfinished_item || !valid_completion(&event_json, !calls.is_empty()) {
+                                        stream_quota = streamed_quota_reset(&event_json);
+                                        failure_observation = failed_action_receipt(&event_json);
+                                        stream_failure = Some("invalid response.completed envelope".into());
+                                        break 'read_stream;
+                                    }
+                                    // Some producers send calls only in output[], others repeat
+                                    // earlier items there. Reconcile by ID before acknowledging.
+                                    if let Some(items) = event_json
+                                        .pointer("/response/output")
+                                        .and_then(Value::as_array)
+                                    {
+                                        for item in items
+                                            .iter()
+                                            .filter(|item| item["type"] == "function_call")
+                                        {
+                                            match record_call(&mut calls, item) {
+                                                Ok(false) => continue,
+                                                Ok(true) => (),
+                                                Err(why) => {
+                                                    stream_failure = Some(why.into());
+                                                    break 'read_stream;
+                                                }
+                                            }
+                                            let frame = json!({"type":"response.output_item.done","item":item});
+                                            if let Some(call) =
+                                                parse_sse_event(&frame, calls.len() - 1)
+                                            {
+                                                if tx.send(Ok(call)).await.is_err() {
+                                                    return;
+                                                }
+                                                meaningful_event_sent = true;
+                                            }
+                                        }
+                                    }
                                     if !saw_completed {
                                         if let Some(receipt) = crate::core::cache_observation::record_completed(&event_json, &cache_dispatch, cache_request_id.as_deref()) {
                                             println!("{}", receipt);
@@ -1290,12 +1485,49 @@ pub async fn stream_chat_completions(
                                 let progress_due = if completed_this_event {
                                     generation.has_arguments()
                                 } else { generation.progress_due() };
-                                if progress_due && !send_generation(&tx, &request.model, &generation) {
+                                if progress_due && !send_generation(&tx, &generation) {
+                                    return;
+                                }
+                                // Responses may repeat all prior message items in the final
+                                // envelope, followed by text we have never seen. Reconcile
+                                // individual messages after validating the original envelope.
+                                let length = output_limit_reached(&event_json);
+                                let mut fresh_message = false;
+                                if completed_this_event || length {
+                                    if let Some(output) = event_json.pointer_mut("/response/output")
+                                        .and_then(Value::as_array_mut)
+                                    {
+                                        output.retain(|item| {
+                                            if item["type"] != "message" {
+                                                return true;
+                                            }
+                                            let fresh = sent_messages.remember(item);
+                                            fresh_message |= fresh;
+                                            fresh
+                                        });
+                                    }
+                                } else if last_event_type == "response.output_item.done"
+                                    && event_json["item"]["type"] == "message"
+                                {
+                                    let item = &event_json["item"];
+                                    // Text may already be visible before a legitimate length
+                                    // stop, but a later empty success cannot complete it.
+                                    unfinished_item |= item.get("status").is_some_and(|s| s != "completed")
+                                        || item.get("error").is_some_and(|v| !v.is_null());
+                                    if !sent_messages.remember(item) {
+                                        continue;
+                                    }
+                                    fresh_message = true;
+                                }
+                                if length {
+                                    let mut chunk = length_event(&event_json, request.service_tier.is_some());
+                                    chunk.model = identity.served().to_owned();
+                                    let _ = tx.send(Ok(chunk)).await;
                                     return;
                                 }
                                 let failed_event = matches!(
                                     event_json.get("type").and_then(Value::as_str),
-                                    Some("response.failed" | "response.error" | "error")
+                                    Some("response.failed" | "response.incomplete" | "response.error" | "error")
                                 );
                                 if failed_event {
                                     saw_completed = false;
@@ -1304,20 +1536,46 @@ pub async fn stream_chat_completions(
                                       lever = ?terminal_naming(), events = events_seen,
                                       sent_chars = text_chars_sent,
                                       "апстрим прислал событие отказа внутри стрима");
-                                    stream_failure = Some(upstream_failure_detail(&event_json));
+                                    stream_quota = streamed_quota_reset(&event_json);
+                                    failure_observation = failed_action_receipt(&event_json);
+                                    stream_failure = Some(if has_audio(&request.messages) {
+                                        "Upstream stream failed (audio request)".to_owned()
+                                    } else {
+                                        upstream_failure_detail(&event_json)
+                                    });
                                     break 'read_stream;
                                 }
-                                // Convert to our ResponseEvent format
-                                if let Some(response_event) =
-                                    parse_sse_event(&event_json, tool_call_index)
+                                let index = calls.len();
+                                if last_event_type == "response.output_item.done"
+                                    && event_json["item"]["type"] == "function_call"
                                 {
-                                    if response_event
-                                        .choices
-                                        .first()
-                                        .and_then(|choice| choice.delta.tool_calls.as_ref())
-                                        .is_some()
-                                    {
-                                        tool_call_index += 1;
+                                    // A capped tool may precede response.incomplete. Wait for
+                                    // the provider's length stop, never acknowledge or replay it.
+                                    if event_json["item"]["status"] == "incomplete" {
+                                        unfinished_item = true;
+                                        continue;
+                                    }
+                                    match record_call(&mut calls, &event_json["item"]) {
+                                        Ok(false) => continue,
+                                        Ok(true) => (),
+                                        Err(why) => {
+                                            stream_failure = Some(why.into());
+                                            break 'read_stream;
+                                        }
+                                    }
+                                }
+                                if let Some(mut response_event) =
+                                    parse_request_sse_event(&event_json, index, request.service_tier.is_some())
+                                {
+                                    if !completed_this_event {
+                                        // A created envelope can belong to a discarded
+                                        // attempt. Only commit the winning identity at finish.
+                                        response_event.model.clear();
+                                        for choice in &mut response_event.choices {
+                                            choice.finish_reason = None;
+                                        }
+                                    } else {
+                                        response_event.model = identity.served().to_owned();
                                     }
                                     // Deduplication logic
                                     let mut should_send = true;
@@ -1330,15 +1588,24 @@ pub async fn stream_chat_completions(
                                     // Only deduplicate non-empty content messages
                                     if let Some(ref new_content) = content {
                                         if let Some(ref last_content) = last_sent_content {
-                                            if !new_content.is_empty()
+                                            if !fresh_message && !new_content.is_empty()
                                                 && new_content == last_content
                                             {
                                                 should_send = false;
                                             }
                                         }
                                     }
+                                    if completed_this_event {
+                                        // Suppress repeated text, never the finish or the accounting.
+                                        if !should_send {
+                                            response_event.choices.clear();
+                                            should_send = true;
+                                        }
+                                        finish_response(&mut response_event, calls.len());
+                                    }
                                     if !should_send && (response_event.usage.is_some()
-                                        || response_event.relay_provider_observation.is_some()) {
+                                        || response_event.relay_provider_observation.is_some()
+                                        || response_event.service_tier.is_some()) {
                                         // The duplicate full text is suppressed, but the usage
                                         // riding on response.completed must still reach the
                                         // client — as a bare usage chunk (OpenAI include_usage
@@ -1354,6 +1621,9 @@ pub async fn stream_chat_completions(
                                     }
                                     if should_send {
                                         let response_is_useful = response_event.usage.is_some()
+                                            // A hosted action can already have executed even
+                                            // when no assistant text or local call has arrived.
+                                            || response_event.relay_provider_observation.is_some()
                                             || response_event.choices.iter().any(|choice| {
                                                 choice.finish_reason.is_some()
                                                     || choice
@@ -1421,22 +1691,79 @@ pub async fn stream_chat_completions(
             }
 
             if let Some(reason) = stream_failure {
+                // Even a refusal can disclose a hosted action for the first time.
+                // Retain that evidence on the terminal and never retry the action.
+                meaningful_event_sent |= failure_observation.is_some();
                 warn!(slot = %account.slot, events = events_seen,
                   last_event = %last_event_type, sent_chars = text_chars_sent,
                   meaningful_event_sent, reason = %reason,
                   "upstream SSE ended incompletely");
-                if !meaningful_event_sent && !stream_retry_done {
+                if let Some(reset) = stream_quota {
+                    account_attempts.push(RelayTerminalAttempt {
+                        slot: account.slot.clone(),
+                        code: TERMINAL_QUOTA.to_string(),
+                        status: 200,
+                        resets_at: reset.resets_at,
+                        resets_in_seconds: reset.resets_in_seconds,
+                    });
+                    // Park the exhausted slot even after a partial answer, but
+                    // replay only before ANY meaningful text/tool/finish event.
+                    let switched = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        _ = generation_deadline(generation.started, generation.limits.attempt_ms) => {
+                            let _ = tx.send(Ok(runaway_event(&request.model, &mut generation, "attempt_ms"))).await;
+                            return;
+                        },
+                        result = account_router.switch_after_quota_for_downstream(
+                            &account, reset, &cancellation) => result,
+                    };
+                    if !meaningful_event_sent && !premature_finish && !unfinished_item && !account_failover_done {
+                        if let Ok(standby) = switched {
+                            account = standby;
+                            account_failover_done = true;
+                            continue 'upstream_attempt;
+                        }
+                    }
+                    let mixed = account_attempts.iter().any(|a| a.code != TERMINAL_QUOTA);
+                    let (code, message) = if meaningful_event_sent {
+                        (
+                            TERMINAL_TORN,
+                            format!("{reason}; partial output was not replayed"),
+                        )
+                    } else if mixed {
+                        (
+                            TERMINAL_ACCOUNTS_UNAVAILABLE,
+                            mixed_account_failure_message(&account_attempts),
+                        )
+                    } else {
+                        (TERMINAL_QUOTA, "Configured OpenAI subscriptions are unavailable because of usage limits.".to_string())
+                    };
+                    let terminal = Terminal::new(code, message)
+                        .on_slot(&account.slot)
+                        .resets(reset.resets_at, reset.resets_in_seconds)
+                        .with_attempts(account_attempts.clone());
+                    let mut event = if meaningful_event_sent || request.service_tier.is_some() || !request.stream {
+                        stream_torn_event(&request.model, terminal)
+                    } else {
+                        terminal_event(&request.model, terminal)
+                    };
+                    event.relay_provider_observation = failure_observation;
+                    let _ = tx.send(Ok(event)).await;
+                    break 'upstream_attempt;
+                }
+                if !meaningful_event_sent && !premature_finish && !unfinished_item && !stream_retry_done {
                     stream_retry_done = true;
                     warn!(slot = %account.slot,
                       "retrying incomplete upstream stream before downstream output");
                     continue 'upstream_attempt;
                 }
-                let _ = tx
-                    .send(Ok(stream_torn_event(
-                        &request.model,
-                        Terminal::new(TERMINAL_TORN, reason).on_slot(&account.slot),
-                    )))
-                    .await;
+                let mut event = stream_torn_event(
+                    &request.model,
+                    Terminal::new(TERMINAL_TORN, reason).on_slot(&account.slot),
+                );
+                event.relay_provider_observation = failure_observation;
+                let _ = tx.send(Ok(event)).await;
             }
             break 'upstream_attempt;
         }
@@ -1446,6 +1773,58 @@ pub async fn stream_chat_completions(
         inner: rx,
         cancellation: receiver_cancellation,
     })
+}
+
+/// Responses names the author on the response envelope. An arbitrary delta,
+/// a top-level echo or a local progress event cannot establish that fact. Read
+/// even suppressed items for conflicts before committing a tool batch.
+#[derive(Default)]
+struct ResponseIdentity {
+    model: Option<String>,
+    response_id: Option<String>,
+    reported: bool,
+    conflict: bool,
+}
+
+impl ResponseIdentity {
+    fn observe(&mut self, event: &Value, kind: &str) {
+        let response = &event["response"];
+        self.conflict |= Self::conflicts(&mut self.model, &event["model"]);
+        self.conflict |= Self::conflicts(&mut self.response_id, &event["response_id"]);
+        self.conflict |= Self::conflicts(&mut self.model, &response["model"]);
+        self.conflict |= Self::conflicts(&mut self.response_id, &response["id"]);
+        self.reported |= matches!(
+            kind,
+            "response.created" | "response.in_progress" | "response.completed" | "response.incomplete"
+        ) && response["model"].as_str().is_some_and(|s| !s.is_empty());
+    }
+
+    fn conflicts(slot: &mut Option<String>, value: &Value) -> bool {
+        match value {
+            Value::Null => false,
+            Value::String(s) if s.is_empty() => false,
+            Value::String(s) => slot.get_or_insert_with(|| s.clone()).as_str() != s.as_str(),
+            _ => true,
+        }
+    }
+
+    fn served(&self) -> &str {
+        if self.reported && !self.conflict {
+            self.model.as_deref().unwrap_or_default()
+        } else {
+            ""
+        }
+    }
+}
+
+fn failed_action_receipt(event: &Value) -> Option<Value> {
+    if !event.pointer("/response/output")?.as_array()?.iter()
+        .any(|item| item["type"] == "web_search_call") {
+        return None;
+    }
+    let mut receipt = hosted_provider_observation(event)?;
+    receipt["coverage"] = json!("partial");
+    Some(receipt)
 }
 
 fn hosted_provider_observation(event: &Value) -> Option<Value> {
@@ -1468,7 +1847,7 @@ fn hosted_provider_observation(event: &Value) -> Option<Value> {
     let complete = kind == "response.completed";
     let mut items = Vec::new();
     let mut invalid = false;
-    if complete {
+    if complete || matches!(kind, "response.failed" | "response.incomplete" | "response.error" | "error") {
         if let Some(output) = event.get("response").and_then(|r| r.get("output")).and_then(Value::as_array) {
             for item in output {
                 if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
@@ -1498,6 +1877,104 @@ fn hosted_provider_observation(event: &Value) -> Option<Value> {
         "response_id": response_id, "events": items, "truncated": truncated, "invalid_events": invalid}))
 }
 
+// An exhausted output budget is a final provider response, not a torn
+// transport. Never promote partial tool calls to a successful tool batch.
+fn output_limit_reached(event: &Value) -> bool {
+    event["type"] == "response.incomplete"
+        && event.pointer("/response/status").and_then(Value::as_str) == Some("incomplete")
+        && event.pointer("/response/incomplete_details/reason").and_then(Value::as_str)
+            == Some("max_output_tokens")
+        && event.get("error").is_none_or(Value::is_null)
+        && event["response"].get("error").is_none_or(Value::is_null)
+        && event.get("finish_reason").is_none_or(|v| v.is_null() || v == "length")
+        && event["response"].get("finish_reason").is_none_or(|v| v.is_null() || v == "length")
+}
+
+fn length_event(event: &Value, tier_requested: bool) -> ResponseEvent {
+    let mut chunk = parse_request_sse_event(event, 0, tier_requested)
+        .expect("validated response.incomplete has a response envelope");
+    let content = extract_responses_message(&event["response"]);
+    chunk.choices = vec![ResponseChoice {
+        index: 0,
+        delta: ResponseDelta { role: None, content, tool_calls: None },
+        finish_reason: Some("length".to_owned()),
+    }];
+    chunk.usage = response_usage(event);
+    chunk.completed = true;
+    chunk
+}
+
+fn record_call(
+    calls: &mut std::collections::HashMap<String, Value>,
+    item: &Value,
+) -> Result<bool, &'static str> {
+    let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Err("Missing tool call_id");
+    };
+    if item["name"].as_str().is_none_or(str::is_empty)
+        || !item["arguments"].is_string()
+        || item.get("status").is_some_and(|v| v != "completed")
+        || item.get("error").is_some_and(|v| !v.is_null())
+    {
+        return Err("Invalid function call item");
+    }
+    let body = json!([item["name"], item["arguments"]]);
+    match calls.get(id) {
+        Some(prior) if prior == &body => Ok(false),
+        Some(_) => Err("Conflicting function calls with the same ID"),
+        None => {
+            calls.insert(id.to_owned(), body);
+            Ok(true)
+        }
+    }
+}
+
+fn valid_completion(event: &Value, has_streamed_calls: bool) -> bool {
+    let Some(response) = event.get("response").and_then(Value::as_object) else {
+        return false;
+    };
+    let has_calls = has_streamed_calls || response.get("output").and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|i| i["type"] == "function_call"));
+    let expected = if has_calls { "tool_calls" } else { "stop" };
+    let clean = |v: &Value| {
+        v.get("status").is_none_or(|s| s == "completed")
+            && v.get("error").is_none_or(Value::is_null)
+            && v.get("incomplete_details").is_none_or(Value::is_null)
+            && v.get("finish_reason")
+                .is_none_or(|v| v.is_null() || v == expected)
+    };
+    clean(event)
+        && clean(&event["response"])
+        && response.get("output").is_none_or(|output| {
+            output
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item.is_object() && clean(item)))
+        })
+}
+
+// A completed function_call item is one delta, even when it is the only one.
+// Only the final response envelope commits the set of calls to the client.
+fn finish_response(chunk: &mut ResponseEvent, calls: usize) {
+    if chunk.choices.is_empty() {
+        chunk.choices.push(ResponseChoice {
+            index: 0,
+            delta: ResponseDelta { role: None, content: None, tool_calls: None },
+            finish_reason: None,
+        });
+    }
+    let reason = if calls == 0 { "stop" } else { "tool_calls" };
+    chunk.choices[0].finish_reason = Some(reason.to_owned());
+    chunk.completed = true;
+}
+
+fn parse_request_sse_event(event: &Value, tool_call_index: usize, tier_requested: bool) -> Option<ResponseEvent> {
+    let mut chunk = parse_sse_event(event, tool_call_index)?;
+    if !tier_requested {
+        chunk.service_tier = None;
+    }
+    Some(chunk)
+}
+
 fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEvent> {
     let event_type = event.get("type").and_then(Value::as_str);
     let provider_observation = hosted_provider_observation(event);
@@ -1507,6 +1984,8 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                 == Some("web_search_call"))
     {
         return provider_observation.map(|receipt| ResponseEvent {
+            completed: false,
+            service_tier: None,
             id: format!("chatcmpl-{}", &uuid::Uuid::new_v4().to_string()[..8]),
             object: "chat.completion.chunk".to_string(), created: 0,
             model: String::new(), choices: vec![], usage: None, relay_terminal: None,
@@ -1550,7 +2029,7 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
             .get("response")
             .and_then(|response| response.get("model"))
             .and_then(Value::as_str)
-            .unwrap_or("gpt-4");
+            .unwrap_or_default();
         return Some(terminal_event(
             model,
             Terminal::new(TERMINAL_TORN, upstream_failure_detail(event)),
@@ -1564,6 +2043,10 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
     if event_type == Some("response.output_item.done") {
         if let Some(item) = event.get("item") {
             if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
+                // Never expose an unfinished tool as an executable delta.
+                if item.get("status").is_some_and(|v| v == "incomplete") {
+                    return None;
+                }
                 let name = item
                     .get("name")
                     .and_then(|n| n.as_str())
@@ -1580,13 +2063,14 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4()));
                 return Some(ResponseEvent {
+                    completed: false,
                     id: format!("chatcmpl-{}", &uuid::Uuid::new_v4().to_string()[..8]),
                     object: "chat.completion.chunk".to_string(),
                     created: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs() as i64,
-                    model: "gpt-4".to_string(),
+                    model: event.pointer("/response/model").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     usage: None,
                     choices: vec![ResponseChoice {
                         index: 0,
@@ -1603,11 +2087,12 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                                 "function": { "name": name, "arguments": arguments }
                             }])),
                         },
-                        finish_reason: Some("tool_calls".to_string()),
+                        finish_reason: None,
                     }],
                     relay_terminal: None,
                     relay_provider_observation: None,
                     relay_generation: None,
+                    service_tier: None,
                 });
             }
         }
@@ -1622,9 +2107,10 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                     .get("response")
                     .and_then(|response| response.get("model"))
                     .and_then(Value::as_str)
-                    .unwrap_or("gpt-4")
+                    .unwrap_or_default()
                     .to_string();
                 return Some(ResponseEvent {
+                    completed: false,
                     id: format!("chatcmpl-{}", &uuid::Uuid::new_v4().to_string()[..8]),
                     object: "chat.completion.chunk".to_string(),
                     created: std::time::SystemTime::now()
@@ -1645,6 +2131,7 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                     relay_terminal: None,
                     relay_provider_observation: None,
                     relay_generation: None,
+                    service_tier: None,
                 });
             }
         }
@@ -1661,14 +2148,20 @@ fn parse_sse_event(event: &Value, tool_call_index: usize) -> Option<ResponseEven
                 .and_then(|response| response.get("model"))
         })
         .and_then(|v| v.as_str())
-        .unwrap_or("gpt-4")
+        .unwrap_or_default()
         .to_string();
 
     // Create OpenAI-compatible response
     Some(ResponseEvent {
+        completed: false,
         relay_terminal: None,
         relay_provider_observation: provider_observation,
         relay_generation: None,
+        service_tier: (event_type == Some("response.completed") || output_limit_reached(event))
+            .then(|| event.pointer("/response/service_tier").and_then(Value::as_str))
+            .flatten()
+            .filter(|tier| matches!(*tier, "default" | "fast" | "priority" | "ultrafast"))
+            .map(str::to_owned),
         usage: extract_completed_usage(event),
         id: event
             .get("id")
@@ -1727,6 +2220,10 @@ fn extract_completed_usage(event: &Value) -> Option<crate::core::models::Usage> 
     if safe_event_type(event) != "response.completed" {
         return None;
     }
+    response_usage(event)
+}
+
+fn response_usage(event: &Value) -> Option<crate::core::models::Usage> {
     let usage = event.get("response")?.get("usage")?;
     let prompt = usage
         .get("input_tokens")
@@ -1877,21 +2374,39 @@ fn extract_content_from_chatgpt_response(event: &Value) -> Option<String> {
     None
 }
 
-fn extract_responses_message(response: &Value) -> Option<String> {
-    let output = response.get("output").and_then(Value::as_array)?;
-    for item in output {
-        if item.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        // Тот же сборщик, что и у response.output_item.done: если бэкенд когда-нибудь снова
-        // положит сообщение в response.completed, текст совпадёт байт в байт и дедуп стрима
-        // погасит повтор, а не отдаст клиенту вторую копию.
-        if let Some(text) = message_item_text(item) {
-            return Some(text);
+#[derive(Default)]
+struct SentMessages {
+    ids: HashSet<String>,
+    named_text: HashSet<String>,
+    anonymous_text: HashSet<String>,
+}
+
+impl SentMessages {
+    // Distinct IDs may carry the same words. Use the rendered text for
+    // reconciliation only if one of the two copies is missing its ID.
+    fn remember(&mut self, item: &Value) -> bool {
+        let Some(text) = message_item_text(item) else {
+            return false;
+        };
+        if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) {
+            if !self.ids.insert(id.to_owned()) {
+                return false;
+            }
+            let repeated = self.anonymous_text.remove(&text);
+            self.named_text.insert(text);
+            !repeated
+        } else {
+            !self.named_text.contains(&text) && self.anonymous_text.insert(text)
         }
     }
+}
 
-    None
+fn extract_responses_message(response: &Value) -> Option<String> {
+    let text: String = response.get("output")?.as_array()?.iter()
+        .filter(|item| item["type"] == "message")
+        .filter_map(message_item_text)
+        .collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Текст готового элемента сообщения Responses API: части `output_text`, каждая — со
@@ -2227,14 +2742,16 @@ fn subscription_quota_error(status: reqwest::StatusCode, body: &str) -> bool {
     if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
         return false;
     }
-    let parsed = serde_json::from_str::<Value>(body).ok();
-    let error = parsed
-        .as_ref()
-        .and_then(|value| value.get("error").or(Some(value)));
-    let code = error
-        .and_then(|value| value.get("code").or_else(|| value.get("type")))
-        .and_then(Value::as_str);
-    code == Some("usage_limit_reached") || body.contains("usage_limit_reached")
+    // A JSON body is classified by its structured code alone. Scanning the whole
+    // body for the word let a `rate_limit_exceeded` whose message merely said
+    // "not usage_limit_reached" park a healthy slot and move the relay, which the
+    // comment at the failover site forbids: only the explicit quota code may move
+    // it. A body that is not JSON at all has no code to read; the bare word is
+    // kept for it, as an exact match, because a real 429 once arrived as that.
+    match serde_json::from_str::<Value>(body) {
+        Ok(parsed) => is_subscription_quota(parsed.get("error").unwrap_or(&parsed)),
+        Err(_) => body.trim() == "usage_limit_reached",
+    }
 }
 
 fn bounded_error_text(raw: &str) -> Option<String> {
@@ -2331,6 +2848,18 @@ mod tests {
             second: u16,
             accounts_seen: Arc<StdMutex<Vec<String>>>,
         },
+        StreamQuota {
+            prefix: &'static str,
+            null_code: bool,
+            exhaust_standby: bool,
+            accounts_seen: Arc<StdMutex<Vec<String>>>,
+        },
+        /// First request is rejected as a bad request (an optional knob the
+        /// upstream refuses); the retry completes.  Every request body is kept
+        /// so a test can read exactly which `instructions` went upstream.
+        RejectFirstThenCompleted {
+            bodies: Arc<StdMutex<Vec<Value>>>,
+        },
         /// Response head is immediate; its quota JSON body is gated.
         GatedQuotaBody {
             body_started: Arc<tokio::sync::Semaphore>,
@@ -2387,11 +2916,19 @@ mod tests {
 
         let counter = hits.clone();
         let app = axum::Router::new().fallback(axum::routing::any(
-            move |headers: axum::http::HeaderMap| {
+            move |headers: axum::http::HeaderMap, body: bytes::Bytes| {
             let mode = mode.clone();
             let counter = counter.clone();
             async move {
                 let hit = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                if let Upstream::RejectFirstThenCompleted { bodies } = &mode {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                        bodies
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(value);
+                    }
+                }
                 let completed = || {
                     Response::builder()
                         .status(200)
@@ -2403,6 +2940,31 @@ mod tests {
                         .unwrap()
                 };
                 match mode {
+                    Upstream::RejectFirstThenCompleted { .. } if hit > 0 => completed(),
+                    Upstream::RejectFirstThenCompleted { .. } => Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"error":{"message":"Unrecognized request argument: reasoning"}}"#,
+                        ))
+                        .unwrap(),
+                    Upstream::StreamQuota { prefix, null_code, exhaust_standby, accounts_seen } => {
+                        let account = headers.get("chatgpt-account-id").unwrap().to_str().unwrap();
+                        accounts_seen.lock().unwrap().push(account.to_string());
+                        let body = if account == "acct-primary" || exhaust_standby {
+                            let error = if null_code {
+                                json!({"code":null,"type":"usage_limit_reached","resets_in_seconds":600})
+                            } else {
+                                json!({"code":"usage_limit_reached","resets_in_seconds":600})
+                            };
+                            let event = json!({"type":"response.failed","response":{"error":error}});
+                            format!("{prefix}data: {event}\n\n")
+                        } else {
+                            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.6-sol\"}}\n\n".to_string()
+                        };
+                        Response::builder().status(200).header("content-type", "text/event-stream")
+                            .body(Body::from(body)).unwrap()
+                    }
                     Upstream::ArgumentFixture { events, pending, dropped } => {
                         struct Dropped(Arc<tokio::sync::Semaphore>);
                         impl Drop for Dropped { fn drop(&mut self) { self.0.add_permits(1); } }
@@ -2716,6 +3278,404 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn both_chat_limits_set_the_actual_responses_budget() {
+        for field in ["max_tokens", "max_completion_tokens"] {
+            let mut body = json!({"model":"fixture","messages":[]});
+            body[field] = json!(16);
+            let req: ChatRequest = serde_json::from_value(body.clone()).unwrap();
+            let payload = build_responses_payload(&req, "i".into(), vec![], None, None, true);
+            assert_eq!(payload["max_output_tokens"], 16);
+            assert!(payload.get("max_tokens").is_none() && payload.get("max_completion_tokens").is_none());
+            body["service_tier"] = json!("fast");
+            let fast: crate::core::models::SpeedChatRequest = serde_json::from_value(body.clone()).unwrap();
+            let fast = build_responses_payload(&fast.into(), "i".into(), vec![], None, None, true);
+            assert_eq!(fast["max_output_tokens"], 16);
+            assert_eq!(fast["service_tier"], "priority");
+            for invalid in [json!(0), json!(-1), json!(1.5), json!(4294967296_u64), json!("12"), json!(true)] {
+                body[field] = invalid;
+                assert!(serde_json::from_value::<ChatRequest>(body.clone()).is_err());
+            }
+        }
+        for body in [
+            json!({"model":"fixture","messages":[]}),
+            json!({"model":"fixture","messages":[],"max_completion_tokens":null}),
+        ] {
+            let req: ChatRequest = serde_json::from_value(body).unwrap();
+            assert!(build_responses_payload(&req, "i".into(), vec![], None, None, true)
+                .get("max_output_tokens").is_none());
+        }
+        let conflict = json!({"model":"fixture","messages":[],"max_tokens":4,"max_completion_tokens":40});
+        assert!(serde_json::from_value::<ChatRequest>(conflict).is_err());
+    }
+
+    fn capped() -> Value {
+        json!({"type":"response.incomplete","response":{"model":"fixture","status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"},"error":null,
+            "usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":1024},
+                     "output_tokens":16,"total_tokens":1216,"output_tokens_details":{"reasoning_tokens":8}}}})
+    }
+
+    #[test]
+    fn output_ceiling_requires_explicit_consistent_evidence() {
+        assert!(output_limit_reached(&capped()));
+        for (field, value) in [
+            ("/type", json!("response.failed")),
+            ("/response/incomplete_details/reason", json!("content_filter")),
+            ("/response/incomplete_details", Value::Null),
+            ("/response/status", json!("completed")),
+            ("/response/error", json!({"message":"bad"})),
+        ] {
+            let mut row = capped();
+            *row.pointer_mut(field).unwrap() = value;
+            assert!(!output_limit_reached(&row));
+        }
+        let mut bad = capped();
+        bad["finish_reason"] = json!("tool_calls");
+        assert!(!output_limit_reached(&bad));
+        let mut row = capped();
+        row["response"].as_object_mut().unwrap().remove("usage");
+        assert!(length_event(&row, false).usage.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn output_ceiling_is_final_even_with_no_visible_text() {
+        let _guard = lever_guard();
+        let wire = relay_fixture(vec![capped()]).await;
+        assert_eq!(relay_finishes(&wire), ["length"]);
+        let end = last(&wire);
+        assert_eq!(end["usage"]["completion_tokens"],16);
+        assert_eq!(end["usage"]["prompt_tokens_details"]["cached_tokens"],1024);
+        assert_eq!(end["usage"]["total_tokens"],1216);
+        assert!(end["choices"][0]["delta"]["tool_calls"].is_null());
+        assert!(length_event(&capped(), false).completed);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn output_ceiling_never_repeats_text_or_commits_a_tool_call() {
+        let _guard = lever_guard();
+        let item = json!({"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"partial","annotations":[]}]});
+        let mut end = capped();
+        end["response"]["output"] = json!([item.clone()]);
+        let wire = relay_fixture(vec![
+            json!({"type":"response.output_item.done","item":item}),
+            end,
+            json!({"type":"response.completed","response":{"status":"completed"}})
+        ]).await;
+        assert_eq!(relay_finishes(&wire), ["length"]);
+        let text: String = wire.iter().filter_map(|(_,e)| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(text, "partial");
+        let wire = relay_fixture(vec![
+            json!({"type":"response.output_item.done","item":{"type":"function_call",
+                "status":"incomplete","call_id":"x","name":"read","arguments":"{"}}), capped()
+        ]).await;
+        assert_eq!(relay_finishes(&wire), ["length"]);
+        assert!(wire.iter().all(|(_,e)| e["choices"][0]["delta"]["tool_calls"].is_null()));
+    }
+
+    async fn relay_fixture(events: Vec<Value>) -> Vec<(String, Value)> {
+        let (wire, hits) = run_turn_with_hits(
+            Upstream::ArgumentFixture {
+                events,
+                pending: false,
+                dropped: Arc::new(tokio::sync::Semaphore::new(0)),
+            },
+            TerminalNaming::Field,
+        ).await;
+        assert_eq!(hits, 1, "an emitted message or tool must never replay");
+        wire
+    }
+
+    fn relay_finishes(wire: &[(String, Value)]) -> Vec<&str> {
+        wire.iter().filter_map(|(_, e)| e["choices"][0]["finish_reason"].as_str()).collect()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn voice_tool_finish_reports_the_author_not_the_requested_model() {
+        let _guard = lever_guard();
+        // test_turn requests gpt-5.6-sol; neither a progress frame nor this
+        // request is evidence of who authored the tool call.
+        for author in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", ""] {
+            let mut end = json!({"type":"response.completed","response":{"output":[]}});
+            if !author.is_empty() {
+                end["response"]["model"] = json!(author);
+            }
+            let wire = relay_fixture(vec![
+                json!({"type":"response.output_item.done","item":{
+                    "type":"function_call", "name":"send_voice", "call_id":"c", "arguments":"{}"}}),
+                end,
+            ]).await;
+            assert_eq!(relay_finishes(&wire), ["tool_calls"]);
+            assert_eq!(last(&wire)["model"], author);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_responds_once_per_message_even_when_the_final_lists_several() {
+        let _guard = lever_guard();
+        let message = |id: &str, text: &str| json!({"type":"message","id":id,
+            "content":[{"type":"output_text","text":text}]});
+        let first = message("m1", "first.");
+        let second = message("m2", "second.");
+        for length in [false, true] {
+            for already_sent in 0..=2 {
+                let mut end = if length { capped() } else { json!({
+                    "type":"response.completed","response":{"status":"completed"}}) };
+                end["response"]["output"] = json!([first, second]);
+                let mut events: Vec<Value> = [&first, &second].into_iter().take(already_sent)
+                    .map(|item| json!({"type":"response.output_item.done","item":item})).collect();
+                events.push(end);
+                let wire = relay_fixture(events).await;
+                let text: String = wire.iter().filter_map(|(_,e)| e["choices"][0]["delta"]["content"].as_str()).collect();
+                assert_eq!(text, "first.second.", "length={length}, sent={already_sent}");
+                assert_eq!(relay_finishes(&wire), [if length { "length" } else { "stop" }]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_hosted_search_must_not_repeat_on_disconnect() {
+        let _guard = lever_guard();
+        let wire = relay_fixture(vec![json!({"type":"response.output_item.done","item":{
+            "type":"web_search_call","id":"ws_1","status":"completed"}})]).await;
+        assert_eq!(relay_finishes(&wire), ["error"]);
+        assert_eq!(wire[0].1["relay_provider_observation"]["events"][0]["item_id"], "ws_1");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_hosted_search_in_a_failed_envelope_prevents_replay() {
+        let _guard = lever_guard();
+        let wire = relay_fixture(vec![json!({"type":"response.failed","response":{
+            "id":"resp_1","output":[{"type":"web_search_call","id":"ws_1","status":"completed"}],
+            "error":{"code":"server_error"}}})]).await;
+        assert_eq!(relay_finishes(&wire), ["error"]);
+        assert_eq!(last(&wire)["relay_provider_observation"]["events"][0]["item_id"], "ws_1");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_incomplete_message_needs_a_length_stop_not_success() {
+        let _guard = lever_guard();
+        let item = json!({"type":"message","status":"incomplete",
+            "content":[{"type":"output_text","text":"part"}]});
+        let done = json!({"type":"response.output_item.done","item":item});
+        for (end, expected) in [
+            (json!({"type":"response.completed","response":{"output":[]}}), "error"),
+            (capped(), "length"),
+        ] {
+            let wire = relay_fixture(vec![done.clone(), end]).await;
+            assert_eq!(relay_finishes(&wire), [expected]);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_repeated_message_with_only_one_id_is_not_appended_twice() {
+        let _guard = lever_guard();
+        let item = json!({"type":"message","content":[{"type":"output_text","text":"ok"}]});
+        let mut named = item.clone();
+        named["id"] = json!("m1");
+        let mut other = item.clone();
+        other["id"] = json!("m2");
+        for (first, second, expected) in [(&item, &named, "ok"), (&named, &item, "ok"), (&named, &other, "okok")] {
+            let wire = relay_fixture(vec![
+                json!({"type":"response.output_item.done","item":first}),
+                json!({"type":"response.completed","response":{"output":[second]}}),
+            ]).await;
+            let text: String = wire.iter().filter_map(|(_,e)| e["choices"][0]["delta"]["content"].as_str()).collect();
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_compact_sse_tool_before_quota_cannot_be_replayed() {
+        let _guard = lever_guard();
+        let (wire, hits, _) = run_turn_with_account_count(Upstream::StreamQuota {
+            prefix: "data:{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"read\",\"arguments\":\"{}\"}}\r\n\r\n",
+            null_code: false, exhaust_standby: false, accounts_seen: Arc::default()
+        }, TerminalNaming::Field, 2).await;
+        assert_eq!(hits, 1);
+        assert_eq!(last(&wire)["relay_terminal"]["code"], TERMINAL_TORN);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_conflicting_finish_cannot_authorize_a_call() {
+        let _guard = lever_guard();
+        let done = json!({"type":"response.output_item.done","item":{
+             "type":"function_call","call_id":"c","name":"read","arguments":"{}"}});
+        let wire = relay_fixture(vec![done, json!({"type":"response.completed",
+            "response":{"status":"completed","finish_reason":"stop","output":[]}})]).await;
+        assert_eq!(relay_finishes(&wire), ["error"]);
+    }
+
+    #[test]
+    fn review_length_keeps_tier_and_search_observation() {
+        let mut event = capped();
+        event["response"]["service_tier"] = json!("priority");
+        event["response"]["output"] = json!([{"type":"web_search_call","id":"ws_1","status":"completed"}]);
+        let length = length_event(&event, true);
+        assert_eq!(length.service_tier.as_deref(), Some("priority"));
+        let receipt = length.relay_provider_observation.unwrap();
+        assert_eq!(receipt["coverage"], "partial");
+        assert_eq!(receipt["events"][0]["item_id"], "ws_1");
+        assert!(length_event(&event, false).service_tier.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_speed_and_json_always_receive_structured_quota() {
+        let _guard = lever_guard();
+        force_terminal_naming(TerminalNaming::Off);
+        let root = tempdir().unwrap();
+        write_account(root.path(), "primary", "acct-primary");
+        let router = AccountRouter::load(root.path()).await.unwrap();
+        for speed in [true, false] {
+            for mode in [
+                Upstream::StreamQuota { prefix:"", null_code:true, exhaust_standby:false, accounts_seen:Arc::default() },
+                Upstream::Status(429, json!({"error":{"code":"usage_limit_reached"}}).to_string()),
+            ] {
+                let (url, hits) = spawn_upstream(mode).await;
+                set_upstream_url(Some(url));
+                let (config, mut request) = test_turn(root.path());
+                assert!(request.stream, "legacy omitted stream uses SSE");
+                request.stream = speed;
+                request.service_tier = speed.then_some(crate::core::models::ServiceTier::Fast);
+                let mut stream = stream_chat_completions(&config, router.clone(), request, Client::new()).await.unwrap();
+                let event = stream.recv().await.unwrap().unwrap();
+                set_upstream_url(None);
+                assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(event.relay_terminal.as_ref().map(|t| t.code.as_str()), Some(TERMINAL_QUOTA));
+                assert!(event.choices[0].delta.content.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn review_streamed_quota_keeps_reset_from_envelope() {
+        let event = json!({"type":"response.failed","response":{"error":null},
+            "error":{"type":"usage_limit_reached","code":null},"resets_in_seconds":120});
+        assert_eq!(streamed_quota_reset(&event).and_then(|r| r.resets_in_seconds), Some(120));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn relay_finish_text_survives_dedup_without_repeating_the_answer() {
+        let _guard = lever_guard();
+        let item = json!({"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"pong","annotations":[]}]});
+        for output in [json!([]),json!([item.clone()])] {
+            let wire = relay_fixture(vec![
+                json!({"type":"response.created","response":{"model":"gpt-6.3-astra"}}),
+                json!({"type":"response.output_item.done","item":item}),
+                json!({"type":"response.completed","response":{"model":"gpt-6.3-astra",
+                    "status":"completed","output":output,"usage":{"input_tokens":8,"output_tokens":2}}}),
+            ]).await;
+            assert_eq!(relay_finishes(&wire), ["stop"]);
+            assert_eq!(last(&wire)["choices"][0]["finish_reason"], "stop");
+            assert_eq!(last(&wire)["usage"]["completion_tokens"], 2);
+            let text: String = wire.iter().filter_map(|(_,e)| e["choices"][0]["delta"]["content"].as_str()).collect();
+            assert_eq!(text, "pong");
+            assert!(wire.iter().all(|(_,e)| e["model"] != "gpt-4"));
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn relay_finish_waits_for_all_calls_and_success_without_usage() {
+        let _guard = lever_guard();
+        let call = |id: &str| json!({"type":"response.output_item.done","item":{
+            "type":"function_call","name":"read","call_id":id,"arguments":"{}"}});
+        let wire = relay_fixture(vec![call("one"),call("two"),
+            json!({"type":"response.completed","response":{"model":"gpt-6.3-astra","output":[]}})]).await;
+        assert_eq!(relay_finishes(&wire), ["tool_calls"]);
+        assert_eq!(last(&wire)["choices"][0]["finish_reason"], "tool_calls");
+        let ids: Vec<_> = wire.iter().filter_map(|(_,e)|e["choices"][0]["delta"]["tool_calls"][0]["id"].as_str()).collect();
+        assert_eq!(ids, ["one","two"]);
+        let text = relay_fixture(vec![json!({"type":"response.completed","response":{"output":[
+            {"type":"message","content":[{"type":"output_text","text":"hello"}]}]}})]).await;
+        assert_eq!(relay_finishes(&text), ["stop"]);
+        assert_eq!(last(&text)["choices"][0]["delta"]["content"], "hello");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn relay_finish_never_blesses_a_torn_tool_or_contradictory_envelope() {
+        let _guard = lever_guard();
+        for tail in [None, Some(json!({"type":"response.failed"})),
+                     Some(json!({"type":"response.incomplete"})),
+                     Some(json!({"type":"response.completed","response":{"status":"incomplete"}})),
+                     Some(json!({"type":"response.completed","response":{"error":{"code":"failed"}}})),
+                     Some(json!({"type":"response.completed"}))] {
+            let mut input = vec![json!({"type":"response.output_item.done","item":{
+                "type":"function_call","name":"read","call_id":"c","arguments":"{}"}})];
+            input.extend(tail);
+            let wire = relay_fixture(input).await;
+            assert_eq!(relay_finishes(&wire), ["error"]);
+            assert_eq!(torn_events(&wire).len(), 1);
+        }
+    }
+
+    #[test]
+    fn strict_schema_adapts_array_keywords_only() {
+        let params = json!({"type":"object","properties":{
+            "uniqueItems":{"type":"boolean"},
+            "domains":{"anyOf":[{"type":"array","description":"Names","uniqueItems":true},{"type":"null"}]}
+        },"default":{"uniqueItems":true}});
+        for strict in [false, true] {
+            let tools: Vec<Tool> = serde_json::from_value(json!([{"type":"function",
+                "function":{"name":"write_skill","strict":strict,"parameters":params}}]))
+            .unwrap();
+            let mapped = map_tools_for_responses(&tools);
+            let mut expected = params.clone();
+            if strict {
+                expected["properties"]["domains"]["anyOf"][0] =
+                    json!({"type":"array","description":"Names Items must be unique."});
+            }
+            assert_eq!(mapped[0]["parameters"], expected);
+            let Tool::Function { function } = &tools[0] else {
+                panic!()
+            };
+            assert_eq!(function.parameters, params);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn completed_only_calls_reconcile_with_streamed_calls() {
+        let _guard = lever_guard();
+        let call = |id: &str, args: &str| json!({
+            "type":"function_call","name":"read","call_id":id,"arguments":args
+        });
+        let first = json!({"type":"response.output_item.done","item":call("one","{}")});
+        let end = |items: Value| json!({"type":"response.completed","response":{"output":items}});
+        let broken = json!({"type":"response.output_item.done","item":{
+            "type":"function_call","name":"read","status":"incomplete","call_id":"x","arguments":"{"}});
+        for tail in [vec![], vec![end(json!([]))]] {
+            let mut events = vec![broken.clone()];
+            events.extend(tail);
+            let wire = relay_fixture(events).await;
+            assert_eq!(relay_finishes(&wire), ["error"]);
+        }
+        let wire = relay_fixture(vec![first.clone(), end(json!([call("one","{}"),call("two","{}")]))]).await;
+        let ids: Vec<_> = wire.iter().filter_map(|(_, e)| e["choices"][0]["delta"]["tool_calls"][0]["id"].as_str()).collect();
+        assert_eq!(ids, ["one","two"]);
+        assert_eq!(relay_finishes(&wire), ["tool_calls"]);
+        for tail in [json!([call("one","[]")]),json!([call("","{}")]),json!([{"status":"incomplete"}])] {
+            let wire = relay_fixture(vec![first.clone(), end(tail)]).await;
+            assert_eq!(relay_finishes(&wire), ["error"]);
+        }
+    }
+
     fn argument_delta(text: &str) -> Value {
         json!({"type":"response.function_call_arguments.delta","item_id":"private-item","delta":text})
     }
@@ -2724,10 +3684,10 @@ mod tests {
     fn progress_never_blocks_a_full_downstream_queue() {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let stats = crate::core::generation_telemetry::Attempt::new(Default::default());
-        assert!(send_generation(&tx, "fixture", &stats));
-        assert!(send_generation(&tx, "fixture", &stats));
+        assert!(send_generation(&tx, &stats));
+        assert!(send_generation(&tx, &stats));
         drop(rx);
-        assert!(!send_generation(&tx, "fixture", &stats));
+        assert!(!send_generation(&tx, &stats));
     }
 
     #[tokio::test]
@@ -2789,6 +3749,142 @@ mod tests {
         &wire.last().expect("реле обязано сказать хоть что-то").0
     }
 
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn voice_author_cannot_leak_across_subscription_attempts() {
+        let _guard = lever_guard();
+        let (wire, hits, _) = run_turn_with_account_count(
+            Upstream::StreamQuota {
+                prefix: "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\"}}\n\n",
+                null_code: false,
+                exhaust_standby: false,
+                accounts_seen: Arc::default(),
+            },
+            TerminalNaming::Field,
+            2,
+        ).await;
+        assert_eq!(hits, 2);
+        assert!(wire.iter().all(|(_, chunk)| chunk["model"] != "gpt-6.2-sol"));
+        assert_eq!(last(&wire)["model"], "gpt-5.6-sol");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sse_quota_switches_credentials_before_output_and_reports_exhaustion() {
+        let _guard = lever_guard();
+        for (exhaust_standby, null_code) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let (wire, hits, router) = run_turn_with_account_count(
+                Upstream::StreamQuota {
+                    prefix: "",
+                    null_code,
+                    exhaust_standby,
+                    accounts_seen: seen.clone(),
+                },
+                TerminalNaming::Field,
+                2,
+            )
+            .await;
+            assert_eq!(hits, 2);
+            assert_eq!(*seen.lock().unwrap(), ["acct-primary", "acct-secondary"]);
+            assert_eq!(router.active_slot().await, "secondary");
+            let slots = router.describe().await;
+            assert!(
+                slots
+                    .iter()
+                    .find(|s| s.slot == "primary")
+                    .unwrap()
+                    .cooldown_seconds_left
+                    >= 590
+            );
+            if exhaust_standby {
+                assert_eq!(last(&wire)["relay_terminal"]["code"], TERMINAL_QUOTA);
+                assert_eq!(
+                    last(&wire)["relay_terminal"]["attempts"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    2
+                );
+                assert_eq!(last(&wire)["relay_terminal"]["resets_in_seconds"], 600);
+            } else {
+                assert!(last(&wire).get("relay_terminal").is_none());
+                assert_eq!(last(&wire)["choices"][0]["finish_reason"], "stop");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sse_quota_after_text_or_tool_never_replays_the_partial_answer() {
+        let _guard = lever_guard();
+        for prefix in [
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial text\"}]}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"item-one\",\"call_id\":\"call-one\",\"name\":\"fixture_tool\",\"arguments\":\"{}\"}}\n\n",
+        ] {
+            for null_code in [false, true] {
+                let seen = Arc::new(StdMutex::new(Vec::new()));
+                let (wire, hits, router) = run_turn_with_account_count(
+                    Upstream::StreamQuota {
+                        prefix,
+                        null_code,
+                        exhaust_standby: false,
+                        accounts_seen: seen.clone(),
+                    },
+                    TerminalNaming::Field,
+                    2,
+                )
+                .await;
+                assert_eq!(hits, 1, "partial text/tool must never be replayed");
+                assert_eq!(*seen.lock().unwrap(), ["acct-primary"]);
+                assert_eq!(
+                    router.active_slot().await,
+                    "secondary",
+                    "standby is selected for the NEXT request"
+                );
+                assert_eq!(last(&wire)["relay_terminal"]["code"], TERMINAL_TORN);
+                assert!(wire.len() > 1, "the actual partial result remains visible");
+            }
+        }
+    }
+
+    #[test]
+    fn structured_quota_codes_agree_for_http_and_streams() {
+        for (code, expected) in [
+            (Value::Null, true),
+            (json!("usage_limit_reached"), true),
+            (json!("rate_limit_exceeded"), false),
+        ] {
+            let body = json!({"error": {
+                "code": code, "type": "usage_limit_reached", "resets_in_seconds": 42
+            }});
+            assert_eq!(
+                subscription_quota_error(reqwest::StatusCode::TOO_MANY_REQUESTS, &body.to_string()),
+                expected
+            );
+            assert_eq!(
+                streamed_quota_reset(&body).and_then(|q| q.resets_in_seconds),
+                expected.then_some(42)
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_quota_requires_an_explicit_error_code_and_retains_vendor_reset() {
+        assert!(streamed_quota_reset(
+            &json!({"type":"error","error":{"code":"server_error","message":"usage_limit_reached"}})
+        )
+        .is_none());
+        let reset = streamed_quota_reset(&json!({"type":"response.failed","response":{"error":{"code":"usage_limit_reached","resets_in_seconds":900}}})).unwrap();
+        assert_eq!(reset.resets_in_seconds, Some(900));
+        assert!(streamed_quota_reset(
+            &json!({"type":"error","error":{"type":"usage_limit_reached"}})
+        )
+        .is_some());
+    }
+
     fn torn_events(wire: &[(String, Value)]) -> Vec<&Value> {
         wire.iter()
             .map(|(_, event)| event)
@@ -2824,7 +3920,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn finish_reason_only_is_visible_and_forbids_replay() {
+    async fn provisional_finish_is_hidden_and_forbids_replay() {
         let _guard = lever_guard();
         let (wire, hits) =
             run_turn_with_hits(Upstream::FinishReasonThenError, TerminalNaming::Field).await;
@@ -2833,8 +3929,7 @@ mod tests {
             .iter()
             .filter(|(_, event)| event["choices"][0]["finish_reason"] == "stop")
             .count();
-        assert_eq!(finish_events, 1, "finish event must not be replayed");
-        assert_eq!(wire[0].1["choices"][0]["finish_reason"], "stop");
+        assert_eq!(finish_events, 0, "only response.completed acknowledges success");
         assert_eq!(torn_events(&wire).len(), 1);
     }
 
@@ -3409,6 +4504,190 @@ mod tests {
         ));
     }
 
+    /// The structured code alone classifies a JSON body: a generic 429 whose
+    /// message merely mentions the quota code must not park a healthy slot. A
+    /// body that is not JSON at all keeps the bare word, exactly.
+    #[test]
+    fn a_generic_429_that_merely_mentions_the_quota_code_is_not_exhaustion() {
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Not usage_limit_reached; retry shortly."}}"#,
+        ));
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"type":"server_error","message":"usage_limit_reached"}}"#,
+        ));
+        // The code may also be `type`, or sit at the root.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"type":"usage_limit_reached"}}"#,
+        ));
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"code":"usage_limit_reached"}"#,
+        ));
+        // A null `code` beside a valid `type`.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":null,"type":"usage_limit_reached"}}"#,
+        ));
+        // Not JSON: the bare word, as an exact match and nothing wider.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "  usage_limit_reached\r\n",
+        ));
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded, not usage_limit_reached",
+        ));
+    }
+
+    /// Only the relay's own `minimal` stub is a knob the conservative retry may
+    /// swap for the full prompt. An operator's file and the already-full prompt
+    /// are not: the old check keyed on the `minimal` setting and replaced an
+    /// operator's file on the retry.
+    #[test]
+    fn only_the_builtin_minimal_stub_may_be_replaced_on_retry() {
+        let mut config = Config {
+            codex_home: std::path::PathBuf::new(),
+            chatgpt_base_url: String::new(),
+            model: String::new(),
+            user_instructions: None,
+            reasoning_effort: None,
+            instructions_mode: Some("minimal".into()),
+            parallel_tool_calls: false,
+        };
+        let _guard = lever_guard();
+        let previous = std::env::var_os(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR);
+        std::env::set_var(
+            crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+            std::path::Path::new("relay-test-no-such-instructions-file"),
+        );
+        let full = crate::core::client_common::BASE_INSTRUCTIONS;
+        let (sent, swap) = first_request_instructions(&config, true, full);
+        assert_eq!(sent, MINIMAL_INSTRUCTIONS);
+        assert!(swap, "the built-in stub is the knob the retry falls back from");
+        config.user_instructions = Some("be terse".into());
+        let (sent, swap) = first_request_instructions(&config, true, full);
+        assert!(sent.starts_with(MINIMAL_INSTRUCTIONS) && sent.contains("be terse"));
+        assert!(swap);
+        let (sent, swap) = first_request_instructions(&config, false, full);
+        assert_eq!(sent, full);
+        assert!(!swap, "the full prompt was already sent: nothing to fall back to");
+        match previous {
+            Some(value) => std::env::set_var(
+                crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+                value,
+            ),
+            None => std::env::remove_var(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR),
+        }
+    }
+
+    /// REAL PATH. The upstream refuses an optional knob (400) and the relay
+    /// retries once conservatively. Whatever stood in `instructions` on the first
+    /// request must stand there on the retry too, unless it was the relay's own
+    /// `minimal` stub. Regression: a non-empty `instructions.txt` outranked the
+    /// `minimal` mode on the first request, and the retry silently put the full
+    /// built-in prompt in its place.
+    async fn instructions_sent_on_both_requests(
+        instructions_file: Option<&std::path::Path>,
+    ) -> (usize, String, Vec<String>) {
+        let root = tempdir().unwrap();
+        write_account(root.path(), "primary", "acct-primary");
+        let router = AccountRouter::load(root.path()).await.unwrap();
+        let previous = std::env::var_os(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR);
+        let missing = root.path().join("no-such-instructions.txt");
+        std::env::set_var(
+            crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+            instructions_file.unwrap_or(missing.as_path()),
+        );
+        let bodies = Arc::new(StdMutex::new(Vec::new()));
+        let (url, hits) = spawn_upstream(Upstream::RejectFirstThenCompleted {
+            bodies: bodies.clone(),
+        })
+        .await;
+        set_upstream_url(Some(url));
+        force_terminal_naming(TerminalNaming::Field);
+        let (mut config, request) = test_turn(root.path());
+        config.chatgpt_base_url = "https://chatgpt.com/backend-api/codex".to_string();
+        // A knob the retry must drop; `test_turn` leaves it unset, which would
+        // make the "reasoning was removed" check vacuous.
+        config.reasoning_effort = Some("high".into());
+
+        let mut rx = stream_chat_completions(&config, router.clone(), request, Client::new())
+            .await
+            .unwrap();
+        let mut said = String::new();
+        while let Some(item) = rx.recv().await {
+            if let Ok(event) = item {
+                if let Some(text) = event
+                    .choices
+                    .first()
+                    .and_then(|choice| choice.delta.content.as_deref())
+                {
+                    said.push_str(text);
+                }
+            }
+        }
+        set_upstream_url(None);
+        match previous {
+            Some(value) => std::env::set_var(
+                crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+                value,
+            ),
+            None => std::env::remove_var(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR),
+        }
+        let bodies = bodies.lock().unwrap();
+        let sent = bodies
+            .iter()
+            .map(|body| {
+                body["instructions"]
+                    .as_str()
+                    .unwrap_or("<missing>")
+                    .to_string()
+            })
+            .collect();
+        let hits = hits.load(AtomicOrdering::SeqCst);
+        // The knobs really were dropped on the retry, and only on it.
+        assert!(bodies[0].get("reasoning").is_some(), "{bodies:#?}");
+        assert!(bodies[1].get("reasoning").is_none(), "{bodies:#?}");
+        assert!(bodies[1].get("prompt_cache_key").is_none(), "{bodies:#?}");
+        (hits, said, sent)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_conservative_retry_keeps_the_operators_instructions() {
+        let _guard = lever_guard();
+        let file = tempdir().unwrap();
+        let file = file.path().join("instructions.txt");
+        std::fs::write(&file, "Operator: answer only in haiku.").unwrap();
+        let (hits, said, sent) = instructions_sent_on_both_requests(Some(&file)).await;
+        assert_eq!(hits, 2, "exactly one retry");
+        assert_eq!(said, "ok");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], "Operator: answer only in haiku.");
+        assert_eq!(
+            sent[1], sent[0],
+            "the retry replaced the operator's instructions: {:?}",
+            sent[1]
+        );
+    }
+
+    /// REAL PATH. Without an operator's file the retry still falls back from the
+    /// `minimal` stub to the full built-in prompt, as it always did.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_conservative_retry_still_falls_back_from_the_minimal_stub() {
+        let _guard = lever_guard();
+        let (hits, said, sent) = instructions_sent_on_both_requests(None).await;
+        assert_eq!(hits, 2, "exactly one retry");
+        assert_eq!(said, "ok");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], MINIMAL_INSTRUCTIONS);
+        assert_eq!(sent[1], crate::core::client_common::BASE_INSTRUCTIONS);
+    }
+
     #[test]
     fn carries_cyrillic_split_across_chunk_boundary() {
         // "привет" — every letter is two bytes; cut the stream inside the "и".
@@ -3471,6 +4750,23 @@ mod tests {
         let out = decode_stream_chunk(b"data: {\"a\":1}\n\n", &mut carry);
         assert_eq!(out, "data: {\"a\":1}\n\n");
         assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn translates_audio_without_reordering_the_frames() {
+        let msg: Message = serde_json::from_value(json!({"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"https://example.com/1.jpg"}},
+            {"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}},
+            {"type":"text","text":"check"}
+        ]})).unwrap();
+        assert!(has_audio(std::slice::from_ref(&msg)));
+        assert!(!has_audio(&[]));
+        let input = build_responses_input(&[msg]);
+        assert_eq!(input[0]["content"], json!([
+            {"type":"input_image","image_url":"https://example.com/1.jpg"},
+            {"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="},
+            {"type":"input_text","text":"check"}
+        ]));
     }
 
     #[test]
@@ -3572,6 +4868,31 @@ mod tests {
 
         let input = build_responses_input(&request.messages);
         assert!(input[0]["content"][0].get("detail").is_none());
+    }
+
+    #[test]
+    fn strict_wire_adapts_all_arrays_and_preserves_the_original_schema() {
+        let domain = json!({"type":"array","uniqueItems":true,
+            "items":{"type":"string","enum":["work","chat"]},"description":"Use [] to clear."});
+        let params = json!({"type":"object","required":["domains"],"additionalProperties":false,
+            "properties":{"domains":{"anyOf":[domain,{"type":"null"}]},"other":domain}});
+        for (name, strict) in [("write_skill",true),("other",true),("write_skill",false)] {
+            let tools: Vec<Tool> = serde_json::from_value(json!([{"type":"function",
+                "function":{"name":name,"strict":strict,"parameters":params}}])).unwrap();
+            let wire = map_tools_for_responses(&tools);
+            let mut expected = params.clone();
+            if strict {
+                for pointer in ["/properties/domains/anyOf/0", "/properties/other"] {
+                    let array = expected.pointer_mut(pointer).unwrap();
+                    array.as_object_mut().unwrap().remove("uniqueItems");
+                    array["description"] = json!("Use [] to clear. Items must be unique.");
+                }
+            }
+            assert_eq!(wire[0]["parameters"], expected);
+            assert_eq!(wire[0]["strict"], strict);
+            let Tool::Function { function } = &tools[0] else { panic!("fixture") };
+            assert_eq!(function.parameters, params);
+        }
     }
 
     #[test]
@@ -3789,6 +5110,42 @@ mod tests {
     }
 
     #[test]
+    fn service_tier_round_trip() {
+        use crate::core::models::SpeedChatRequest;
+        let request = json!({"model":"gpt-6.2-sol", "messages":[{"role":"user", "content":"hi"}]});
+        let wire = |request: &ChatRequest| build_responses_payload(request, "i".into(), vec![], Some("low"), Some("key"), true);
+        for tier in [None, Some(json!("default")), Some(json!("fast")), Some(json!({"old":true}))] {
+            let mut body = request.clone();
+            if let Some(tier) = tier { body["service_tier"] = tier; }
+            let legacy: ChatRequest = serde_json::from_value(body).unwrap();
+            assert!(wire(&legacy).get("service_tier").is_none());
+        }
+        for (selected, expected) in [("fast", "priority"), ("priority", "priority"), ("ultrafast", "ultrafast")] {
+            let mut body = request.clone();
+            body["service_tier"] = json!(selected);
+            let speed: SpeedChatRequest = serde_json::from_value(body).unwrap();
+            let payload = wire(&speed.into());
+            assert_eq!(payload["service_tier"], expected);
+            assert_eq!(payload["reasoning"]["effort"], "low");
+            assert_eq!(payload["prompt_cache_key"], "key");
+        }
+        assert!(serde_json::from_value::<SpeedChatRequest>(request.clone()).is_err());
+        for tier in [json!("default"), json!("ultra"), Value::Null] {
+            let mut body = request.clone();
+            body["service_tier"] = tier;
+            assert!(serde_json::from_value::<SpeedChatRequest>(body).is_err());
+        }
+        for tier in [None, Some("default"), Some("ultrafast")] {
+            let chunk = parse_sse_event(&json!({"type":"response.completed",
+                "response":{"model":"gpt-6.2-sol", "service_tier":tier}}), 0).unwrap();
+            assert_eq!(chunk.service_tier.as_deref(), tier);
+            let event = json!({"type":"response.completed", "response":{"model":"gpt-6.2-sol", "service_tier":tier}});
+            assert_eq!(parse_request_sse_event(&event, 0, true).unwrap().service_tier.as_deref(), tier);
+            assert!(parse_request_sse_event(&event, 0, false).unwrap().service_tier.is_none());
+        }
+    }
+
+    #[test]
     fn payload_carries_parallel_flag_and_minimal_stub_is_small() {
         let request: ChatRequest = serde_json::from_value(json!({
             "model": "gpt-5.6-sol",
@@ -3840,7 +5197,7 @@ mod tests {
         // The default is pinned: it is the version at which the catalog lists
         // gpt-6-astra, and it changes only on purpose. The header is derived from
         // the version, never a second literal.
-        assert_eq!(CODEX_CLI_VERSION_DEFAULT, "0.153.3");
+        assert_eq!(CODEX_CLI_VERSION_DEFAULT, "0.180.0");
         assert_eq!(
             codex_user_agent(),
             format!("codex_cli_rs/{}", codex_cli_version()).as_str()
@@ -4083,7 +5440,7 @@ mod codex_version_tests {
 
     #[test]
     fn newer_means_newer_by_numbers_not_by_text() {
-        assert!(version_is_newer("0.157.1", CODEX_CLI_VERSION_DEFAULT));
+        assert!(version_is_newer("0.180.1", CODEX_CLI_VERSION_DEFAULT));
         assert!(version_is_newer("0.153.10", "0.153.3"));
         assert!(!version_is_newer("0.153.3", "0.153.3"));
         assert!(!version_is_newer("0.99.0", "0.153.3"));

@@ -2,6 +2,8 @@
 .forge-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .forge-heading .section-title { margin: 12px 0; }
 .forge-heading .section-title { flex: 1 1 180px; }
+.forge-group-title { margin: 12px 0 4px; font-size: .88em; color: var(--ink-2); }
+.forge-compact .forge-group-title { margin: 8px 0 2px; font-size: 11px; }
 .forge-heading .btn, .forge-teams .btn, .forge-recent .btn {
   background: transparent;
   color: var(--accent);

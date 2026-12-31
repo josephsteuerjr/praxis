@@ -28,5 +28,15 @@ assert.deepEqual(s.toolParameters({ argv: ['ok', 3] }).map(([k]) => k), ['argv']
 const shown = s.executionText({ argv: ['git', 'show', 'HEAD:a & b.py'], cwd: '/app', exit_code: 0 }, args);
 assert.equal(shown.title, 'Процесс');
 assert.equal(shown.code, "$ cd /app\n$ git show 'HEAD:a & b.py'");
+const failed = s.executionText({ kind: 'process', status: 'launch_failed', requested_cwd: '/app',
+  requested_argv: ['git', 'status'], error: 'exec failed' }, args);
+assert.match(failed.title, /Попытка запуска/);
+assert.match(failed.meta, /Запрошенный каталог \/app/);
+assert.doesNotMatch(failed.meta, /exit/);
+const oldFailure = s.executionText({ kind: 'process', status: 'error', requested_cwd: '/app',
+  argv: ['git', 'status'], exit_code: -1 }, args);
+assert.match(oldFailure.title, /Попытка запуска/);
+assert.doesNotMatch(oldFailure.meta, /exit/);
+assert.match(s.executionText({ argv: ['git'], cwd: '/app', exit_code: -1 }, args).meta, /exit -1/);
 writeFileSync(out + '.ok', 'ok');
-console.log('steps_argv: 10 assertions OK');
+console.log('steps_argv: argv and launch receipts OK');

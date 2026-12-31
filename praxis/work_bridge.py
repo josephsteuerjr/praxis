@@ -386,7 +386,7 @@ def poll(base, execution, ctx, tid, uid, render, *, tool="coding_agent"):
             view = json.loads(out)
             critics = view.get('critics') or []
             if (any('report' in part or 'unverified_notes' in part for part in critics)
-                    or view.get('unverified_checkpoint_notes')) and work.task(base, tid).get('linked_work'):
+                    or view.get('unverified_checkpoint_notes') or view.get('review_leads')) and work.task(base, tid).get('linked_work'):
                 return _json(dict(task_id=tid, id=uid, result_pending=True,
                                   executions=[part.get('execution') for part in critics],
                                   reason=fact.get('reason'),
@@ -533,7 +533,7 @@ PILOT_GUIDE = (
     'В исходной личке Telegram выбери явно: true, если человек ждёт итог или препятствие, иначе false. Не оставляй null. '
     "Если можешь сама исследовать сбой, продолжай: для нового исполнителя свяжи ожидание и defer с resume_on. "
     "Для собственного шага без исполнителя или позднего отчёта вызови напрямую "
-    "remind_self(kind=linked_window, target=точный code-…, when, goal) в личном ходе. "
+    "remind_self(kind=linked_window, target=точный code-…, when, goal) в исходном ходе или личном окне. "
     "Это разовое окно со связью. Простой wake не даёт права отчёта, обычный window отключает Telegram. "
     "Сначала возобнови приостановленное дело. При ready до отправки сверь статус и сообщи на связи; "
     "при unknown только сверяй, не повторяй. "

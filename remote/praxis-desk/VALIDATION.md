@@ -1,3 +1,11 @@
+# Cloud source verification, 31 December 2026 UTC
+
+Compared 25 backend files against both mounts after newline normalization.
+Compared the staged phone and Window assets from the 30 December deployment
+with the live files. The manifest excludes the operator config and older cached
+assets. Front ends were not rebuilt in this sync. Regenerated the separate
+Atlanta overlay from Git LF bytes and matched all five runtime files.
+
 # Praxis phone steps, 10–11 November 2026
 
 This isolated checkout is the reproducible MiniApp/PWA source; backend/ starts at the exact live `/opt/praxisdesk` snapshot (ef536ea), then carries Claude's outcome projection (0a0ce8f) and the phone completion changes. It is not a Hélène release checkout.

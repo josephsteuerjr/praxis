@@ -129,8 +129,27 @@ class TestSnapshot(Base):
         finally:
             mailer.configured = orig
 
+    def _cold_config(self):
+        from unittest.mock import patch
+        self.enterContext(patch.object(llm, 'CONFIG_PATH', self.tmp / 'memory/llm.json'))
+        self.enterContext(patch.dict(llm._CACHE, mtime=None, cfg=None))
+        self.assertFalse(llm.CONFIG_PATH.exists())
+
+    def test_cache_tracks_limit_even_with_same_fingerprint(self):
+        from unittest.mock import patch
+        self._cold_config()
+        with patch.object(capabilities, '_fingerprint', return_value='same'):
+            first = capabilities.snapshot()
+            limit = first['limits']['max_tool_iters'] + 1
+            llm.update_config({'limits': {'max_tool_iters': limit}})
+            second = capabilities.snapshot()
+            self.assertEqual(second['limits']['max_tool_iters'], limit)
+            self.assertIs(capabilities.snapshot(), second)
+
     def test_cache_by_mtime(self):
+        self._cold_config()
         s0 = capabilities.snapshot()
+        self.assertTrue(llm.CONFIG_PATH.exists())
         self.assertIs(capabilities.snapshot(), s0, "без изменений — тот же объект (кэш)")
         import time
         time.sleep(0.01)

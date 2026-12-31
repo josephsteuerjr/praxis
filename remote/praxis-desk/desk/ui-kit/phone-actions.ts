@@ -21,7 +21,7 @@ export function currentRunId(runs:Run[],state:State,now=Date.now()):string {
 }
 
 /** The desktop roster, review/tests and action renderer at a phone's width. */
-export function phoneActions(root:HTMLElement,request:Request,scope:()=>string,describe?:(run:Run)=>string,options:{history?:boolean;agentsOnly?:boolean;onReset?:(id:string,status:string)=>void}={}) {
+export function phoneActions(root:HTMLElement,request:Request,scope:()=>string,describe?:(run:Run)=>string,options:{history?:boolean;agentsOnly?:boolean;onAgents?:()=>void;onReset?:(id:string,status:string)=>void}={}) {
   const history=options.history!==false;
   root.className='phone-actions';
   const work=el('section'),forge=el('section','turns-forge'),head=el('div','turns-head');
@@ -43,7 +43,10 @@ export function phoneActions(root:HTMLElement,request:Request,scope:()=>string,d
   operatorList.setAttribute('role','list');operatorMessage.setAttribute('role','status');operatorMore.type='button';operatorMore.hidden=true;
   operators.append(el('summary','','Проверки оператора'),operatorList,operatorMessage,operatorMore);
   if(history&&!options.agentsOnly)root.append(operators);
-  root.append(options.agentsOnly?forge:agents);
+  if (options.onAgents) {
+    const jump=el('button','forge-jump','Forge · Дела и исполнители');
+    jump.type='button';jump.addEventListener('click',options.onAgents);root.append(jump);
+  } else root.append(options.agentsOnly?forge:agents);
   const renderWork=workActivity(work,{reviewers:false});
   const teams=forgePanel(forge,async<T>(path:string,signal:AbortSignal,body?:unknown)=>{
     const value=await request<T>(path.replace('/api/forge/','/api/phone/forge/'),body,signal);

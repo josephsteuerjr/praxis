@@ -1,6 +1,7 @@
 // «Приборы» → разбор хода: что записал харнесс об одном ходе — кадры, которые она
 // читала, подготовку каждого вызова, телеметрию генерации, исходящие и смены статуса.
 // Всё берётся из её журнала хода; окно ничего не домысливает — только раскладывает.
+import { openRequestBook } from "../../../ui-kit/request-book";
 import { stepsHTML, type RunDetail } from "../../../ui-kit/steps";
 import { copyText, toast } from "../../../ui-kit/dom";
 import { md } from "../../../ui-kit/text";
@@ -36,7 +37,7 @@ interface FrameRead {
   call_id: string; available: boolean; reason?: string; bytes?: number; verified?: boolean; sha256?: string; frame?: Frame;
   system?: unknown; messages?: Array<{ role?: string; content?: unknown }>; tools?: Array<{ name?: string; description?: string; input_schema?: unknown }>;
 }
-export interface RunPick { id: string; label: string; kind?: string; chat?: string; created?: string }
+export interface RunPick { id: string; call?: string; label: string; kind?: string; chat?: string; created?: string }
 
 const STAGES: Record<string, string> = { old_context: "прежний контекст", message_tools: "сообщения и инструменты", shadow: "тень",
   call_setup: "установка вызова", measure: "замер", canary: "канарейка", model_input_artifact: "запись входа" };
@@ -135,18 +136,22 @@ export function mountRun(box: HTMLElement): { show(pick: RunPick): void } {
   async function renderFrame() {
     const frameBox = box.querySelector<HTMLElement>(".instr-frame");
     if (!frameBox || !current || !callId) return;
-    const mine = version;
-    frameBox.replaceChildren(el("h3", "", "Что прочитала модель"), el("p", "muted", "Читаю вход вызова…"));
+    const mine = version, target = callId;
+    frameBox.replaceChildren(el("h3", "", "Запрос к модели"), el("p", "muted", "Читаю вход вызова…"));
     let data: FrameRead;
     try {
       data = await api<FrameRead>(`/api/window/run/${encodeURIComponent(current.id)}/frame?call=${encodeURIComponent(callId)}`);
     } catch (error) {
-      if (mine === version) frameBox.append(el("p", "err", why(error)));
+      if (mine === version && callId === target) frameBox.append(el("p", "err", why(error)));
       return;
     }
-    if (mine !== version) return;
+    if (mine !== version || callId !== target) return;
+    if (data.call_id !== target || (data.available && !data.verified)) {
+      frameBox.replaceChildren(el("p", "err", "Не удалось сверить вход этого вызова."));
+      return;
+    }
     const call = timeline?.calls.find((item) => item.call_id === callId);
-    frameBox.replaceChildren(el("h3", "", "Что прочитала модель"),
+    frameBox.replaceChildren(el("h3", "", "Сохранённый вход модели"),
       el("p", "field-hint", `Вызов ${call?.completed?.model || call?.role || ""} · ${call?.at ? relTime(call.at) : ""} · записан харнессом до отправки`));
     if (!data.available) {
       const reasons: Record<string, string> = { missing: "Запись входа для этого вызова не сохранилась.", large: "Запись входа слишком велика, чтобы показать целиком.",
@@ -166,7 +171,10 @@ export function mountRun(box: HTMLElement): { show(pick: RunPick): void } {
     if (meta.counts) facts.append(fact("Ярусы памяти", `${meta.counts.tiers_included ?? 0} из ${meta.counts.tiers_offered ?? 0} включены`,
       meta.counts.tiers_dropped ? `отброшено ${meta.counts.tiers_dropped}` : "ни один ярус не отброшен"));
     if (meta.honesty) facts.append(fact("Честность кадра", meta.honesty.ok ? "в порядке" : "с замечанием"));
-    frameBox.append(facts);
+    const open=el("button","instr-read","Читать запрос к модели →");
+    const picked={run:current.id,call:target};
+    open.type="button";open.onclick=()=>openRequestBook(api,picked);
+    frameBox.append(facts,open);
 
     const watch = viewer();
     const part = (title: string, hint: string, ...children: HTMLElement[]) => {
@@ -227,7 +235,7 @@ export function mountRun(box: HTMLElement): { show(pick: RunPick): void } {
       part("Система", "Кто она и как говорит с этой аудиторией — стоит перед всей перепиской.", systemBox),
       part("Сообщения", `${Object.entries(roles).map(([role, count]) => `${name(role)}: ${count}`).join(", ")}. Показаны последние ${tailCount}; остальные — в развороте.`, last, all),
       toolsPart);
-    frameBox.append(columns, watch.node);
+    frameBox.append(fold("Отдельные блоки и копирование",columns,watch.node));
   }
 
   async function render(pick: RunPick) {
@@ -243,7 +251,11 @@ export function mountRun(box: HTMLElement): { show(pick: RunPick): void } {
     }
     if (mine !== version) return;
     timeline = data;
-    callId = data.calls[0]?.call_id ?? "";
+    if (data.id !== pick.id) {
+      box.replaceChildren(el("p", "err", "Не удалось сверить ход."));
+      return;
+    }
+    callId = pick.call ? (data.calls.some(row => row.call_id === pick.call) ? pick.call : "") : data.calls[0]?.call_id ?? "";
 
     const head = el("header", "instr-head");
     const chips = el("div", "chips");
@@ -330,7 +342,7 @@ export function mountRun(box: HTMLElement): { show(pick: RunPick): void } {
     });
     const callsCard = el("section", "card instr-card");
     // Как читать столбцы — подсказкой у строки, чтобы не стоять перед таблицей всякий раз
-    const callsHint = el("p", "field-hint", "Строка — один вызов. Щёлкните по ней, чтобы увидеть, что прочитала модель.");
+    const callsHint = el("p", "field-hint", "Строка — один вызов. Щёлкните по ней, чтобы открыть сохранённый вход.");
     callsHint.title = "«Тот же кадр» — вход переиспользован, харнесс не собирал его заново. Столбик показывает, из чего сложилось ожидание до вызова.";
     callsCard.append(el("h3", "", "Вызовы модели"), callsHint, el("div", "table-wrap"));
     callsCard.lastElementChild!.append(table);
@@ -370,6 +382,10 @@ export function mountRun(box: HTMLElement): { show(pick: RunPick): void } {
       const body = el("div", "kv-list");
       for (const item of data.artifacts) body.append(kv(item.name || item.artifact_id || "", `${bytes(item.size)}${item.media_type ? ` · ${item.media_type}` : ""}`));
       put(fold(`Артефакты хода · ${data.artifacts.length}`, body));
+    }
+    if (pick.call && !callId) frameBox.append(el("p", "muted", "Этого вызова нет в доступной части журнала."));
+    if (pick.call) {
+      frameBox.scrollIntoView({block:"start"});
     }
     await renderFrame();
   }

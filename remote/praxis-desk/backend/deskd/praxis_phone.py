@@ -1,11 +1,18 @@
 """Praxis phone edition. Read existing canonical Forge records, without importing the agent."""
 import asyncio
-from . import readers,phone_activity,forge_reader,forge_control,forge_snapshot
+from . import readers,phone_activity,forge_reader,forge_control,forge_snapshot,forge_cases
 # Fill the Forge reader's memory before the first phone page asks for it.
 forge_snapshot.warm_once()
 
 def routes(Route,Fail):
     async def tasks(call):
+        if call.query.get('view') in {'cases','case','team','report'}:
+            try:
+                return await asyncio.to_thread(forge_cases.page, readers.tree(), call.query, call.role == 'owner')
+            except FileNotFoundError:
+                return Fail(404, 'Нет такой записи Forge')
+            except forge_cases.INVALID:
+                return Fail(409, 'Не удалось сверить запись Forge')
         try:
             limit=max(1,min(int(call.query.get('limit') or 20),100))
             return await asyncio.to_thread(phone_activity.activity,readers.tree(),limit,call.query.get('cursor',''))
@@ -33,9 +40,13 @@ def routes(Route,Fail):
                     return await asyncio.to_thread(forge_control.receipt,readers.tree(),call.query['command_id'])
                 return await asyncio.to_thread(forge_control.recent,readers.tree(),call.query.get('task_id',''))
             body=call.body or {}
-            if not isinstance(body,dict) or body.get('action') not in {'stop','prepare_recovery','recover'}:
-                return Fail(400,'Нужно действие stop, prepare_recovery или recover.')
-            result=await asyncio.to_thread(forge_control.enqueue,readers.tree(),body.get('task_id',''),body['action'],
+            action=body.get('action') if isinstance(body,dict) else None
+            allowed = ('stop', 'prepare_recovery', 'recover')
+            if call.role == 'owner':
+                allowed += ('resume',)
+            if action not in allowed:
+                return Fail(400, 'Нужно действие ' + ', '.join(allowed[:-1]) + ' или ' + allowed[-1] + '.')
+            result=await asyncio.to_thread(forge_control.enqueue,readers.tree(),body.get('task_id',''),action,
                 body.get('agent_id',''),body.get('expected_generation',''),body.get('command_id',''),
                 host_binding=body.get('host_binding',''),reason=body.get('reason',''))
             return result

@@ -73,6 +73,28 @@ class UICase(unittest.TestCase):
         self.assertEqual(paused['reference_id'],'test-voice')
         self.transport.open.assert_not_called()
 
+    def test_native_pause_only_with_exact_revision_and_no_voice_change(self):
+        from speech_backend import CodexProfile
+        initial = self.ui.settings.mutate(provider='codex', profile=CodexProfile('ash'),
+                                          request_id='1'*32, actor='local')
+        body = dict(provider='codex', request_id='2'*32, expected_revision=initial['revision'],
+                    enabled=False, model='drama-3')  # old menu always includes this
+        for change in (dict(enabled=True), dict(voice_id='coral'), dict(profile_id='other'),
+                       dict(expected_revision=None), dict(model='gpt-6.2-sol')):
+            self.assertFalse(self.ui.dispatch('selection', {}, dict(body, **change), 'owner')['ok'])
+        with mock.patch('speech_backend.VoiceClient', side_effect=AssertionError('unexpected catalogue')):
+            result = self.ui.dispatch('selection', {}, body, 'device')
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['profile_id'], initial['profile_id'])
+            self.assertFalse(result['enabled'])
+            del body['model']
+            self.assertEqual(self.ui.dispatch('selection', {}, body, 'device'), result)
+            body['request_id'] = '3'*32
+            self.assertEqual(self.ui.dispatch('selection', {}, body, 'owner')['error'], 'config_changed')
+            body['expected_revision'] = result['revision']
+            self.assertTrue(self.ui.dispatch('selection', {}, body, 'owner')['ok'])
+        self.transport.open.assert_not_called()
+
     def test_malformed_body_does_not_raise_or_call_provider(self):
         self.assertFalse(self.ui.dispatch('submit',{},[], 'owner')['ok'])
         self.assertFalse(self.ui.dispatch('catalog',{'catalog_page':'nope'},None,'owner')['ok'])

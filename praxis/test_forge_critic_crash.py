@@ -65,7 +65,10 @@ def child(path):
                 kill()
             last = 5 if correction else 4
             assert 1 <= n <= last
-            assert ("tools" in kw) == (n != last)
+            assert {t['function']['name'] for t in kw['tools']} == {'review_source', 'review_note'}
+            if n == last:
+                book = json.loads(kw['messages'][1]['content'])
+                assert book['verdict_due'] and ''.join(p['text'] for p in book['assessed_pages']) == 'x = 100\n'*1000 + '# test\n'
             data = []
             if 2 <= n < last:
                 questions, answers = [], []

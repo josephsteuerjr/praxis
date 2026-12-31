@@ -11,10 +11,16 @@
   <body>
     <div id="app" class="window no-anim" data-view="now">
       <aside id="rail" class="rail" aria-label="Разделы">
-        <div class="rail-sign" id="rail-sign">Праксис</div>
-        <div class="rail-state" id="rail-state" data-level="off"><span class="state-dot"></span><span id="rail-phrase">Подключение…</span></div>
-        <nav id="rail-nav" class="rail-nav"></nav>
+        <div class="rail-sign" id="rail-sign"><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M5 24V4h10a7 7 0 0 1 0 14h-4v6Z" fill="currentColor"/><path d="M11 10h5a1.4 1.4 0 0 1 0 2.8h-5Z" fill="var(--paper)"/><path d="m20 18 1.3 3 3 1.3-3 1.2-1.3 3-1.2-3-3-1.2 3-1.3Z" fill="currentColor"/></svg>Праксис</div>
+        <button class="new-letter" id="new-letter" type="button"></button>
+        <div class="rail-scroll">
+          <nav id="rail-nav" class="rail-nav"></nav>
+          <div id="rail-context"></div>
+          <div id="rail-library" class="rail-nav"></div>
+        </div>
         <div class="rail-foot">
+        <div class="rail-state" id="rail-state" data-level="off"><span class="state-dot"></span><span id="rail-phrase">Подключение…</span></div>
+        <div id="rail-settings"></div>
           <button type="button" class="rail-item" id="rail-theme"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7" /><path d="M10 3v14M10 3a7 7 0 0 1 0 14" /></svg><span id="rail-theme-label">Тема</span></button>
           <span class="rail-build" id="rail-build"></span>
         </div>

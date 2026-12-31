@@ -26,6 +26,8 @@ use crate::login::lib::{AuthMode, CodexAuth};
 const STATE_SCHEMA: &str = "relay.account-router.v1";
 const ACCOUNT_SLOTS: [&str; 2] = ["primary", "secondary"];
 const DEFAULT_COOLDOWN_SECONDS: u64 = 15 * 60;
+const MIN_COOLDOWN_SECONDS: u64 = 60;
+const MAX_COOLDOWN_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct AccountRouter {
@@ -33,6 +35,7 @@ pub struct AccountRouter {
     state: Arc<Mutex<PersistentState>>,
     state_file: Arc<PathBuf>,
     cooldown: Duration,
+    catalog: Option<crate::core::catalog::ModelCatalog>,
     #[cfg(test)]
     lease_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
     #[cfg(test)]
@@ -169,6 +172,35 @@ pub struct SlotView {
     pub cooldown_seconds_left: i64,
 }
 
+/// When the vendor says an exhausted subscription opens again, in its own words.
+///
+/// A quota answer may name either field, both or neither. The default names
+/// nothing, and the slot is then parked for the configured cooldown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuotaReset {
+    /// Unix seconds.
+    pub resets_at: Option<i64>,
+    pub resets_in_seconds: Option<i64>,
+}
+
+impl QuotaReset {
+    /// Seconds from `now` until the named reset, or `None` when nothing usable
+    /// was named: zero, negative and past values name no reset. The relative
+    /// value wins because the vendor measured it at the moment of its answer,
+    /// so clock skew between the vendor and this machine cannot move it.
+    pub(crate) fn seconds_after(&self, now: i64) -> Option<u64> {
+        self.resets_in_seconds
+            .filter(|seconds| *seconds > 0)
+            .or_else(|| {
+                self.resets_at
+                    .map(|at| at.saturating_sub(now))
+                    .filter(|seconds| *seconds > 0)
+            })
+            .and_then(|seconds| u64::try_from(seconds).ok())
+    }
+}
+
+
 #[derive(Clone, Deserialize, Serialize)]
 struct PersistentState {
     schema: String,
@@ -233,12 +265,13 @@ impl AccountRouter {
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_COOLDOWN_SECONDS)
-            .clamp(60, 7 * 24 * 60 * 60);
+            .clamp(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS);
         let router = Self {
             accounts: Arc::new(accounts),
             state: Arc::new(Mutex::new(state.clone())),
             state_file: Arc::new(state_file),
             cooldown: Duration::from_secs(cooldown_seconds),
+            catalog: None,
             #[cfg(test)]
             lease_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -260,6 +293,22 @@ impl AccountRouter {
             router.account_count()
         );
         Ok(router)
+    }
+
+    pub fn with_catalog(mut self, catalog: crate::core::catalog::ModelCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    // Record all switches (including automatic failover) in commit order,
+    // without waiting for a catalog fetch under the router lock.
+    fn commit_switch(&self, state: &mut PersistentState, next: PersistentState) -> Result<()> {
+        self.persist(&next)?;
+        *state = next;
+        if let Some(catalog) = &self.catalog {
+            catalog.invalidate_for_switch(&state.active);
+        }
+        Ok(())
     }
 
     pub fn account_count(&self) -> usize {
@@ -349,8 +398,7 @@ impl AccountRouter {
             next.active = standby.slot.clone();
             next.exhausted_until
                 .insert(active.clone(), now + self.cooldown.as_secs() as i64);
-            self.persist(&next)?;
-            *state = next;
+            self.commit_switch(&mut state, next)?;
             warn!(
                 "active slot {} is unusable ({:#}); parked for {}s, switched to {}",
                 active,
@@ -365,22 +413,29 @@ impl AccountRouter {
     /// Atomically marks `exhausted` unavailable for a bounded cooldown and
     /// makes the other valid account the global active slot.  Concurrent
     /// requests that saw the same exhaustion converge on the first switch.
-    pub async fn switch_after_quota(&self, exhausted: &AccountLease) -> Result<AccountLease> {
-        self.switch_after_quota_guarded(exhausted, None).await
+    pub async fn switch_after_quota(
+        &self,
+        exhausted: &AccountLease,
+        reset: QuotaReset,
+    ) -> Result<AccountLease> {
+        self.switch_after_quota_guarded(exhausted, reset, None)
+            .await
     }
 
     pub(crate) async fn switch_after_quota_for_downstream(
         &self,
         exhausted: &AccountLease,
+        reset: QuotaReset,
         cancellation: &DownstreamCancellation,
     ) -> Result<AccountLease> {
-        self.switch_after_quota_guarded(exhausted, Some(cancellation))
+        self.switch_after_quota_guarded(exhausted, reset, Some(cancellation))
             .await
     }
 
     async fn switch_after_quota_guarded(
         &self,
         exhausted: &AccountLease,
+        reset: QuotaReset,
         cancellation: Option<&DownstreamCancellation>,
     ) -> Result<AccountLease> {
         let now = Utc::now().timestamp();
@@ -427,18 +482,25 @@ impl AccountRouter {
         }
         #[cfg(test)]
         self.stop_at_commit_gate();
+        let (parked_for, parked_by) = match reset.seconds_after(now) {
+            Some(seconds) => (
+                seconds.clamp(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS),
+                "vendor reset",
+            ),
+            None => (self.cooldown.as_secs(), "configured cooldown"),
+        };
         let mut next = state.clone();
         next.active = standby.slot.clone();
         next.exhausted_until
-            .insert(exhausted.slot.clone(), now + self.cooldown.as_secs() as i64);
-        self.persist(&next)?;
-        *state = next;
+            .insert(exhausted.slot.clone(), now + parked_for as i64);
+        self.commit_switch(&mut state, next)?;
         info!(
-            "subscription quota exhausted: switched active slot {} -> {}",
-            exhausted.slot, standby.slot
+            "subscription quota exhausted: switched active slot {} -> {}; {} parked for {}s ({})",
+            exhausted.slot, standby.slot, exhausted.slot, parked_for, parked_by
         );
         Ok(standby)
     }
+
 
     /// Every configured slot, which one is active, and how long a slot stays
     /// parked after its quota ran out.  Read-only: this is what an operator —
@@ -500,8 +562,7 @@ impl AccountRouter {
         let mut next = state.clone();
         next.active = target.slot.clone();
         next.exhausted_until.remove(&target.slot);
-        self.persist(&next)?;
-        *state = next;
+        self.commit_switch(&mut state, next)?;
         info!(
             "subscription switched deliberately: {} -> {}",
             previous, target.slot
@@ -654,7 +715,7 @@ mod tests {
         write_account(root.path(), "secondary", "acct-secondary");
         let router = AccountRouter::load(root.path()).await.unwrap();
         let exhausted = router.lease_active().await.unwrap();
-        let standby = router.switch_after_quota(&exhausted).await.unwrap();
+        let standby = router.switch_after_quota(&exhausted, QuotaReset::default()).await.unwrap();
         assert_eq!(standby.slot, "secondary");
         assert_eq!(router.lease_active().await.unwrap().slot, "secondary");
 
@@ -709,7 +770,7 @@ mod tests {
         write_account(root.path(), "secondary", "acct-secondary");
         let router = AccountRouter::load(root.path()).await.unwrap();
         let exhausted = router.lease_active().await.unwrap();
-        router.switch_after_quota(&exhausted).await.unwrap();
+        router.switch_after_quota(&exhausted, QuotaReset::default()).await.unwrap();
         assert_eq!(router.active_slot().await, "secondary");
         assert!(
             router
@@ -844,7 +905,7 @@ mod tests {
         // future. The guarded router operation itself must reject its commit.
         cancellation.cancel();
         let error = match router
-            .switch_after_quota_for_downstream(&exhausted, &cancellation)
+            .switch_after_quota_for_downstream(&exhausted, QuotaReset::default(), &cancellation)
             .await
         {
             Ok(_) => panic!("a commit was allowed after cancellation completed"),
@@ -886,7 +947,7 @@ mod tests {
                 .unwrap();
             runtime.block_on(
                 router_for_commit
-                    .switch_after_quota_for_downstream(&exhausted, &cancellation_for_commit),
+                    .switch_after_quota_for_downstream(&exhausted, QuotaReset::default(), &cancellation_for_commit),
             )
         });
         commit_reached
@@ -957,7 +1018,7 @@ mod tests {
         write_account(root.path(), "secondary", "same-account");
         let router = AccountRouter::load(root.path()).await.unwrap();
         let exhausted = router.lease_active().await.unwrap();
-        let error = match router.switch_after_quota(&exhausted).await {
+        let error = match router.switch_after_quota(&exhausted, QuotaReset::default()).await {
             Ok(_) => panic!("duplicate subscription was accepted"),
             Err(error) => error,
         };

@@ -3,7 +3,7 @@ import { lookCard } from './window/look';
 export type SettingsRequest=<T>(path:string,body?:unknown)=>Promise<T>;
 
 /** Praxis keeps model roles and the live XTTS catalogue in its server System view. */
-export function phoneSettings(root:HTMLElement,_request:SettingsRequest,openSystem:()=>void) {
+export function phoneSettings(root:HTMLElement,_request:SettingsRequest,openSystem:(voice:boolean)=>void) {
   root.className='phone-settings';root.dataset.dirty='false';
   const nav=el('nav','phone-settings-tabs'),body=el('div','phone-settings-body');
   nav.setAttribute('role','tablist');nav.setAttribute('aria-label','Разделы настроек');
@@ -16,7 +16,7 @@ export function phoneSettings(root:HTMLElement,_request:SettingsRequest,openSyst
     else {
       page.append(el('h2','',id==='voice'?'Голос Праксис':'Праксис на сервере'));
       page.append(el('p','',id==='voice'?'Послушать и выбрать голос, добавить собственный образец или приостановить озвучку можно в разделе «Система».':'Переписка, память и субагенты работают на сервере. В разделе «Система» доступны модели, состояние служб и журналы.'));
-      const button=el('button','btn',id==='voice'?'Открыть голос':'Открыть систему') as HTMLButtonElement;button.type='button';button.addEventListener('click',()=>{openSystem();if(id==='voice')setTimeout(()=>document.querySelector('#praxis-voice-group')?.scrollIntoView({block:'start',behavior:'smooth'}),500)});page.append(button);
+      const button=el('button','btn',id==='voice'?'Открыть голос':'Открыть систему') as HTMLButtonElement;button.type='button';button.addEventListener('click',()=>{openSystem(id==='voice')});page.append(button);
     }
   }
   root.replaceChildren(nav,body);pick('look');

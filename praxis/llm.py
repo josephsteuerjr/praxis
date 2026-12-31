@@ -2285,7 +2285,8 @@ def _call_openai(cli, model: str, *, system, messages, tools, max_tokens, thinki
             result = _openai_from_completion(resp, model)
         else:
             marks = [wire_start, None, None]
-            result = _openai_from_stream(resp, model, speed_route=speed_route, marks=marks)
+            result = _openai_from_stream(resp, model, speed_route=speed_route, marks=marks,
+                                         sdk_base=getattr(cli, 'base_url', None))
             # Keep local timing out of provider observations, payloads and receipts.
             result._stream_ms = [round((t-wire_start)*1000, 3) if t is not None else None
                                  for t in marks[1:]]
@@ -2483,7 +2484,8 @@ def _stream_transport_error(exc: Exception) -> bool:
 _SPEED_RELAY_FAILURES = frozenset({"upstream_error", "speed_request_rejected", "upstream_torn"})
 
 
-def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=None) -> LLMResponse:
+def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=None,
+                        sdk_base=None) -> LLMResponse:
     """Собрать ответ из SSE-чанков openai-протокола (delta.content + delta.tool_calls)."""
     parts: list[str] = []
     tools_acc: dict[int, dict] = {}
@@ -2492,6 +2494,7 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
     observations = provider_observation.Collector()
     stream_observation = {"served_model": ""}
     served_models: set[str] = set()
+    tool_finish_matches = False
     changed_tool_identity = False
 
     def reject_speed():
@@ -2518,7 +2521,11 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
             if progress:model_progress.emit(progress)
             observations.merge(provider_observation.packet_of(chunk))
             observed_model = getattr(chunk, "model", None)
-            if isinstance(observed_model, str) and observed_model:
+            # Relay's synthetic progress-only chunks echo request.model, not
+            # the upstream response. They cannot establish a served route.
+            progress_only = ((progress or getattr(chunk, 'id', None) == 'relay-generation')
+                             and not getattr(chunk, 'choices', None))
+            if not progress_only and isinstance(observed_model, str) and observed_model:
                 served_models.add(observed_model)
                 stream_observation["served_model"] = observed_model if len(served_models) == 1 else ""
             tier = getattr(chunk, "service_tier", None)
@@ -2574,6 +2581,10 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
             if hidden:
                 stream_observation["hidden_output_received"] = True
             reason = "error" if reason in ("upstream_torn", "upstream_error") else reason
+            if reason == 'tool_calls':
+                # Older Relays could forward a discarded attempt's model. Only
+                # one terminal choice can attest the winner, never a trailer.
+                tool_finish_matches = finish is None and observed_model == model
             if finish is not None and (c or deltas or hidden or (reason and reason != finish)):
                 # Usage-only trailers are valid. Output after a terminal choice
                 # has no matching completion and must stay in the partial.
@@ -2612,6 +2623,17 @@ def _openai_from_stream(stream, model: str, *, speed_route: bool = False, marks=
             raise broken from exc
     if changed_tool_identity and _PROVIDER_ADMISSION.get():
         finish = "error"
+    # A legacy 'stop' with tool deltas may be usable, but cannot prove speech
+    # authority. Stamp only the actual SDK response, with no redirects. Never
+    # persist the SDK URL, headers or credentials in a checkpoint.
+    if (sdk_base and finish == 'tool_calls' and not changed_tool_identity
+            and tool_finish_matches and served_models == {model}):
+        from speech_input import native_relay
+        wire = getattr(stream, 'response', None)
+        base = str(sdk_base).rstrip('/')
+        if (native_relay(base) and not getattr(wire, 'history', None)
+                and str(getattr(wire, 'url', '')) == base + '/chat/completions'):
+            stream_observation['speech_route'] = 'praxis.relay.response.v1'
     return stream_result(finish or "error")
 
 

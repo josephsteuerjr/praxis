@@ -1,5 +1,5 @@
 /** Fish performance controls over the actual server API. No vendor key in UI. */
-type Selection = {provider:string;enabled:boolean;revision:string;reference_id?:string;model?:string};
+type Selection = {provider:string;enabled:boolean;revision:string;reference_id?:string;model?:string;voice?:string};
 type Status = {ok:boolean;selection:Selection;fish:{configured:boolean;authenticated?:boolean;api_credit_raw?:string;error?:string}};
 type Voice = {id:string;name:string;model:string;description?:string;author?:string;tags?:string[];languages?:string[];licensed?:boolean;task_count?:number};
 type Catalog = {voices:Voice[];has_more:boolean;page:number;total?:number;total_is_exact?:boolean;window_limited?:boolean};
@@ -111,8 +111,13 @@ export function mountFishControls(root:HTMLElement,legacy:HTMLElement[]=[]):()=>
       if(reference)void api<{voice:Voice}>('/api/speech/fish/resolve',{reference,model:selected.model||'drama-3'},aborter.signal)
         .then(result=>{if(!disposed&&reference===currentReference){currentVoice=result.voice;showVoices();}}).catch(()=>{/* Status is still shown if the model card is temporarily unavailable. */});
     }else if(selected.provider!=='fish'){currentReference='';currentVoice=undefined;}
-    find<HTMLElement>('[data-fish-status]').textContent=`Активный движок: ${selected.provider==='fish'?'Fish Audio':'XTTS'} · ${selected.enabled?'озвучка включена':'озвучка приостановлена'}. Fish API: ${status.fish.authenticated?'подключён':'не подтверждён'}${status.fish.api_credit_raw!==undefined?' · баланс '+status.fish.api_credit_raw:''}.`;
-    find<HTMLButtonElement>('[data-fish-power]').textContent=selected.enabled?'Приостановить озвучку':'Включить озвучку';
+    const native=selected.provider==='codex';
+    const engine=native?`Codex · ${selected.voice}`:selected.provider==='fish'?'Fish Audio':'XTTS';
+    const resume=native&&!selected.enabled?' Возобновить озвучку Codex можно в Desk.':'';
+    find<HTMLElement>('[data-fish-status]').textContent=`Активный движок: ${engine} · ${selected.enabled?'озвучка включена':'озвучка приостановлена'}.${resume} Fish API: ${status.fish.authenticated?'подключён':'не подтверждён'}${status.fish.api_credit_raw!==undefined?' · баланс '+status.fish.api_credit_raw:''}.`;
+    const power=find<HTMLButtonElement>('[data-fish-power]');
+    power.hidden=native&&!selected.enabled;
+    power.textContent=selected.enabled?'Приостановить озвучку':'Включить озвучку';
     renderView();showVoices();
   }
   async function loadCatalog(){const current=++catalogVersion;const result=await api<Catalog>('/api/speech/fish/search',{...search,page,model:find<HTMLSelectElement>('[data-fish-model]').value},aborter.signal);if(!disposed&&current===catalogVersion){catalog=result;showVoices();}}
@@ -149,7 +154,7 @@ export function mountFishControls(root:HTMLElement,legacy:HTMLElement[]=[]):()=>
   }
   async function select(provider:string,voice?:Voice,enabled=true){
     if(!status)return;
-    const request=requestFor('selection',{provider,voice_id:voice?.id,model:find<HTMLSelectElement>('[data-fish-model]').value,
+    const request=requestFor('selection',{provider,voice_id:voice?.id,model:provider==='fish'?find<HTMLSelectElement>('[data-fish-model]').value:undefined,
       enabled,expected_revision:status.selection.revision});
     await api('/api/speech/selection',request,aborter.signal);
     note('Настройки голоса сохранены на сервере.');await refresh();
@@ -197,8 +202,10 @@ export function installFishPanel():()=>void {
   const reconcile=()=>{
     pending=false;
     for(const [group,dispose] of mounted)if(!group.isConnected){dispose();mounted.delete(group);}
-    const group=document.querySelector<HTMLElement>('#praxis-voice-group');
-    if(group&&!mounted.has(group)){
+    // Both generations use [data-voices]. Only the legacy section owns the
+    // server voice list directly. Desk's <details> already hosts all engines.
+    const group=document.querySelector<HTMLElement>('section#praxis-voice-group');
+    if(group&&!mounted.has(group)&&group.querySelector(':scope > [data-voices].xtts-voices')){
       const legacy=Array.from(group.children).filter((v):v is HTMLElement=>v instanceof HTMLElement);
       const root=document.createElement('section');root.dataset.fishControls='true';group.prepend(root);
       mounted.set(group,mountFishControls(root,legacy));

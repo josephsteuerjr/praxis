@@ -133,6 +133,17 @@ class FishVoiceUI:
 
     def selection(self,body,role):
         provider=body.get('provider')
+        # This older route neither checks the Codex account nor knows the
+        # author's model. Never infer a provider from a concurrently changed selection.
+        if provider == 'codex':
+            # Previously shipped MiniApps include the unrelated Fish menu's
+            # model even on pause. It never names an author or a new profile.
+            if (body.get('enabled') is not False or not body.get('expected_revision') or
+                    set(body) - {'provider','enabled','expected_revision','request_id','model'} or
+                    ('model' in body and body['model'] not in ('drama-3','s2.1-pro'))):
+                raise XttsError('invalid_selection')
+        elif provider not in ('fish','xtts'):
+            raise XttsError('invalid_selection')
         profile=(self._profile(body)
                  if provider=='fish' and ('profile_id' in body or body.get('voice_id')) else None)
         return self.settings.mutate(provider=provider,profile=profile,enabled=body.get('enabled',True),
