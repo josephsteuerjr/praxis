@@ -181,9 +181,9 @@ def _life_state(tree: Path, room: str) -> dict:
             try:
                 with closing(sqlite3.connect(path, uri=True, timeout=0.1)) as db:
                     db.execute('BEGIN')
-                    row = db.execute('SELECT root,incarnation,status FROM control WHERE id=1').fetchone()
+                    row = db.execute('SELECT incarnation,status FROM control WHERE id=1').fetchone()
                     epoch = (state / 'forks.epoch').read_text('ascii').strip()
-                    if row != (str((Path(tree) / 'memory').resolve()), epoch, 'ready'):
+                    if not re.fullmatch('[0-9a-f]{32}', epoch) or row != (epoch, 'ready'):
                         return {}
                     cut = db.execute('SELECT body FROM ev WHERE current=1 AND covered=0 AND '
                                      'place=coalesce((SELECT place FROM route WHERE chat=?),?)', (room, room))

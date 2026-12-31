@@ -225,16 +225,20 @@ class Edition(Base):
             self.assertEqual([r['line'] for r in life.hot_records('window')], ['x'*20001])
             life.record_message('window', 'line one\nline two', source='window', actor='A')
             self.assertEqual(life.hot_records('window', limit=1)[0]['line'], 'line one\nline two')
-        # A copied profile cannot reuse a foreign absolute root. Exercise a
-        # detached relocation by renaming the whole synthetic profile.
+            # 3.9.0 wrote the old location unconditionally. Only the matching
+            # epoch and the original files should matter in the new location.
+            store.db.execute('UPDATE control SET root=?,intent=NULL', (str(life.MEM_DIR),))
+            original_epoch = store.incarnation
         moved = self.tmp.with_name(self.tmp.name + '-moved')
         self.tmp.rename(moved)
         self.addCleanup(shutil.rmtree, moved, ignore_errors=True)
         with patch.multiple(life, **{k: moved / getattr(life,k).relative_to(self.tmp) for k in self._orig}), \
              patch.multiple(gc, BASE=moved, MEM_DIR=moved/'memory', GROUPS_DIR=moved/'memory/groups',
                             STATE_DIR=moved/'memory/.state/group_context'):
-            with self.assertRaisesRegex(RuntimeError, 'relocated'), svc.service():
-                self.fail('relocation not verified')
+            with svc.service() as store:
+                self.assertEqual(store.incarnation, original_epoch)
+                self.assertTrue(store.duplicate('window', 'receipt'))
+                self.assertEqual([r['line'] for r in life.hot_records('window')], ['x'*20001, 'line one\nline two'])
             svc.maintain('rebuild')
             with svc.service():
                 self.assertEqual(len(life.hot_records('window')), 2)

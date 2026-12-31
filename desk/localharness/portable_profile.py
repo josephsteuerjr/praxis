@@ -11,6 +11,44 @@ def default_data():
     return Path.home() / 'Helene' / 'data' if os.name=='nt' else Path.home() / 'Helene'
 
 
+def peer_root(data=None):
+    """Beside the default profile, never inside its exports or backups."""
+    primary = Path(data) if data is not None else default_data()
+    return primary.with_name('agents' if os.name == 'nt' else 'Helene-agents')
+
+
+def new_peer_tree(root, agent_id, others=()):
+    """Choose, but do not create, a distinct home even for a reused roster id."""
+    home = peer_root().resolve() / f'{agent_id}-{uuid.uuid4().hex}'
+    for path in (root, default_data(), *others):
+        path = Path(path).resolve()
+        if home.is_relative_to(path) or path.is_relative_to(home):
+            raise ValueError('Keep agent data outside the program and other profiles: ' + str(home))
+    return home / 'data'
+
+
+def forget_peer(root, config):
+    """Retire the binding of an absent peer under the roster writer lock.
+
+    Removal can be followed by creation before another bind_program pass.
+    Never relax the profile identity check on a live config to handle this.
+    """
+    from .essential_backup import load
+    from .package_notice import write
+    from .config_transaction import transaction
+    marker = root / 'portable-program.json'
+    if not marker.exists():
+        return
+    with transaction(marker):
+        value = load(marker)
+        if value.get('format') != 'helene-portable-program.v1' or config.exists():
+            raise ValueError('Cannot retire a live or unknown profile binding')
+        name = config.relative_to(root).as_posix()
+        if name in value.get('profiles', {}):
+            del value['profiles'][name]
+            write(marker, value)
+
+
 def bind_program(root):
     """Keep recognized program-owned paths relocatable and preserve profile ID.
 
@@ -21,15 +59,18 @@ def bind_program(root):
     from .essential_backup import configs, load
     from .package_notice import read, write
     from .config_transaction import transaction
+    from .agents import _default_writer_lock
+    from .profile_move import externalize
     root = Path(root).resolve()
     marker = root / 'portable-program.json'
-    with transaction(marker):
+    with _default_writer_lock(root), transaction(marker):
         previous = read(marker)
         if previous and previous.get('format') != 'helene-portable-program.v1':
             raise ValueError('Unknown program/profile binding; choose the existing profile explicitly')
         old = Path(previous.get('program', str(root)))
         if previous and not (root / 'helene.json').is_file():
             raise ValueError('Saved data pointer is missing; select your existing profile, do not create another identity')
+        externalize(root, previous)
         profiles = {}
         pending = []
         for config in configs(root):
@@ -65,7 +106,7 @@ def bind_program(root):
             name = config.relative_to(root).as_posix()
             prior = (previous.get('profiles') or {}).get(name)
             if not tree.is_dir():
-                # A newly registered secondary may have no home until its first runner starts.
+                # Only a legacy in-program secondary could be published without a home.
                 # A consumed birth receipt or a previously bound profile must never recreate lost data.
                 birth = read(config.parent / 'kit-birth.json')
                 if (prior or config.parent.parent != root / 'agents' or tree != config.parent / 'data'

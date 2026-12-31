@@ -2200,14 +2200,14 @@
     "zh": "73a0f69d"
   },
   "ui.ui.kit.window.views.settings.frame.b604b54308": {
-    "en": "b604b543",
-    "fr": "b604b543",
-    "zh": "b604b543"
+    "en": "5f9f6dd3",
+    "fr": "5f9f6dd3",
+    "zh": "5f9f6dd3"
   },
   "ui.ui.kit.window.views.settings.frame.3ffb594e94": {
-    "en": "3ffb594e",
-    "fr": "3ffb594e",
-    "zh": "3ffb594e"
+    "en": "99536663",
+    "fr": "99536663",
+    "zh": "99536663"
   },
   "ui.ui.kit.window.views.settings.frame.51ec8d5076": {
     "en": "51ec8d50",
@@ -2280,9 +2280,9 @@
     "zh": "28ced6de"
   },
   "ui.ui.kit.window.views.settings.frame.d6ee4b3b15": {
-    "en": "d6ee4b3b",
-    "fr": "d6ee4b3b",
-    "zh": "d6ee4b3b"
+    "en": "4025cf5a",
+    "fr": "4025cf5a",
+    "zh": "4025cf5a"
   },
   "ui.ui.kit.window.views.settings.frame.0076b35b56": {
     "en": "0076b35b",
@@ -2340,9 +2340,9 @@
     "zh": "d3520ce5"
   },
   "ui.ui.kit.window.views.settings.frame.4624978ffe": {
-    "en": "4624978f",
-    "fr": "4624978f",
-    "zh": "4624978f"
+    "en": "3c4b3754",
+    "fr": "3c4b3754",
+    "zh": "3c4b3754"
   },
   "ui.ui.kit.window.views.settings.frame.2d33c98813": {
     "en": "2d33c988",
@@ -2365,9 +2365,9 @@
     "zh": "c7ce599c"
   },
   "ui.ui.kit.window.views.settings.frame.5e8dfa0906": {
-    "en": "5e8dfa09",
-    "fr": "5e8dfa09",
-    "zh": "5e8dfa09"
+    "en": "92d53b2e",
+    "fr": "92d53b2e",
+    "zh": "92d53b2e"
   },
   "ui.ui.kit.window.views.settings.frame.52ae75e074": {
     "en": "52ae75e0",
@@ -8060,24 +8060,24 @@
     "zh": "40782055"
   },
   "ui.app.src.agentscard.abac4685c6": {
-    "en": "abac4685",
-    "fr": "abac4685",
-    "zh": "abac4685"
+    "en": "328e7466",
+    "fr": "328e7466",
+    "zh": "328e7466"
   },
   "ui.app.src.agentscard.ebdb71c214": {
-    "en": "ebdb71c2",
-    "fr": "ebdb71c2",
-    "zh": "ebdb71c2"
+    "en": "cc0c4e28",
+    "fr": "cc0c4e28",
+    "zh": "cc0c4e28"
   },
   "ui.app.src.agentscard.60f9499cea": {
-    "en": "60f9499c",
-    "fr": "60f9499c",
-    "zh": "60f9499c"
+    "en": "3f17da55",
+    "fr": "3f17da55",
+    "zh": "3f17da55"
   },
   "ui.app.src.agentscard.e86533f422": {
-    "en": "e86533f4",
-    "fr": "e86533f4",
-    "zh": "e86533f4"
+    "en": "215a48e7",
+    "fr": "215a48e7",
+    "zh": "215a48e7"
   },
   "ui.app.src.agentscard.b358bfac6f": {
     "en": "b358bfac",
@@ -8090,9 +8090,9 @@
     "zh": "8fbe9b75"
   },
   "ui.app.src.agentscard.9b1010e57f": {
-    "en": "9b1010e5",
-    "fr": "9b1010e5",
-    "zh": "9b1010e5"
+    "en": "7cdd56f7",
+    "fr": "7cdd56f7",
+    "zh": "7cdd56f7"
   },
   "ui.app.src.agentscard.0610e6bc2f": {
     "en": "0610e6bc",
@@ -23458,5 +23458,30 @@
     "en": "e0dc0cc8",
     "fr": "e0dc0cc8",
     "zh": "e0dc0cc8"
+  },
+  "memory.upgrade.running": {
+    "en": "ddd40745",
+    "fr": "ddd40745",
+    "zh": "ddd40745"
+  },
+  "memory.upgrade.failed": {
+    "en": "64615c95",
+    "fr": "64615c95",
+    "zh": "64615c95"
+  },
+  "memory.upgrade.retry": {
+    "en": "4574b0a9",
+    "fr": "4574b0a9",
+    "zh": "4574b0a9"
+  },
+  "memory.upgrade.queued": {
+    "en": "ace4ca0d",
+    "fr": "ace4ca0d",
+    "zh": "ace4ca0d"
+  },
+  "memory.upgrade.unconfirmed": {
+    "en": "949d3565",
+    "fr": "949d3565",
+    "zh": "949d3565"
   }
 }

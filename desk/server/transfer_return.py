@@ -42,6 +42,9 @@ HOST_DATA = (
     ('.helene-component-pins.json', 'закрепления компонентов этой машины'),
     ('relay/logs', 'журналы серверного реле'),
     ('memory/.state/harness.lock', 'замок дерева серверного процесса'),
+    # A stopped server may still have committed pages in the WAL. Keep them
+    # with the database; the target rebuilds the host-specific shared index.
+    ('memory/.state/forks2.sqlite3-shm', 'временный индекс журнала SQLite этого сервера'),
     ('memory/.state/desk-token', 'ключ окна сервера'),
     ('memory/.state/body.json', 'привязка тела сервера'),
     ('memory/.state/phone-access', 'туннель и кнопка Mini App сервера'),

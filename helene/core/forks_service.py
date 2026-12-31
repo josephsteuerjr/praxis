@@ -29,6 +29,7 @@ from forks_io import acquire, sync_file
 
 _LOCAL = threading.local()
 _BOUND_ACCOUNT = ''
+DESKTOP_UPGRADE = 1
 
 
 def bind_account(account):
@@ -170,7 +171,7 @@ def service():
             budget = int(os.environ.get('PRAXIS_FORKS_HINT_CHARS', '0'))
             if budget < 0:
                 raise ValueError('negative hint budget')
-            store = stack.enter_context(fr.Store(hint_budget=budget))
+            store = stack.enter_context(fr.Store(hint_budget=budget, fast=True))
             with store.lock:
                 _check_accounts(store, _BOUND_ACCOUNT)
             _active_epoch(root, store)
@@ -255,7 +256,7 @@ def _drained(root):
         wakes = json.loads((root / '.state' / 'group_wakes.json').read_bytes())
     except FileNotFoundError:
         return
-    if (wakes.get('schema') != 'praxis.group-wakes.v1' or wakes.get('current') != {}
+    if (not isinstance(wakes, dict) or wakes.get('schema') != 'praxis.group-wakes.v1' or wakes.get('current') != {}
             or wakes.get('waiting') != {}):
         raise RuntimeError('drain pending group wakes before rolling back to an older reader')
 
@@ -342,6 +343,8 @@ def _transfer_epochs(root, source, target, backup=None):
             path.unlink()
     for name in sorted(names):
         old = json.loads((source / name).read_bytes())
+        if not isinstance(old, dict) or not isinstance(old.get('tape') or {}, dict):
+            raise ValueError('invalid Life epoch: ' + name)
         saved = {k: old[k] for k in ('pending', 'pending_id', 'dossier_accumulator') if k in old}
         saved['n'] = max(int(old.get('n') or 0), int((old.get('tape') or {}).get('n') or 0))
         replace_text(target / name, json.dumps(saved, ensure_ascii=False))
@@ -533,7 +536,7 @@ def _legacy(root, store, source):
     return {'cursors': len(paths), 'backup': backup.name}
 
 
-def maintain(action):
+def maintain(action, *, progress=None, prepare=None, before_switch=None):
     """Run one offline transition. Never switch on an implicit rebuild."""
     import forks_dated
     import forks_runtime as fr
@@ -541,6 +544,16 @@ def maintain(action):
     marker = root / '.state' / 'forks.mode'
     with _lease(root, offline=True) as lease, _opening(root):
         mode = _mode(root)
+        if prepare is not None:
+            if action != 'enable' or mode not in ('off', 'legacy'):
+                raise RuntimeError('Life upgrade requires a file profile')
+            if mode == 'legacy':
+                # First enrollment interrupted between writing legacy and
+                # active. An actual rollback retains a nonempty service pin.
+                if os.fstat(lease.fileno()).st_size:
+                    raise RuntimeError('Keep the selected file mode after rollback')
+                mode = 'off'
+            _drained(root)
         migrating = action in ('migrate-dated', 'migrate-preserving')
         if migrating:
             if mode != 'off' or (root / '.state' / 'forks2.sqlite3').exists():
@@ -573,6 +586,12 @@ def maintain(action):
                     raise RuntimeError('reconcile unjoined archive revisions before rollback')
                 forks_dated.check_deletions(store.db)
                 result = _legacy(root, store, source)
+                if not os.fstat(lease.fileno()).st_size:
+                    # A hard exit just after active may have preceded the pin.
+                    # A completed rollback must never look like a failed import.
+                    lease.write(b'enrolled\n')
+                    lease.flush()
+                    os.fsync(lease.fileno())
                 replace_text(marker, 'legacy\n')
             return dict(result, mode='legacy', verify_on_return=True)
         elif migrating or action in ('enable', 'rebuild'):
@@ -584,12 +603,24 @@ def maintain(action):
                 source.mkdir(mode=0o700, exist_ok=True)
             else:
                 source = _active_epoch(root)
-            if action == 'rebuild':
-                fr.Store.rebuild('-1', legacy_cut=True)
-            with fr.Store(exclusive=True) as store:
-                if (migrating or action == 'enable') and mode in ('off', 'legacy'):
+            projection = fr.Store(exclusive=True)
+            projection._rebuild = action == 'rebuild'
+            if prepare is not None:
+                prepare(root)
+                # Preserve a failed attempt with its sidecars on explicit retry.
+                projection._rebuild = projection.path.exists()
+            with projection as store:
+                if action == 'rebuild':
+                    # Verify the replacement under the same lease, before the
+                    # epoch points at it. Reopening would check the old epoch.
+                    store.import_room('-1', legacy_cut=True)
+                    store.verify_projection()
+                elif (migrating or action == 'enable') and mode in ('off', 'legacy'):
                     if not store.db.execute('SELECT 1 FROM control WHERE id=1').fetchone():
-                        store.import_room('-1', legacy_cut=True)  # seed only: all rooms are imported
+                        store.import_room('-1', legacy_cut=True, progress=progress)
+                        if prepare is not None:
+                            progress(80, 'verify')
+                            store.verify_projection()
                     else:
                         _check_return(store)
                 store.check()
@@ -600,6 +631,10 @@ def maintain(action):
                     forks_dated.check_deletions(store.db, recovering=action == 'rebuild' and mode == 'active')
                 if mode in ('off', 'legacy'):
                     _check_cutover(store)
+                if before_switch is not None:
+                    before_switch(store)
+                if prepare is not None:
+                    progress(96, 'switch')
                 # Until the first epoch copy completes there is no cutover
                 # witness: an interrupted regular enable can still retry from
                 # the legacy writer. For a rebuild validate the existing cut
@@ -608,6 +643,10 @@ def maintain(action):
                     archive_count = _archive_cut(store)
                 _transfer_epochs(root, source, _sql_epoch(root, store.incarnation))
                 if mode == 'off':
+                    if prepare is not None:
+                        # A crash while writing the two enrollment witnesses
+                        # still leaves an explicit, usable file reader.
+                        replace_text(marker, 'legacy\n')
                     archive_count = _archive_cut(store, initial=True)
                 replace_text(root / '.state' / 'forks.epoch', store.incarnation + '\n')
                 if mode != 'rollback':

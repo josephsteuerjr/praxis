@@ -110,14 +110,28 @@ def invoke(owner, command, args):
     if command=='cleanup_status':
         from .cleanup_notice import status
         return status(owner.root)
+    if command=='memory_upgrade_retry':
+        from . import memory_upgrade, owner_stop
+        if (args.get('agent_id') != agent.id or cfg.get('mode') == 'remote'
+                or not agent.enabled or agent.conflict or owner_stop.stopped()):
+            return {'ok': False}
+        return {'ok': memory_upgrade.retry(agent.tree)}
     if command=='owner_state':
-        from . import owner_stop
+        from . import memory_upgrade, owner_stop
         try:state=owner.status().get('agents',{}).get(agent.id,{})
         except RuntimeError as error:state={'problems':{'engine':str(error)}}
+        # The reader heartbeat doesn't exist yet. Use the supervisor's owned PID,
+        # and only read progress when a window asks, not on every supervisor tick.
+        pid = state.get('pids', {}).get('runner')
+        startup = state.get('startup')
+        if pid and startup and cfg.get('mode') != 'remote':
+            progress = memory_upgrade.status(agent.tree, pid)
+            if progress:
+                startup = {**startup, 'memory_upgrade': progress}
         return {'agent_id':agent.id,'supported':True,'stopped':owner_stop.stopped(),
-                'runner_alive':'runner' in state.get('roles',[]),'pid':state.get('pids',{}).get('runner'),
+                'runner_alive':'runner' in state.get('roles',[]),'pid':pid,
                 'enabled':agent.enabled,'service':False,
-                'startup':state.get('startup'),
+                'startup':startup,
                 'note':owner.error or '; '.join(dict.fromkeys(state.get('problems',{}).values()))}
     if command=='owner_control':
         from . import owner_stop
@@ -132,10 +146,10 @@ def invoke(owner, command, args):
             from . import server_transfer
             if server_transfer.saved_transfer(agent.config).get('phase') not in (None,'server-stopped'):
                 raise RuntimeError('Сначала останови серверную копию через восстановление переноса')
-            if owner.transfer_lock.locked():raise RuntimeError('Server transfer is in progress')
             if not owner.resume_lock.acquire(blocking=False):raise RuntimeError('Возобновление уже выполняется')
             from . import owner_resume,startup_diagnostics
             try:
+                if owner.transfer_lock.locked():raise RuntimeError('Transfer is in progress')
                 removed=owner_resume.clear(cancelled=lambda:getattr(owner,'exiting',False))
                 if cfg.get('return_pending'):
                     from . import server_return
@@ -314,7 +328,11 @@ def invoke(owner, command, args):
         raise ValueError('Unknown server install action')
     if command=='carry_export':
         from . import carry
-        return carry.export(agent.config, program=owner.root)['archive']
+        if not owner.transfer_lock.acquire(blocking=False):raise RuntimeError('Transfer already in progress')
+        try:
+            if owner.resume_lock.locked():raise RuntimeError('Resume is in progress')
+            return carry.export(agent.config, program=owner.root)['archive']
+        finally:owner.transfer_lock.release()
     if command=='probe_model':
         from .model_catalog import read, relay_revision
         base, key, framework = args['baseUrl'], args.get('key', ''), args.get('framework', 'openai')

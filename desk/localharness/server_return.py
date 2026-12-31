@@ -38,7 +38,7 @@ import tempfile
 import time
 import zipfile
 
-from . import agents, carry_git, carry_payload, carry_scope, ui_language
+from . import agents, carry_git, carry_payload, carry_scope, life_storage, ui_language
 from . import server_transfer as transfer
 from .carry_inventory import file_sha256
 from .private_files import write_private
@@ -416,14 +416,28 @@ def merge_code(config_path, program, row, home, meta, new_data, folder, *, desti
             return report
         materials, diffs, budget = [], [], [cc.MAX_MATERIALS]
         labels = ('агент на сервере (' + version + ')', 'при переезде (' + version + ')', 'здесь ' + (here or '?'))
+        protected = transfer.carry.LIFE_READERS if life_storage.enrolled(new_data) else ()
         for name, mine, target in targets:
             if not mine.is_dir() or not target.is_dir():
                 report['skipped'].append({'path': name, 'why': 'папки кода нет на одной из сторон'})
                 continue
+            # Keep the admitted readers, including for a shared program. The
+            # full server sources remain in roots. Skip BOTH sides of a diff:
+            # an unfiltered hash-only base would otherwise turn a skip into a deletion.
+            skip = tuple(cc.DESK_SKIP[name])
+            snapshot = cc.hashes_snapshot(prints, name) if prints else None
+            for path in protected:
+                prefix, rel = path.split('/', 1)
+                if prefix != name:
+                    continue
+                skip += (rel,)
+                if snapshot is not None:
+                    snapshot.pop(rel, None)
+                if cc.read_plain(mine / rel) != cc.read_plain(target / rel):
+                    report['skipped'].append({'path': path, 'why': 'Серверная версия оставлена в снимке: чтение памяти Life.'})
             rep = cc.carry_code(base / name if base is not None else None, mine, target,
                                 work=work / ('merge-' + name), labels=labels, prefix=name, budget=budget,
-                                base_snap=cc.hashes_snapshot(prints, name) if prints else None,
-                                skip=tuple(cc.DESK_SKIP[name]))
+                                base_snap=snapshot, skip=skip)
             for key in ('edited', 'carried', 'merged', 'conflicts', 'skipped'):
                 report[key].extend(rep[key])
             materials.extend(rep['materials'])
@@ -462,11 +476,36 @@ def activate(config_path, program, row, state, home, meta):
     new_data = home / 'roots' / 'data'
     if not new_data.is_dir():
         raise ReturnError('В подготовленной копии нет данных агента. Ничего не переключено.')
+    local = _config(config_path)
+    roots = carry_scope.program_roots(config_path, local, program)
+    # A stopped deployment can be returned even after an interrupted install.
+    # Do not activate an empty staging directory in place of enrolled Life.
+    try:
+        mode = life_storage.check_portable(new_data, roots['code'], recover=True)
+    except (OSError, RuntimeError) as error:
+        raise ReturnError('Память Life с сервера не прошла проверку совместимости. '
+                          'Проверь местное ядро агента. Скачанная копия сохранена.') from error
+    if mode == 'off' and life_storage.enrolled(roots['data']):
+        raise ReturnError('На сервере нет перенесённой памяти Life. Местные данные не переключены.')
+    if mode != 'off':
+        harness = roots['application'] / 'localharness'
+        runner = (config_path.parent / local['runner']).resolve() if local.get('runner') else harness / 'runner.py'
+        if not (harness / 'life_storage.py').is_file() or not runner.is_file() or not runner.with_name('life_storage.py').is_file():
+            raise ReturnError('Для возврата памяти Life обнови программу агента. Скачанная копия сохранена.')
+    # boot.ensure_layout checks even a consumed birth receipt. A retry can
+    # follow a crash between the two atomic writes at the end of activation.
+    marker = config_path.with_name('kit-birth.json')
+    if marker.is_symlink():
+        raise ReturnError('Запись рождения агента не должна быть ссылкой.')
+    birth = None
+    if marker.exists():
+        birth = carry_scope.read_config(marker)
+        if (birth.get('schema') != 1 or birth.get('state') not in ('complete', 'partial') or
+                not birth.get('tree') or Path(birth['tree']).resolve() not in (roots['data'], new_data)):
+            raise ReturnError('Проверь запись рождения местного агента. Память не переключена.')
     state['phase'] = 'activating'
     row['return'] = state
     _save(config_path, row)
-    local = _config(config_path)
-    roots = carry_scope.program_roots(config_path, local, program)
     scope = code_scope(config_path, program)
     choice = state.get('shared_code')
     if choice and (choice != scope['binding'] or not scope['stopped']):
@@ -506,6 +545,8 @@ def activate(config_path, program, row, state, home, meta):
     merged['mode'] = 'local'
     for key in ('base', 'key', 'server_locator'):
         merged.pop(key, None)
+    if birth:
+        _record(marker, dict(birth, tree=str(new_data)))
     transfer.carry._write_config(Path(config_path), merged)
     retire(old_receipt, row, state)
     return {'ok': True, 'phase': 'done', 'home': str(home), 'data': str(new_data), 'code': code,

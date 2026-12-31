@@ -105,8 +105,8 @@ assert client.ask(action='stop')['stopped']
         life_storage.check_consolidation([tree], tmp_path/'different', program)
     with pytest.raises(RuntimeError):
         life_storage.check_consolidation([tmp_path/'different'], tree, program)
-    for destination, candidate, candidate_core in [(tmp_path/'moved', program, core),
-                                                   (tree, tmp_path/'old', core),
+    life_storage.check_transition(tree, tmp_path/'moved', program, core)
+    for destination, candidate, candidate_core in [(tree, tmp_path/'old', core),
                                                    (tree, program, tmp_path/'obsolete')]:
         try:
             life_storage.check_transition(tree, destination, candidate, candidate_core)

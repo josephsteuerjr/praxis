@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -96,10 +97,16 @@ class Slug(unittest.TestCase):
             self.assertRegex(agents.slug(name), agents.ID_PATTERN.pattern)
 
 
-class Create(unittest.TestCase):
+class BirthFixture(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = folder / 'program'
+        self.enterContext(patch.object(Path, 'home', return_value=folder / 'user'))
+
+
+class Create(BirthFixture):
+    def setUp(self):
+        super().setUp()
         lay_out(self.root, {"helene.json": {
             "mode": "local", "python": "runtime/python.exe", "app": "app/deskapp.py",
             "runner": "app/localharness/runner.py", "code": "tree", "tree": "data",
@@ -112,16 +119,16 @@ class Create(unittest.TestCase):
             "setup_complete": True,
         }})
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
     def test_new_agent_is_reachable_and_separate(self):
         made = agents.create(self.root, "Мира")
         self.assertEqual(made.id, "mira")
         self.assertEqual(made.name, "Мира")
         self.assertEqual(made.port, 8095)
-        self.assertEqual(made.tree.resolve(),
-                         (self.root / "agents" / "mira" / "data").resolve())
+        self.assertEqual(made.tree.parent.parent, agents.portable_profile.peer_root().resolve())
+        self.assertFalse(made.tree.is_relative_to(self.root.resolve()))
+        self.assertFalse(made.tree.is_relative_to(agents.portable_profile.default_data().resolve()))
+        self.assertEqual(list(made.tree.iterdir()), [])
+        self.assertFalse((made.dir / 'data').exists())
         self.assertEqual([a.id for a in agents.roster(self.root)], ["main", "mira"])
 
     def test_paths_point_back_at_the_installation(self):
@@ -134,6 +141,38 @@ class Create(unittest.TestCase):
         # Путь обязан ВЕСТИ туда, где эти файлы лежат, а не просто выглядеть верным.
         self.assertEqual((made.dir / cfg["app"]).resolve(),
                          (self.root / "app" / "deskapp.py").resolve())
+
+    def test_backup_does_not_inherit_the_main_profile_destination(self):
+        config = self.root / 'helene.json'
+        root = agents.read_config(config)
+        root['backup'] = {'dir': str(self.root / 'data/backups'), 'every_days': 9}
+        agents._write_config(config, root)
+        peer = agents.create(self.root, 'Мира')
+        self.assertEqual(agents.read_config(peer.config)['backup'],
+                         {'dir': str(peer.tree.parent / 'backups'), 'every_days': 9})
+        self.assertEqual(agents.read_config(config), root)
+
+    def test_neither_an_existing_home_nor_a_path_inside_the_program_is_adopted(self):
+        profile = agents.portable_profile
+        old = agents.create(self.root, 'Peer')
+        (old.tree / 'keep').write_bytes(b'old')
+        with patch.object(profile, 'new_peer_tree', return_value=old.tree):
+            with self.assertRaises(FileExistsError):
+                agents.create(self.root, 'Мира')
+        for unsafe in (self.root, old.tree):
+            with patch.object(profile, 'peer_root', return_value=unsafe):
+                with self.assertRaises(ValueError):
+                    agents.create(self.root, 'Мира')
+        self.assertEqual((old.tree / 'keep').read_bytes(), b'old')
+        self.assertFalse((self.root / 'agents/mira').exists())
+
+    def test_failed_publication_leaves_no_phantom_peer_or_reserved_home(self):
+        with patch.object(agents.Path, 'rename', side_effect=PermissionError('busy')):
+            with self.assertRaises(PermissionError):
+                agents.create(self.root, 'Мира')
+        self.assertEqual(list(agents.portable_profile.peer_root().iterdir()), [])
+        self.assertEqual(list((self.root / 'agents').iterdir()), [])
+        self.assertFalse(any(p.is_dir() for p in self.root.glob('.agent-*')))
 
     def test_new_agent_does_not_inherit_another_profiles_return_hold(self):
         cfg = agents.read_config(self.root / 'helene.json')
@@ -180,14 +219,13 @@ class Create(unittest.TestCase):
         self.assertEqual([a.id for a in agents.roster(self.root)], ["main", "mira", "mira-2"])
 
 
-class CreateSoul(unittest.TestCase):
+class CreateSoul(BirthFixture):
     """Сид души при рождении (1.4.0): чем станет конституция — выбирает владелец."""
 
     SEED = "# Душа Мир\n\nМеня зовут {{agent}}, живу у {{owner}}.\n"
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        super().setUp()
         lay_out(self.root, {"helene.json": {
             "mode": "local", "python": "runtime/python.exe", "app": "app/deskapp.py",
             "runner": "app/localharness/runner.py", "code": "tree", "tree": "data",
@@ -196,9 +234,6 @@ class CreateSoul(unittest.TestCase):
             "telegram": {"bot_token": "111:AAA", "owner_id": 42},
             "setup_complete": True,
         }})
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def test_text_seed_lies_by_the_config_and_config_stays_clean(self):
         made = agents.create(self.root, "Мира", soul={"kind": "text", "text": self.SEED})
@@ -230,12 +265,11 @@ class CreateSoul(unittest.TestCase):
                          "отказ не оставляет половину агента")
 
 
-class CreateDoctor(unittest.TestCase):
+class CreateDoctor(BirthFixture):
     """kind=doctor (1.4.1): канон — сидом, знания — skills-seed/, всё из поставки."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        super().setUp()
         # Мини-поставка: канон доктора и его знания, как их кладёт сборка
         # (resources/ и app/resources/ — оба корня ищутся).
         res = self.root / "resources"
@@ -245,9 +279,6 @@ class CreateDoctor(unittest.TestCase):
         (res / "doctor-skills" / "silent-places.md").write_text(
             "# Три нуля различаются всегда\n", encoding="utf-8")
         lay_out(self.root, {"helene.json": {"agent": {"name": "Hélène"}, "port": 8094}})
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def test_doctor_seeds_canon_and_knowledge_from_the_installation(self):
         made = agents.create(self.root, "Доктор", soul={"kind": "doctor"})
@@ -278,19 +309,15 @@ class CreateDoctor(unittest.TestCase):
                          "знаний в поставке нет — папки нет")
 
 
-class InheritSoul(unittest.TestCase):
+class InheritSoul(BirthFixture):
     """Наследование души (перенесено из CreateSoul, чтобы CreateDoctor был
     только про доктора): донор, отказ без донора, inherit с текстом = text."""
 
     SEED = "своя душа со своим текстом\n"
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        super().setUp()
         lay_out(self.root, {"helene.json": {"agent": {"name": "Hélène"}, "port": 8094}})
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def test_inherit_takes_the_donor_soul(self):
         donor = agents.create(self.root, "Донор")

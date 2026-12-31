@@ -525,7 +525,7 @@ def _desktop_status(tree: Path, nonce: str, seq: int, ack: str | None,
 def run(config: Path, *, stop=None, session_host: bool = False,
         desktop_roster: bool = False, status_nonce: str | None = None,
         commands: Queue | None = None, runtime_program=None, environ=None,
-        status_observer=None) -> int:
+        status_observer=None, memory_upgrade=False) -> int:
     """Run one owner generation; errors never fall back to another spawner."""
     if os.name != 'nt' and not (sys.platform.startswith('linux') or sys.platform == 'darwin'):
         raise RuntimeError('Desktop child custody has no qualified adapter for this OS')
@@ -538,7 +538,15 @@ def run(config: Path, *, stop=None, session_host: bool = False,
     # GUI libraries mutate process-wide environment during initialization. They
     # are not configuration edits and must not retire a healthy agent generation.
     ambient = dict(os.environ if environ is None else environ)
+    ambient.pop('HELENE_MEMORY_UPGRADE', None)
     desired = _plans(config, session_host=session_host, desktop_roster=desktop_roster,environ=ambient,runtime_program=runtime_program)
+    # Keep the initial runner eligible on crash recovery. A later refresh can
+    # admit a returned profile with a separate readiness deadline; exclude it.
+    upgrades = {}
+    ordinary = memory_upgrade and desktop_roster and runtime_program is None
+    if ordinary:
+        upgrades = {key: spec for _, group in desired.values() for key, spec in group.items()
+                    if spec.role == 'runner' and not spec.unavailable}
     if desktop_roster:
         from localharness.program_state import directory
         # An installation outlives changes of the main profile's mode and data path.
@@ -737,7 +745,17 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                         if spec.role == 'xtts':
                             # Fresh per physical spawn, not per config refresh.
                             argv.extend(('--generation', secrets.token_hex(16)))
-                        active[key] = JobChild.spawn(argv, cwd=spec.cwd, env=spec.env,
+                        env = spec.env
+                        if ordinary and spec.role == 'runner' and key not in upgrades:
+                            # The wizard or Add Agent can finish *after* the
+                            # owner starts. A new birth is not a VPS return.
+                            from localharness.package_notice import read
+                            ticket = read(Path(env['HELENE_CONFIG']).with_name('kit-birth.json'))
+                            if ticket.get('state') == 'prepared' and ticket.get('tree') == env['HELENE_TREE']:
+                                upgrades[key] = spec
+                        if upgrades.get(key) == spec:
+                            env = dict(env, HELENE_MEMORY_UPGRADE='1')
+                        active[key] = JobChild.spawn(argv, cwd=spec.cwd, env=env,
                                                      log=spec.log, stopped=stopped)
                         print(f"[python-supervisor] {key} pid {active[key].pid}", flush=True)
                     except CustodyFault as exc:

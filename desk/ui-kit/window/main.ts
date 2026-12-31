@@ -144,6 +144,14 @@ export function start(opts: WindowOptions): void {
   }
   const pulseBox = q<HTMLElement>("#pulse");
   const alarmBox = q<HTMLElement>("#alarm");
+  const memoryNotice = document.createElement('div');
+  memoryNotice.className = 'alarm memory-notice';
+  memoryNotice.hidden = true;
+  const retryMemory = document.createElement('button');
+  retryMemory.type = 'button';
+  retryMemory.textContent = uiText('memory.upgrade.retry');
+  memoryNotice.append(uiText('memory.upgrade.failed'), ' ', retryMemory);
+  alarmBox.after(memoryNotice);
   const composer = q<HTMLElement>("#composer");
   const composerTarget = q<HTMLElement>("#composer-target");
   const composerNote = q<HTMLElement>("#composer-note");
@@ -1514,6 +1522,20 @@ export function start(opts: WindowOptions): void {
       };
     }
   }
+  retryMemory.onclick = async () => {
+    const agent_id = ownerState?.agent_id;
+    if (!agent_id || memoryNotice.hidden || retryMemory.disabled) return;
+    retryMemory.disabled = true;
+    try {
+      const result = await shell<{ok: boolean}>('memory_upgrade_retry', {agent_id});
+      if (agent_id !== ownerState?.agent_id) return;
+      if (result?.ok === true) {
+        memoryNotice.hidden = true;
+        toast(uiText('memory.upgrade.queued'));
+      } else toast(uiText('memory.upgrade.unconfirmed'));
+    } catch { toast(uiText('memory.upgrade.unconfirmed')); }
+    finally { retryMemory.disabled = false; void refreshOwner(); }
+  };
   function renderState(s: AgentState | null, connected: boolean) {
     // A late failure loading the room list cannot revoke a successful state read.
     if (!s && !connected && channelAvailable) return;
@@ -1525,6 +1547,20 @@ export function start(opts: WindowOptions): void {
     // Reading the health log can itself fail while the process is starting.
     // This diagnostic is independent of whether we trust a runner heartbeat.
     paintAlarms(readerErrors);
+    const owner = LOCAL_AGENT && ownerState?.supported ? ownerState : null;
+    const upgrade = owner?.runner_alive && !owner.stopped && engineOperation?.action !== 'stop'
+      ? owner.startup?.memory_upgrade : undefined;
+    memoryNotice.hidden = !(upgrade?.state === 'failed' && owner?.startup?.state === 'ready' &&
+      owner.agent_id && !engineOperation && electron?.presentation !== 'miniapp');
+    if (upgrade?.state === 'running' && owner?.startup?.state === 'starting' &&
+        Number.isInteger(upgrade.percent) && upgrade.percent >= 0 && upgrade.percent <= 100) {
+      paintStatus('live', uiText('memory.upgrade.running', {percent: String(upgrade.percent)}));
+      stateText.style.setProperty('--memory-progress', `${upgrade.percent}%`);
+      statePill.classList.add('memory-progress');
+      return;
+    }
+    statePill.classList.remove('memory-progress');
+    stateText.style.removeProperty('--memory-progress');
     const words = engineWords(ownerState, engineOperation);
     if (words) {
       const level = ownerState?.startup?.state === 'unconfirmed' ? 'warn'
@@ -1533,7 +1569,6 @@ export function start(opts: WindowOptions): void {
       paintStatus(level, words, ownerState?.note, restart ? s.action : null);
       return;
     }
-    const owner = LOCAL_AGENT && ownerState?.supported ? ownerState : null;
     if (owner?.runner_alive === false && owner.startup?.state === 'stopped') {
       paintStatus('error', uiText('status.not_running'), owner.note,
         connected && s?.action?.target === 'restart' ? s.action : null);

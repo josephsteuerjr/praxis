@@ -1069,7 +1069,9 @@ def ensure_layout(tree: Path, cfg: dict | None = None, *, soul_seed: str | None 
 # пишет отдельный поток.
 _LOCK_FRESH_SEC = 180.0
 _LOCK: dict = {"path": None, "token": ""}
-_BIRTH_CUSTODY = threading.Lock()
+# Nested maintenance on the same thread must reach the ownership refusal
+# in birth_custody instead of waiting for itself.
+_BIRTH_CUSTODY = threading.RLock()
 
 
 def tree_lock_path(tree: Path) -> Path:
@@ -1142,7 +1144,7 @@ def _lock_is_live(holder: dict) -> bool:
     """Владелец замка жив? Сомнение — в пользу ЖИВОГО: два агента хуже, чем один."""
     if not holder:
         return False
-    if holder.get('role') in ('explicit first-create','server-transfer'):
+    if holder.get('role') in ('explicit first-create','server-transfer') or 'birth' in holder:
         # Component installation can outlast the legacy heartbeat TTL. This
         # short-lived lease is tied to an actual process generation instead;
         # an unknown or remote owner never becomes permission to take it.
@@ -1251,6 +1253,19 @@ def claim_tree(tree: Path, *, agent: str = "", role: str = "", reclaim_stale: bo
     return {}
 
 
+def pin_tree(tree: Path) -> None:
+    """An import can outlast the heartbeat TTL before the reader is ready."""
+    import psutil
+    from .package_notice import write
+    path = tree_lock_path(tree)
+    holder = _read_lock(path)
+    if (_LOCK['path'] != path or not _LOCK['token'] or holder.get('token') != _LOCK['token']
+            or holder.get('pid') != os.getpid()):
+        raise RuntimeError('Life upgrade requires confirmed profile custody')
+    holder['birth'] = psutil.Process().create_time()
+    write(path, holder)
+
+
 def refresh_tree_lock() -> None:
     """Подтвердить, что владелец замка жив. Зовёт сердцебиение руннера."""
     path, token = _LOCK["path"], _LOCK["token"]
@@ -1302,6 +1317,16 @@ def release_tree() -> None:
         pass
 
 
+def dead_local_owner(path: Path) -> bool:
+    """A hard stop may leave a heartbeat. Neither age nor a foreign PID is proof."""
+    import psutil
+    holder = _read_lock(path)
+    pid = holder.get('pid')
+    return bool(holder.get('host') == platform.node() and holder.get('token')
+                and type(pid) is int and 0 < pid < 2**31 and not psutil.pid_exists(pid)
+                and _read_lock(path) == holder)
+
+
 @contextmanager
 def birth_custody(tree: Path, *, maintenance=False):
     """First Create must own a real tree lock; legacy fail-open is insufficient."""
@@ -1309,15 +1334,8 @@ def birth_custody(tree: Path, *, maintenance=False):
         if _LOCK['path'] is not None:
             raise NativeLayoutError('layout_custody_held', 'Этот процесс уже владеет деревом; новое рождение не начато')
         if maintenance and os.path.lexists(tree_lock_path(tree)):
-            # A hard stop can leave the heartbeat. No TTL or cross-host
-            # inference here: only reclaim a known dead local process.
-            import psutil
             path = tree_lock_path(tree)
-            holder = _read_lock(path)
-            pid = holder.get('pid')
-            if (holder.get('host') == platform.node() and holder.get('token')
-                    and type(pid) is int and 0 < pid < 2**31 and not psutil.pid_exists(pid)
-                    and _read_lock(path) == holder):
+            if dead_local_owner(path):
                 path.unlink()
         if os.path.lexists(tree_lock_path(tree)):
             raise NativeLayoutError('layout_custody_previous', 'Есть прежняя запись владения данными; первое создание не удаляет чужие или неопределённые замки')

@@ -1,7 +1,7 @@
 """Bind the selected edition core to one data tree, independently of its code path.
 
-An ordinary start never migrates storage. Run this file separately, with the
-application and all writers stopped, after making a private profile backup.
+Only a regular desktop launch may request first enrollment. For manual
+maintenance stop all writers and make a private profile backup first.
 """
 from __future__ import annotations
 
@@ -53,8 +53,19 @@ def require_unenrolled(tree):
         raise RuntimeError('Enrolled Life profile requires a compatible core, including after rollback')
 
 
-def check_transition(tree, destination, program, code):
+def check_transition(tree, destination, program, code, *, recover=False):
     """Check only protocol witnesses. Never walk the profile during update."""
+    if enrolled(tree) and not (Path(program) / 'app/localharness/life_storage.py').is_file():
+        raise RuntimeError('The selected application predates Life storage admission')
+    check_portable(tree, code, moving=Path(destination).resolve() != Path(tree).resolve(), recover=recover)
+
+
+def check_portable(tree, code, *, moving=True, recover=False):
+    """A transferred projection travels with the epoch of its originals.
+
+    Old v11 cores can still open their own unrelocated profiles. Do not send
+    those readers data whose identity they cannot check after a move.
+    """
     tree = Path(tree).resolve()
     state = tree / 'memory/.state'
     try:
@@ -62,29 +73,40 @@ def check_transition(tree, destination, program, code):
     except FileNotFoundError:
         # A missing marker is ordinary only on an unenrolled profile.
         require_unenrolled(tree)
-        return
+        return 'off'
     if mode not in (b'active\n', b'legacy\n'):
         raise RuntimeError('Complete offline Life recovery before updating')
-    if mode == b'active\n' and Path(destination).resolve() != tree:
-        raise RuntimeError('Return Life to files offline before relocating its data')
-    if not (Path(program) / 'app/localharness/life_storage.py').is_file():
-        raise RuntimeError('The selected application predates Life storage admission')
     check_core(code, tree)
     if mode == b'active\n':
         import ast
         import sqlite3
         from contextlib import closing
-        parsed = ast.parse((Path(code) / 'forks_runtime.py').read_bytes())
-        formats = [ast.literal_eval(node.value) for node in parsed.body if isinstance(node, ast.Assign)
-                   and any(isinstance(x, ast.Name) and x.id == 'VERSION' for x in node.targets)]
+        import re
         try:
-            with closing(sqlite3.connect((state/'forks2.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
+            cut = (state/'forks.archive-only.json').read_bytes()
+            entries = json.loads(cut)
+            if not isinstance(entries, dict) or cut != (json.dumps(entries, sort_keys=True, separators=(',', ':'))+'\n').encode():
+                raise ValueError('Invalid Life archive receipt')
+            parsed = ast.parse((Path(code) / 'forks_runtime.py').read_bytes())
+            flags = {x.id: ast.literal_eval(node.value) for node in parsed.body if isinstance(node, ast.Assign)
+                     for x in node.targets if isinstance(x, ast.Name) and x.id in ('VERSION', 'PORTABLE_LIFE')}
+            # Only on a private staging tree or with the writer stopped. The
+            # first read can require SQLite itself to undo an interrupted commit.
+            access = 'rw' if recover and (state/'forks2.sqlite3-journal').is_file() else 'ro'
+            with closing(sqlite3.connect((state/'forks2.sqlite3').as_uri()+'?mode='+access, uri=True)) as db:
                 version, = db.execute('PRAGMA user_version').fetchone()
-                binding = db.execute('SELECT root FROM control WHERE id=1').fetchone()
-        except sqlite3.Error as exc:
+                if flags.get('PORTABLE_LIFE') == 1:
+                    epoch = (state/'forks.epoch').read_text('ascii').strip()
+                    row = db.execute('SELECT incarnation,status FROM control WHERE id=1').fetchone()
+                    valid = (re.fullmatch('[0-9a-f]{32}', epoch) and (state/'epoch'/('sql-'+epoch)).is_dir()
+                             and row and row[0] == epoch and row[1] in ('ready','append'))
+                else:
+                    valid = not moving and db.execute('SELECT root FROM control WHERE id=1').fetchone() == (str(tree/'memory'),)
+        except (sqlite3.Error, OSError, SyntaxError, ValueError) as exc:
             raise RuntimeError('Complete offline Life recovery before updating') from exc
-        if not version or formats != [version] or binding != (str(tree / 'memory'),):
+        if not version or flags.get('VERSION') != version or not valid:
             raise RuntimeError('Incompatible Life projection; return to files with the current version first')
+    return mode.decode('ascii').strip()
 
 
 def check_consolidation(sources, target, program):
@@ -123,12 +145,15 @@ def _service(code, tree, cfg):
     return service
 
 
-def start(code, tree, cfg):
+def start(code, tree, cfg, *, upgrade=False):
     """Registered before other workers, after tree custody: released in reverse."""
     if not check_core(code, tree):
         return None
     with ExitStack() as stack:
         service = _service(code, tree, cfg)
+        if upgrade and getattr(service, 'DESKTOP_UPGRADE', None) == 1:
+            from localharness import memory_upgrade
+            memory_upgrade.prepare(Path(tree), service, cfg)
         try:
             store = stack.enter_context(service.runner())
         except SystemExit as exc:

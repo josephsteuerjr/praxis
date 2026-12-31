@@ -128,6 +128,10 @@ class Controller:
                     self.status_seen=time.monotonic()
                     waiter=self.refresh_waiters.get(snapshot.get('ack'))
                     if waiter is not None:waiter.set()
+            # Resume and server return wait for a working reader on a deadline.
+            # Only an ordinary window launch can wait on the channel alone.
+            ordinary = (getattr(self, 'session_host', False) and not getattr(self, 'bootstrap', False)
+                        and not self.resume_lock.locked() and not self.transfer_lock.locked())
             def own():
                 try:
                     from . import desktop_supervisor
@@ -141,7 +145,7 @@ class Controller:
                     desktop_supervisor.run(self.root/'helene.json', stop=self.stop,
                         desktop_roster=True, status_nonce=self.nonce, commands=self.commands,
                         runtime_program=getattr(self,'runtime_program',None),environ=environment,
-                        status_observer=observe)
+                        status_observer=observe, memory_upgrade=ordinary and not job)
                 except BaseException as exc:
                     # Transfer the same uncertain handles, not just their text.
                     # Do not take self.lock: close() may be joining this thread.
@@ -458,7 +462,7 @@ class Controller:
             self.refresh()
             if self.status().get('agents',{}).get(target.id,{}).get('roles'):
                 raise RuntimeError('Agent still has owned processes')
-            return {'ok':True,'attic':str(agents.remove_agent(self.root,target.id,self.root/'agents-attic'))}
+            return {'ok':True,'attic':str(agents.remove_agent(self.root,target.id))}
         if command.startswith('local_files_'):
             from . import local_files_cli
             return local_files_cli.handle(dict(args,action=command.removeprefix('local_files_')))

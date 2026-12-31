@@ -7,9 +7,11 @@ when that tree itself must move during migration.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import datetime as dt
 import json
-import os
+import re
+import tempfile
 import zipfile
 if __package__:
     from .windows_paths import Path, walk
@@ -47,7 +49,100 @@ def tree_path(config: Path, value: dict) -> Path:
     return (tree if tree.is_absolute() else config.parent / tree).resolve()
 
 
+def _directory(source):
+    def failed(error):
+        raise error
+    for directory, dirs, files in walk(source, followlinks=False, onerror=failed):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP and not (base / d).is_symlink())
+        for filename in sorted(files):
+            path = base / filename
+            if path.is_symlink() or filename.endswith((".pyc", ".log", ".lock")) or ".log." in filename:
+                continue
+            yield path
+
+
+def _life_inputs(memory):
+    """Only originals tied to the projection, not unrelated inbox/run activity."""
+    if __package__:
+        from .life_storage import ENROLLMENT_MARKERS, enrolled
+    else:
+        from life_storage import ENROLLMENT_MARKERS, enrolled
+    state = memory / '.state'
+    paths = [state / leaf for leaf in ENROLLMENT_MARKERS if (state / leaf).exists()]
+    marker = state / 'forks.mode'
+    mode = marker.read_bytes() if marker in paths else None
+    epoch = None
+    if mode == b'active\n':
+        epoch = (state / 'forks.epoch').read_text('ascii').strip()
+        if not re.fullmatch('[0-9a-f]{32}', epoch):
+            raise ValueError('Invalid Life epoch')
+        folder = state / 'epoch' / ('sql-' + epoch)
+        if not folder.is_dir() or folder.resolve() != folder:
+            raise ValueError('Missing Life epoch directory')
+        paths.extend(folder.glob('*.json'))
+    elif mode not in (None, b'legacy\n') or (mode is None and enrolled(memory.parent)):
+        raise ValueError('Incomplete Life transition')
+    for pattern in ('life/events/*.jsonl', 'life/compacts/*/*.md', 'life/places.json', 'groups/*/archive.jsonl'):
+        paths.extend(memory.glob(pattern))
+    stamps = {}
+    for p in paths:
+        s = p.stat()
+        stamps[p] = s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+    return epoch, stamps
+
+
+def _memory(memory, prefix, stopped):
+    """Bracket the file copy and online SQL cut, never the running writer."""
+    import sqlite3
+    epoch, before = _life_inputs(memory)
+    db = memory / '.state/forks2.sqlite3'
+    skip = {db.with_name(db.name + suffix) for suffix in ('', '-wal', '-shm', '-journal')}
+    pending = set(before)
+    for source in _directory(memory):
+        if source not in skip:
+            pending.discard(source)
+            yield source, prefix + '/' + source.relative_to(memory).as_posix()
+    if pending:
+        raise ValueError('Missing Life backup input')
+
+    # A commit on another connection can restart every incremental step.
+    # Refuse that attempt rather than indefinitely racing a busy writer.
+    last = None
+    def progress(status, remaining, total):
+        nonlocal last
+        if stopped():
+            raise InterruptedError('backup stopped')
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (last is not None and remaining >= last):
+            raise ValueError('Life database busy; retry backup')
+        last = remaining
+
+    with tempfile.TemporaryDirectory(prefix='helene-life-') as tmp:
+        copy = Path(tmp) / db.name
+        if db.exists() or epoch:
+            if db.resolve(strict=True) != db:
+                raise ValueError('Redirected Life database')
+            try:
+                with closing(sqlite3.connect(db.as_uri()+'?mode=ro', uri=True)) as src, closing(sqlite3.connect(copy)) as dst:
+                    src.backup(dst, pages=256, progress=progress)
+                    if epoch and dst.execute('SELECT incarnation,status FROM control WHERE id=1').fetchone() != (epoch, 'ready'):
+                        raise ValueError('Life projection not ready for backup')
+            except sqlite3.Error as exc:
+                raise ValueError('Cannot snapshot Life database') from exc
+        if (epoch, before) != _life_inputs(memory):
+            raise ValueError('Life changed during backup; retry')
+        if epoch:
+            yield None, prefix + '/.state/epoch/sql-' + epoch + '/'
+        if copy.exists():
+            yield copy, prefix + '/.state/' + db.name
+
+
 def inventory(root: Path, *, resolved_trees=None):
+    """List physical files only. Snapshot substitutes a consistent Life cut."""
+    yield from _entries(root, resolved_trees, snapshot_stop=None)
+
+
+def _entries(root, resolved_trees, *, snapshot_stop):
     for config in configs(root):
         if not config.is_file():
             continue
@@ -62,14 +157,11 @@ def inventory(root: Path, *, resolved_trees=None):
             if source.is_file():
                 yield source, f"{prefix}/{name}"
                 continue
-            for directory, dirs, files in walk(source, followlinks=False):
-                base = Path(directory)
-                dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP and not (base / d).is_symlink())
-                for filename in sorted(files):
-                    path = base / filename
-                    if path.is_symlink() or filename.endswith((".pyc", ".log", ".lock")) or ".log." in filename:
-                        continue
-                    yield path, prefix + "/" + path.relative_to(tree).as_posix()
+            if name == 'memory' and snapshot_stop is not None:
+                yield from _memory(source, prefix + '/memory', snapshot_stop)
+                continue
+            for path in _directory(source):
+                yield path, prefix + "/" + path.relative_to(tree).as_posix()
         # Telegram sessions and private environment are state, not runtime code.
         for pattern in ("*.session", "*.session-journal", ".env", "telegram/*.session", "telegram/*.session-journal"):
             for path in sorted(tree.glob(pattern)):
@@ -78,9 +170,17 @@ def inventory(root: Path, *, resolved_trees=None):
 
 
 def destination(root: Path) -> Path:
-    setting = (load(root / "helene.json").get("backup") or {}).get("dir") or "backups"
-    path = Path(setting)
-    return (path if path.is_absolute() else root / path).resolve()
+    config = root / 'helene.json'
+    value = load(config)
+    setting = (value.get('backup') or {}).get('dir')
+    if setting:
+        return (root / setting).resolve()
+    # Keep snapshots outside both programme replacements and profile exports.
+    tree = tree_path(config, value)
+    if tree.is_relative_to(root.resolve()):  # A legacy home awaiting its first committed launch.
+        from .portable_profile import default_data
+        tree = default_data()
+    return tree.with_name(tree.name + '-backups')
 
 
 def listing(root: Path):
@@ -108,10 +208,14 @@ def snapshot(root: Path, destination: Path, reason="manual", stopped=lambda: Fal
     staged = target.with_suffix(".zip.tmp")
     count = size = 0
     try:
-        with zipfile.ZipFile(staged, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-            for source, name in inventory(root, resolved_trees=resolved_trees):
+        entries = _entries(root, resolved_trees, snapshot_stop=stopped)
+        with closing(entries), zipfile.ZipFile(staged, "x", compression=zipfile.ZIP_DEFLATED) as archive:
+            for source, name in entries:
                 if stopped():
                     raise InterruptedError("backup stopped")
+                if source is None:
+                    archive.writestr(name, b'')
+                    continue
                 with source.open("rb") as reader, archive.open(name, "w", force_zip64=True) as writer:
                     while chunk := reader.read(64 * 1024):
                         if stopped():

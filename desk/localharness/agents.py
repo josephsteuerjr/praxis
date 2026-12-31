@@ -31,17 +31,19 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
+import tempfile
 import errno
 import stat
 import time
 import unicodedata
-from contextlib import contextmanager
-from dataclasses import dataclass, field
-if __package__:
-    from .windows_paths import Path
-else:
-    from windows_paths import Path
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+if not __package__:
+    # agents_cli.py also imports this module directly, outside the package.
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from localharness.windows_paths import Path
+from localharness import portable_profile
 
 # Константы продукта — как везде в дереве: объявлены здесь, сверены с
 # `ui-kit/contract.json` стендом `tests/t_contract.py`. Читать контракт в
@@ -249,7 +251,7 @@ def update_roster(root):
         path = folder / CONFIG_NAME
         cfg = read_config(path)
         if cfg.get('return_pending'):
-            from .server_return import pending_marker
+            from localharness.server_return import pending_marker
             held[agent.id] = {'id': pending_marker(path, cfg, root),
                               'tree': str(agent.tree.resolve(strict=True))}
         else:
@@ -304,11 +306,10 @@ _NOT_INHERITED = {
 
 
 def _write_config(config: Path, cfg: dict) -> None:
-    """Конфиг агента на диск — атомарно (временный файл + replace), UTF-8/LF."""
+    """Настройки содержат ключи: права остаются частными и после архивации."""
+    from localharness.private_files import write_private
     text = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
-    tmp = config.with_name(f".tmp-{config.name}")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, config)
+    write_private(config, text.encode('utf-8'))
 
 
 @contextmanager
@@ -519,7 +520,6 @@ def _set_default_locked(base_dir: Path, agent_id: str) -> Agent:
         raise ValueError(f"конфиг агента «{got.id}» не разбирается как JSON — "
                          "сохранённый выбор не менялся")
 
-    import tempfile
     path = base_dir / "agent-default.json"
     if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
         raise ValueError(f"выбор агента — ссылка: {path}; сохранённый выбор не менялся")
@@ -549,8 +549,9 @@ def _remove_agent_locked(base_dir: Path, agent_id: str, attic: Path | None) -> P
     """Убрать агента: папку `agents/<id>` ЦЕЛИКОМ — в чердак. -> куда легла.
 
     Не стирается, а переносится (слово владельца 06.10: «возможность полностью
-    удалить папку агента» — с сохранением нажитого): конфиг, сид души и дом с
-    памятью уезжают в `<чердак>/<id>-<UTC-штамп>/`; повторное удаление того же
+    удалить папку агента» — с сохранением нажитого): конфиг, сид души и старый
+    внутренний дом уезжают в `<чердак>/<id>-<UTC-штамп>/`. Внешний дом остаётся
+    на месте, его адрес сохранён в архивном конфиге. Повторное удаление того же
     id даёт новую папку — ничего не затирается. Отказ: корневой агент (он и есть
     установка), отсутствующий id, недоступный чердак — тогда агент остаётся на
     месте, а не исчезает молча.
@@ -568,7 +569,18 @@ def _remove_agent_locked(base_dir: Path, agent_id: str, attic: Path | None) -> P
         raise ValueError(f"папка агента — ссылка: {dir_}; агент не тронут")
     if not dir_.is_dir():
         raise ValueError(f"агента нет: папки {dir_} не существует")
-    attic = Path(attic) if attic else base_dir.parent / "_state" / "attic"
+    if not attic:
+        # A normal desktop removal keeps the settings with the user's profiles,
+        # not in a programme wrapper that a clean update may later retire. A
+        # portable drive still needs a same-volume archive for atomic rename.
+        attic = base_dir.parent / '_state' / 'attic'
+        raw = read_config(dir_ / CONFIG_NAME).get('tree')
+        if isinstance(raw, str) and Path(raw).is_absolute():
+            peers = Path(portable_profile.peer_root()).resolve()
+            if (Path(raw).parent.parent == peers and peers.is_dir()
+                    and peers.stat().st_dev == dir_.stat().st_dev):
+                attic = peers / 'removed'
+    attic = Path(attic)
     if attic.is_symlink() or getattr(attic, "is_junction", lambda: False)():
         raise ValueError(f"чердак — ссылка: {attic}; агент не тронут")
     preference = base_dir / "agent-default.json"
@@ -591,7 +603,7 @@ def _remove_agent_locked(base_dir: Path, agent_id: str, attic: Path | None) -> P
     selected = saved.get("id") if isinstance(saved, dict) else None
     clear_default = isinstance(selected, str) and selected.strip().lower() == wanted
     try:
-        attic.mkdir(parents=True, exist_ok=True)
+        attic.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as exc:
         raise RuntimeError(f"чердак недоступен ({attic}): {exc} — агент не тронут") from exc
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -607,9 +619,7 @@ def _remove_agent_locked(base_dir: Path, agent_id: str, attic: Path | None) -> P
         # copytree+rmtree — половина файлов уезжает в чердак, rmtree спотыкается
         # об открытый процессом файл, и в attic остаётся ПОЛОВИНА агента, которую
         # владелец принимает за целую. rename на одном диске атомарен: либо папка
-        # уехала целиком, либо не тронута вовсе — третьего нет. Чердак живёт
-        # рядом с agents/ (Rust передаёт <установка>/agents-attic, дефолт —
-        # соседняя _state/attic), то есть на том же диске; чужой диск (EXDEV) —
+        # уехала целиком, либо не тронута вовсе — третьего нет. Чужой диск (EXDEV) —
         # экзотика, и там честнее отказать с словом, чем тихо кромсать.
         os.rename(dir_, dest)
     except OSError as exc:
@@ -643,8 +653,8 @@ def create(base_dir: Path, name: str, *, brain_from_base: bool = True,
            soul: dict | None = None, donor_id: str | None = None) -> Agent:
     """Завести нового агента: папка, конфиг, свободный порт. Ничего не поднимает.
 
-    Дом (`data/`) не создаём и не засеваем: это делает раннер при первом старте
-    (`boot.ensure_layout`), и второй реализации того же засева здесь не будет.
+    Резервируем пустой дом вне установки. Засевает его только раннер при первом
+    старте (`boot.ensure_layout`), по одноразовой квитанции у конфига.
     `soul` — {kind: canonical|inherit|text, text?}: каким текстом родится душа
     (см. `_soul_seed_text`); сид ложится файлом `soul-seed.md` рядом с конфигом,
     конфиг души не знает. Проверка сида — ДО записи агента (после открытия
@@ -671,16 +681,7 @@ def _create_locked(base_dir: Path, name: str, *, brain_from_base: bool,
     if dir_.exists():
         raise ValueError(f"папка агента уже существует вне реестра: {dir_}; "
                          "не перезаписываю её при рождении")
-    dir_.mkdir()
-    # Positive provenance before any shell/service creates desk-token in data/.
-    # This receipt stays beside config after data loss, so an old agent cannot
-    # silently be reborn merely because soul/CURRENT/git disappeared.
-    receipt = dir_ / "kit-birth.json"
-    with receipt.open("x", encoding="utf-8") as sink:
-        json.dump({"schema": 1, "state": "prepared", "source": "agents.create",
-                   "tree": str((dir_ / "data").resolve())}, sink)
-        sink.flush()
-        os.fsync(sink.fileno())
+    tree = portable_profile.new_peer_tree(base_dir, agent_id, (a.tree for a in others))
     root = read_config(base_dir / CONFIG_NAME) if brain_from_base else {}
     cfg: dict = {k: v for k, v in root.items() if k not in _NOT_INHERITED}
     # Пути установки — от папки агента: два уровня вверх (`agents/<id>/`).
@@ -695,7 +696,14 @@ def _create_locked(base_dir: Path, name: str, *, brain_from_base: bool,
     # есть «разговор с ним». Унаследованная от корневого, она подписывала бы
     # переписку с новым агентом чужим именем — поймано живой пробой окна 11.09.
     cfg["owner"] = {**dict(root.get("owner") or {}), "room": named}
-    cfg["tree"] = "data"
+    cfg["tree"] = str(tree)
+    cfg["backup"] = dict(root.get("backup") or {}, dir=str(tree.parent / "backups"))
+    voice = root.get('voice')
+    if isinstance(voice, dict) and voice.get('tts_reference'):
+        from localharness.component_store import reference_path
+        donor = next(agent for agent in others if agent.base)
+        reference = reference_path(donor.tree, voice['tts_reference'], program=base_dir)
+        cfg['voice'] = dict(voice, tts_reference=str(reference.resolve()))
     cfg["port"] = free_port({a.port for a in others}, DESK_PORT + len(others))
     cfg["telegram"] = {"bot_token": "", "owner_id": int((root.get("telegram") or {}).get("owner_id") or 0)}
     # Тело — своя дверь у каждого: один порт моста на двоих означал бы, что
@@ -713,6 +721,31 @@ def _create_locked(base_dir: Path, name: str, *, brain_from_base: bool,
     # поднятое дважды реле дерётся за него само с собой.
     # Auxiliary images reuse the subscription port/key when inherited.
     cfg["relay"] = {**(root.get("relay") or {}), "enabled": False}
+    # Publish config and seeds as one roster entry. A failed reservation never
+    # adopts a pre-existing directory, even if the same name was used before.
+    with tempfile.TemporaryDirectory(dir=base_dir, prefix='.agent-') as tmp:
+        staged = Path(tmp)
+        _prepare_birth(base_dir, staged, cfg, soul, seed_text)
+        with ExitStack() as reservation:
+            tree.parent.mkdir(mode=0o700, parents=True)
+            reservation.callback(tree.parent.rmdir)
+            tree.mkdir(mode=0o700)
+            reservation.callback(tree.rmdir)
+            portable_profile.forget_peer(base_dir, dir_ / CONFIG_NAME)
+            staged.rename(dir_)
+            reservation.pop_all()
+    got = find(base_dir, agent_id)
+    assert got is not None                # только что записали — не найтись не может
+    return got
+
+
+def _prepare_birth(base_dir, dir_, cfg, soul, seed_text):
+    # Positive provenance stays outside the home even after data loss.
+    with (dir_ / 'kit-birth.json').open('x', encoding='utf-8') as sink:
+        json.dump({'schema': 1, 'state': 'prepared', 'source': 'agents.create',
+                   'tree': cfg['tree']}, sink)
+        sink.flush()
+        os.fsync(sink.fileno())
     _write_config(dir_ / CONFIG_NAME, cfg)
     if seed_text is not None:
         # Запись о рождении: раннер прочтёт её до ensure_layout и НЕ удалит.
@@ -728,6 +761,3 @@ def _create_locked(base_dir: Path, name: str, *, brain_from_base: bool,
             seed_dir = dir_ / "skills-seed"
             seed_dir.mkdir(exist_ok=True)
             (seed_dir / fname).write_text(text, encoding="utf-8", newline="\n")
-    got = find(base_dir, agent_id)
-    assert got is not None                # только что записали — не найтись не может
-    return got

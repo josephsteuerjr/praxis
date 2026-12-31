@@ -627,6 +627,12 @@
 }
 
 @container (max-width: 480px) {
+  #app.claude-layout #head .head-copy:has(.memory-progress) .head-title { line-height: 1.15; }
+  #app.claude-layout #head .memory-progress #state-text {
+    white-space: normal;
+    line-height: 1.15;
+    text-wrap: balance;
+  }
   #app.claude-layout #main #head,
   #app.claude-layout #main:not([data-view="talk"]) #head { gap: 4px; padding-inline: 6px; }
   #app.claude-layout #head :is(.room-control, .top-tools) { gap: 2px; }

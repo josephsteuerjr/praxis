@@ -61,7 +61,12 @@ def install(root, archive):
             if (root / name).is_symlink(): raise ValueError('Linked programme is not an import destination')
             shutil.copytree(root / name, incoming / name)
         shutil.copy2(root / 'helene.json', incoming / 'helene.json')
-        carry.import_(incoming / 'helene.json', archive)
+        receipt = carry.import_(incoming / 'helene.json', archive)
+        if receipt['passport'].get('life'):
+            # Recheck the staged code after applying edits, before committing.
+            # A pre-Life kit can still import an ordinary v1 archive.
+            from localharness.life_storage import check_transition
+            check_transition(incoming / 'data', root / 'data', incoming, incoming / 'tree')
         # A move never resumes an agent. The desktop Stop is outside data/;
         # translate it into the server's owner-only persistent latch explicitly.
         latch = incoming / 'data/.owner-stop'

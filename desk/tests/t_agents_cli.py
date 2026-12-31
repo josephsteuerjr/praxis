@@ -60,6 +60,8 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="helene-cli-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "install"
+        profile = str(Path(self.tmp.name) / 'user')
+        self.enterContext(patch.dict(os.environ, HOME=profile, USERPROFILE=profile))
         self.root.mkdir()
         lay_out(self.root, {"helene.json": ROOT_CFG})
 
@@ -130,8 +132,8 @@ class ListAndAdd(Base):
         self.assertEqual(seed.read_text(encoding="utf-8"), SEED)
         receipt = seed.with_name("kit-birth.json")
         self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["state"], "prepared")
-        self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["tree"],
-                         str((seed.parent / "data").resolve()))
+        self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["tree"], made['tree'])
+        self.assertTrue(Path(made['tree']).is_relative_to((self.root.parent / 'user').resolve()))
         self.assertNotIn("soul", agents.read_config(self.root / "agents" / made["id"] / "helene.json"))
 
     def test_add_canonical_and_bare_write_no_seed(self):
@@ -145,7 +147,7 @@ class ListAndAdd(Base):
         donor = run_cli("add", "--name", "Донор", base=self.root)
         self.assertEqual(donor.returncode, 0, donor.stderr)
         donor_id = json.loads(donor.stdout)["id"]
-        soul = self.root / "agents" / donor_id / "data" / "soul" / "SOUL.md"
+        soul = Path(json.loads(donor.stdout)['tree']) / "soul" / "SOUL.md"
         soul.parent.mkdir(parents=True, exist_ok=True)
         soul.write_text("душа донора\n", encoding="utf-8", newline="\n")
         done = run_cli("add", "--name", "Мира",

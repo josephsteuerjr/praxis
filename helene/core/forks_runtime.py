@@ -21,6 +21,7 @@ from forks_io import acquire, sync_file
 
 _CURRENT = None
 VERSION = 11  # edition: revision namespace includes the Bot API account
+PORTABLE_LIFE = 1  # the external epoch, not the former path, identifies the projection
 
 
 class LinkedButUnconfirmed(RuntimeError):
@@ -150,7 +151,7 @@ def _memory_subjournal(db):
 
 
 class Store:
-    def __init__(self, *, recall=None, hint_budget=0, exclusive=False):
+    def __init__(self, *, recall=None, hint_budget=0, exclusive=False, fast=False):
         import memory_life as ml
         self.root = ml.MEM_DIR.resolve()
         self.path = self.root / '.state' / 'forks2.sqlite3'
@@ -160,6 +161,8 @@ class Store:
         self._stack = contextlib.ExitStack()
         self._rebuild = False
         self._exclusive = exclusive
+        self._fast = fast and not exclusive
+        self._verified = None
         self.bindings = {}
         self._resolve = None
 
@@ -188,21 +191,16 @@ class Store:
                 self._open()
                 row = self._control()
                 if row:
-                    if row['root'] != str(self.root):
-                        raise RuntimeError('relocated copy: verify by offline import')
+                    import forks_service
+                    if forks_service._mode(self.root) == 'active':
+                        # Check *before* recovering an append against the local journal.
+                        epoch = forks_service._active_epoch(self.root)
+                        if epoch.name != 'sql-' + row['incarnation']:
+                            raise RuntimeError('interrupted epoch transfer; finish offline before service start')
                     self.incarnation = row['incarnation']
                     if row['status'] == 'append':
                         self._recover(row)
-                    self.check()
-                    import forks_history
-                    import forks_semantic
-                    # One consistent view, not a fresh read transaction (and
-                    # file lock/header check) for each event or graph edge.
-                    with self.transaction():
-                        self._scan()
-                        self._check_graph()
-                        forks_history.verify(self.db)
-                        forks_semantic.restore(self.db)
+                    self.verify_projection(fast=self._fast)
                     self._startup()
             return self
         except BaseException:
@@ -211,6 +209,38 @@ class Store:
 
     def __exit__(self, *_):
         self._stack.close()
+
+    def _receipt(self):
+        # Bump the prefix when the verification rules change. DDL (including
+        # a removed guard) invalidates the old receipt even on the same v11.
+        version, = self.db.execute('PRAGMA schema_version').fetchone()
+        return f'checked:1:{version}'
+
+    def verify_projection(self, *, fast=False):
+        """One snapshot. Only an ordinary service may reuse a deep verification.
+
+        All originals still have to match, byte for byte. The ready receipt
+        covers the SQL projection, carried forward by the same transactions as
+        guarded deltas, not by an exit hook (desktop Jobs may end abruptly).
+        A missing receipt, including after interrupted append recovery, means
+        replaying the expensive per-event, graph and posting checks once.
+        """
+        import forks_history
+        import forks_semantic
+        with self.transaction():
+            row = self.check()
+            receipt = row['intent']
+            reuse = fast and self._fast and receipt == self._receipt()
+            self._scan(compare_rows=not reuse)
+            if not reuse:
+                self._check_graph()
+                forks_history.verify(self.db)
+                self._guards()
+                receipt = self._receipt()
+                self.db.execute('UPDATE control SET intent=? WHERE id=1', (receipt,))
+            # Optional vectors aren't guarded; reconcile holes on every open.
+            forks_semantic.restore(self.db)
+        self._verified = receipt
 
     def _open(self):
         import forks_archive as archive
@@ -340,6 +370,10 @@ class Store:
             row = self._resume_append(self._control())
             if not row or row['status'] != 'ready' or ml.MEM_DIR.resolve() != self.root:
                 raise RuntimeError('Life projection absent or stale: reconciliation required')
+            if row['intent'] != self._verified:
+                # Another v11 writer may have cleared or renewed the receipt.
+                value = row['intent']
+                self._verified = value if value and value == self._receipt() else None
             if chat is not None:
                 self.resolve(chat)
             return row
@@ -360,6 +394,13 @@ class Store:
         return place
 
     def _guards(self):
+        # A ready control row has no outstanding append. Reuse its otherwise
+        # empty intent slot; older writers clear it. Leaving ready discards
+        # the receipt even if someone later resets status by hand. A genuine
+        # append replaces it with the JSON recovery intent in the same UPDATE.
+        self.db.execute('''CREATE TRIGGER IF NOT EXISTS forget_check AFTER UPDATE OF status ON control
+            WHEN new.status!='ready' AND new.intent LIKE 'checked:%'
+            BEGIN UPDATE control SET intent=NULL WHERE id=1; END''')
         # The derived archive and search have their own admission protocol.
         for table, in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
             if table.startswith('gc_match'):
@@ -373,7 +414,8 @@ class Store:
                   BEGIN UPDATE control SET status='stale' WHERE id=1; END''')
 
     def _ready(self):
-        self.db.execute("UPDATE control SET status='ready',intent=NULL WHERE id=1")
+        self.db.execute("UPDATE control SET status='ready',intent=? WHERE id=1",
+                        (self._verified if self.db.in_transaction else None,))
 
     def _key(self, path):
         return path.resolve().relative_to(self.root).as_posix()
@@ -382,7 +424,7 @@ class Store:
         self.db.execute('INSERT OR REPLACE INTO source VALUES(?,?,?)',
                         (self._key(path), len(raw), hashlib.sha256(raw).digest()))
 
-    def _scan(self, *, importing=False):
+    def _scan(self, *, compare_rows=True):
         """Admission barrier: compare original bytes consumed, not a post-hoc stamp."""
         import memory_provenance as proof
         import forks_events as events
@@ -396,9 +438,9 @@ class Store:
                 size, digest = 0, b''
                 with path.open('rb') as stream:
                     for raw in stream:
-                        if not importing:
-                            # Re-open only. The initial import itself just read
-                            # these exact rows under its transaction.
+                        if compare_rows:
+                            # Deep verification only. Import read these rows
+                            # itself; a guarded reopen checks their line chain.
                             text = raw.decode('utf8')
                             rec = decode(text)
                             ev = self.db.execute('''SELECT e.body,l.day,l.offset,l.size,l.digest
@@ -485,7 +527,7 @@ class Store:
                               [('text','line'),('source_id','source_id'),('direction','direction')]):
                 raise ValueError('unreconciled bytes in old cursor')
 
-    def import_room(self, place, budget=7000, *, legacy_cut=False):
+    def import_room(self, place, budget=7000, *, legacy_cut=False, progress=None):
         """Import all rooms together. ``place`` chooses the initial warm cut."""
         import memory_life as ml
         import memory_provenance as proof
@@ -497,7 +539,7 @@ class Store:
             with self.transaction(importing=True):
                 self.incarnation = uuid.uuid4().hex
                 self.db.execute("INSERT INTO control VALUES(1,?,?,?,'loading',NULL,?)",
-                                (str(self.root),str(place),budget,self.incarnation))
+                                (None,str(place),budget,self.incarnation))
                 days, paths, bindings = proof._publication_paths(self.root)
                 if bindings:
                     raw = bindings.read_bytes()
@@ -522,6 +564,9 @@ class Store:
                     for alias in self.bindings:
                         resolve(alias)
                     decode = json.JSONDecoder(object_pairs_hook=unique).decode
+                    if progress:
+                        total = sum(day.stat().st_size for day in days) or 1
+                        consumed = 0
                     for day in days:
                         offset, digest = 0, b''
                         with day.open('rb') as stream:
@@ -540,8 +585,15 @@ class Store:
                                 forks_history.put(self.db,room,rec,lost)
                                 offset += len(line)
                                 digest = _hash(digest,line)
+                                if progress:
+                                    consumed += len(line)
+                                    progress(5 + 45 * consumed // total, 'events')
                         self.db.execute('INSERT INTO source VALUES(?,?,?)',(self._key(day),offset,digest))
-                    places = forks_import.load_folds(self,paths,legacy_cut=legacy_cut)
+                    if progress:
+                        progress(50, 'folds')
+                    places = forks_import.load_folds(self,paths,legacy_cut=legacy_cut,progress=progress)
+                    if progress:
+                        progress(75, 'seal')
                     for path in ml.STATE_DIR.glob('*.json'):
                         if ml.is_state_file(path):
                             key = json.loads(path.read_bytes(),object_pairs_hook=unique)['chat_id']
@@ -552,7 +604,7 @@ class Store:
                         graph.prime(self.db,room,budget,members=members)
                 finally:
                     self._resolve = None
-                self._scan(importing=True)
+                self._scan(compare_rows=False)
                 self._guards()
                 self._ready()
             self._startup(historical=legacy_cut)
@@ -662,6 +714,7 @@ class Store:
 
     def _recover(self, state):
         import memory_life as ml
+        self._verified = None
         name, offset, size, digest, place = json.loads(state['intent'])
         if Path(name).name != name or not name.endswith('.jsonl'):
             raise ValueError('invalid append target')

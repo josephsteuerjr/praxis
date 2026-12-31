@@ -164,7 +164,7 @@ def _legacy_archive(store, paths):
     return archive
 
 
-def load_folds(store, paths, *, legacy_cut=False) -> set[str]:
+def load_folds(store, paths, *, legacy_cut=False, progress=None) -> set[str]:
     """Consume proof._publication_paths' compacts exactly once, in any order.
 
     Stage the publication proof's own parse in SQLite, not a second file read.
@@ -186,7 +186,9 @@ def load_folds(store, paths, *, legacy_cut=False) -> set[str]:
     if legacy_cut:
         paths = list(paths)
     historical = _legacy_archive(store,paths) if legacy_cut and paths else {}
-    for path in paths:
+    for i, path in enumerate(paths):
+        if progress:
+            progress(58 + 7 * i // len(paths), 'folds')
         if path.stem in historical:
             import hashlib
             meta,recap,digest = historical[path.stem]
@@ -201,7 +203,9 @@ def load_folds(store, paths, *, legacy_cut=False) -> set[str]:
                        (meta['id'], meta['depth'], json.dumps(meta, ensure_ascii=False), recap))
         except sqlite3.IntegrityError as exc:
             raise ValueError('forks: duplicate compact id: ' + meta['id']) from exc
-    for body, recap in db.execute('SELECT meta,recap FROM temp.pending_folds ORDER BY depth,id'):
+    for i, (body, recap) in enumerate(db.execute('SELECT meta,recap FROM temp.pending_folds ORDER BY depth,id')):
+        if progress:
+            progress(65 + 10 * i // len(paths), 'folds')
         meta = json.loads(body)
         chat = meta['chat_id']
         place = events.check_route(chat, store.resolve(chat))

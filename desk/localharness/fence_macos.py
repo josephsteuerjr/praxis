@@ -192,7 +192,7 @@ def _ensure_soft_exit_hook() -> None:
         return
     _HOOKED["soft"] = True
     try:
-        import boot
+        from localharness import boot
         boot.on_soft_exit(kill_live_children)
     except Exception:
         log.debug("сторож мягкого выхода не зацеплен — atexit всё равно снимет детей",

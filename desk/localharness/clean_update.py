@@ -173,6 +173,17 @@ def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,ref
     for row in found['agents']:
         value=copy.deepcopy(row['value']);remote=value.get('mode')=='remote'
         tree=Path(attached_data).resolve() if attached_data and row['relative']=='helene.json' else Path(row['tree']).resolve()
+        if not tree.exists() and not remote and row['relative'].startswith('agents/'):
+            # 3.9 could publish an unstarted agent with just a birth ticket.
+            # Reserve the empty home exactly as bind_program does; never seed it.
+            config=plain(row['config'])
+            birth=read(plain(config.with_name('kit-birth.json')))
+            prior=read(old/'portable-program.json').get('profiles',{})
+            if (tree==config.parent/'data' and row['relative'] not in prior
+                    and birth.get('schema')==1 and birth.get('state')=='prepared'
+                    and birth.get('source')=='agents.create' and birth.get('tree')==str(tree)
+                    and not config.with_name('kit-birth.json.claim').exists()):
+                tree.mkdir(mode=0o700)
         if tree.is_dir():
             previous_tree=tree;tree=retain(tree);data_paths.append(str(tree));data_owners.append((previous_tree,tree))
             value['tree']=str(tree)
@@ -194,11 +205,18 @@ def prepare(old,new,progress=None,*,attached_data=None,data_destination=None,ref
         value['installed']=dict(value.get('installed') or {},service=False)
         # Known data dependencies may have programme-relative paths in legacy
         # profiles. Move them only after the old owner exits, never copy models.
+        if row['relative']=='helene.json' and not (value.get('backup') or {}).get('dir') and (old/'backups').is_dir():
+            value['backup']=dict(value.get('backup') or {},dir=str(old/'backups'))
         for block,key in ((value.get('backup'),'dir'),(value.get('voice'),'tts_reference')):
             if isinstance(block,dict) and block.get(key):
                 path=Path(block[key]).expanduser()
                 path=path if path.is_absolute() else Path(row['config']).parent/path
                 if path.exists():block[key]=str(retain(path))
+                elif key=='dir':
+                    # Do not recreate the retired programme on the first backup.
+                    path=plain(path)
+                    if path.is_relative_to(old):block.pop(key)
+                    else:block[key]=str(path)
         relay=value.get('relay')
         if isinstance(relay,dict) and relay.get('executable'):
             path=Path(relay['executable']).expanduser()
@@ -349,13 +367,59 @@ def data_source(value,path):
     return plain(Path(moved['source'])/path.relative_to(moved['target'])) if moved else path
 
 
+def _peer_births(value, *, restore=False):
+    """An unstarted peer has one birth permission, not a copy per programme.
+
+    A failed trial can already have consumed it. Move the current receipt
+    back then; never replay a pre-start snapshot of its state.
+    """
+    from .essential_backup import configs, load, tree_path
+    from .private_files import write_private
+    old,new=Path(value['old']),Path(value['new'])
+    for config in configs(new):
+        if config.parent==new:continue
+        before=plain(old/config.relative_to(new))
+        source=before.with_name('kit-birth.json');target=config.with_name('kit-birth.json')
+        if restore:source,target=target,source
+        if not plain(source).is_file() and not plain(target).is_file():continue
+        selected=tree_path(config,load(plain(config)))
+        prior=tree_path(before,load(before))
+        if str(selected) not in value['note']['data_paths'] or data_source(value,selected)!=prior:
+            raise ValueError('Peer birth belongs to a different profile')
+        if restore:prior,selected=selected,prior
+        if source.is_file():
+            ticket=load(source)
+            if not restore and ticket.get('state') in ('complete','partial'):continue
+            if (ticket.get('schema')!=1 or ticket.get('source')!='agents.create'
+                    or ticket.get('tree') not in (str(prior),str(selected)) or plain(target).exists()):
+                raise ValueError('Peer birth receipt differs from the selected profile')
+            if not restore:
+                if ticket.get('state')!='prepared' or source.with_name('kit-birth.json.claim').exists():
+                    raise ValueError('Finish interrupted peer creation before the update')
+                seeds=plain(source.parent/'skills-seed')
+                for seed in [source.parent/'soul-seed.md',*seeds.glob('*.md')]:
+                    if plain(seed).is_file():
+                        write_private(plain(target.parent/seed.relative_to(source.parent)),seed.read_bytes())
+            claim=plain(source.with_name('kit-birth.json.claim'))
+            if claim.is_file():
+                destination=plain(target.with_name('kit-birth.json.claim'))
+                if destination.exists():raise ValueError('Peer birth already claimed')
+                shutil.move(wide(claim),wide(destination))
+            shutil.move(wide(source),wide(target))
+        # A retry may find the receipt renamed but its old tree still recorded.
+        ticket=load(plain(target))
+        if ticket.get('tree')==str(prior) and prior!=selected:
+            write(target,dict(ticket,tree=str(selected)))
+
+
 def relocate(old,new,value):
     """The old process has exited; rename internal state into permanent storage."""
     identity(old,new,value)
     from . import migration_lifecycle
     migration_lifecycle.quiescent(old)
     for data in dict.fromkeys([*value['note']['old_data_paths'],*value['note']['data_paths']]):
-        for relative in ('.desktop-owner.lock','memory/.control/desktop-session.lock'):
+        service='forks.service.lock' if os.name=='nt' else 'forks.service'
+        for relative in ('.desktop-owner.lock','memory/.control/desktop-session.lock','memory/.state/'+service):
             if not migration_lifecycle.owner_lease_available(Path(data)/relative):
                 raise RuntimeError('Selected data still has a writer; previous programme retained')
     from .first_start import FORMAT as FIRST_FORMAT,receipt
@@ -383,6 +447,7 @@ def relocate(old,new,value):
             shutil.move(wide(source),wide(target))
         elif not target.exists():raise ValueError('Retained data is missing from both locations')
     for row in value.get('data_pin_updates',[]):write(row['path'],row['after'])
+    _peer_births(value)
     write(new/'python-migration.json',value['note'])
     write(receipt(new),dict(intent,state='completed',completed_at=dt.datetime.now(dt.timezone.utc).isoformat()))
 
@@ -406,6 +471,7 @@ def restore(value):
         if target.exists() and not source.exists():
             source.parent.mkdir(parents=True,exist_ok=True);shutil.move(wide(target),wide(source))
     for row in value.get('data_pin_updates',[]):write(row['source_path'],row['before'])
+    _peer_births(value,restore=True)
 
 
 def startup_helper(old,new,operation):

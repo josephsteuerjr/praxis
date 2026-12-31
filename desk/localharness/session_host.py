@@ -535,6 +535,8 @@ class Host:
                 if not isinstance(command, str) or not isinstance(arguments, dict):
                     raise ValueError('Expected a desktop command and object arguments')
                 browser_program = args.get('presentation') == 'miniapp'
+                if command == 'memory_upgrade_retry' and (browser_program or args.get('observer') not in self.observers):
+                    return {'ok': False}
                 if browser_program:
                     from . import program_commands, program_presentation as phone
                     refused = phone.refusal(command, arguments)

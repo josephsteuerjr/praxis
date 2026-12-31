@@ -16,7 +16,10 @@ export interface OwnerState {
   service?: boolean;
 }
 
-export interface RunnerStartup { state: string; phase: string; elapsed: number }
+export interface RunnerStartup {
+  state: string; phase: string; elapsed: number;
+  memory_upgrade?: { state: 'running' | 'failed'; percent: number; stage: string };
+}
 export function startupWords(startup?: RunnerStartup): string {
   if (!startup || startup.state === "ready" || startup.state === "stopped") return "";
   const phases: Record<string,string> = {

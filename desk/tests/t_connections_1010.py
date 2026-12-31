@@ -144,7 +144,8 @@ class Transfer(unittest.TestCase):
         from localharness import agents
         main = {**json.loads(self.config.read_bytes()), 'code': 'tree', 'app': 'app/code.py'}
         (self.program / 'helene.json').write_text(json.dumps(main))
-        peer = agents.create(self.program, 'Secondary')
+        with mock.patch.object(Path, 'home', return_value=self.root / 'user'):
+            peer = agents.create(self.program, 'Secondary')
         cfg = agents.read_config(peer.config)
         cfg.update(code='my-code', app='my-app/channel.py', telegram=main['telegram'])
         agents._write_config(peer.config, cfg)

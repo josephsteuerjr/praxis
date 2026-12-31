@@ -33,7 +33,7 @@ def authority(value):
 def programme_snapshot(program,places):
     from .validation_read import checkpoint,digest
     checkpoint()
-    from .first_start import configurations,plain,ready,receipt
+    from .first_start import configurations,external_peer,plain,ready,receipt
     from .source_merge import inventory
     program=plain(program)
     if not ready(program,places):raise ValueError('Прежняя программа не подтверждена квитанцией')
@@ -44,7 +44,7 @@ def programme_snapshot(program,places):
     for row in configurations([program],places):
         checkpoint()
         data=Path(row['tree'])
-        if data!=places.data and not data.is_relative_to(places.data):
+        if not data.is_relative_to(places.data) and not external_peer(data,row['relative'],places):
             raise ValueError('Прежняя квитанция не соответствует расположению данных в профиле')
         config=plain(Path(row['directory'])/'helene.json')
         with config.open('rb') as stream:result['configs'][config.relative_to(program).as_posix()]=digest(stream)

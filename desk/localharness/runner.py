@@ -43,9 +43,8 @@ from pathlib import Path
 # Desktop and server supervisors launch this file directly, from the profile directory.
 _harness_dir = Path(__file__).resolve().parent
 sys.path[:0] = [str(_harness_dir), str(_harness_dir.parent)]
-from localharness import machine_words, product_notices
+from localharness import boot, machine_words, product_notices
 import body
-import boot
 import botapi
 import telegram_inputs
 import broker
@@ -158,7 +157,7 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
-def _load_tree(code_dir: Path, tree: Path, cfg: dict):
+def _load_tree(code_dir: Path, tree: Path, cfg: dict, *, upgrade=False):
     """Поднять дерево агента в этом процессе.
 
     Порядок здесь не косметический:
@@ -212,7 +211,7 @@ def _load_tree(code_dir: Path, tree: Path, cfg: dict):
         knobs['PRAXIS_CONTINUITY'] = '0'
     boot.apply_env(knobs, where="после импорта")
     try:
-        life_storage.start(code_dir, tree, cfg)
+        life_storage.start(code_dir, tree, cfg, upgrade=upgrade)
     except (RuntimeError, OSError, ValueError):
         log.exception('Life startup failed; verify the selected profile offline')
         raise SystemExit(3)
@@ -4088,6 +4087,8 @@ def _replay_unclaimed_notes(processed: Path, limit: int = 5,
 
 def main() -> None:
     global _desk, _desks, _bot, _speaker, _title, _agent_name, _tree, _deliver_unspoken, _mode, _continuity, _alarms, _forge_events, _install_root
+    from localharness import runner_startup
+    upgrade = runner_startup.take_memory_upgrade()
     parser = argparse.ArgumentParser()
     parser.add_argument("--config")
     # Репетиция обновления (25.09, K): `--check-extensions --data <папка данных>` —
@@ -4223,7 +4224,6 @@ def main() -> None:
         raise SystemExit(TREE_BUSY_EXIT_CODE)
 
     # Birth and proposal writes belong to the ONE runner holding this tree.
-    from localharness import runner_startup
     from deskd import autonomy as previous_autonomy
     previous_autonomy.preserve_previous_pause(tree)
     runner_startup.phase(tree, 'layout')
@@ -4324,7 +4324,7 @@ def main() -> None:
             os.environ[key]=value
     except Exception:
         log.exception('синтез не настроен; распознавание речи остаётся независимым')
-    agent, memory_life = _load_tree(code_dir, tree, cfg)
+    agent, memory_life = _load_tree(code_dir, tree, cfg, upgrade=upgrade)
     from localharness import fast_mode
     import importlib
     fast_mode.install(importlib.import_module('llm'), tree)

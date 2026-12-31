@@ -265,6 +265,25 @@ def digest(path):
 SERVER_ARCHES=('x86_64','aarch64')
 
 
+def _check_importer(roots, *, recover=False):
+    """The kit uses the profile's own app and core, not necessarily this window's."""
+    import ast
+    from localharness import life_storage
+    try:
+        if life_storage.check_portable(roots['data'], roots['code'], recover=recover) == 'off':
+            return
+        harness = roots['application'] / 'localharness'
+        source = ast.parse((harness / 'carry.py').read_bytes())
+        schemas = [ast.literal_eval(node.value) for node in source.body if isinstance(node, ast.Assign)
+                   for name in node.targets if isinstance(name, ast.Name) and name.id == 'LIFE_SCHEMA']
+        if schemas == [carry.LIFE_SCHEMA] and all((harness / name).is_file() for name in ('life_storage.py', 'runner.py')):
+            return
+    except (OSError, RuntimeError, SyntaxError, ValueError) as error:
+        raise TransferError('Не удалось проверить совместимость памяти Life с программой для сервера. '
+                            'Проверь память и версию программы агента перед переносом.') from error
+    raise TransferError('Программа агента не поддерживает перенос памяти Life. Сначала обнови её.')
+
+
 def make_program(root:Path,path:Path,*,arch:str='x86_64', profile_roots=None):
     allowed=('app','tree','server','requirements.txt','helene-build.json')
     sources = {name: root / name for name in allowed}
@@ -368,13 +387,17 @@ def _run(raw,config_path:Path,program:Path):
         row={}
     continuing=same_destination(row,{**raw,'fingerprint':checked['fingerprint']})
     if row and not continuing:raise TransferError('Есть незавершённый перенос на другой сервер. Сначала продолжи его: так не появится второй работающий агент')
+    from localharness.carry_scope import program_roots
+    roots = program_roots(config_path, config, program)
     if continuing:
         if row.get('version')!=expected:raise TransferError('Перенос начат другой версией приложения. Подключись к уже перенесённому серверу; его данные не заменены')
         archive=Path(row['archive'])
         if not archive.is_file() or digest(archive)!=row.get('archive_sha'):raise TransferError('Сохранённый архив переноса не найден или изменён. Сервер и местная память оставлены на месте')
+        _check_importer(roots)
     else:
         require_cold(config_path,config)
         with snapshot_custody(config_path,config):
+            _check_importer(roots, recover=True)
             archive_root=receipt_path(config_path).parent/'server-transfer-archives'/secrets.token_hex(12)
             archive_root.mkdir(parents=True,mode=0o700)
             projects=chosen_projects(config_path,raw.get('projects') or [])
@@ -384,10 +407,8 @@ def _run(raw,config_path:Path,program:Path):
             save_transfer(config_path,row)
     stage=directory+'.transfer-'+row['id']
     with tempfile.TemporaryDirectory(prefix='helene-server-kit-') as temporary:
-        from localharness.carry_scope import program_roots
         kit = Path(temporary) / 'program.tar.gz'
-        make_program(program, kit, arch=checked.get('arch') or 'x86_64',
-                     profile_roots=program_roots(config_path, config, program))
+        make_program(program, kit, arch=checked.get('arch') or 'x86_64', profile_roots=roots)
         signature=kit_signature(kit)
         if row.get('program_sha') and row['program_sha']!=signature:
             raise TransferError('Исходники программы изменились после начала переноса. Сохранённая серверная установка не заменена')

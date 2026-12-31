@@ -23,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 DESK = HERE.parent
@@ -38,7 +39,8 @@ SEED = "# Моя конституция\n\nМеня зовут {{agent}}. Я ж�
 class SoulSeed(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name) / 'program'
+        self.enterContext(patch.object(Path, 'home', return_value=Path(self.tmp.name) / 'user'))
         lay_out(self.root, {"helene.json": {
             "mode": "local", "python": "runtime/python.exe", "app": "app/deskapp.py",
             "runner": "app/localharness/runner.py", "code": "tree", "tree": "data",

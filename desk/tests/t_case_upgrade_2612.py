@@ -73,7 +73,18 @@ def test_boot_uses_loaded_protocol_not_an_installed_module(inbox, tmp_path, monk
         monkeypatch.setitem(sys.modules, name, None)
     adapter = runner.continuity.Continuity(core, Mock(), tmp_path / 'config.json', Mock())
     monkeypatch.setattr(runner, '_continuity', adapter)
-    turn = Mock()
+    # A successful Window turn now records both sides of durable run creation.
+    # A no-op mock would correctly leave the note pending, irrespective of the
+    # selected version of the unrelated work-case protocol.
+    def open_turn(source_id, *, room, inbox_turn, **kwargs):
+        assert inbox_turn and source_id.startswith('note:')
+        ctx = run_context.RunContext.create(kind='chat_turn', principal_id='unknown', scope='owner',
+            goal='chat', origin_chat_id=room, delivery_chat_id=room)
+        activation = adapter._activation
+        activation['before'](ctx)
+        activation['run_id'] = ctx.run_id
+        activation['after'](ctx)
+    turn = Mock(side_effect=open_turn)
     monkeypatch.setattr(runner, '_turn_in_window', turn)
     note = inbox / 'processed' / (STAMP + '.md')
     note.write_text('Owner chat')
@@ -83,7 +94,7 @@ def test_boot_uses_loaded_protocol_not_an_installed_module(inbox, tmp_path, monk
     Reflection(tmp_path).install(core)
     assert core.TOOL_IMPL['my_agenda']().startswith('Forge\nReflection:')
     assert not json.loads(core.TOOL_IMPL['my_agenda'](view='work'))['ok']
-    current = SimpleNamespace(kind='task_window', work_id='case-1234abcd', delivery_chat_id=None)
+    current = SimpleNamespace(kind='task_window', work_id='case-1234abcd', delivery_chat_id=None, goal='legacy')
     assert runner._drain_owner_inputs(current, [])[0] == []
 
     # A legacy task slug can start with case- too. Keep its normal authority

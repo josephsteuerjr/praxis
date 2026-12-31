@@ -285,6 +285,21 @@ def _data_allowed(path,places):
     return path==places.data.resolve() or any(path!=base.resolve() and path.is_relative_to(base.resolve()) for base in (*places.appdata,*places.program_files))
 
 
+def external_peer(tree,relative,places):
+    # A configured sibling is not a legacy source to merge into the primary.
+    from .portable_profile import peer_root
+    if not relative.startswith('agents/'):
+        return False
+    if tree.parent.parent == peer_root(places.data).resolve():
+        return True
+    # Existing clean handoffs retain the old agents/<id>/data suffix.
+    import re
+    home = tree.parents[2] if len(tree.parents) >= 3 else None
+    return bool(home and home.parent == places.data.resolve().parent
+                and re.fullmatch('retained-[a-f0-9]{32}', home.name)
+                and tree == home / Path(relative).parent / 'data')
+
+
 def configurations(roots,places):
     result=[]
     for root in roots:
@@ -294,7 +309,7 @@ def configurations(roots,places):
             value=load(plain(config))
             if value.get('mode','local')!='local':continue
             tree=Path(value.get('tree') or 'data');tree=plain(tree if tree.is_absolute() else config.parent/tree)
-            if tree.is_dir() and not _data_allowed(tree,places):
+            if tree.is_dir() and not _data_allowed(tree,places) and not external_peer(tree,config.relative_to(root).as_posix(),places):
                 raise NativeValueError('first_old_external', 'Старая копия хранит данные вне AppData/Program Files: '+str(tree)+'. Сначала перенеси эту папку в разрешённое место.', path=str(tree))
             code=Path(value.get('code') or 'tree');code=plain(code if code.is_absolute() else config.parent/code)
             mixed=tree==root or tree==code or ((tree/'agent.py').is_file() and (tree/'llm.py').is_file())
@@ -520,7 +535,7 @@ def _bind(config,old,root,data):
     return value
 
 
-def _move(source,target):
+def _move(source,target,*,strict=False):
     """Rename on the same volume; cross-volume copies verify each file first."""
     source,target=plain(source),plain(target)
     if source==target:return
@@ -561,12 +576,16 @@ def _move(source,target):
         unlink_regular(source)
         return
     target.mkdir(parents=True,exist_ok=True)
+    if strict:
+        # An empty active epoch is a required part of the SQL profile.
+        for relative in directories:plain(target/relative).mkdir(parents=True,exist_ok=True)
     def digest_data(path):
         with open_file(path,target) as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
     def location(relative,expected):
         out=target/relative;plain(out.parent).mkdir(parents=True,exist_ok=True)
         if os.path.lexists(out):
             if digest_data(out)==expected:return out,True
+            if strict:raise ValueError('Different data already exists at the profile destination')
             out=target/'recovered'/hashlib.sha256(str(source).encode()).hexdigest()[:16]/relative
             plain(out.parent).mkdir(parents=True,exist_ok=True)
             if os.path.lexists(out):
@@ -884,13 +903,15 @@ def sweep_legacy(root,*,places=None,backend=None,progress=None):
     with backend.exclusive(target):
         if not target.is_dir() or not agent_exists(target):raise NativeValueError('first_prepared_data', 'В профиле не найдены данные подготовленного агента')
         active=configurations([root],places)
-        if any(Path(row['tree'])!=target and not Path(row['tree']).is_relative_to(target) for row in active):
+        if any(not Path(row['tree']).is_relative_to(target) and not external_peer(Path(row['tree']),row['relative'],places) for row in active):
             raise NativeValueError('first_profile_location', 'Данные подготовленной программы должны находиться в профиле')
         plan=legacy_plan(root,places,backend)
         backend.excluded=plan['protected']
         backend.process_excluded=[root]
         roots=[*plan['old_roots'],*[p for p in plan['siblings'] if p.is_dir() and not linked(p)]]
         configs=configurations(roots,places)
+        if any(external_peer(Path(row['tree']),row['relative'],places) for row in configs):
+            raise NativeValueError('first_profile_location', 'Unclaimed external agent; keep the previous programme')
         sources=data_sources(plan['old_roots'],configs,places)
         from .life_storage import check_consolidation
         check_consolidation(sources,target,root)
@@ -955,23 +976,25 @@ def prepare(root,*,places=None,backend=None,progress=None):
         from . import clean_update
         owner=load(target/'memory/.control/desktop-session.json') if (target/'memory/.control/desktop-session.json').is_file() else {}
         previous=owner.get('program')
+        def handoff(old):
+            clean_update.roots(old,root)
+            value=clean_update.prepare(old,root,attached_data=target)
+            value['note']['app_retirement']=True
+            from .python_source_updater import prepared_install_path
+            from .package_notice import write as write_note
+            write_note(prepared_install_path(root),value);write_note(root/'python-migration.json',value['note'])
+            report({'stage':'stopping','label':'Завершаем прежнюю Hélène'})
+            backend.stop([old],[target]);backend.assert_quiet([old],[target])
+            clean_update.relocate(old,root,value)
+            report({'stage':'completed','label':'Готово'})
+            return {'state':'completed','data':str(target),'agent':True,'clean_switch':True}
         if previous and agent_exists(target):
             old=plain(previous)
             if old!=root and (old/'python-app.json').is_file() and (old/'helene.json').is_file():
                 config=load(old/'helene.json');data=Path(config.get('tree') or 'data')
                 data=plain(data if data.is_absolute() else old/data)
                 if data==target:
-                    clean_update.roots(old,root)
-                    value=clean_update.prepare(old,root,attached_data=target)
-                    value['note']['app_retirement']=True
-                    from .python_source_updater import prepared_install_path
-                    from .package_notice import write as write_note
-                    write_note(prepared_install_path(root),value);write_note(root/'python-migration.json',value['note'])
-                    report({'stage':'stopping','label':'Завершаем прежнюю Hélène'})
-                    backend.stop([old],[target]);backend.assert_quiet([old],[target])
-                    clean_update.relocate(old,root,value)
-                    report({'stage':'completed','label':'Готово'})
-                    return {'state':'completed','data':str(target),'agent':True,'clean_switch':True}
+                    return handoff(old)
         required=('runtime/python.exe','app/python_app.py','app/deskapp.py','app/windows_start.py',
                   'app/resources/first-start.html','tree/agent.py','tree/llm.py','python-app.json')
         if any(not (root/name).is_file() for name in required):
@@ -983,6 +1006,19 @@ def prepare(root,*,places=None,backend=None,progress=None):
         # may live on Desktop or elsewhere; its receipt still protects its
         # programme and supplies current settings without any directory scan.
         configs=configurations(all_roots,places)
+        # A cold Carry import omits the previous session descriptor. Never
+        # retire a second agent's only config and birth seed in a single-home
+        # legacy sweep. The one receipted installation can hand off its roster.
+        peers = {Path(r['program']) for r in configs if external_peer(Path(r['tree']),r['relative'],places)}
+        if peers:
+            if (not previous and len(retained)==1 and peers==set(retained) and not old_roots
+                    and all(not linked(p) and p.is_file() for p in siblings)
+                    and not (root/'helene.json').exists() and not receipt(root).exists()
+                    and agent_exists(target) and (retained[0]/'python-app.json').is_file()
+                    and any(Path(r['program'])==retained[0] and r['relative']=='helene.json'
+                            and Path(r['tree'])==target for r in configs)):
+                return handoff(retained[0])
+            raise NativeValueError('first_profile_location', 'Unclaimed external agent; keep the previous programme')
         def priority(row):
             program=Path(row['program'])
             stamp=load(receipt(program)).get('completed_at','') if program in retained else ''

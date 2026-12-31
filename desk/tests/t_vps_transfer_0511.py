@@ -24,6 +24,29 @@ if os.name!='nt':import transfer_recover
 
 
 class Admission(unittest.TestCase):
+    def test_stopped_server_still_needs_an_importer_for_the_profiles_memory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            roots = {'data': root/'data', 'code': root/'tree', 'application': root/'app'}
+            state = root/'data/memory/.state'
+            state.mkdir(parents=True)
+            harness = root/'app/localharness'
+            harness.mkdir(parents=True)
+            (root/'tree').mkdir()
+            (root/'tree/forks_service.py').touch()
+            (harness/'runner.py').touch()
+            (harness/'life_storage.py').touch()
+            (harness/'carry.py').write_text('SCHEMA = "helene.carry.v1"')
+            transfer._check_importer(roots)  # pre-Life archive
+            (state/'forks.mode').write_bytes(b'legacy\n')
+            with self.assertRaises(transfer.TransferError):
+                transfer._check_importer(roots)
+            (harness/'carry.py').write_text('LIFE_SCHEMA = ' + repr(carry.LIFE_SCHEMA))
+            transfer._check_importer(roots)
+            (state/'forks.mode').write_bytes(b'active\n')  # projection missing
+            with self.assertRaises(transfer.TransferError):
+                transfer._check_importer(roots)
+
     def test_restarting_container_is_a_failure_even_while_owner_stop_is_preserved(self):
         self.assertTrue(updater.doomed({'owner_stopped':True},{'restarting':True,'restart_count':3}))
     def test_only_cold_transfer_carries_menu_lease_and_never_ephemeral_readiness(self):
@@ -150,6 +173,22 @@ class ImportRecovery(unittest.TestCase):
         self.assertEqual((self.root/'data/baseline.txt').read_text(),'old local data')
         self.archive.write_bytes(b'changed after failure')
         with self.assertRaisesRegex(ValueError,'another archive'):import_agent.install(self.root,self.archive)
+
+    def test_missing_reader_blocks_life_before_first_rename(self):
+        from localharness import carry_inventory
+        (self.root/'tree/forks_service.py').touch()
+        with zipfile.ZipFile(self.archive, 'w') as archive:
+            archive.writestr('helene-carry.json', json.dumps({'schema': carry.LIFE_SCHEMA, 'life': 'legacy'}))
+            archive.writestr('helene.json', '{}')
+            archive.writestr('data/memory/.state/forks.mode', b'legacy\n')
+            carry_inventory.seal(archive)
+        with self.assertRaisesRegex(RuntimeError, 'Life'):
+            import_agent.install(self.root, self.archive)
+        self.assertEqual((self.root/'data/baseline.txt').read_text(), 'old local data')
+        self.assertEqual(json.loads((self.root/'.transfer-import/state.json').read_text())['phase'], 'preparing')
+        (self.root/'app/localharness').mkdir()
+        (self.root/'app/localharness/life_storage.py').touch()
+        self.assertTrue(import_agent.install(self.root, self.archive)['stopped'])
 
 
 @unittest.skipIf(os.name=='nt','root-side retirement uses the Linux installer flock')

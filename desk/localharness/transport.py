@@ -626,14 +626,18 @@ class Desk:
             message_id = self.deliver_once(body, key=source_id or ('window:' + uuid.uuid4().hex))
             self.sent.append(body)
             return f'Отправлено → {label or self.title} (окно Frame, id {message_id})'
+        # A media caption and its Life mirror are the same delivery, even
+        # when only the flat archive remains in the current Window tail.
+        if not system and not source_id:
+            source_id = 'deliver-' + uuid.uuid4().hex
         self.archive(body, outgoing=True, now=now, system=system, kind=kind,
-                     source_id=(source_id if system and str(source_id).startswith('note:')
-                                and (display_notice or {}).get('kind') == 'turn_incomplete' else ''),
+                     source_id=(source_id if not system or (str(source_id).startswith('note:')
+                                and (display_notice or {}).get('kind') == 'turn_incomplete') else ''),
                      media_path=media_path, media_kind=media_kind,display_notice=display_notice)
         if system:
             return f"Показано в окне → {label or self.title} (плашка продукта)"
         self.life(body, direction="out", actor=self.agent_name,
-                  source_id=source_id or f"deliver-{int(time.time() * 1000)}", now=now)
+                  source_id=source_id, now=now)
         self.sent.append(body)
         # Канал назван в расписке НЕ для красоты: когда транспортов стало два, а
         # адресат один и тот же человек, безадресное «Отправила → владелец» позволило
@@ -935,9 +939,10 @@ def install(agent_mod, desks: Desks) -> None:
                 message_id = desk.deliver_once(note, key=key, media_path=rel, media_kind=kind)
                 desk.sent.append(note)
                 return f"Отправлено → {desks.speaker} (окно Hélène, вложение {src.name}, id {message_id})"
-            desk.archive(note, outgoing=True, media_path=rel, media_kind=kind)
+            source_id = 'file-' + uuid.uuid4().hex
+            desk.archive(note, outgoing=True, media_path=rel, media_kind=kind, source_id=source_id)
             desk.life(note or f"[вложение: {src.name}]", direction="out", actor=desk.agent_name,
-                      source_id=f"file-{int(time.time() * 1000)}")
+                      source_id=source_id)
             desk.sent.append(note)
             return f"Отправлено → {desks.speaker} (окно Hélène, вложение {src.name})"
         return _deliver(desk, note, label=desks.speaker)
