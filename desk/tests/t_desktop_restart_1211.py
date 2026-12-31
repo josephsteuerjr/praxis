@@ -9,6 +9,29 @@ from localharness.python_platform import desktop_argv
 
 
 class Restart(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows CRT')
+    def test_reentry_delivers_downloads_path_as_one_argument(self):
+        import json, subprocess, time
+        with tempfile.TemporaryDirectory(prefix='Helene 4.0.0 ') as tmp:
+            root = Path(tmp)/'Helene'
+            script = root/'app/python_app.py'
+            script.parent.mkdir(parents=True)
+            script.write_text('import sys, json, pathlib\n'
+                              'p=pathlib.Path(__file__).with_suffix(".tmp")\n'
+                              'p.write_text(json.dumps(sys.argv)); p.rename(p.with_suffix(".json"))\n')
+            args = ['--root', str(root), '--agent', 'peer']
+            # Use this interpreter, not an installed app. _wexecv can report
+            # success before the replacement has even opened the script.
+            code = ('import sys; sys.path.insert(0,sys.argv[1]); '
+                    'from localharness import python_platform as p; original=p.desktop_argv; '
+                    'p.desktop_argv=lambda r,a: [sys.executable,*original(r,a)[1:]]; '
+                    'import python_app; python_app.exec_desktop(sys.argv[2],sys.argv[3:])')
+            subprocess.run([sys.executable,'-B','-c',code,str(DESK),str(root),*args], check=True, timeout=15)
+            result = script.with_suffix('.json')
+            deadline = time.monotonic()+10
+            while not result.exists() and time.monotonic()<deadline:time.sleep(.02)
+            self.assertEqual(json.loads(result.read_bytes()), [str(script), *args])
+
     def test_windows_gui_reentry_never_uses_console_interpreter(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(sys,'platform','win32'):
             root=Path(tmp)

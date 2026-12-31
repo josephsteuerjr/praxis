@@ -561,6 +561,11 @@ class Host:
             for tree in {self.control_tree, *(row.tree for row in agents.roster(self.root))}:
                 job = jobs.status(tree)
                 if job.get('program') == str(self.root) and job.get('state') in jobs.ACTIVE | {'admitting'}:
+                    # A suspended download with no writer cannot resume on this
+                    # watcher by itself. Leave its receipt for the next window.
+                    if (job['state'] in ('attention', 'paused') and jobs.download_only(job)
+                            and not jobs.producers_pending(job)[0]):
+                        continue
                     return False
             self.stop.set()
             self.owner.stop.set()  # the watcher cannot pick up work after this decision

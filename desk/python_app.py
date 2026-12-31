@@ -45,6 +45,17 @@ def startup_log(root):
         from localharness.desktop_layout import state
         return state(root)/'startup-error.log'
 
+def exec_desktop(program, arguments):
+    """The Windows CRT joins argv with spaces without quoting the parts."""
+    from localharness.python_platform import desktop_argv
+    command = desktop_argv(program, arguments)
+    executable = command[0]
+    if os.name == 'nt':
+        from subprocess import list2cmdline
+        command = [list2cmdline([part]) for part in command]
+    os.execv(executable, command)
+
+
 def recover_before_imports(argv):
     """The startup consumer repairs an interrupted overlay before body imports."""
     if '--panic' in argv:return False  # Stop never waits for update recovery
@@ -56,9 +67,7 @@ def recover_before_imports(argv):
     from localharness.python_source_updater import recover_startup
     root=known.root.resolve()
     if not recover_startup(root,known.migration):return False
-    from localharness.python_platform import desktop_argv
-    command=desktop_argv(root,argv)
-    os.execv(command[0],command)
+    exec_desktop(root,argv)
     return True
 
 
@@ -1196,9 +1205,7 @@ def _main(argv=None):
             arguments.extend(['--agent', selected])
         arguments.extend(['--launch-intent', 'manual'])
         if app.migration_wizard:arguments.append('--migration-wizard')
-        from localharness.python_platform import desktop_argv
-        command=desktop_argv(root,arguments)
-        os.execv(command[0],command)
+        exec_desktop(root,arguments)
     return 0
 
 

@@ -345,7 +345,7 @@ def _quiescent(slot):
         time.sleep(.15)
 
 
-def _idle(slot, trees, stack, program, desktop):
+def _idle(slot, trees, stack, program, desktop, *, primary=None):
     from .boot import dead_local_owner, tree_lock_path
     from .profile_move import check_peer_move
     _quiescent(slot)
@@ -366,8 +366,15 @@ def _idle(slot, trees, stack, program, desktop):
                          'memory/.state/server-transfer.lock', 'memory/.state/' + service):
             if not migration_lifecycle.owner_lease_available(plain(tree / relative)):
                 raise ValueError('The previous profile is still in use')
-        from .desktop_update_request import supersede_inactive_legacy
-        supersede_inactive_legacy(tree)
+        from . import desktop_update_request as jobs
+        # desktop_prior supplies the *verified old programme* instead of a
+        # private generation slot. Reconcile it before copying/moving peers.
+        ordinary = slot if primary is not None else None
+        jobs.supersede_inactive_legacy(tree, ordinary_program=ordinary, primary=primary)
+        if ordinary:
+            prior = jobs.status(tree)
+            if prior.get('program') == str(ordinary) and prior.get('state') in jobs.ACTIVE:
+                raise ValueError('Close the previous updater and finish its pending work before importing')
         check_peer_move(program, desktop, tree)
 
 

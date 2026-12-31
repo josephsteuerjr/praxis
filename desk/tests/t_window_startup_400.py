@@ -245,6 +245,25 @@ class WindowStartup(unittest.TestCase):
             self.assertTrue(latch.is_file())
             self.assertFalse(session.ensure_available(self.b))
 
+    def test_suspended_download_without_writer_does_not_pin_failed_window(self):
+        for state in ('attention', 'paused'):
+            with self.subTest(state=state):
+                client = self.attach()
+                job = dict(state=state, phase='downloading', kind='download', program=str(self.a),
+                           paused_from='running', execution_owner={'pid':os.getpid()})
+                write(jobs.path(self.tree), job)
+                with self.host.lock:
+                    observers = dict(self.host.observers)
+                    self.host.observers.clear()
+                    self.assertFalse(self.host._rollback_window())  # unknown birth
+                    self.host.observers.update(observers)
+                job['execution_owner']['birth'] = -1
+                write(jobs.path(self.tree), job)
+                client.close()
+                self.assertEqual(self.process_state(self.host.descriptor), 'absent')
+                self.assertEqual(jobs.status(self.tree)['state'], state)
+                jobs.path(self.tree).unlink()
+
     def test_hold_stop_busy_and_other_observer_birth(self):
         client = self.attach()
         host = self.host

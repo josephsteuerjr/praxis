@@ -173,10 +173,12 @@ def update_progress(owner):
             if current is not None:
                 value = {**value, 'source_update': current}
         except (OSError,ValueError,KeyError,TypeError):pass
-    if not value:
-        if job.get('state') != 'none':
-            return {'id':job['id'],'stage':job.get('phase',job['state']),
-                    'label':'Обновление · '+job['state'],'error':job.get('error','')}
+    if job.get('state') != 'none' and (not value or value.get('id') == job['id']):
+        # A previous installation's last phase is historical, not a live
+        # progress report. Its actions are not bound to this installation.
+        return {'id':job['id'], 'stage':job['state'], 'job_state':job['state'],
+                'can_cancel':False, 'can_resume':False, 'can_reset':False,
+                'label':'Обновление · '+job['state'],'error':job.get('error','')}
     return value
 
 

@@ -22,7 +22,7 @@ from .private_files import write_private
 from .windows_paths import Path, wide
 
 
-def _previous(program, profile, data):
+def _previous(program, profile, data, *, discarded=False):
     """Use the selected session, or a unique path-bound Exit when it is absent."""
     control = plain(data / 'memory/.control')
     if not control.is_dir():
@@ -42,6 +42,8 @@ def _previous(program, profile, data):
             return None
         if exit_path and session_exit.profile_path(old, data) != exit_path:
             return None
+        if discarded:
+            return old if not old.exists() else None
         meta = read(plain(old / 'python-app.json'))
         if (meta.get('format') != 'helene-python-app.v1' or meta.get('server')
                 or meta.get('version') not in ('3.9.0', '3.10.0')
@@ -64,6 +66,7 @@ def _previous(program, profile, data):
                 raise ValueError('Close the previous Hélène before importing its desktop')
             return candidate(owner)  # never fall back to a still older Exit
         return None
+    if discarded:return None  # only the selected session, never a historical Exit
     found = set()
     for path in control.glob('programme-exit-*.json'):
         item = read(plain(path))
@@ -210,6 +213,15 @@ def adopt(program, profile, *, stopped=None):
     if old is None:
         if read(plain(data / 'memory/.state/server-transfer.json')).get('phase') == 'returned-retired':
             raise ValueError('Restore the previous Hélène folder to reconnect the agent returned from the server')
+        # A refused clean handoff can outlive the sender's extraction. Only
+        # reconcile that exact job; do not recreate or import the missing ZIP.
+        from . import desktop_update_request as jobs
+        job = jobs.status(data)
+        if job.get('state') in jobs.ACTIVE and job.get('from_version') in ('3.9.0','3.10.0'):
+            discarded = _previous(program, profile, data, discarded=True)
+            if discarded and str(discarded) == job.get('program'):
+                with ExitStack() as stack:
+                    legacy._idle(discarded, [data], stack, program, desktop, primary=data)
         return False
     status = nullcontext() if '--prepare-only' in sys.argv else desktop_status.show('profile')
     with status, ExitStack() as stack:
@@ -219,7 +231,7 @@ def adopt(program, profile, *, stopped=None):
             stack.enter_context(transaction(path, timeout_sec=0))
         plan = _plan(program, old, desktop, configs)
         copies, edits, trees, embedded = plan
-        legacy._idle(old, sorted(trees | {data}), stack, program, desktop)
+        legacy._idle(old, [data, *sorted(trees - {data})], stack, program, desktop, primary=data)
         scratch = plain(profile / 'agents')  # excluded from legacy POSIX primary git
         scratch.mkdir(mode=0o700, exist_ok=True)
         temp = stack.enter_context(tempfile.TemporaryDirectory(prefix='.desktop-prior-', dir=scratch))

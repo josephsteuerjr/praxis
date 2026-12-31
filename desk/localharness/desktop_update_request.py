@@ -146,7 +146,55 @@ def _legacy_plan(value, program, staging, operation):
     return {} if value.get('source_mode')=='clean' else archived('code-transition-plan.json')
 
 
-def producers_pending(value, *, previous_tree=None, current_tree=None):
+def _ordinary_plan(value, program, staging, operation):
+    """3.x wrote bindings and plans inside the extraction, not the 4.x profile."""
+    from . import program_state
+    from .first_start import plain
+    new = plain(staging/'Helene')
+    if value.get('source_mode') == 'clean':
+        # No source workers in this mode. A published wrapper is not a
+        # temporary stage; its name alone cannot identify the old operation.
+        proof = read(plain(new/'.helene/portable-stage/binding.json'))
+        if (not new.exists() and _pre_helper(value) and value.get('phase') == 'preparing'
+                and staging.parent == program_state._release_parent(program)
+                and program_state._WRAPPER.fullmatch(staging.name)):
+            # The user discarded a refused clean extraction. No source worker
+            # can exist here; neither recreate the wrapper nor touch a sibling.
+            return {}
+        if (staging.parent == program_state._release_parent(program)
+                and program_state._WRAPPER.fullmatch(staging.name) and new.is_dir()
+                and proof == program_state._binding(program, staging, operation)):
+            return {}
+        if value.get('release_move'):
+            from .legacy_desktop import _unbound_move
+            if _unbound_move(program, staging, value):return {}
+        return None
+    if (value.get('source_mode') != 'preserve'
+            or staging.name not in ('Helene-update-'+operation, '.helene-update-'+operation)
+            or not program_state.temporary_stage(program, staging)):
+        return None
+    if value.get('phase') == 'staged' and not value.get('helper'):return {}
+    reference = read(plain(new/'.helene/incoming-job.json'))
+    record = read(plain(new/'code-transition-plan.json'))
+    if (reference != {'id':value['id'], 'path':str(path(value['tree']).resolve()),
+                      'program':str(program), 'incoming':str(new)}
+            or record.get('format') != 'helene-code-plan.v1' or record.get('old') != str(program)
+            or not record.get('plans')):return None
+    from . import direct_update
+    from .app_migration import discover
+    roots = {Path(row['tree'])/'memory/.source-updates' for row in discover(program)['agents']}
+    directories = [plain(row['directory']) for row in record['plans']]
+    if any(d.parent not in roots or not re.fullmatch('[a-f0-9]{64}', d.name) for d in directories):return None
+    if record.get('direct_update') == direct_update.FORMAT and len(directories) > 1:
+        # A direct composition admits just the leader's pipeline.
+        group = direct_update.group(directories[0])
+        if (not group or group.get('program') != str(new)
+                or [row['directory'] for row in group['members']] != list(map(str, directories))):return None
+        return dict(record, plans=record['plans'][:1])
+    return record
+
+
+def producers_pending(value, *, previous_tree=None, current_tree=None, ordinary=False):
     """Current-job custody only; a failed observation is never terminal."""
     from .session_host import process_state
     def moved(raw):
@@ -165,10 +213,13 @@ def producers_pending(value, *, previous_tree=None, current_tree=None):
     if value.get('staging'):
         staging=Path(value['staging']);program=Path(value['program'])
         from .program_state import staging_belongs,operation_root
-        incoming_owned=_incoming_stage_owned(value,staging)
+        incoming_owned=not ordinary and _incoming_stage_owned(value,staging)
         operation=('recovery-' if value.get('operation')=='restore_upstream' else '')+str(value.get('id') or '')
         retired=(value.get('from_version')=='3.10.0' and '.praxis-desktop' in program.parts and not program.exists())
-        if retired or (not incoming_owned and not staging_belongs(program,staging,operation=operation)):
+        if ordinary:
+            record=_ordinary_plan(value,program,staging,operation)
+            if record is None:return True,{**observations,'staging':'identity-unknown'}
+        elif retired or (not incoming_owned and not staging_belongs(program,staging,operation=operation)):
             record=_legacy_plan(value,program,staging,operation)
             if record is None:return True,{**observations,'staging':'identity-unknown'}
         else:
@@ -178,6 +229,11 @@ def producers_pending(value, *, previous_tree=None, current_tree=None):
             directory=moved(row['directory'])
             operation=read(directory/'pipeline.json')
             producer=read(directory/'coordinator-process.json')
+            if ordinary and (operation.get('id')!=directory.name or operation.get('program')!=str(program)
+                    or operation.get('tree')!=str(directory.parents[2])
+                    or (not producer and ((directory/'coordinator-process.json').exists()
+                            or (operation.get('coordinator') or {}).get('kind')=='incoming-update-runtime.v1'))):
+                return True,{**observations,'pipeline':'identity-unknown'}
             if producer:
                 observed=process_state(producer);observations[directory.name]=observed
                 if observed not in ('absent','changed'):return True,observations
@@ -200,23 +256,55 @@ def producers_pending(value, *, previous_tree=None, current_tree=None):
     return False,observations
 
 
-def _legacy_observation(value, tree, previous_tree=None, *, sender=None):
+def _legacy_observation(value, tree, previous_tree=None, *, sender=None, ordinary=False, primary=None):
     from . import session_host
     observed={key:session_host.process_state(value[key]) for key in ('admission','execution_owner','helper')
               if value.get(key)}
-    if not observed:return None
+    if not observed:
+        if not (ordinary and value.get('phase') == 'requested' and _pre_helper(value)):
+            return None
+        # An agent's confirmed request can precede the watcher's first tick.
+        # No worker was admitted. Recheck the selected owner under launch lock.
+        if primary is None or not _dead_session(Path(value['program']), primary):return None
+        return {'session': 'retired'}  # no staging, helper or admitted transfer
     for key,state in observed.items():
         if state in ('absent','changed'):continue
         if (state!='alive' or not sender or key=='helper'
                 or any(sender.get(k)!=value[key].get(k) for k in ('pid','birth'))):return None
     if value.get('superseded_phase',value.get('phase'))=='unpacking' and not value.get('helper'):
         return observed  # no incoming process or coordinator yet; ZIP can be partial
-    pending,others=producers_pending(value,previous_tree=previous_tree,current_tree=tree)
+    pending,others=producers_pending(value,previous_tree=previous_tree,current_tree=tree,ordinary=ordinary)
     return None if pending else {**observed,**others}
 
 
-def supersede_inactive_legacy(tree, *, previous_tree=None):
-    """Close abandoned 3.10 admissions, not the bridge currently importing.
+def _dead_session(program, tree):
+    # Under desktop-session-launch, recheck the selected dead owner, not a
+    # path from update history. No missing preserve plan is evidence of exit.
+    from . import session_host
+    from .first_start import plain
+    from .update_supersession import _producer
+    session = read(plain(tree/'memory/.control/desktop-session.json'))
+    return (session.get('format') == session_host.FORMAT and session.get('program') == str(program)
+            and session.get('tree') == str(tree) and _producer(session)
+            and session_host.process_state(session) in ('absent','changed'))
+
+
+def _pre_helper(job):
+    if any(job.get(k) for k in ('helper','result','operation','release_move')):return False
+    if job.get('phase') in ('requested','downloading','downloaded'):
+        return not job.get('staging')
+    return (job.get('source_mode') == 'clean' and
+            (job.get('phase') == 'unpacking' or
+             (job.get('phase') == 'preparing' and job.get('state') == 'attention')))
+
+
+def _ordinary_origin(program, tree, prior):
+    if program.exists():return read(program/'python-app.json').get('version') == prior['from_version']
+    return _pre_helper(prior) and _dead_session(program, tree)
+
+
+def supersede_inactive_legacy(tree, *, previous_tree=None, ordinary_program=None, primary=None):
+    """Close abandoned legacy admissions, not the bridge currently importing.
 
     A manual 4.0 launch can follow a crashed handoff. A stale active pointer
     would block a peer relocation and all later updates of this profile.
@@ -225,9 +313,22 @@ def supersede_inactive_legacy(tree, *, previous_tree=None):
     from . import desktop_layout, profile_move
     tree=Path(tree).resolve()
     prior=status(tree)
-    if prior.get('state') not in ACTIVE or prior.get('from_version')!='3.10.0':return
+    if prior.get('state') not in ACTIVE or prior.get('from_version') not in ('3.9.0','3.10.0'):return
     program=Path(prior.get('program') or '.')
     base=desktop_layout.home().parent/'.praxis-desktop'
+    ordinary=ordinary_program is not None
+    if ordinary:
+        # Only desktop_prior's locked, selected installation, never a path
+        # inferred from a carried job or a launch from a different folder.
+        from .update_supersession import _producer
+        from .python_source_updater import active_update
+        if (prior.get('program')!=str(ordinary_program) or prior.get('legacy_tree')
+                or not _ordinary_origin(program,tree,prior)
+                or prior.get('kind') not in (None,'install','download') or active_update(program).exists()
+                or (prior.get('phase') not in ('requested','downloaded') and not prior.get('execution_owner'))
+                or (prior.get('phase') not in ('requested','downloading','downloaded') and not prior.get('staging'))
+                or any(k in prior and not _producer(prior[k]) for k in ('admission','execution_owner','helper'))):return
+    elif prior.get('from_version')!='3.10.0' or not program.is_relative_to(base):return
     if prior.get('legacy_tree'):
         source=Path(prior['legacy_tree'])
         folder=desktop_layout.home()/'desktop'
@@ -237,15 +338,14 @@ def supersede_inactive_legacy(tree, *, previous_tree=None):
         if (not peer or tree!=peer/'data') and (not returned or tree!=returned/'roots/data'):return
         previous_tree=source
     elif prior.get('tree')!=str(previous_tree or tree):return
-    if (not program.is_relative_to(base)
-            or prior.get('format')!='helene-desktop-update-request.v2'
+    if (prior.get('format')!='helene-desktop-update-request.v2'
             or not re.fullmatch('[0-9a-f]{32}',prior.get('id',''))):return
     with transaction(path(tree)):
         if status(tree)!=prior:return
-        observed=_legacy_observation(prior,tree,previous_tree)
+        observed=_legacy_observation(prior,tree,previous_tree,ordinary=ordinary,primary=primary)
         if not observed or status(tree)!=prior:return
         _save(tree,dict(prior,state='superseded',phase='superseded',superseded_phase=prior.get('phase'),
-              superseded_reason='Previous desktop retired; no result or review accepted',
+              superseded_reason='Previous desktop replaced; no result or review accepted',
               producer_states=observed))
 
 
