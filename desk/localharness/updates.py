@@ -425,6 +425,12 @@ def report_note(receipt: dict, *, owner: str | None = None, agent=None) -> str:
                         else _words(agent, 'native.updates.55e9580f2dda', 'прежняя версия проверки НЕ прошла')))
     if state == "done":
         lines += _code_lines(receipt,agent=agent)
+        language = _language(agent)
+        target = package_notice.version(receipt.get('to_version'))
+        if target and language and not receipt.get('desktop'):
+            key = 'native.updates.server.' + target
+            if key in language.catalog(language.language()):
+                lines.append(language.text(key))
         lines.append(_words(agent, 'native.updates.e02fa9aff734', 'Осмотри новую версию: проверь доступные руки, память и совместимость со своими правками. Обновление не ждёт твоей приёмки; о проблемах сообщи владельцу.'))
     chat = str((receipt.get("plan") or {}).get("chat") or "")
     confirmed = receipt.get("confirmed") or {}

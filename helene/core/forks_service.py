@@ -30,6 +30,7 @@ from forks_io import acquire, sync_file
 _LOCAL = threading.local()
 _BOUND_ACCOUNT = ''
 DESKTOP_UPGRADE = 1
+DESKTOP_SWITCH = 1
 
 
 def bind_account(account):
@@ -555,11 +556,54 @@ def _legacy(root, store, source):
 
 def maintain(action, *, progress=None, prepare=None, before_switch=None):
     """Run one offline transition. Never switch on an implicit rebuild."""
+    root = _root()
+    with _lease(root, offline=True) as lease:
+        return _maintain_locked(root, lease, action, progress=progress, prepare=prepare,
+                                before_switch=before_switch)
+
+
+def desktop_switch(target, *, backup, before_switch):
+    """One exclusive Life lease across the private snapshot, cut and re-open.
+
+    No automatic repair. Only a *file* reader can authorize deriving a new
+    projection; an interrupted rollback still requires the offline operator.
+    """
+    import forks_dated
+    root = _root()
+    with _lease(root, offline=True) as lease:
+        mode = _mode(root)
+        _drained(root)
+        if target == 'legacy' and mode == 'active':
+            _active_epoch(root)
+            backup(root)
+            _maintain_locked(root, lease, 'rollback')
+            forks_dated.file_receipt(root)
+        elif target == 'active' and mode in ('off', 'legacy'):
+            if mode == 'legacy':
+                # The file reader can have appended since rollback. Never
+                # probe by activating its stale, possibly absent predecessor.
+                if not os.fstat(lease.fileno()).st_size:
+                    raise RuntimeError('Incomplete Life enrollment; finish offline first')
+                forks_dated.file_receipt(root)
+                backup(root)
+                _maintain_locked(root, lease, 'rebuild', before_switch=before_switch)
+            else:
+                # First enrollment uses the same crash-safe witnesses as boot.
+                _maintain_locked(root, lease, 'enable', prepare=backup,
+                                 progress=lambda *_: None, before_switch=before_switch)
+        else:
+            raise RuntimeError('Life mode changed or unavailable')
+        result = _maintain_locked(root, lease, 'verify')
+        if result['mode'] != target or not result['verified']:
+            raise RuntimeError('Life switch not verified')
+        return result
+
+
+def _maintain_locked(root, lease, action, *, progress=None, prepare=None, before_switch=None):
     import forks_dated
     import forks_runtime as fr
-    root = _root()
     marker = root / '.state' / 'forks.mode'
-    with _lease(root, offline=True) as lease, _opening(root):
+    with _opening(root):
         mode = _mode(root)
         if prepare is not None:
             if action != 'enable' or mode not in ('off', 'legacy'):

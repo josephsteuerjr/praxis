@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from localharness import agents, boot, desktop_layout, desktop_prior, desktop_status, first_start_profile
-from localharness import legacy_desktop, profile_move, session_exit, session_host, window_preferences
+from localharness import legacy_desktop, package_notice, profile_move, session_exit, session_host, window_preferences
 from localharness.config_transaction import transaction
 from localharness.essential_backup import load
 from localharness.python_platform import runtime_target
@@ -117,14 +117,41 @@ class OrdinaryDesktop(unittest.TestCase):
             self.assertEqual(agents.find(program,'friend').tree,other.tree)
         self.show.assert_called_once()
 
+    def test_manual_upgrade_notifies_only_imported_profiles_of_the_previous_program(self):
+        source = self.peer/'data'
+        self.peer_at(source)
+        put(self.program/'python-app.json', dict(load(self.program/'python-app.json'), version='4.0.3'))
+        for tree in (self.data, source):
+            package_notice.observe(tree, self.old, {})
+        receipt = load(self.data/'memory/.state/package-version.json')
+        self.prepare()
+        shutil.rmtree(self.old)
+        for tree in (self.data, agents.find(self.program, 'friend').tree):
+            package_notice.observe(tree, self.program, {})
+            pending = package_notice.pending(tree)
+            self.assertIsNotNone(pending)
+            self.assertEqual((pending['from_version'], pending['to_version']), ('3.9.0', '4.0.3'))
+            package_notice.mark(tree, pending, done=True)
+            package_notice.observe(tree, self.program, {})
+            self.assertIsNone(package_notice.pending(tree))
+        for tree, prior in ((self.profile/'unrelated', receipt),
+                            (self.data, dict(receipt, scope='other')),
+                            (self.data, dict(receipt, version='3.10.0'))):
+            put(tree/'memory/.state/package-version.json', prior)
+            package_notice.observe(tree, self.program, {})
+            self.assertIsNone(package_notice.pending(tree))
+
     def test_ordinary_310_and_external_legacy_peer(self):
         put(self.old/'python-app.json', {'format':'helene-python-app.v1','version':'3.10.0','delivery':'portable'})
         source = self.profile.parent / 'Helene-agents/friend-a/data'
         self.peer_at(source)
         put(source/'soul/SOUL.md', b'original')
+        package_notice.observe(source, self.old, {})
         self.prepare()
         current = agents.find(self.program,'friend')
         self.assertTrue(current.tree.is_relative_to(self.profile/'agents'))
+        package_notice.observe(current.tree, self.program, {})
+        self.assertEqual(package_notice.pending(current.tree)['from_version'], '3.10.0')
         self.assertEqual((current.tree/'soul/SOUL.md').read_bytes(),b'original')
         self.assertTrue((self.old/'helene.json').exists())
 
@@ -137,6 +164,7 @@ class OrdinaryDesktop(unittest.TestCase):
             put(self.peer/'data/memory/.control/programme-exit-a.json', {})
 
     def test_discarded_program_does_not_resurrect_stale_exit(self):
+        package_notice.observe(self.data, self.old, {})
         put(session_exit.profile_path(self.old,self.data), {'format':session_exit.FORMAT,'program':str(self.old)})
         put(self.session, dict(load(self.session),program=str(self.old.parent/'discarded')))
         self.prepare()
@@ -144,6 +172,40 @@ class OrdinaryDesktop(unittest.TestCase):
         self.assertEqual(first_start_profile.selected(self.program,posix=os.name!='nt'),self.data)
         self.assertEqual((self.data/'memory/groups/chat').read_bytes(),b'original')
         self.show.assert_not_called()
+        package_notice.observe(self.data, self.program, {})
+        self.assertIsNone(package_notice.pending(self.data))
+
+    def test_discarded_zip_with_matching_session_still_notifies_primary(self):
+        package_notice.observe(self.data, self.old, {})
+        shutil.rmtree(self.old)
+        self.prepare()
+        self.assertFalse((self.desktop/'helene.json').exists())
+        self.assertEqual(first_start_profile.selected(self.program, posix=os.name!='nt'), self.data)
+        package_notice.observe(self.data, self.program, {})
+        self.assertEqual(package_notice.pending(self.data)['from_version'], '3.9.0')
+
+    def test_new_extraction_in_old_location_notifies_without_reusing_old_settings(self):
+        package_notice.observe(self.data, self.old, {})
+        shutil.rmtree(self.old)
+        self.program.rename(self.old)
+        desktop_layout.prepare(self.old)
+        self.assertFalse((self.desktop/'helene.json').exists())
+        package_notice.observe(self.data, self.old, {})
+        self.assertEqual(package_notice.pending(self.data)['from_version'], '3.9.0')
+
+    def test_primary_before_roster_import_support_gets_letter_not_settings(self):
+        self._primary_only('3.8.1')
+
+    def test_older_three_series_primary_gets_the_same_handoff(self):
+        self._primary_only('3.7.2')
+
+    def _primary_only(self, version):
+        put(self.old/'python-app.json', {'format':'helene-python-app.v1', 'version':version})
+        package_notice.observe(self.data, self.old, {})
+        self.prepare()
+        self.assertFalse((self.desktop/'helene.json').exists())
+        package_notice.observe(self.data, self.program, {})
+        self.assertEqual(package_notice.pending(self.data)['from_version'], version)
 
     def test_exit_must_be_path_bound_and_unique(self):
         self.session.unlink()

@@ -16,7 +16,7 @@ from . import desktop_status, legacy_desktop as legacy, portable_profile, sessio
 from .config_transaction import transaction
 from .essential_backup import load
 from .first_start import plain
-from .package_notice import read
+from .package_notice import PRIOR_FORMAT, PRIOR_PACKAGE, read, version
 from .phone_tunnel.platform_support import fsync_directory
 from .private_files import write_private
 from .windows_paths import Path, wide
@@ -202,6 +202,13 @@ def _copy_peer(source, target, program, stopped):
     check_transition(target, target, program, program / 'tree', recover=True)
 
 
+def _record_package(folder, scope, version, trees):
+    # The previous scope was the extraction, not ~/Helene/desktop. No
+    # executable path from this receipt will be opened by the new runtime.
+    prior = dict(format=PRIOR_FORMAT, scope=scope, version=version, trees=sorted(trees))
+    write_private(folder / PRIOR_PACKAGE, json.dumps(prior).encode())
+
+
 def adopt(program, profile, *, stopped=None):
     """Copy only known, idle previous settings. Never retire an ordinary ZIP."""
     program, profile = plain(program), plain(profile)
@@ -222,6 +229,17 @@ def adopt(program, profile, *, stopped=None):
             if discarded and str(discarded) == job.get('program'):
                 with ExitStack() as stack:
                     legacy._idle(discarded, [data], stack, program, desktop, primary=data)
+        # First start can reconnect just the primary after the ZIP has been
+        # discarded or replaced in place. _previous checked the last session's
+        # owner above. Do not recover any settings or trust a historical Exit.
+        session = read(plain(data / 'memory/.control/desktop-session.json'))
+        name = session.get('program')
+        if (session.get('format') == session_host.FORMAT and session.get('tree') == str(data)
+                and isinstance(name, str) and Path(name).is_absolute()):
+            prior = read(plain(data / 'memory/.state/package-version.json'))
+            scope = hashlib.sha256(name.encode()).hexdigest()
+            if prior.get('scope') == scope and version(prior.get('version')).startswith('3.'):
+                _record_package(desktop, scope, prior['version'], [str(data)])
         return False
     status = nullcontext() if '--prepare-only' in sys.argv else desktop_status.show('profile')
     with status, ExitStack() as stack:
@@ -250,6 +268,10 @@ def adopt(program, profile, *, stopped=None):
         for source, name in copies.items():
             if source not in edits:
                 legacy._require(stage / name, legacy._digest(plain(source)))
+        _record_package(stage, hashlib.sha256(str(old).encode()).hexdigest(),
+                        load(old / 'python-app.json')['version'],
+                        [value['tree'] for path, value in edits.items()
+                         if path in configs and value.get('mode') != 'remote'])
         legacy._quiescent(old)
         if (desktop.exists() or _previous(program, profile, data) != old or list(_configs(old)) != configs
                 or _plan(program, old, desktop, configs) != plan):

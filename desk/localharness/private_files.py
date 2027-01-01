@@ -3,8 +3,8 @@
 No secret bytes enter staging until its descriptor has been checked. Windows
 creates the file with a protected DACL and uses the effective token's user SID;
 POSIX creates a 0700 staging directory and a 0600 file. A failed replacement
-leaves the previous target intact. Callers may replay their own journal after
-an interruption; this module never makes a plaintext backup or retries a write.
+leaves the previous target intact. Windows may retry only the final rename of
+the same verified file, never the write, a journal action or a failed check.
 """
 from __future__ import annotations
 
@@ -256,7 +256,17 @@ def _atomic_write(path: Path, data: bytes, *, before_write=None) -> None:
             os.fsync(fd)
         _verify(fd, windows)
         stage = "replace"
-        os.replace(staging, path)
+        if windows:
+            # A status poll can hold the old receipt without FILE_SHARE_DELETE.
+            # Keep the protected descriptor open throughout the bounded wait.
+            # The POSIX return helper ships without the desktop notice module.
+            if __package__:
+                from .package_notice import replace_with_retry
+            else:
+                from package_notice import replace_with_retry
+            replace_with_retry(staging, path)
+        else:
+            os.replace(staging, path)
         stage = "verify-replaced"
         # The same open object must now be the final path, with the protected
         # descriptor intact. Replacement never inherits the old target's ACL.

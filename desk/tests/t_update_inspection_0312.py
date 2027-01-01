@@ -106,6 +106,10 @@ class TechnicalMessage(unittest.TestCase):
         self.assertTrue(current)
         self.assertEqual(len(current), len(set(current)))
         self.assertFalse(set(current) - {goal['id'] for goal in goals}, current)
+        server = data['server_goals']
+        self.assertTrue(server)
+        self.assertEqual(len(server), len(set(server)))
+        self.assertFalse(set(server) - {goal['id'] for goal in goals}, server)
         self.assertIsInstance(data.get('platform_notes', {}), dict)
         for goal in goals:
             self.assertNotIn('\n', goal['title'], goal['id'])
@@ -205,11 +209,28 @@ class TechnicalMessage(unittest.TestCase):
             self.choose('en', 'en')
             self.assertEqual(update_inspection.ensure(tmp, {'id': 'older', 'to_version': '3.1.0', 'from_version': '3.0.0'}), older)
 
+    def test_server_overview_and_inspection_are_specific_to_a_successful_server_update(self):
+        data = manifest()
+        for language in fl.LANGUAGES:
+            self.choose('ru' if language != 'ru' else 'zh', language)
+            letter = fl.text('native.updates.server.' + data['version'])
+            for previous in ('2.7.0', '3.9.0', '4.0.2'):
+                receipt = dict(id='server', state='done', from_version=previous,
+                               to_version=data['version'], platform='linux-x86_64')
+                with tempfile.TemporaryDirectory() as tmp:
+                    request = update_inspection.ensure(tmp, receipt)
+                self.assertEqual([g['id'] for g in request['goals']], data['server_goals'])
+                self.assertNotIn('DEB/RPM', request['goals'][0]['title'])
+                self.assertIn(letter, updates.report_note(receipt, agent=self.agent))
+                for change in (dict(state='failed'), dict(state='rolled_back'), dict(state='trial'),
+                               dict(desktop=True), dict(to_version='0.0.0')):
+                    self.assertNotIn(letter, updates.report_note(dict(receipt, **change), agent=self.agent))
+
     def test_the_note_in_the_window_carries_the_goals_in_the_language_of_the_frame(self):
         data = manifest()
         goals = data['goals']
         current = [goal for goal in goals if goal['id'] in data['current_goals']]
-        for previous in ('0.0.0', '3.4.0', '3.7.1', '3.8.0', '4.0.1'):
+        for previous in ('0.0.0', '3.4.0', '3.7.1', '3.8.0', '3.10.0', '4.0.0', '4.0.1', '4.0.2'):
             with self.subTest(previous=previous):
                 self.check_note(previous, data['version'], goals if previous == '0.0.0' else current)
 

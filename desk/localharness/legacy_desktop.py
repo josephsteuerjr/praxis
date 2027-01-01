@@ -37,7 +37,7 @@ INVENTORY = 'python-package-files.json'
 MARKER = '.helene/seed.json'
 # Only generations qualified for this one-way bridge can be retired. Apply
 # the same list to named releases, active pointers and interrupted renames.
-BRIDGE_VERSIONS = ('4.0.0', '4.0.1', '4.0.2')
+BRIDGE_VERSIONS = ('4.0.0', '4.0.1', '4.0.2', '4.0.3')
 LIVE = {'helene.json', 'agent-default.json', 'window-preferences.json', 'owner-stop.json',
         'kit-birth.json', 'kit-birth.json.claim', 'soul-seed.md', 'portable-program.json',
         '.helene-component-pins.json', '.helene/first-start.json',

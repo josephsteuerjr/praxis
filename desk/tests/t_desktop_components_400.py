@@ -45,6 +45,58 @@ class DesktopComponents(unittest.TestCase):
         return {p.relative_to(self.program): p.read_bytes() if p.is_file() else None
                 for p in self.program.rglob('*')}
 
+    @unittest.skipUnless(os.name == 'nt', 'native Windows delete-sharing semantics')
+    def test_windows_mcp_progress_waits_for_reader_without_replaying_install(self):
+        target = jobs.path(self.program, 'windows-mcp')
+        initial = self.snapshot()
+        replace = os.replace
+        attempts = []
+
+        def install(program, report):
+            # A normal Python status reader omits FILE_SHARE_DELETE. Release
+            # it only after observing the actual Windows refusal, not on a timer.
+            with target.open('rb') as reader:
+                previous = json.load(reader)
+                def publish(source, destination):
+                    self.assertEqual(destination, target)
+                    attempts.append((source, source.stat().st_ino))
+                    try:
+                        return replace(source, destination)
+                    except PermissionError as exc:
+                        self.assertIn(exc.winerror, (5, 32, 33))
+                        self.assertEqual(jobs.read(target), previous)
+                        reader.close()
+                        raise
+                with patch.object(os, 'replace', side_effect=publish):
+                    report({'stage': 'extracting', 'files_done': 17})
+            progress = windows_mcp_component.status(program)['progress']
+            self.assertEqual(progress['id'], previous['id'])
+            self.assertEqual((progress['stage'], progress['files_done']), ('extracting', 17))
+
+        with patch.object(windows_mcp_component, 'install', side_effect=install) as installer:
+            jobs.inline(self.program, 'windows-mcp', self.tree)
+        installer.assert_called_once()
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertEqual(jobs.status(self.program, 'windows-mcp')['state'], 'completed')
+        self.assertFalse(list(target.parent.glob('.private-*')))
+        self.assertEqual(self.snapshot(), initial)
+
+    @unittest.skipUnless(os.name == 'nt', 'native Windows delete-sharing semantics')
+    def test_windows_mcp_progress_persistent_reader_retains_previous_receipt(self):
+        from localharness import package_notice, vision_policy
+        operation = jobs.claim(self.program, 'windows-mcp', self.tree)['id']
+        target = jobs.path(self.program, 'windows-mcp')
+        previous = target.read_bytes()
+        with target.open('rb'), patch.object(package_notice, 'time') as clock:
+            clock.monotonic.side_effect = [0, 1, 3]  # 2.5 s deadline; the lock is real
+            with self.assertRaisesRegex(vision_policy.MigrationError,
+                    r'^private_file_refused: replace \(winerror=(5|32|33), errno=13\)$'):
+                jobs.update(self.program, 'windows-mcp', operation, stage='extracting')
+            clock.sleep.assert_called_once()
+        self.assertEqual(target.read_bytes(), previous)
+        self.assertFalse(list(target.parent.glob('.private-*')))
+
     def test_offline_install_jobs_and_rollback_never_touch_extraction(self):
         archive = self.base / 'offline/whisper.zip'
         archive.parent.mkdir()

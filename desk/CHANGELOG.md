@@ -1,3 +1,10 @@
+# 4.0.3
+
+- **Local memory:** Settings → Agent now shows the Life reader. You can [switch between SQLite and files](docs/SQL-AND-RETURNS.md#choosing-the-life-reader) with a verified backup and a restart of the selected agent. This does not switch off the separate Activity index.
+- **Windows MCP:** the installer retries replacing the private progress file during short Windows sharing conflicts. Retry an interrupted install to reuse the verified downloads. Persistent failures still stop the installation.
+- **Desktop channel log:** Hélène filters repetitive polling, rotates `deskapp.log` and compacts old oversized logs in the background. The retained diagnostic archive is separate from the rolling logs.
+- **After updating:** the agent's inspection covers the 4.0 series, including portable startup, memory and the changes in this patch. A listed feature does not imply it is enabled on this computer.
+
 # 4.0.2
 
 - **Launcher:** the preparation screen uses the original Hélène lettering, colours and progress line again. It shows the results of startup checks and the current step, including the move from a recognized 3.10 installation. The setup form still appears only when needed. This change does not repeat a completed memory upgrade.

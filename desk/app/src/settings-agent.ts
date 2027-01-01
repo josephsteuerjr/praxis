@@ -31,6 +31,8 @@ import { voiceCard } from "./voicecard";
 import { relayAccounts } from "./relay-accounts";
 import { relayProxy } from "./relay-proxy";
 import { agentsCard } from "./agentscard";
+import { memoryStorageCard } from "../../ui-kit/window/views/memory-storage";
+import "../../ui-kit/window/styles/memory-storage.css";
 import { imagesCard } from "./imagescard";
 import { extensionsCard } from "./extensionscard";
 import { RELAY_PORT, relayBaseUrl, relayProbeUrl, newRelayKey } from "./relay";
@@ -793,6 +795,8 @@ export async function agentEdition(context: EditionContext): Promise<Edition> {
   const images = imagesCard(draft, () => { subscriptions.element.scrollIntoView({ block: "center" }); subscriptions.element.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus(); });
   cards.push(inGroup(images.el, GROUP.brain));
   cards.push(inGroup(agentsCard(mac, platform === "linux").el, GROUP.agent));
+  const storage = await memoryStorageCard(() => S.agent);
+  if (storage) cards.push(inGroup(storage, GROUP.agent));
 
   // --- расширения владельца (25.09, K): модули с манифестом, не патчи дерева
   cards.push(inGroup(extensionsCard(modeLive, loaded.tree).el, GROUP.agent));

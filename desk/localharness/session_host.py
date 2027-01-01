@@ -213,6 +213,7 @@ class SessionClient(Controller):
         self.browser_mode = browser_mode
         self.observer = secrets.token_hex(16)
         self._detached = threading.Event()
+        self._selection_lock = threading.Lock()
         attached = self._request('attach', {
             'observer': self.observer, 'origin': origin,
             'agent': self.selected, 'browser_mode': bool(browser_mode),
@@ -234,8 +235,12 @@ class SessionClient(Controller):
             try:
                 result = self._request('events', {'after': self._cursor, 'observer': self.observer})
                 for row in result['events']:
-                    self._cursor = row['seq']
-                    if not row.get('agent') or row['agent'] == self.selected:
+                    # The host publishes replace-window before replying to
+                    # switch_agent. Don't discard it under the old selection.
+                    with self._selection_lock:
+                        deliver = not row.get('agent') or row['agent'] == self.selected
+                        self._cursor = row['seq']
+                    if deliver:
                         self.event(row['name'], row['data'])
             except (OSError, ValueError, RuntimeError) as exc:
                 if not self._detached.is_set():
@@ -270,12 +275,13 @@ class SessionClient(Controller):
         return self._request('refresh')
 
     def invoke(self, command, args):
-        result = self._request('invoke', {'command': command, 'arguments': args,
-                                         'observer': self.observer},
-            timeout=invoke_timeout(command, args))
-        if command == 'switch_agent' and isinstance(result, dict):
+        params = {'command': command, 'arguments': args, 'observer': self.observer}
+        if command != 'switch_agent':
+            return self._request('invoke', params, timeout=invoke_timeout(command, args))
+        with self._selection_lock:
+            result = self._request('invoke', params, timeout=invoke_timeout(command, args))
             self.selected = result['id']
-        return result
+            return result
 
     def close(self):
         """Detach only. UI close is not job cancellation or process-owner Exit."""
@@ -700,6 +706,13 @@ class Host:
                 if not isinstance(command, str) or not isinstance(arguments, dict):
                     raise ValueError('Expected a desktop command and object arguments')
                 browser_program = args.get('presentation') == 'miniapp'
+                if command in ('memory_storage_status', 'memory_storage_switch'):
+                    observer = self.observers.get(args.get('observer'))
+                    if (browser_program or not observer or observer['agent'] != selected
+                            or arguments.get('agent_id') != selected or self.migration_request is not None):
+                        return {'ok': False, 'available': False, 'state': 'failed',
+                                'mode': 'unknown', 'error': 'unsupported'}
+                    return self.owner.storage.invoke(self.owner, command, arguments)
                 if command == 'memory_upgrade_retry' and (browser_program or args.get('observer') not in self.observers):
                     return {'ok': False}
                 if browser_program:
@@ -743,6 +756,12 @@ class Host:
                     return admission(self.owner, **arguments)
                 try:
                     result = self.owner.invoke(command, arguments)
+                    if command == 'switch_agent' and not browser_program:
+                        with self.lock:
+                            observer = self.observers.get(args.get('observer'))
+                            if observer is not None:
+                                observer['agent'] = result['id']
+                                self.publish()
                     if browser_program and command == 'config_load':
                         from . import program_presentation as phone
                         result = phone.redact(result)

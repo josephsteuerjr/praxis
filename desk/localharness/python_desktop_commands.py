@@ -392,7 +392,8 @@ def invoke(owner, command, args):
         for name,key in [('API_ID','apiId'),('API_HASH','apiHash'),('PHONE','phone'),('CODE','code'),('PASSWORD','password')]:
             env['HELENE_TG_'+name]=str(args.get(key,''))
         return owner.helper([sys.executable,'-B',str(owner.root/'app/localharness/mtproto_login.py'),
-            '--session',str(agent.tree/'telegram/account'),'--config',str(agent.config),args['step']],env=env,timeout=90)
+            '--session',str(agent.tree/'telegram/account'),'--config',str(agent.config),args['step']],
+            env=env,timeout=90,helper_tree=agent.tree)
     if command=='component_install':
         if args.get('name')=='server-bridge':
             from .server_bridge import install
@@ -409,7 +410,8 @@ def invoke(owner, command, args):
             if previous.poll() is None:return 'Загрузка уже выполняется; состояние в карточке голоса.'
             previous.stop()
         children[key]=owner.background([sys.executable,'-B',str(owner.root/'app/localharness/voice.py'),'--tree',str(agent.tree),flag,args['model']],
-            agent.tree/'voice-download.log',dict(os.environ,PYTHONIOENCODING='utf-8',PYTHONDONTWRITEBYTECODE='1'))
+            agent.tree/'voice-download.log',dict(os.environ,PYTHONIOENCODING='utf-8',PYTHONDONTWRITEBYTECODE='1'),
+            helper_tree=agent.tree)
         owner.voice_jobs=children
         return 'Загрузка компонента началась; состояние появится в карточке голоса.'
     if command=='logs_bundle':

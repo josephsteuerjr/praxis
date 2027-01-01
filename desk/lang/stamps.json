@@ -23738,5 +23738,160 @@
     "en": "6166b0bf",
     "fr": "6166b0bf",
     "zh": "6166b0bf"
+  },
+  "update.changes.4.0.3": {
+    "en": "697c71ea",
+    "fr": "697c71ea",
+    "zh": "697c71ea"
+  },
+  "memory.storage.title": {
+    "en": "07c9faf3",
+    "fr": "07c9faf3",
+    "zh": "07c9faf3"
+  },
+  "memory.storage.current": {
+    "en": "0747da6e",
+    "fr": "0747da6e",
+    "zh": "0747da6e"
+  },
+  "memory.storage.files": {
+    "en": "9088ca9c",
+    "fr": "9088ca9c",
+    "zh": "9088ca9c"
+  },
+  "memory.storage.unknown": {
+    "en": "524eff1c",
+    "fr": "524eff1c",
+    "zh": "524eff1c"
+  },
+  "memory.storage.to_files": {
+    "en": "ce1d31f0",
+    "fr": "ce1d31f0",
+    "zh": "ce1d31f0"
+  },
+  "memory.storage.to_sqlite": {
+    "en": "7d1c7539",
+    "fr": "7d1c7539",
+    "zh": "7d1c7539"
+  },
+  "memory.storage.question_files": {
+    "en": "303e87ca",
+    "fr": "303e87ca",
+    "zh": "303e87ca"
+  },
+  "memory.storage.question_sqlite": {
+    "en": "4ca522be",
+    "fr": "4ca522be",
+    "zh": "4ca522be"
+  },
+  "memory.storage.agent": {
+    "en": "e331e715",
+    "fr": "e331e715",
+    "zh": "e331e715"
+  },
+  "memory.storage.explain": {
+    "en": "03f0f481",
+    "fr": "03f0f481",
+    "zh": "03f0f481"
+  },
+  "memory.storage.space": {
+    "en": "c14343f6",
+    "fr": "c14343f6",
+    "zh": "c14343f6"
+  },
+  "memory.storage.confirm": {
+    "en": "896e531d",
+    "fr": "896e531d",
+    "zh": "896e531d"
+  },
+  "memory.storage.waiting": {
+    "en": "d6958b95",
+    "fr": "d6958b95",
+    "zh": "d6958b95"
+  },
+  "memory.storage.stopping": {
+    "en": "0d283156",
+    "fr": "0d283156",
+    "zh": "0d283156"
+  },
+  "memory.storage.switching": {
+    "en": "f2728d46",
+    "fr": "f2728d46",
+    "zh": "f2728d46"
+  },
+  "memory.storage.restarting": {
+    "en": "292e41d7",
+    "fr": "292e41d7",
+    "zh": "292e41d7"
+  },
+  "memory.storage.running": {
+    "en": "1f5b5463",
+    "fr": "1f5b5463",
+    "zh": "1f5b5463"
+  },
+  "memory.storage.backup": {
+    "en": "95d15792",
+    "fr": "95d15792",
+    "zh": "95d15792"
+  },
+  "memory.storage.busy": {
+    "en": "4f2587c1",
+    "fr": "4f2587c1",
+    "zh": "4f2587c1"
+  },
+  "memory.storage.unavailable": {
+    "en": "8e679a37",
+    "fr": "8e679a37",
+    "zh": "8e679a37"
+  },
+  "memory.storage.interrupted": {
+    "en": "7e150832",
+    "fr": "7e150832",
+    "zh": "7e150832"
+  },
+  "memory.storage.failed": {
+    "en": "6aa55e98",
+    "fr": "6aa55e98",
+    "zh": "6aa55e98"
+  },
+  "memory.storage.restart_failed": {
+    "en": "bc7d0409",
+    "fr": "bc7d0409",
+    "zh": "bc7d0409"
+  },
+  "memory.storage.unconfirmed": {
+    "en": "df355188",
+    "fr": "df355188",
+    "zh": "df355188"
+  },
+  "memory.storage.done": {
+    "en": "601c6ce0",
+    "fr": "601c6ce0",
+    "zh": "601c6ce0"
+  },
+  "memory.storage.profile": {
+    "en": "b97ba196",
+    "fr": "b97ba196",
+    "zh": "b97ba196"
+  },
+  "memory.storage.mode": {
+    "en": "aecff6e2",
+    "fr": "aecff6e2",
+    "zh": "aecff6e2"
+  },
+  "memory.storage.pending": {
+    "en": "1f5adaee",
+    "fr": "1f5adaee",
+    "zh": "1f5adaee"
+  },
+  "memory.storage.backup_failed": {
+    "en": "9b55d5bb",
+    "fr": "9b55d5bb",
+    "zh": "9b55d5bb"
+  },
+  "memory.storage.verify": {
+    "en": "ca5236e7",
+    "fr": "ca5236e7",
+    "zh": "ca5236e7"
   }
 }

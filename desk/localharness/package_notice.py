@@ -105,17 +105,47 @@ def _predecessor(tree, program, scope, current):
             return None
     return hashlib.sha256(str(note.get('old_root') or '').encode()).hexdigest()
 
+PRIOR_PACKAGE = '.helene/previous-package.json'
+PRIOR_FORMAT = 'helene-prior-package.v1'
+
+
+def _imported_tree(desktop, tree, trees):
+    # Binding the newly published roster can still relocate an external
+    # peer or a returned POSIX primary. Derive only names; never open a path
+    # supplied by an import receipt.
+    from localharness.profile_move import peer_destination, return_destination
+    if not isinstance(trees, list):
+        return False
+    selected = Path(tree).resolve()
+    for raw in trees:
+        if not isinstance(raw, str) or not Path(raw).is_absolute():
+            continue
+        target = Path(raw)
+        if peer := peer_destination(desktop, target):
+            target = peer / 'data'
+        elif returned := return_destination(desktop, target):
+            target = returned / 'roots/data'
+        if selected == target:
+            return True
+    return False
+
+
 def _imported_scope(tree, program, previous):
-    # A clean ZIP can adopt 3.10 without going through the old updater. The
-    # final import receipt binds the previous program to these profiles only.
+    # A clean ZIP can adopt an ordinary desktop or the private 3.10 slot
+    # without going through the old updater. Require the exact import.
     from localharness import desktop_layout
-    if previous.get('version') != '3.10.0' or not desktop_layout.portable(program):
+    if not version(previous.get('version')) or not desktop_layout.portable(program):
         return False
     from localharness.legacy_desktop import FORMAT, RECORD
     desktop = desktop_layout.state(program)
+    prior = read(desktop / PRIOR_PACKAGE)
+    if (prior.get('format') == PRIOR_FORMAT and prior.get('version') == previous['version']
+            and prior.get('scope') and prior['scope'] == previous.get('scope')
+            and _imported_tree(desktop, tree, prior.get('trees'))):
+        return True
     record = read(desktop / RECORD / 'receipt.json')
-    if (record.get('format') != FORMAT or not isinstance(record.get('trees'), list)
-            or str(Path(tree).resolve()) not in record['trees']
+    if (previous['version'] != '3.10.0' or record.get('format') != FORMAT
+            or not _imported_tree(desktop, tree, record.get('trees'))
             or not all(isinstance(record.get(k), str) for k in ('slot','program'))):
         return False
     old = desktop.parent.parent / '.praxis-desktop' / record['slot'] / record['program']

@@ -123,16 +123,23 @@ def _ensure(tree, receipt: dict, goals_path: Path | None = None) -> dict:
         write(target.parent / "update-inspections" / f"{archive_key}.json", previous)
     manifest = read(goals_path or Path(__file__).resolve().parents[1] / "resources/update-inspection.json")
     goals = manifest.get("goals") if manifest.get("version") == receipt.get("to_version") else None
+    server = (receipt.get('state') == 'done' and not receipt.get('desktop')
+              and receipt.get('kind') != 'package')
     notes = {}
     if not valid_goals(goals):
         goals = [{"id": "runtime", "title": "Работоспособность, память, доступные руки и совместимость со своими правками"}]
     else:
-        notes = platform_notes(manifest, receipt.get('platform'))
+        # A completed VPS update has no desktop package, launcher or local
+        # settings. Even a direct upgrade from an old release must not assign
+        # the historical desktop checklist (or Linux package instructions).
+        notes = {} if server else platform_notes(manifest, receipt.get('platform'))
         # Older, direct upgrades still have the earlier releases to inspect.
         # Don't reassign their full checklist on every subsequent patch.
         import re
         previous = str(receipt.get('from_version') or '')
-        if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', previous) and tuple(map(int, previous.split('.'))) >= (3, 4, 0):
+        if server and manifest.get('server_goals'):
+            goals = [goal for goal in goals if goal['id'] in manifest['server_goals']]
+        elif re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', previous) and tuple(map(int, previous.split('.'))) >= (3, 4, 0):
             current = manifest.get('current_goals') or []
             goals = [goal for goal in goals if goal['id'] in current] or goals
     # The release writes its goals once, in Russian; `titles` carries the other context
@@ -146,6 +153,8 @@ def _ensure(tree, receipt: dict, goals_path: Path | None = None) -> dict:
     goals = titled
     request = {"id": key, "state": "pending", "version": receipt.get("to_version"), "from_version": receipt.get("from_version"),
                "at": time.time(), "platform": receipt.get('platform'), "goals": goals, "summary": "", "checks": []}
+    if server:
+        request['server_language'] = language  # retries must still match the saved goal titles
     write(target, request)
     return request
 
