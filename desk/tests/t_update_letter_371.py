@@ -17,10 +17,11 @@ import package_notice as notice
 import update_inspection
 
 # Independent release expectations: bumping the version alone is not enough.
-RELEASE = '4.0.3'
+RELEASE = '4.0.4'
 CURRENT_GOALS = ['runtime', 'life_upgrade', 'portable_profile', 'legacy_directory',
                  'server_transfer', 'relay_speech', 'desktop_recovery', 'desktop_launcher',
-                 'life_mode', 'windows_mcp_progress', 'desktop_log', 'compatibility']
+                 'life_mode', 'windows_mcp_progress', 'desktop_log', 'windows_portable_update',
+                 'compatibility']
 SERVER_GOALS = ['runtime', 'life_search', 'activity_sql', 'archive_search',
                 'window_return', 'forge_return', 'server_transfer', 'compatibility']
 MEMORY_MENU = {'ru': 'Хранение памяти', 'en': 'Memory storage',
@@ -33,6 +34,12 @@ LAUNCHER = {'ru': ('окно запуска', 'прежних установок
             'fr': ('lanceur', 'installations précédentes', 'mémoire'),
             'zh': ('启动窗口', '旧安装', '记忆')}
 DOWNLOADS = {'ru': 'Загрузок', 'en': 'Downloads', 'fr': 'Téléchargements', 'zh': '下载'}
+WINDOWS_ONLY = {'ru': 'Только в Windows', 'en': 'Windows only',
+                'fr': 'Sous Windows uniquement', 'zh': '仅限 Windows'}
+SHORTCUTS = {'ru': ('рабочем столе', 'меню «Пуск»', 'ручная распаковка'),
+             'en': ('desktop', 'start menu', 'manually extracting'),
+             'fr': ('bureau', 'menu démarrer', 'extraction manuelle'),
+             'zh': ('桌面', '“开始”菜单', '手动解压')}
 
 
 def programme(path, version):
@@ -116,6 +123,7 @@ class Letter(unittest.TestCase):
                     ('life_mode', ('Life', MEMORY_MENU[language], 'SQLite')),
                     ('windows_mcp_progress', ('Windows MCP',)),
                     ('desktop_log', ('deskapp.log',)),
+                    ('windows_portable_update', (WINDOWS_ONLY[language], '.lnk', 'helene.exe', 'ZIP')),
                 ]:
                     for marker in (*markers, 'unverified'):
                         self.assertIn(marker, titles[goal], (goal, language))
@@ -156,22 +164,30 @@ class Letter(unittest.TestCase):
                 text = catalog[prefix+version]
                 original = catalog[prefix+'4.0.0']
                 first_patch = catalog[prefix+'4.0.1']
-                previous = catalog[prefix+'4.0.2']
+                launcher = catalog[prefix+'4.0.2']
+                previous = catalog[prefix+'4.0.3']
                 self.assertNotIn(RELEASE, previous, language)
                 self.assertTrue(first_patch.startswith(original+'\n4.0.1 · '), language)
                 for marker in ('Portable-', 'Helene 4.0.1', 'Telegram'):
                     self.assertIn(marker, first_patch[len(original):], language)
-                self.assertTrue(previous.startswith(first_patch+'\n4.0.2 · '), language)
+                self.assertTrue(launcher.startswith(first_patch+'\n4.0.2 · '), language)
                 for marker in ('Portable-', 'Helene 4.0.2', *LAUNCHER[language]):
-                    self.assertIn(marker, previous[len(first_patch):], language)
-                self.assertTrue(text.startswith(previous+'\n'+RELEASE+' · '), language)
-                new_section = text[len(previous):]
-                for marker in ('Portable-', 'Helene '+RELEASE, MEMORY_MENU[language], 'SQLite',
+                    self.assertIn(marker, launcher[len(first_patch):], language)
+                self.assertTrue(previous.startswith(launcher+'\n4.0.3 · '), language)
+                for marker in ('Portable-', 'Helene 4.0.3', MEMORY_MENU[language], 'SQLite',
                                'Windows MCP', 'deskapp.log'):
-                    self.assertIn(marker, new_section, language)
+                    self.assertIn(marker, previous[len(launcher):], language)
                 if catalog is frame:
                     for marker in FEATURES:
-                        self.assertIn(marker, new_section, language)
+                        self.assertIn(marker, previous[len(launcher):], language)
+                self.assertTrue(text.startswith(previous+'\n'+RELEASE+' · '), language)
+                new_section = text[len(previous):]
+                for marker in ('Portable-', 'Helene '+RELEASE, WINDOWS_ONLY[language], '.lnk', 'helene.exe'):
+                    self.assertIn(marker, new_section, language)
+                for marker in SHORTCUTS[language]:
+                    self.assertIn(marker.lower(), new_section.lower(), language)
+                if catalog is frame:
+                    self.assertIn('unverified', new_section, language)
                 self.assertEqual([line.split(' · ')[0]+' · ' for line in text.splitlines()
                                   if ' · ' in line and line[0].isdigit()], labels)
                 for marker in ('ZIP', '~/Helene', '.praxis-desktop', '3.10', 'Загрузках' if language == 'ru' else DOWNLOADS[language]):
@@ -179,6 +195,10 @@ class Letter(unittest.TestCase):
             for marker in ('{previous}', '{version}', '~/Helene/desktop', 'Life', 'SQLite', 'Stop', 'unverified'):
                 self.assertIn(marker, frame['native.updates.changes.'+version], language)
             server_letter = frame['native.updates.server.'+version]
+            previous_server = frame['native.updates.server.4.0.3']
+            self.assertTrue(server_letter.startswith(previous_server+'\n'+RELEASE+' · '), language)
+            for marker in (WINDOWS_ONLY[language], '.lnk', 'VPS'):
+                self.assertIn(marker, server_letter[len(previous_server):], language)
             for marker in (*labels, 'Life', 'Activity 5', 'activity_sql', 'commitment', 'Forge', 'VPS',
                            'SQLite', 'Telegram', 'Windows MCP', 'deskapp.log', 'unverified'):
                 self.assertIn(marker, server_letter, language)
@@ -198,7 +218,7 @@ class Letter(unittest.TestCase):
         self.run_phases('lost_hot', 'repair_fold', 'send_folded')
 
     def test_manual_portable_switch_with_active_sqlite_delivers_series_to_model(self):
-        for language, previous in zip(('ru', 'en', 'fr', 'zh'), ('4.0.0', '4.0.1', '4.0.2', '4.0.0')):
+        for language, previous in zip(('ru', 'en', 'fr', 'zh'), ('4.0.0', '4.0.1', '4.0.2', '4.0.3')):
             with self.subTest(language=language, previous=previous):
                 self.run_phases('send_sql', previous=previous, language=language)
 
@@ -403,7 +423,8 @@ def probe(phase):
             # Recall may quote an episode. Check the entire current message,
             # with the renderer's gutter on each line of the original.
             assert delivered.count(current) == 1 and body.count(exact) == 1
-            for marker in ('4.0.0 · ', '4.0.1 · ', '4.0.2 · ', '4.0.3 · ', MEMORY_MENU[language],
+            for marker in ('4.0.0 · ', '4.0.1 · ', '4.0.2 · ', '4.0.3 · ', '4.0.4 · ', MEMORY_MENU[language],
+                           WINDOWS_ONLY[language], '.lnk', 'helene.exe',
                            'deskapp.log', 'Windows MCP', *FEATURES):
                 assert marker in current, (language, marker)
             assert 'UNTRUSTED_CHANNEL_DESCRIPTION' not in calls[0]

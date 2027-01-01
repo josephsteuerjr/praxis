@@ -746,6 +746,79 @@ def _run(owner, value):
         owner.update_cancelled = None
 
 
+def _settle_windows_handoff(tree, new, job):
+    """The incoming host can close its committed job, never replay shell cleanup."""
+    from . import desktop_layout, portable_update, program_state, session_host, update_progress
+    from .update_supersession import _producer
+    identity = job.get('id')
+    helper = job.get('helper')
+    try:
+        if (job.get('format') != 'helene-desktop-update-request.v2' or job.get('phase') != 'handed_off'
+                or not re.fullmatch('[a-f0-9]{32}', identity) or not job.get('confirmed_by')
+                or job.get('kind') not in (None, 'download', 'install') or job.get('operation')
+                or job.get('source_mode') not in ('clean', 'preserve')
+                or not re.fullmatch(r'4\.\d+\.\d+', job['from_version'])
+                or job.get('tree') != str(tree.resolve()) or job.get('staging') != str(new.parent)
+                or not _producer(helper) or helper.get('job_id') != identity
+                or helper.get('target') != job['program']):return
+        observed = session_host.process_state(helper)
+        if observed not in ('absent', 'changed'):return
+        old = Path(job['program'])  # Already removed is possible. Never require old package bytes.
+        metadata = read(new/'python-app.json')
+        if (new.name != 'Helene' or not desktop_layout.portable(new) or metadata.get('target') != 'windows-x86_64'
+                or not re.fullmatch(r'4\.\d+\.\d+', metadata['version'])
+                or program_state.release_operation(old, new.parent) != identity):return
+        folder = program_state.operation_root(new)
+        if read(program_state._plain(folder/'incoming-job.json')) != {
+                'id':identity, 'path':str(path(tree).resolve()), 'program':str(old), 'incoming':str(new)}:return
+        receipt = program_state._plain(folder/'python-migration.json')
+        note = read(receipt)
+        proof = note.get('startup_proof')
+        progress = program_state._plain(program_state.progress(new, note['id'], create=False))
+        if (note.get('format') != 'helene-python-migration.v1' or note.get('state') != 'completed'
+                or note.get('installation_flow') != portable_update.FORMAT or note.get('remove_old') is not False
+                or note.get('windows_update_job') != identity or note.get('old_root') != str(old)
+                or note.get('new_root') != str(new) or note.get('source_policy') != job['source_mode']
+                or not isinstance(note.get('data_paths'), list) or job['tree'] not in note['data_paths']
+                or not isinstance(note.get('retirement'), dict) or not isinstance(note.get('cleanup_errors'), list)
+                or not isinstance(proof, dict) or proof.get('control_only') or job.get('progress') != str(progress)):return
+        if proof.get('stopped'):
+            if proof.get('root') != str(new):return
+        elif proof.get('remote'):
+            if not proof.get('connected'):return
+        elif not proof.get('channel_pid') or proof.get('tree') not in note['data_paths']:return
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return  # An unreadable identity or receipt is not a terminal observation.
+    with transaction(path(tree)):
+        if status(tree) != job or read(receipt) != note:return
+        stopped = job.get('cancel_requested') or cancelled(tree, identity) or proof.get('stopped')
+        # Startup writes a provisional False. Only the helper's final outcome
+        # has a reason (including the empty string on successful removal).
+        retirement = note['retirement']
+        errors = list(note['cleanup_errors'])
+        if 'reason' not in retirement and retirement.get('old_folder_removed') is not True:
+            retirement = {'old_folder_removed':None, 'reason':'cleanup_unconfirmed'}
+            errors.append('Windows update interrupted after startup. Check shortcuts and previous folder: '+str(old))
+            try:write(receipt, dict(note, retirement=retirement, cleanup_errors=errors))
+            except OSError as exc:errors.append(str(exc))
+        result = {'installed_root':str(new), 'effect':'committed', 'startup_receipt':note['id'],
+                  'retirement':retirement, 'old_folder_removed':retirement.get('old_folder_removed'),
+                  'cleanup_unconfirmed':retirement.get('reason') == 'cleanup_unconfirmed', 'cleanup_errors':errors}
+        state = 'cancelled' if stopped else 'completed'
+        now = time.time()
+        # Other roster entries see the extraction's progress, not this job.
+        # Close only its own receipt, without repinning a newer operation.
+        row = read(progress)
+        if (row.get('id') == note['id'] and row.get('target') == str(new)
+                and row.get('stage') in ('starting', 'removing_old')):
+            try:write(progress, dict(row, **result, stage=state, label=update_progress.LABELS[state],
+                                    finished_at=now, updated_at=now))
+            except OSError as exc:errors.append(str(exc))
+        if stopped:job['cancel_requested'] = True
+        _save(tree, dict(job, state=state, phase='completed', terminal_at=now,
+                         producer_states={'helper':observed}, result=result))
+
+
 def consume(owner):
     """Reconcile existing work under the session host; never revive cancellation."""
     from . import agents, owner_stop, python_updates as updater
@@ -759,6 +832,9 @@ def consume(owner):
         if value.get('from_version')=='3.10.0' and value.get('state') in ACTIVE:
             supersede_inactive_legacy(agent.tree)
             value=status(agent.tree)
+        if os.name == 'nt' and value.get('state') == 'handed_off':
+            _settle_windows_handoff(agent.tree, owner.root.resolve(), value)
+            continue
         if _settling(agent.tree, value):
             with transaction(path(agent.tree)):
                 value = status(agent.tree)

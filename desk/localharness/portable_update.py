@@ -2,8 +2,8 @@
 
 The running application owns preparation and source review. The new helper
 only admits its own published extraction, waits for the old host to release
-the profile and starts the ordinary application. Starting either extraction
-again is sufficient to switch back; there is no active-program pointer.
+the profile and starts the ordinary application. On Windows only that helper
+may retire its verified predecessor after startup. No active-program pointer.
 """
 from __future__ import annotations
 
@@ -17,6 +17,15 @@ from .package_notice import read, write
 from .windows_paths import Path
 
 FORMAT = 'helene-desktop-update.v1'
+# SHA-256 of Helene/python-package-files.json from each verified Windows ZIP.
+# An editable local file list cannot authorize deleting extra files. Future
+# incoming helpers add their predecessor here; unknown builds stay on disk.
+WINDOWS_INVENTORIES = {
+    '4.0.0': 'e582190a05eeaf8171acbf29a6fc5aecfaf73ad44162f9d1b255ab18aaa57c54',
+    '4.0.1': '5a0e4a50705fd7e889743a26d5f2b2e1a7645a70295b85f645a4dc48c8891618',
+    '4.0.2': '5c33447f8e0184cd8afe2ab6b8328f4542cfe8383d673ee7270a61e84d88d944',
+    '4.0.3': 'f4e79aab000b212491767caa79ce8437f0c785a45e3e30942ae1049d870e2e3a',
+}
 MANUAL = ('Для перехода между старой и новой схемами закрой Hélène и распакуй '
           'новый ZIP в отдельную папку вне профиля Helene и .praxis-desktop. '
           'Запусти приложение оттуда. Прежняя программа и данные сохранены.')
@@ -148,10 +157,68 @@ def run(args, value, stopped):
     # unrelated application which may have since acquired the same data.
     migration_lifecycle.quiescent(args.old)
     validate(args.old.resolve(), args.new.resolve(), value, final=True)
-    return start(args, value['note'], stopped)
+    # 4.0.0–4.0.3 prepare the same v1 note with remove_old=False. Never turn
+    # the note into deletion authority. Only the live incoming helper knows
+    # which physical copy it waited for; neither manual open nor 3.10 does.
+    previous = None
+    if os.name == 'nt' and getattr(args, 'job', None) and value['operation'] == args.job_id:
+        from . import desktop_retirement
+        previous = desktop_retirement.identity(args.old)
+    return start(args, value['note'], stopped, previous=previous)
 
 
-def start(args, note, stopped):
+def check_launcher(new):
+    # GUI startup uses pythonw; it doesn't demonstrate that a Shell link
+    # can still open the launcher. Check the actual distributed entries.
+    from .app_components import digest
+    inventory = read(program_state._plain(new/'python-package-files.json')).get('files')
+    for name in ('helene.exe', 'app/windows_start.py'):
+        if not isinstance(inventory,dict) or digest(program_state._plain(new/name)) != inventory.get(name):
+            raise ValueError('Windows launcher differs from the update package')
+
+
+def _finish_windows(args, old, new, previous, current, stopped, progress):
+    from . import desktop_retirement, desktop_update_request as jobs, windows_shortcuts
+    from .app_migration import write_note
+    # A committed profile is not rolled back on a shell or filesystem error.
+    # Never infer permission to retry cleanup from this durable result.
+    outcome = {'old_folder_removed': False}
+    try:
+        job = read(args.job)
+        if (current.get('cleanup_errors') or current['startup_proof'].get('stopped') or stopped()
+                or job.get('state') != 'handed_off' or job.get('id') != args.job_id
+                or not job.get('confirmed_by') or job.get('format') != 'helene-desktop-update-request.v2'
+                or current.get('old_root') != str(old) or current.get('new_root') != str(new)
+                or job.get('program') != str(old) or job.get('staging') != str(new.parent)
+                or job.get('tree') not in current['data_paths'] or job.get('operation')
+                or job.get('from_version') != read(old/'python-app.json').get('version')
+                or job.get('helper', {}).get('pid') != os.getpid()
+                or read(jobs.incoming_reference(new)) != {'id':args.job_id,'path':str(args.job),
+                                                          'program':str(old),'incoming':str(new)}
+                or program_state.release_operation(old,new.parent) != args.job_id
+                or desktop_retirement.identity(old) != previous):
+            return
+        check_launcher(new)
+        current['shortcuts_updated'] = []
+        windows_shortcuts.after_update(old,new,changed=current['shortcuts_updated'])
+        login = current['login_migration']
+        if 'changed-elsewhere' in login.get('outcomes',{}).values() or login.get('state') in ('owner-changed','pending'):
+            outcome['reason'] = 'login-changed'
+        else:
+            progress.phase('removing_old')
+            outcome = desktop_retirement.retire(old,new,expected=previous,stopped=stopped,
+                expected_manifest=WINDOWS_INVENTORIES.get(job['from_version']))
+            if outcome['reason'] == 'cleanup_incomplete':
+                current['cleanup_errors'].append('Windows could not finish removing '+str(old))
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError) as error:
+        outcome['reason'] = 'cleanup-incomplete'
+        current['cleanup_errors'].append(str(error))
+    current['retirement'] = outcome
+    try:write_note(new,current)
+    except OSError as error:current['cleanup_errors'].append(str(error))
+
+
+def start(args, note, stopped, *, previous=None):
     """The visible helper starts the actual program after any legacy import."""
     from . import app_migration, migration_lifecycle, login_migration
     from .python_source_updater import _job_report
@@ -174,6 +241,7 @@ def start(args, note, stopped):
                 if not migration_lifecycle.owner_lease_available(Path(tree)/name):
                     raise RuntimeError('Another session still owns the desktop profile')
         if stopped():raise InterruptedError('Owner stopped before new desktop startup')
+        if previous is not None:note['windows_update_job'] = args.job_id
         login_migration.capture(new, [old])
         progress.phase('starting')
         app_migration.write_note(new, note)
@@ -194,7 +262,11 @@ def start(args, note, stopped):
     except BaseException as exc:
         progress.phase('failed', error=str(exc), previous_program_retained=not note.get('legacy_desktop_retired'))
         raise
-    result = {'installed_root':str(new), 'effect':'committed', 'old_folder_removed':bool(note.get('legacy_desktop_retired')),
+    if previous is not None:
+        _finish_windows(args,old,new,previous,current,stopped,progress)
+    retirement = current.get('retirement', {'old_folder_removed':bool(note.get('legacy_desktop_retired'))})
+    result = {'installed_root':str(new), 'effect':'committed', 'old_folder_removed':retirement['old_folder_removed'],
+              'retirement':retirement, 'shortcuts_updated':len(current.get('shortcuts_updated',[])),
               'startup_receipt':note['id'], 'cleanup_errors':current.get('cleanup_errors',[])}
     progress.phase('completed', **result)
     _job_report(args, 'completed', result=result)

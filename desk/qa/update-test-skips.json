@@ -1,4 +1,127 @@
 {
+  "desk/tests/t_cutover_recovery404.py": {
+    "sha256": "9b1f44a11dc6e15747841a77107ac35f84ccfef740e0b340e67d7edca9a9660a",
+    "skips": [
+      {
+        "platforms": [
+          "linux",
+          "darwin"
+        ],
+        "reason": "Windows desktop handoff",
+        "cases": [
+          "Recovery.test_dead_helper_settles_without_cleanup_and_admits_next_update",
+          "Recovery.test_missing_old_folder_and_recorded_retirement",
+          "Recovery.test_late_cancel_preserves_both_owner_intent_and_commit",
+          "Recovery.test_live_or_unknown_helper_keeps_custody",
+          "Recovery.test_stopped_startup_does_not_revive_work",
+          "Recovery.test_job_changed_during_process_observation",
+          "Recovery.test_unrelated_or_incomplete_evidence_never_settles"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_desktop_update400.py": {
+    "sha256": "e5d0b15cff6d6b4c73141792467b5e78bf463221681da01c06963521bfeaa6be",
+    "skips": [
+      {
+        "platforms": [
+          "linux",
+          "darwin",
+          "win32"
+        ],
+        "reason": "requires 59644936 desk snapshot",
+        "cases": [
+          "DesktopUpdates.test_sender_310_clean",
+          "DesktopUpdates.test_sender_310_preserve"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_retirement404.py": {
+    "sha256": "c3d6f835522e8900da9dd9deba0dc2edb5f5143e789b32af72d36f88aac76ef1",
+    "skips": [
+      {
+        "platforms": [
+          "linux",
+          "darwin"
+        ],
+        "reason": "Windows desktop handoff",
+        "cases": [
+          "Retirement.test_manual_zip_plain_and_versioned_and_explorer",
+          "Retirement.test_only_own_empty_version_wrapper",
+          "Retirement.test_unknown_changed_missing_or_locked_preserves_all",
+          "Retirement.test_links_and_redirected_subdirectories",
+          "Retirement.test_rewritten_passport_cannot_reclassify_source_or_profile",
+          "Retirement.test_binding_generation_and_stop",
+          "Retirement.test_directories_pinned_until_commit",
+          "Retirement.test_late_arrival_and_replaced_member_survive"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_shortcuts404.py": {
+    "sha256": "b697e9adca5258ea5feb9f5dfeb72be0d71bf7b67d2fa4cf02f00f58f59d7402",
+    "skips": [
+      {
+        "platforms": [
+          "linux",
+          "darwin"
+        ],
+        "reason": "Windows shell links",
+        "cases": [
+          "DesktopUpdateLinks.test_existing_custom_links_preserve_launch_and_shell_properties",
+          "DesktopUpdateLinks.test_no_creation_and_no_changes_to_unrelated_or_login_links",
+          "DesktopUpdateLinks.test_unreadable_link_blocks_retirement_not_env_target_migration",
+          "DesktopUpdateLinks.test_login_links_veto_retirement_without_changing_the_preference",
+          "DesktopUpdateLinks.test_unavailable_known_folders_do_not_hide_other_successes",
+          "DesktopUpdateLinks.test_named_streams_survive_replacement",
+          "DesktopUpdateLinks.test_do_not_traverse_a_program_group_junction",
+          "DesktopUpdateLinks.test_dependencies_block_retirement_but_other_links_still_move",
+          "DesktopUpdateLinks.test_failed_publish_or_readback_does_not_destroy_original",
+          "DesktopUpdateLinks.test_changed_binding_between_save_and_publish_is_not_overwritten"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_update_cutover404.py": {
+    "sha256": "968aa48ca0964f4a79f8321e87fef8e234d234d2559798b98622894e0338ed3e",
+    "skips": [
+      {
+        "platforms": [
+          "linux",
+          "darwin"
+        ],
+        "reason": "Windows desktop handoff",
+        "cases": [
+          "Cutover.test_confirm_then_retarget_then_remove_only_exact_package",
+          "Cutover.test_no_proof_no_shell_change",
+          "Cutover.test_stopped_window_is_not_a_successful_launch",
+          "Cutover.test_edited_source_stays_but_link_moves",
+          "Cutover.test_local_inventory_cannot_bless_new_files",
+          "Cutover.test_shortcut_error_retains_package_after_commit",
+          "Cutover.test_changed_program_during_launch_is_not_its_predecessor",
+          "Cutover.test_broken_new_launcher_cannot_retire_old",
+          "Cutover.test_partial_shell_success_retained_in_job",
+          "Cutover.test_process_uses_sibling_with_space_not_old_program"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_window_startup_400.py": {
+    "sha256": "cf9ce8bb5fec7de6a63bb23b46eb8659688181918c5404305222a69e016e05b1",
+    "skips": [
+      {
+        "platforms": [
+          "linux",
+          "darwin"
+        ],
+        "reason": "Win32 CreateProcess",
+        "cases": [
+          "WindowStartup.test_long_owner_channel_runner_launches"
+        ]
+      }
+    ]
+  },
   "desk/tests/t_channel_log.py": {
     "sha256": "e182e43d754fb8a9866be51040bcfb775695d2ff5ffddda4b2925501313a8e5b",
     "skips": [

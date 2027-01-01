@@ -17,15 +17,14 @@ background still owns its profile even if the window isn't visible.
 ## Which ZIP to use
 
 For manual installation, download the `Portable-` ZIP for your platform. For
-example, `Portable-Helene-4.0.3.zip` on Windows contains
-`Helene 4.0.3/helene.exe`. The matching `Helene-4.0.3.zip` is the same build
+example, `Portable-Helene-4.0.4.zip` on Windows contains
+`Helene 4.0.4/helene.exe`. The matching `Helene-4.0.4.zip` is the same build
 with the folder name `Helene/` required by older updaters. You need only one.
-The built-in updater can put the program in `Helene 4.0.3/Helene/` instead.
+The built-in updater can put the program in `Helene 4.0.4/Helene/` instead.
 
 The launcher uses the preparation panel from first setup. It shows the check for previous installations and the connection
 to the selected agent's memory. It does not scan your downloads to erase other
-versions. Removal refers to the verified old private installation described
-below. The memory upgrade has its own progress indicator in the main window.
+versions. The memory upgrade has its own progress indicator in the main window.
 
 ## What to keep
 
@@ -80,9 +79,23 @@ Check it before sharing an export or sending a profile to a server.
 For a 4.x to 4.x update the old application prepares a new visible folder.
 Choose clean code for the published version, or preserve to reconcile authored
 changes with the incoming source and review the result. The application does
-not move the roster to the new extraction. Keep the previous folder until
-you've checked the result. If startup isn't confirmed, check whether a session
-is already running before trying another copy.
+not move the roster to the new extraction. If startup isn't confirmed, check
+whether a session is already running before trying another copy.
+
+On Windows, the incoming 4.0.4 helper waits for a successful startup before
+updating existing `.lnk` files directly on your desktop and in your personal
+Start menu. It matches the old `helene.exe`, not the shortcut name. A working
+directory or icon inside the old copy follows the program. Sign-in startup is
+managed separately. Check pinned, shared or other custom launchers yourself.
+
+Only the copy used to start the update is eligible for removal. For 4.0.4
+that means a published Windows 4.0.0–4.0.3 installation with its standard
+folder name (`Helene` or the versioned folder). Hélène compares
+its file inventory with the Windows release and checks the contents on disk.
+Local edits, extra files or an uncertain shortcut transfer keep the previous
+copy. If cleanup was interrupted, use the new application, not the leftovers.
+For rollback, download another compatible version. Opening a separate ZIP,
+restoring upstream code or reopening the program does not repeat this cleanup.
 
 Returned profiles marked `return_pending` retain their launch hold. Resume
 only after checking the returned profile. Global Stop retains its separate

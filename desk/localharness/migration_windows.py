@@ -302,7 +302,8 @@ def process_snapshot():
             value=process.info
             if value['status'] in (psutil.STATUS_ZOMBIE,psutil.STATUS_DEAD):continue
             rows.append({'ProcessId':value['pid'],'ParentProcessId':value['ppid'],
-                         'ExecutablePath':value['exe'],'CommandLine':subprocess.list2cmdline(value['cmdline'] or []),
+                         'ExecutablePath':value['exe'],'Arguments':value['cmdline'] or [],
+                         'CommandLine':subprocess.list2cmdline(value['cmdline'] or []),
                          'Birth':value['create_time']})
         except psutil.NoSuchProcess:continue
     return rows
@@ -367,15 +368,30 @@ def stop_owned_processes(old):
         stop_generation(row)
 
 
+def _references_program(row, old):
+    # Keep the argument boundaries from psutil. In particular the space in
+    # "...\Helene 4.0.4\Helene" does not end a reference to "...\Helene".
+    from .windows_paths import logical
+    root = os.path.normcase(str(old)).rstrip('\\')
+    for arg in (row.get('ExecutablePath'), *row.get('Arguments', ())):
+        if not arg:continue
+        if arg.startswith('-') and '=' in arg:arg = arg.partition('=')[2]
+        text = os.path.normcase(logical(arg.strip('"')))
+        if text == root or text.startswith(root+'\\'):return True
+        if not text.startswith(root+' ') and references_root(text, root):return True
+    return not row.get('Arguments') and references_root(row.get('CommandLine',''),root)
+
+
 def quiescent(old, *, exempt=None):
     """Prove no selected-root references remain, using native process APIs."""
     if os.name!='nt':return True
     from .session_host import process_state
     helper = exempt if exempt and process_state(exempt)=='alive' else {}
     callers={os.getpid(),os.getppid()}
+    old=Path(old).resolve()
     if any(int(row['ProcessId']) not in callers
            and (row['ProcessId'],row.get('Birth'))!=(helper.get('pid'),helper.get('birth'))
-           and references_root(row.get('CommandLine',''),str(Path(old).resolve()))
+           and _references_program(row,old)
            for row in process_snapshot()):
         raise RuntimeError('Old processes still reference the selected installation; new owner not admitted')
     return True
