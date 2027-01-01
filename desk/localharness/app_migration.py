@@ -540,7 +540,9 @@ def confirm_started(new_root: Path, operation: str, *, proof):
         note.update(state='completed', retirement={'old_folder_removed':bool(note.get('legacy_desktop_retired'))}, cleanup_errors=[])
         try:
             if note['source_policy']=='preserve':source_materials.commit(new_root,note)
-            note['login_migration']=login_migration.commit(new_root)
+            if not proof.get('stopped'):
+                if note.get('windows_update_job'):portable_update.check_launcher(new_root)
+                note['login_migration']=login_migration.commit(new_root)
         except (OSError,ValueError,RuntimeError,KeyError) as error:
             note['cleanup_errors'].append(str(error))
     # The updater and each runner may be reading this on Windows.

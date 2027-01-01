@@ -1,6 +1,6 @@
-# Hélène 4.0.3 — Python desktop
+# Hélène 4.0.4 — Python desktop
 
-For a manual download, use the `Portable-` ZIP. Open the launcher in `Helene 4.0.3`. The preparation window uses the first-start screen without the setup controls. It shows when Hélène checks previous installations and connects agent memory. The separate memory upgrade now handles older Telegram Bot API messages without changing the original files.
+For a manual download, use the `Portable-` ZIP. Open the launcher in `Helene 4.0.4`. The preparation window uses the first-start screen without the setup controls. It shows when Hélène checks previous installations and connects agent memory. The separate memory upgrade now handles older Telegram Bot API messages without changing the original files.
 
 The Windows x64, macOS (Apple silicon and Intel), Debian and Fedora x86_64 ZIPs include Python. Extract the whole ZIP **outside `~/Helene`** and open its launcher. Hélène runs this copy, not a hidden installation. Your profile, including desktop settings, stays under `~/Helene`. To change builds, quit completely and open a fresh extraction of a compatible version. Back up the profile and save any code edits first. If the 3.10 updater installs 4.0 in the old hidden folder, Hélène moves the program to Downloads and restarts there. See the [portable update guide](PORTABLE-UPDATE.md) and [changelog](CHANGELOG.md) for the transition from 3.10.
 

@@ -214,7 +214,7 @@ class TechnicalMessage(unittest.TestCase):
         for language in fl.LANGUAGES:
             self.choose('ru' if language != 'ru' else 'zh', language)
             letter = fl.text('native.updates.server.' + data['version'])
-            for previous in ('2.7.0', '3.9.0', '4.0.2'):
+            for previous in ('2.7.0', '3.9.0', '4.0.2', '4.0.3'):
                 receipt = dict(id='server', state='done', from_version=previous,
                                to_version=data['version'], platform='linux-x86_64')
                 with tempfile.TemporaryDirectory() as tmp:
@@ -230,7 +230,7 @@ class TechnicalMessage(unittest.TestCase):
         data = manifest()
         goals = data['goals']
         current = [goal for goal in goals if goal['id'] in data['current_goals']]
-        for previous in ('0.0.0', '3.4.0', '3.7.1', '3.8.0', '3.10.0', '4.0.0', '4.0.1', '4.0.2'):
+        for previous in ('0.0.0', '3.4.0', '3.7.1', '3.8.0', '3.10.0', '4.0.0', '4.0.1', '4.0.2', '4.0.3'):
             with self.subTest(previous=previous):
                 self.check_note(previous, data['version'], goals if previous == '0.0.0' else current)
 

@@ -131,7 +131,7 @@ class Inspection(unittest.TestCase):
                 "life_search", "activity_sql", "archive_search", "window_return", "forge_return",
                 "life_upgrade", "portable_profile", "legacy_directory", "server_transfer", "relay_speech",
                 "desktop_recovery", "desktop_launcher", "life_mode", "windows_mcp_progress",
-                "desktop_log", "compatibility",
+                "desktop_log", "windows_portable_update", "compatibility",
             })
             with self.assertRaises(ValueError): update_inspection.report(tree, "request", "ok", [])
             checks = [{"id": g["id"], "status": "unverified", "evidence": "No physical access to that device"} for g in req["goals"]]

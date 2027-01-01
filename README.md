@@ -9,14 +9,14 @@ need Git, a compiler or a separate Python installation to start.
 
 | Platform | Archive | Open after extracting |
 | --- | --- | --- |
-| Windows x64 | `Portable-Helene-4.0.3.zip` | `helene.exe` |
-| macOS on Apple silicon | `Portable-Helene-4.0.3-macos-arm64.zip` | `Helene.app` |
-| macOS on Intel | `Portable-Helene-4.0.3-macos-x86_64.zip` | `Helene.app` |
-| Debian/Ubuntu x86_64 | `Portable-Helene-4.0.3-linux-x86_64.zip` | `./helene` |
-| Fedora x86_64 | `Portable-Helene-4.0.3-fedora-x86_64.zip` | `./helene` |
+| Windows x64 | `Portable-Helene-4.0.4.zip` | `helene.exe` |
+| macOS on Apple silicon | `Portable-Helene-4.0.4-macos-arm64.zip` | `Helene.app` |
+| macOS on Intel | `Portable-Helene-4.0.4-macos-x86_64.zip` | `Helene.app` |
+| Debian/Ubuntu x86_64 | `Portable-Helene-4.0.4-linux-x86_64.zip` | `./helene` |
+| Fedora x86_64 | `Portable-Helene-4.0.4-fedora-x86_64.zip` | `./helene` |
 
 For a manual download, choose **one** `Portable-` ZIP. Extract it and open the
-launcher in `Helene 4.0.3`. The matching desktop ZIP without `Portable-` is for
+launcher in `Helene 4.0.4`. The matching desktop ZIP without `Portable-` is for
 the built-in updater. It contains the same program in a folder named `Helene`.
 
 The launcher shows startup progress in the same style as setup.
@@ -32,6 +32,10 @@ a paired phone and web interface while the host is online. Powered by Praxis.
 
 ## Desktop 4.0: the folder you open is the version you run
 
+- **Windows in-app update:** once the new version starts, Hélène redirects
+  your desktop and Start menu shortcuts from the old `helene.exe` to the new
+  one, even if you renamed them. It removes only the verified, unchanged copy you updated from.
+  Other extractions and your profile stay in place.
 - **Moving from 3.10?** If the old updater stages 4.0 inside the private
   installation, Hélène moves the program to Downloads and starts it there.
   You can also exit the app and open a fresh extraction. The first launch

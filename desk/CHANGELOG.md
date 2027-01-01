@@ -1,3 +1,8 @@
+# 4.0.4
+
+- **Windows shortcuts:** after a successful built-in update of the portable app, Hélène retargets existing personal Desktop and Start menu shortcuts (`.lnk`) that point to the previous `helene.exe`, including shortcuts you named yourself.
+- **Previous folder on Windows:** the updater can remove the copy it replaced only after verifying that it is unchanged and safe to remove. It leaves local edits and unrelated copies in place. [Manually extracting a ZIP](PORTABLE-UPDATE.md) does not retarget shortcuts or clean up other folders.
+
 # 4.0.3
 
 - **Local memory:** Settings → Agent now shows the Life reader. You can [switch between SQLite and files](docs/SQL-AND-RETURNS.md#choosing-the-life-reader) with a verified backup and a restart of the selected agent. This does not switch off the separate Activity index.

@@ -70,6 +70,12 @@ def commit(program):
     if os.name != 'nt':return {'state':'not-applicable'}
     path=_path(program);value=_record(program)
     if value.get('state')!='pending':return {'state':'unchanged'}
+    from . import owner_stop, portable_update, program_state
+    from .package_notice import read
+    if owner_stop.stopped():return {'state':'pending'}
+    # A pending login change can be revisited by a later manual window.
+    if read(program_state.operation_root(program)/'python-migration.json').get('windows_update_job'):
+        portable_update.check_launcher(program)
     if value.get('schema')!=1 or value.get('program')!=str(Path(program).resolve()):
         raise ValueError('Login migration belongs to another programme')
     outcomes={}
