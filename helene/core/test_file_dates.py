@@ -46,11 +46,14 @@ class TheStampIsInHerOwnHours(unittest.TestCase):
         self.assertTrue(workshop.when(path).startswith("вчера"))
 
     def test_older_files_carry_a_date(self):
-        path = self._file("июльский.md", praxis_time.now() - _dt.timedelta(days=30))
-        stamp = workshop.when(path)
-        self.assertNotIn("сегодня", stamp)
-        self.assertNotIn("вчера", stamp)
-        self.assertRegex(stamp, r"^\d{2}\.\d{2} \d{2}:\d{2}$")
+        # A rolling 30-day fixture crosses New Year every January. Check
+        # both formats against the very same local modification time.
+        moment = praxis_time.now().replace(year=2026, month=12, day=2, hour=16, minute=13)
+        path = self._file("декабрьский.md", moment)
+        with patch.object(praxis_time, 'today', return_value=_dt.date(2026, 12, 31)):
+            self.assertEqual(workshop.when(path), '02.12 16:13')
+        with patch.object(praxis_time, 'today', return_value=_dt.date(2027, 1, 1)):
+            self.assertEqual(workshop.when(path), '02.12.2026')
 
     def test_the_hour_is_hers_and_not_the_container_utc(self):
         """Пояс контейнера — UTC; её — Europe/Samara. Печатается её."""

@@ -1,5 +1,11 @@
 # Source and package bindings
 
+## Hélène 4.0.3
+
+The [v4.0.3 tag](https://github.com/josephsteuerjr/praxis/tree/v4.0.3) points to `23fbafd1ae6bfc873acbe61d5cf2f241a578d69d`.
+The [release source archive](https://github.com/josephsteuerjr/praxis/releases/download/v4.0.3/Helene-4.0.3-source.zip) has SHA-256 `ed8f84472414d6d7da5289bcf05845b25ffe7a7fa8b51c6065efc29474393de5`.
+Use that tag for the exact shared `praxis/` base. The cloud mirror on `main` follows its own history.
+
 ## Hélène 4.0.2
 
 The [v4.0.2 tag](https://github.com/josephsteuerjr/praxis/tree/v4.0.2) points to `6c50a98d2e6e153383828c7181d161acedecf4f3`.

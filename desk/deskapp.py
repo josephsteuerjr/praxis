@@ -45,6 +45,7 @@ from aiohttp.abc import AbstractAccessLogger
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deskd import agentcfg
+from deskd import channel_log
 from deskd import artifacts
 from deskd import control
 from deskd import connection_checks
@@ -882,12 +883,32 @@ class SafeAccessLogger(AbstractAccessLogger):
     поэтому пишем строку сами. Путь без query, остальное как было.
     """
 
+    # aiohttp creates one logger per connection; all of a desktop channel's
+    # connections share one event loop, process and output file.
+    _recent_polls = {}
+
     def log(self, request, response, time) -> None:
         if not self.logger.isEnabledFor(logging.INFO):
             return
-        self.logger.info('%s "%s %s" %s %s', request.remote or "-",
+        detail = ''
+        if os.environ.get('HELENE_DESKTOP_LOG') == '1':
+            # Keep diagnostics distinct even if a future archive is compacted.
+            if time >= 2:
+                detail = f' elapsed={time:.3f}s'
+            elif any(h in request.headers for h in ('Forwarded', 'X-Forwarded-For',
+                                                      'X-Forwarded-Proto', 'X-Real-IP')):
+                detail = ' via=proxy'  # never log header contents
+            if (not detail and request.remote in ('127.0.0.1', '::1') and request.method == 'GET'
+                    and request.path in channel_log.POLLS and response.status == 200):
+                key = dt.datetime.now().strftime('%Y-%m-%d %H:%M'), request.remote, response.body_length
+                if self._recent_polls.get(request.path) == key:
+                    return
+                self._recent_polls[request.path] = key
+            else:
+                self._recent_polls.clear()
+        self.logger.info('%s "%s %s" %s %s%s', request.remote or "-",
                          request.method, request.path, response.status,
-                         response.body_length)
+                         response.body_length, detail)
 
 
 def _json(data) -> web.Response:
@@ -2711,6 +2732,8 @@ def _ensure_local_tree() -> None:
 
 
 def main() -> None:
+    if os.environ.get('HELENE_DESKTOP_LOG') == '1':
+        channel_log.install(Path(os.environ['HELENE_TREE']) / 'deskapp.log')
     port = int(sys.argv[1]) if len(sys.argv) > 1 else int(
         os.environ.get("HELENE_PORT") or os.environ.get("PRAXIS_DESK_PORT") or DEFAULT_PORT)
     # Локальный харнесс обязан слушать ТОЛЬКО петлю: дерево без токена не должно

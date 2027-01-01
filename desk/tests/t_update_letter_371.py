@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -16,9 +17,17 @@ import package_notice as notice
 import update_inspection
 
 # Independent release expectations: bumping the version alone is not enough.
-RELEASE = '4.0.2'
+RELEASE = '4.0.3'
 CURRENT_GOALS = ['runtime', 'life_upgrade', 'portable_profile', 'legacy_directory',
-                 'desktop_recovery', 'desktop_launcher', 'compatibility']
+                 'server_transfer', 'relay_speech', 'desktop_recovery', 'desktop_launcher',
+                 'life_mode', 'windows_mcp_progress', 'desktop_log', 'compatibility']
+SERVER_GOALS = ['runtime', 'life_search', 'activity_sql', 'archive_search',
+                'window_return', 'forge_return', 'server_transfer', 'compatibility']
+MEMORY_MENU = {'ru': 'Хранение памяти', 'en': 'Memory storage',
+               'fr': 'Stockage de la mémoire', 'zh': '记忆存储'}
+FEATURES = ('Life', 'memory_navigate', 'Activity 5', 'activity_sql', 'model_input', 'coverage',
+            'reply', 'commitment', 'Forge', 'linked_task_id', 'proposal', 'test', 'submit',
+            'helene.carry.v2', 'VPS', 'Relay 1.6.0', 'Mini App', 'STT', 'TTS', 'Codex CLI', 'unverified')
 LAUNCHER = {'ru': ('окно запуска', 'прежних установок', 'памяти'),
             'en': ('launcher', 'previous installations', 'memory'),
             'fr': ('lanceur', 'installations précédentes', 'mémoire'),
@@ -104,6 +113,9 @@ class Letter(unittest.TestCase):
                     ('legacy_directory', ('.praxis-desktop', '3.10', DOWNLOADS[language], 'Stop')),
                     ('desktop_recovery', ('Portable-', 'Helene '+RELEASE, 'Telegram', 'Bot API', 'SQLite')),
                     ('desktop_launcher', (*LAUNCHER[language], 'SQLite')),
+                    ('life_mode', ('Life', MEMORY_MENU[language], 'SQLite')),
+                    ('windows_mcp_progress', ('Windows MCP',)),
+                    ('desktop_log', ('deskapp.log',)),
                 ]:
                     for marker in (*markers, 'unverified'):
                         self.assertIn(marker, titles[goal], (goal, language))
@@ -114,6 +126,7 @@ class Letter(unittest.TestCase):
         inspection = notice.read(DESK/'resources/update-inspection.json')
         self.assertEqual(inspection['version'], RELEASE)
         self.assertEqual(inspection['current_goals'], CURRENT_GOALS)
+        self.assertEqual(inspection['server_goals'], SERVER_GOALS)
         # Direct upgrades from before 3.4 still receive the historical goals.
         definitions = {g['id']: g for g in inspection['goals']}
         server = {'en': 'server-only', 'ru': 'сервер', 'fr': 'serveur', 'zh': '服务器'}
@@ -142,23 +155,33 @@ class Letter(unittest.TestCase):
             for catalog, prefix in ((ui, 'update.changes.'), (frame, 'native.updates.changes.')):
                 text = catalog[prefix+version]
                 original = catalog[prefix+'4.0.0']
-                previous = catalog[prefix+'4.0.1']
+                first_patch = catalog[prefix+'4.0.1']
+                previous = catalog[prefix+'4.0.2']
                 self.assertNotIn(RELEASE, previous, language)
-                self.assertTrue(previous.startswith(original+'\n4.0.1 · '), language)
+                self.assertTrue(first_patch.startswith(original+'\n4.0.1 · '), language)
                 for marker in ('Portable-', 'Helene 4.0.1', 'Telegram'):
-                    self.assertIn(marker, previous[len(original):], language)
+                    self.assertIn(marker, first_patch[len(original):], language)
+                self.assertTrue(previous.startswith(first_patch+'\n4.0.2 · '), language)
+                for marker in ('Portable-', 'Helene 4.0.2', *LAUNCHER[language]):
+                    self.assertIn(marker, previous[len(first_patch):], language)
                 self.assertTrue(text.startswith(previous+'\n'+RELEASE+' · '), language)
                 new_section = text[len(previous):]
-                for marker in ('Portable-', 'Helene '+RELEASE, *LAUNCHER[language]):
+                for marker in ('Portable-', 'Helene '+RELEASE, MEMORY_MENU[language], 'SQLite',
+                               'Windows MCP', 'deskapp.log'):
                     self.assertIn(marker, new_section, language)
                 if catalog is frame:
-                    self.assertIn('SQLite', new_section, language)
+                    for marker in FEATURES:
+                        self.assertIn(marker, new_section, language)
                 self.assertEqual([line.split(' · ')[0]+' · ' for line in text.splitlines()
                                   if ' · ' in line and line[0].isdigit()], labels)
                 for marker in ('ZIP', '~/Helene', '.praxis-desktop', '3.10', 'Загрузках' if language == 'ru' else DOWNLOADS[language]):
                     self.assertIn(marker, text, language)
             for marker in ('{previous}', '{version}', '~/Helene/desktop', 'Life', 'SQLite', 'Stop', 'unverified'):
                 self.assertIn(marker, frame['native.updates.changes.'+version], language)
+            server_letter = frame['native.updates.server.'+version]
+            for marker in (*labels, 'Life', 'Activity 5', 'activity_sql', 'commitment', 'Forge', 'VPS',
+                           'SQLite', 'Telegram', 'Windows MCP', 'deskapp.log', 'unverified'):
+                self.assertIn(marker, server_letter, language)
             for old in (ui['update.changes.3.10.0'], frame['native.updates.changes.3.10.0']):
                 for marker in ('3.10.0 · ', 'Life', 'SQLite', 'ZIP', 'VPS', 'Relay 1.6.0', 'Codex CLI', 'Mini App'):
                     self.assertIn(marker, old, language)
@@ -174,14 +197,39 @@ class Letter(unittest.TestCase):
     def test_lost_hot_state_then_fold_and_language_change_before_inspection(self):
         self.run_phases('lost_hot', 'repair_fold', 'send_folded')
 
-    def run_phases(self, *phases):
-        notice.observe(self.tree, self.old, {})
-        switch(self.old, self.new, self.tree, 'completed')
-        notice.observe(self.tree, self.new, {})
-        notice.write(self.home/'helene.json', {'lang':'zh','agent':{'frame_language':'fr'}})
+    def test_manual_portable_switch_with_active_sqlite_delivers_series_to_model(self):
+        for language, previous in zip(('ru', 'en', 'fr', 'zh'), ('4.0.0', '4.0.1', '4.0.2', '4.0.0')):
+            with self.subTest(language=language, previous=previous):
+                self.run_phases('send_sql', previous=previous, language=language)
+
+    def test_completed_server_update_after_pause_is_its_own_system_turn(self):
+        self.run_phases('server', previous='3.9.0', language='ru')
+
+    def run_phases(self, *phases, previous='3.7.2', language='fr'):
+        tree = self.tree
+        if 'server' in phases:
+            notice.write(tree/'memory/.control/update-plan.receipt.json', dict(
+                schema='helene.update.v1', id='abcde1234567', state='done', from_version=previous,
+                to_version=RELEASE, finished_epoch=time.time(), summary='SERVER_CHECKS_RETAINED'))
+        elif 'send_sql' in phases:
+            from localharness import desktop_layout
+            tree = self.home/language/'data'
+            tree.mkdir(parents=True)
+            with patch.object(desktop_layout, 'home', return_value=tree.parent):
+                for folder, version in ((self.old, previous), (self.new, RELEASE)):
+                    programme(folder, version)
+                    path = folder/'python-app.json'
+                    notice.write(path, dict(notice.read(path), delivery='portable', desktop_profile=desktop_layout.FORMAT))
+                    notice.observe(tree, folder, {})
+        else:
+            notice.observe(tree, self.old, {})
+            switch(self.old, self.new, tree, 'completed')
+            notice.observe(tree, self.new, {})
+        notice.write(self.home/'helene.json', {'lang': 'zh' if language!='zh' else 'ru', 'agent':{'frame_language':language}})
         # Run the actual transport and model adapter in their own interpreter,
         # with the same isolated home, on both sides of a lost acknowledgement.
-        env = dict(os.environ, PRAXIS_BASE=str(self.tree), HELENE_TREE=str(self.tree),
+        env = dict(os.environ, PRAXIS_BASE=str(tree), HELENE_TREE=str(tree),
+                   TEST_FRAME_LANGUAGE=language, TEST_PREVIOUS_VERSION=previous,
                    HELENE_CONFIG=str(self.home/'helene.json'), PYTHONUTF8='1', PYTHON_DOTENV_DISABLED='1',
                    PRAXIS_KEAT='off', PRAXIS_KEAT_CAPTURE='off', PRAXIS_FRAME_CONTINUATION='on')
         for phase in phases:
@@ -197,18 +245,25 @@ def probe(phase):
     sys.path[:0] = json.loads(sys.argv[2])
     sys.path.extend([str(DESK.parent/'helene/core'), str(DESK.parent/'praxis')])
     tree = Path(os.environ['PRAXIS_BASE'])
+    language = os.environ['TEST_FRAME_LANGUAGE']
+    previous = os.environ['TEST_PREVIOUS_VERSION']
     with ExitStack() as stack:
         enter = stack.enter_context
         for target in ('socket.create_connection', 'socket.socket.connect'):
             enter(patch(target, side_effect=AssertionError('offline inspection')))
         import runner, updates, transport, owner_stop, update_inspection
         import agent, llm, frame_language, memory_life
+        if phase in ('send_sql', 'server'):
+            import forks_service
+            forks_service.maintain('enable')
+            store = enter(forks_service.service())
+            assert store is not None
         from deskd import readers
         from run_manager import RunManager
         desk = transport.Desk(tree, 'window', 'Owner', 'Hélène', memory_life=memory_life)
         enter(patch.multiple(runner, _tree=tree,_desk=desk,_agent=agent,_life=memory_life,_bot=None,
                              _continuity=None,_desks=None,_speaker='Owner',_self_review=None))
-        enter(patch.object(updates,'on_server',return_value=False))
+        enter(patch.object(updates,'on_server',return_value=phase == 'server'))
         enter(patch.object(owner_stop,'stopped',return_value=False))
         owner_stop.configure(tree)
         enter(patch.object(agent, '_runs', return_value=RunManager(tree)))
@@ -230,13 +285,13 @@ def probe(phase):
         llm.save_config(config)
         calls = []
         owner_flags = []
-        if phase == 'send_folded':
+        if phase in ('send_folded', 'server'):
             enter(patch.dict(os.environ, PRAXIS_TOOLS_POINTERS='off'))
             assert update_inspection.install(agent, tree)
         def create(**kwargs):
             owner_flags.append(runner._owner_words[0])
             calls.append(json.dumps(kwargs['messages'],ensure_ascii=False))
-            if phase == 'send_folded' and len(calls) <= 2:
+            if phase in ('send_folded', 'server') and len(calls) <= 2:
                 assert any(tool.get('name') == 'update_inspection' for tool in kwargs['tools'])
                 req = notice.read(update_inspection.path(tree))
                 args = {'action':'status'} if len(calls) == 1 else dict(action='report', request_id=req['id'],
@@ -248,6 +303,35 @@ def probe(phase):
                       usage=NS(input_tokens=10,output_tokens=2))
         llm.use_test_client(NS(messages=NS(create=create)), 'anthropic')
         enter(patch.object(llm, 'configured', return_value=True))
+        if phase == 'server':
+            from deskd import control
+            owner_stop.change_pause(tree, True)
+            runner._update_report_due()
+            assert not calls and control.update_report_mark(tree)['noted']
+            archived = next(row['text'] for row in desk.rows() if row.get('sender_name') == 'Hélène')
+            desk.archive('UNRELATED', outgoing=False, source_id='later')
+            desk.life('UNRELATED', direction='in', actor='Owner', source_id='later')
+            notice.write(Path(os.environ['HELENE_CONFIG']), {'lang':'ru','agent':{'frame_language':'en'}})
+            assert frame_language.language() == 'en'
+            owner_stop.change_pause(tree, False)
+            wire = enter(patch.object(agent, 'voice_turn_envelope', wraps=agent.voice_turn_envelope))
+            runner._update_report_due(); runner._update_report_due()
+            import frame_layout
+            delivered = json.loads(calls[0])[-1]['content']
+            current = delivered.rsplit(frame_layout.reply_open(), 1)[-1].split('\n</current_user_message>', 1)[0]
+            body = 'Hélène: ' + archived
+            assert current == (frame_layout.quote(body) if frame_layout.form_new() else body), current[:1200]
+            with frame_language.use(language):
+                assert frame_language.text('native.updates.server.'+RELEASE) in archived
+            assert 'SERVER_CHECKS_RETAINED' in current and 'UNRELATED' not in current
+            assert not wire.call_args.kwargs['ctx'].owner and wire.call_args.kwargs['ctx'].owner_audience
+            assert owner_flags == [False]*3 and not runner._owner_words[0]
+            request = notice.read(update_inspection.path(tree))
+            assert [g['id'] for g in request['goals']] == SERVER_GOALS and request['state'] == 'reported'
+            assert all(f"- {g['id']}: {g['title']}" in archived for g in request['goals'])
+            assert control.update_report_mark(tree)['done'] and 'Offline test' in calls[2]
+            print('verified: '+phase)
+            return
         if phase == 'lost_hot':
             owner_stop.change_pause(tree, True)
             desk.archive('previous dialogue', outgoing=False, source_id='previous')
@@ -279,7 +363,7 @@ def probe(phase):
                 except InterruptedError: pass
                 else: raise AssertionError('expected interrupted mark')
         else:
-            if phase in ('send', 'send_folded'): owner_stop.change_pause(tree, False)
+            if phase in ('send', 'send_folded', 'send_sql'): owner_stop.change_pause(tree, False)
             if phase == 'send_folded':
                 assert memory_life._load_state('window')['frontier']
                 assert frame_language.language() == 'en'
@@ -290,23 +374,27 @@ def probe(phase):
         visible = [r for r in readers.chat_tail('window') if r.get('kind') == 'update']
         assert len(visible)==1 and visible[0]['system'] and not visible[0]['outgoing'], visible
         row = visible[0]
-        assert row['display_notice']['values'] == {'previous':'3.7.2','version':RELEASE}
+        assert row['display_notice']['values'] == {'previous':previous,'version':RELEASE}
         assert row['sender_name'] == 'Hélène'
-        with frame_language.use('fr'):
-            exact = frame_language.text('native.updates.changes.'+RELEASE,previous='3.7.2',version=RELEASE)
+        with frame_language.use(language):
+            exact = frame_language.text('native.updates.changes.'+RELEASE,previous=previous,version=RELEASE)
         assert exact in row['text'] and any(exact in line for line in desk.lines()), row
         assert 'UNTRUSTED_CHANNEL_DESCRIPTION' not in row['text']
         hot = [item['source_id'] for item in memory_life.hot_records('window') if exact in item['line']]
         assert hot == ([] if phase == 'send_folded' else [row['source_id']]), hot
-        assert len(memory_life._lookup_events(dedupe_key=f"window:{row['source_id']}:in")) == 1
+        key = f"window:{row['source_id']}:in"
+        if phase == 'send_sql':
+            assert store.duplicate('window', key)['text'] == row['text']
+        else:
+            assert len(memory_life._lookup_events(dedupe_key=key)) == 1
         goals = notice.read(update_inspection.path(tree))['goals']
         assert [g['id'] for g in goals] == CURRENT_GOALS, goals
         manifest = notice.read(DESK/'resources/update-inspection.json')
-        french = {g['id']: g['titles']['fr'] for g in manifest['goals']}
+        expected = {g['id']: update_inspection.title_in(g, language) for g in manifest['goals']}
         for goal in goals:
-            assert goal['title'] == french[goal['id']]
+            assert goal['title'] == expected[goal['id']]
             assert f"- {goal['id']}: {goal['title']}" in row['text'].splitlines()
-        if phase in ('send', 'send_folded'):
+        if phase in ('send', 'send_folded', 'send_sql'):
             import frame_layout
             delivered = json.loads(calls[0])[-1]['content']
             current = delivered.rsplit(frame_layout.reply_open(), 1)[-1].split('\n</current_user_message>', 1)[0]
@@ -315,6 +403,9 @@ def probe(phase):
             # Recall may quote an episode. Check the entire current message,
             # with the renderer's gutter on each line of the original.
             assert delivered.count(current) == 1 and body.count(exact) == 1
+            for marker in ('4.0.0 · ', '4.0.1 · ', '4.0.2 · ', '4.0.3 · ', MEMORY_MENU[language],
+                           'deskapp.log', 'Windows MCP', *FEATURES):
+                assert marker in current, (language, marker)
             assert 'UNTRUSTED_CHANNEL_DESCRIPTION' not in calls[0]
         if phase == 'repair_fold':
             assert owner_stop.paused() and not calls and notice.reported(tree)['noted']
@@ -349,7 +440,7 @@ def probe(phase):
             assert wire.call_args.args[2] == 'Owner' and wire.call_args.kwargs['history']
             ordinary = json.loads(calls[-1])[-1]['content'].rsplit(frame_layout.reply_open(), 1)[-1]
             assert 'ORDINARY_OWNER_REQUEST' in ordinary and exact not in ordinary, ordinary
-        elif phase == 'send':
+        elif phase in ('send', 'send_sql'):
             assert owner_flags == [False], owner_flags
         else:
             assert not calls
@@ -357,5 +448,5 @@ def probe(phase):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] in ('lost', 'paused', 'send', 'lost_hot', 'repair_fold', 'send_folded'): probe(sys.argv[1])
+    if len(sys.argv) == 3 and sys.argv[1] in ('lost', 'paused', 'send', 'lost_hot', 'repair_fold', 'send_folded', 'send_sql', 'server'): probe(sys.argv[1])
     else: unittest.main()

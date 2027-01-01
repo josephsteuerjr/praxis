@@ -56,6 +56,7 @@ class ComponentJobs(unittest.TestCase):
   self.assertTrue(first['active']);self.assertEqual(first['id'],second['id'])
   owner.background.assert_called_once();self.assertIs(owner.component_jobs['whisper'],child)
   self.assertEqual(owner.background.call_args.args[1],self.tree/'component-download.log')
+  self.assertEqual(owner.background.call_args.kwargs['helper_tree'],self.tree)
   owner.stop.set()
   with self.assertRaisesRegex(RuntimeError,'Exit'):jobs.start(owner,'xtts')
  def test_failed_worker_pin_stops_the_admitted_child_before_a_retry(self):

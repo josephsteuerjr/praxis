@@ -51,6 +51,16 @@ In desktop 4.x the extraction supplies the application, not the profile. Back up
 
 Use Stop and wait for writers to finish before export. Import with a matching or newer compatible edition into a configured destination with the application closed. An enrolled profile (including `legacy`) travels in `helene.carry.v2` with a required inventory. A plain file profile still uses v1. A v2 receiver checks the selected reader and active epoch before switching. Return from a server uses a separate stopped deployment snapshot. A user who manually enabled SQL in a **nested** profile on 3.9.0 can hit that version’s old clean-update refusal before any new code runs. Use the new package’s handoff, not an old binary to move active data. Ship these changes under a version strictly newer than 3.9.0.
 
+## Choosing the Life reader
+
+In the desktop window, select the local agent, then open **Settings → Agent**. Finish ongoing work and save changes before switching. Check the name in the confirmation. The agent and its channel will stop temporarily. Leave the app running: copying a large profile, verifying the backup and rebuilding SQLite can take several minutes and require substantial disk space. Neither a remote connection nor the Mini App offers this command.
+
+Each switch creates a separate private ZIP in `~/Helene/desktop/life-backups/`. It includes the selected data tree and its configuration, not the program, other agents, generated mount links or transient ownership files. It may contain credentials, conversations and attachments. Do not share it. These archives are retained, not rotated with logs. Keep a backup of the whole installation profile before moving between computers.
+
+The session removes just this agent from the active roster plan. After its writers stop, the offline helper takes exclusive ownership, reads the mode again, verifies the ZIP against its inputs and changes the reader. A return to SQLite after file writes builds a fresh projection. Success requires verification and a ready reader after restart. If interrupted, inspect the current mode and startup status. A failed restart does not mean the switch was undone. Do not delete the database, replay the command blindly or overwrite newer messages with the ZIP. A damaged or unfinished cut may require offline recovery below.
+
+This changes Life, not `activity_sql`. The file reader can be slower. Switching to files does not remove previously created SQLite files or restore deleted messages.
+
 ## Offline maintenance, per local profile
 
 1. Start on a disposable copy. Stop Hélène and every process able to write that profile, including old binaries. Resolve pending Telegram changes, unfinished group wakes and unmigrated legacy buffers. Make a private, restorable backup of the **entire** profile including hidden files, sidecars and configuration. Use local storage with locking and hard links. Confirm that the selected `helene.json` points to the intended `tree` (data) and `code` (composed core). Do not point the command at a live or remote profile. Never switch modes during the trial stage of an application update.

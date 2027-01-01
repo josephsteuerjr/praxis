@@ -1,8 +1,14 @@
-# Hélène 4.0.2 — Python desktop
+# Hélène 4.0.3 — Python desktop
 
-For a manual download, use the `Portable-` ZIP. Open the launcher in `Helene 4.0.2`. The preparation window uses the first-start screen without the setup controls. It shows when Hélène checks previous installations and connects agent memory. The separate memory upgrade now handles older Telegram Bot API messages without changing the original files.
+For a manual download, use the `Portable-` ZIP. Open the launcher in `Helene 4.0.3`. The preparation window uses the first-start screen without the setup controls. It shows when Hélène checks previous installations and connects agent memory. The separate memory upgrade now handles older Telegram Bot API messages without changing the original files.
 
 The Windows x64, macOS (Apple silicon and Intel), Debian and Fedora x86_64 ZIPs include Python. Extract the whole ZIP **outside `~/Helene`** and open its launcher. Hélène runs this copy, not a hidden installation. Your profile, including desktop settings, stays under `~/Helene`. To change builds, quit completely and open a fresh extraction of a compatible version. Back up the profile and save any code edits first. If the 3.10 updater installs 4.0 in the old hidden folder, Hélène moves the program to Downloads and restarts there. See the [portable update guide](PORTABLE-UPDATE.md) and [changelog](CHANGELOG.md) for the transition from 3.10.
+
+## Local history and diagnostics in 4.0.3
+
+In **Settings → Agent**, [choose SQLite or files](docs/SQL-AND-RETURNS.md#choosing-the-life-reader) for the selected local agent. Hélène stops it temporarily, verifies a private backup, switches readers and checks the restart. This is separate from changing the program version. If Windows MCP installation was interrupted, choose Retry to reuse verified cached packages.
+
+The supervised desktop channel rotates `deskapp.log` at 5 MiB and retains one previous `deskapp.log.1`. These are thresholds, not a disk quota. At startup, existing logs over 10 MiB are moved aside for background cleanup. In `deskapp.legacy-*.log`, long runs of zero bytes become a count and repeated local polling lines can be combined. Other diagnostics remain. If the file is busy or space is low, cleanup can wait for another launch. These diagnostic archives are separate from both rolling logs and memory backups.
 
 See the [release overview](../README.md), [platform source snapshots](../SOURCE-SNAPSHOTS.md) and [release kit](../release/README.md). Older native builder documentation below describes previous editions.
 

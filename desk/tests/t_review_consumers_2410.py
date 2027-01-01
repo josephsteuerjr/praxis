@@ -32,7 +32,8 @@ class Consumers(unittest.TestCase):
  def test_actual_controller_helper_json_survives_darwin_terminal_diagnostic(self):
   with tempfile.TemporaryDirectory() as tmp:
    ctrl=Controller.__new__(Controller);ctrl.helpers=[]
-   def background(argv,log,env=None):
+   def background(argv,log,env=None,*,helper_tree=None):
+    self.assertEqual(helper_tree,Path(tmp))
     log.write_text('{"ok":true,"identity":"fixture"}\n',encoding='utf-8')
     class Child:
      handle=object()
@@ -44,7 +45,7 @@ class Consumers(unittest.TestCase):
      def stop(self):self.handle=None
     child=Child();ctrl.helpers.append(child);return child
    ctrl.background=background
-   result=ctrl.helper(['synthetic-json'])
+   result=ctrl.helper(['synthetic-json'],helper_tree=Path(tmp))
    self.assertEqual(result,{'ok':True,'identity':'fixture'})
    self.assertEqual(ctrl.helpers,[])
 

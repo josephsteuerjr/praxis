@@ -2911,7 +2911,13 @@ def _update_report_due() -> None:
             note += (_frame_word('native.updates.inspection', '\nПросьба осмотра {p0}. Проверь фактическую реализацию этих целей и названных багов:\n{p1}\nРукой update_inspection(action=status) перечитай просьбу; затем report с итогом и следом по каждому пункту. Приёмка передана тебе: самостоятельно проверь пользовательский путь доступными инструментами, включая headless-проверки, и представь результат владельцу как доказательство. Не проси владельца провести проверку или снова разрешить уже порученную приёмку. Чего не смог проверить, обозначь unverified с причиной. Расскажи владельцу итог рукой reply. Завершение хода или молчание не закрывает просьбу осмотра.', p0=f"{request['id']}", p1=f'{goals}'))
         return note
 
-    note = render()
+    language = getattr(_agent, 'frame_language', None)
+    server_language = (request or {}).get('server_language')
+    if server_language and server_language in getattr(language, 'LANGUAGES', ()):
+        with language.use(server_language):
+            note = render()
+    else:
+        note = render()
     now = _now()
     source_id = f"update-{plan_id or int(now.timestamp())}-{state}"
     installed = receipt.get('kind') == 'package' and state == 'installed'
@@ -2922,7 +2928,6 @@ def _update_report_due() -> None:
         if saved and saved['text'] != note:
             # A language change must not rewrite the original. Only admit a
             # local catalogue rendering, never arbitrary text from the archive.
-            language = getattr(_agent, 'frame_language', None)
             for code in getattr(language, 'LANGUAGES', ()):
                 with language.use(code):
                     if render() == saved['text']:
@@ -2978,8 +2983,10 @@ def _update_report_due() -> None:
                           retry_at=time.time() + retry)
     outcome = "failed"
     try:
+        # A completed server update also needs a receipt-bound inspection.
+        # A newer message can have occupied the window during a pause.
         outcome = _turn_in_window(source_id, speaker=updates.SYSTEM_SPEAKER, origin_text=note,
-                                  package_update=plan_id if installed else '')
+                                  package_update=request['id'] if inspect else '')
     except Exception:
         log.exception("обновление: ход по записке упал")
     saved_inspection = update_inspection.read(update_inspection.path(_tree)) if inspect else {}

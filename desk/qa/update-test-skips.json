@@ -1,4 +1,22 @@
 {
+  "desk/tests/t_channel_log.py": {
+    "sha256": "e182e43d754fb8a9866be51040bcfb775695d2ff5ffddda4b2925501313a8e5b",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "Windows reader blocks rename",
+        "cases": [
+          "ChannelLog.test_reader_releases_after_first_refusal_before_inheritance",
+          "ChannelLog.test_preexisting_log_busy_at_startup"
+        ]
+      },
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "Win32 handles inherited from supervisor",
+        "cases": ["ChannelLog.test_child_uses_both_inherited_handles_and_resets_offset"]
+      }
+    ]
+  },
   "desk/tests/t_clean_handoff_371.py": {
     "sha256": "d88d41d7d58c26321498dc16728782692a8a4db55b10aef6952ce0dc658a7d29",
     "skips": [
@@ -20,6 +38,29 @@
         "cases": [
           "VoiceHost.test_server_permissions"
         ]
+      }
+    ]
+  },
+  "desk/tests/t_desktop_components_400.py": {
+    "sha256": "258f94c440ca71220ef899c4ccc7ffd8ee8ae93fb69cd59ed4574bbc3bd7b641",
+    "skips": [
+      {
+        "platforms": ["linux", "darwin"],
+        "reason": "native Windows delete-sharing semantics",
+        "cases": [
+          "DesktopComponents.test_windows_mcp_progress_waits_for_reader_without_replaying_install",
+          "DesktopComponents.test_windows_mcp_progress_persistent_reader_retains_previous_receipt"
+        ]
+      }
+    ]
+  },
+  "desk/tests/t_guardian_leases.py": {
+    "sha256": "816943b8f0756570686412a953aeb6710c234f74c789d24bc7a573fc8de3dd7b",
+    "skips": [
+      {
+        "platforms": ["win32"],
+        "reason": "POSIX guardians",
+        "cases": ["GuardianLeases.test_maintenance_releases_and_readmits_only_the_selected_agent"]
       }
     ]
   },

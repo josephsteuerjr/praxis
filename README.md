@@ -9,14 +9,14 @@ need Git, a compiler or a separate Python installation to start.
 
 | Platform | Archive | Open after extracting |
 | --- | --- | --- |
-| Windows x64 | `Portable-Helene-4.0.2.zip` | `helene.exe` |
-| macOS on Apple silicon | `Portable-Helene-4.0.2-macos-arm64.zip` | `Helene.app` |
-| macOS on Intel | `Portable-Helene-4.0.2-macos-x86_64.zip` | `Helene.app` |
-| Debian/Ubuntu x86_64 | `Portable-Helene-4.0.2-linux-x86_64.zip` | `./helene` |
-| Fedora x86_64 | `Portable-Helene-4.0.2-fedora-x86_64.zip` | `./helene` |
+| Windows x64 | `Portable-Helene-4.0.3.zip` | `helene.exe` |
+| macOS on Apple silicon | `Portable-Helene-4.0.3-macos-arm64.zip` | `Helene.app` |
+| macOS on Intel | `Portable-Helene-4.0.3-macos-x86_64.zip` | `Helene.app` |
+| Debian/Ubuntu x86_64 | `Portable-Helene-4.0.3-linux-x86_64.zip` | `./helene` |
+| Fedora x86_64 | `Portable-Helene-4.0.3-fedora-x86_64.zip` | `./helene` |
 
 For a manual download, choose **one** `Portable-` ZIP. Extract it and open the
-launcher in `Helene 4.0.2`. The matching desktop ZIP without `Portable-` is for
+launcher in `Helene 4.0.3`. The matching desktop ZIP without `Portable-` is for
 the built-in updater. It contains the same program in a folder named `Helene`.
 
 The launcher shows startup progress in the same style as setup.
@@ -66,10 +66,10 @@ See the [changelog](desk/CHANGELOG.md) and [memory and transfer guide](desk/docs
 
 ## Reading the source
 
-This branch combines Hélène 4.0.2 with the Praxis cloud snapshot from
+This branch combines Hélène 4.0.3 with the Praxis cloud snapshot from
 31 December 2026 UTC. For the exact sources of the published packages, use
-[the v4.0.2 tag](https://github.com/josephsteuerjr/praxis/tree/v4.0.2) or
-[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v4.0.2/Helene-4.0.2-source.zip).
+[the v4.0.3 tag](https://github.com/josephsteuerjr/praxis/tree/v4.0.3) or
+[the release source ZIP](https://github.com/josephsteuerjr/praxis/releases/download/v4.0.3/Helene-4.0.3-source.zip).
 
 | Path | Source |
 | --- | --- |

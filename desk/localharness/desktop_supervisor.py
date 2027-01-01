@@ -577,7 +577,7 @@ def _desktop_status(tree: Path, nonce: str, seq: int, ack: str | None,
 def run(config: Path, *, stop=None, session_host: bool = False,
         desktop_roster: bool = False, status_nonce: str | None = None,
         commands: Queue | None = None, runtime_program=None, environ=None,
-        status_observer=None, memory_upgrade=False, window_ready=None) -> int:
+        status_observer=None, memory_upgrade=False, window_ready=None, maintenance=None) -> int:
     """Run one owner generation; errors never fall back to another spawner."""
     if os.name != 'nt' and not (sys.platform.startswith('linux') or sys.platform == 'darwin'):
         raise RuntimeError('Desktop child custody has no qualified adapter for this OS')
@@ -667,6 +667,10 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                     # Failure to read the base is terminal rather than an empty
                     # desired set that could release its ownership accidentally.
                     desired = _plans(config, session_host=session_host, desktop_roster=desktop_roster,environ=ambient,runtime_program=runtime_program)
+                    # The normal roster retirement path stops all roles and
+                    # releases their OS lease *before* acknowledging refresh.
+                    if desktop_roster and maintenance is not None:
+                        desired.pop(maintenance.offline, None)
                     # Transport settings belong to their own children. A phone
                     # address change must not interrupt an in-flight agent turn.
                     for agent_id in installed.keys() & desired.keys():
@@ -793,8 +797,9 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                         continue
                     # A rival channel on this port means its runner owns the
                     # tree. A relay port belongs to a separate local service.
-                    own_channel = key.split(":", 1)[0] + ":channel"
-                    if spec.role == 'codex_voice' and key.split(':', 1)[0] + ':relay' not in active:
+                    agent_id = key.split(':', 1)[0]
+                    own_channel = agent_id + ":channel"
+                    if spec.role == 'codex_voice' and agent_id + ':relay' not in active:
                         continue  # no private bridge for an unclaimed Relay port
                     if ((spec.role == "runner" and own_channel not in active and _port_busy(spec.port))
                             or (spec.role in ("channel", "relay") and _port_busy(spec.port))):
@@ -819,8 +824,15 @@ def run(config: Path, *, stop=None, session_host: bool = False,
                         if os.name == 'nt' and spec.role != 'relay':
                             from localharness.update_process import python_launch
                             argv, cwd = python_launch(argv, cwd)
+                        if spec.role == 'channel':
+                            from deskd.channel_log import prepare
+                            prepare(spec.log)  # under the tree hold, before inheriting the handles
+                            env = dict(env, HELENE_DESKTOP_LOG='1')
+                        # POSIX guardians must not keep another profile locked
+                        # after retirement, even for roles without HELENE_TREE.
+                        custody = {} if os.name == 'nt' else {'lease_tree': installed[agent_id][0]}
                         active[key] = JobChild.spawn(argv, cwd=cwd, env=env,
-                                                     log=spec.log, stopped=stopped)
+                                                     log=spec.log, stopped=stopped, **custody)
                         if spec.role == 'relay':
                             from localharness.voice_bridge import bind_relay
                             bind_relay(env, active[key].pid)

@@ -40,6 +40,9 @@ class Reattach(unittest.TestCase):
         first = session.SessionClient(self.root, self.host.descriptor, lambda *_: None, agent='peer')
         self.addCleanup(first.close)
         first.invoke('switch_agent', {'id': 'main'})
+        self.assertEqual(self.host.observers[first.observer]['agent'], 'main')
+        with patch.object(self.host.owner.storage, 'invoke', return_value={'ok': True}):
+            self.assertTrue(first.invoke('memory_storage_status', {'agent_id': 'main'})['ok'])
         self.assertEqual(self.host.events[-1]['name'], 'replace-window')
         cfg = self.root/'helene.json'
         write(cfg, dict(read(cfg), mode='remote', base='https://server.invalid', key='fixture'))
@@ -73,6 +76,29 @@ class Reattach(unittest.TestCase):
         self.assertEqual(app.events, [{'name': 'notification', 'data': {'body': 'live'}}])
         self.assertIs(app.window_proxy, proxy)
         self.assertFalse(app.channel['local_agent'])
+
+    def test_replacement_arrives_before_switch_reply(self):
+        fetched, delivered = threading.Event(), threading.Event()
+        def delayed(descriptor, action, args=None, **kwargs):
+            result = self.transport(descriptor, action, args, **kwargs)
+            if action == 'events' and result['events']:
+                fetched.set()
+            if action == 'invoke' and args['command'] == 'switch_agent':
+                self.assertTrue(fetched.wait(5))
+            return result
+
+        def receive(name, data):
+            if name == 'replace-window':
+                delivered.set()
+
+        with patch.object(session, '_rpc', delayed):
+            client = session.SessionClient(self.root, self.host.descriptor, receive, agent='main')
+            try:
+                client.invoke('switch_agent', {'id': 'peer'})
+                self.assertTrue(delivered.wait(5))
+                self.assertEqual(client.selected, 'peer')
+            finally:
+                client.close()
 
     def test_relaunch_uses_selected_peer_without_changing_default(self):
         def render(app):

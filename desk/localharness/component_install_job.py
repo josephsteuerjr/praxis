@@ -114,7 +114,7 @@ def start(owner,name):
               '--program',str(owner.root),'--tree',str(tree),'--component',name,'--operation',value['id']]
         child=None
         try:
-            child=owner.background(argv,tree/'component-download.log',env)
+            child=owner.background(argv,tree/'component-download.log',env,helper_tree=tree)
             children[name]=child;owner.component_jobs=children
             try:pin=identity(child.pid)
             except Exception:

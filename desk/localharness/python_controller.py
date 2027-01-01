@@ -52,8 +52,11 @@ class Controller:
         self.error = None
         self.lock = threading.RLock()
         self.helpers = []
+        self.maintenance_tree = None
         self.publishers = {}
         self.transfer_lock=threading.Lock()
+        from .storage_control import StorageControl
+        self.storage = StorageControl()
         self.resume_lock=threading.Lock()
         self.update_watch_lock=threading.Lock()  # old download may still be closing on engine restart
         self.status_lock=threading.Lock()
@@ -215,7 +218,7 @@ class Controller:
                         desktop_roster=True, status_nonce=self.nonce, commands=self.commands,
                         runtime_program=getattr(self,'runtime_program',None),environ=environment,
                         status_observer=observe, memory_upgrade=ordinary and not job,
-                        window_ready=getattr(self, 'window_ready', None))
+                        window_ready=getattr(self, 'window_ready', None), maintenance=self.storage)
                 except BaseException as exc:
                     # Transfer the same uncertain handles, not just their text.
                     # Do not take self.lock: close() may be joining this thread.
@@ -404,19 +407,23 @@ class Controller:
                 raise RuntimeError(self.error)
             self.publishers.clear()
 
-    def background(self, argv, log, env=None):
+    def background(self, argv, log, env=None, *, helper_tree=None):
         from .desktop_supervisor import JobChild, CustodyFault
         from . import owner_stop
         with self.lock:
             if self.exiting:raise RuntimeError('Programme Exit is already in progress')
+            if (helper_tree is not None and getattr(self, 'maintenance_tree', None) == helper_tree
+                    and self.storage.worker is not threading.current_thread()):
+                raise RuntimeError('memory_storage_busy')
             if any(c.handle is not None and getattr(c, 'custody_uncertain', False)
                    for c in self.helpers):
                 raise CustodyFault('Earlier helper admission remains unconfirmed')
             try:
                 from .update_process import python_launch
                 argv, cwd = python_launch(argv, self.root)
+                custody = {} if os.name == 'nt' else {'helper_tree': helper_tree}
                 child=JobChild.spawn(argv,cwd=cwd,env=env or dict(os.environ),log=log,
-                                     stopped=lambda:self.stop.is_set() or owner_stop.stopped())
+                                     stopped=lambda:self.stop.is_set() or owner_stop.stopped(), **custody)
             except CustodyFault as exc:
                 for child in getattr(exc, 'children', ()):
                     child.custody_uncertain = True
@@ -424,14 +431,16 @@ class Controller:
                         self.helpers.append(child)
                 self.error = str(exc)
                 raise
+            if helper_tree is not None:
+                child.helper_tree = helper_tree
             self.helpers.append(child)
         return child
 
-    def helper(self, argv, env=None, timeout=90):
+    def helper(self, argv, env=None, timeout=90, *, helper_tree=None):
         import tempfile
         with tempfile.TemporaryDirectory(prefix='helene-helper-') as temporary:
             log=Path(temporary)/'output'
-            child=self.background(argv,log,env)
+            child=self.background(argv,log,env,helper_tree=helper_tree)
             try:
                 deadline=time.monotonic()+timeout
                 while time.monotonic()<deadline:
@@ -506,8 +515,13 @@ class Controller:
                         result['relay']=result['warning']
             return result
         if command == 'engine_restart':
-            self.close(); self.start()
-            return {'ok':True}
+            if not self.storage.restart_lock.acquire(blocking=False):
+                raise RuntimeError('memory_storage_busy')
+            try:
+                self.close(); self.start()
+                return {'ok':True}
+            finally:
+                self.storage.restart_lock.release()
         if command == 'agents_list':
             states=self.status().get('agents',{})
             return {'agents':[dict(a.as_dict(), current=a.id==self.selected,

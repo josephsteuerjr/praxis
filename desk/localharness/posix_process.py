@@ -64,6 +64,25 @@ def tree_hold(tree):
         os.close(fd)
 
 
+def _guardian_leases(env, lease_tree, helper_tree):
+    """Called under _LEASE_LOCK through Popen. A roster role has one owner.
+
+    A profile helper shares its tree's lease only when held: offline maintenance
+    takes its own lock. Neither binding should alter a worker's environment.
+    Unscoped callers (e.g. updates) retain their existing inheritance rules.
+    """
+    if lease_tree is not None:
+        fd = _LEASES.get(str(Path(lease_tree).resolve(strict=True)))
+        if fd is None:
+            raise RuntimeError('desktop role has no held tree lease')
+        return (fd,)
+    key = helper_tree if helper_tree is not None else env.get('HELENE_TREE')
+    if not key:
+        return tuple(_LEASES.values())
+    fd = _LEASES.get(str(Path(key).resolve()))
+    return () if fd is None else (fd,)
+
+
 class PosixChild:
     def __init__(self, process):
         self.process = process
@@ -93,15 +112,13 @@ class PosixChild:
         self.process.stdin.flush()
 
     @classmethod
-    def spawn(cls, argv, *, cwd, env, log, stopped):
+    def spawn(cls, argv, *, cwd, env, log, stopped, lease_tree=None, helper_tree=None):
         if not sys.platform.startswith('linux'):
             raise RuntimeError('POSIX desktop custody currently qualified on Linux only; Darwin needs a native adapter')
         if stopped():
             raise RuntimeError('owner Stop before child preparation')
         with _LEASE_LOCK:
-            key = env.get('HELENE_TREE')
-            leases = (_LEASES.get(str(Path(key).resolve())),) if key else tuple(_LEASES.values())
-            leases = tuple(fd for fd in leases if fd is not None)
+            leases = _guardian_leases(env, lease_tree, helper_tree)
             process = subprocess.Popen([sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve()), '--guardian'],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 start_new_session=True, close_fds=True, pass_fds=leases)

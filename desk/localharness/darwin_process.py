@@ -29,15 +29,13 @@ class DarwinChild(_posix.PosixChild):
         return message
 
     @classmethod
-    def spawn(cls, argv, *, cwd, env, log, stopped):
+    def spawn(cls, argv, *, cwd, env, log, stopped, lease_tree=None, helper_tree=None):
         if sys.platform != 'darwin':
             raise RuntimeError('Darwin child adapter requires native macOS')
         if stopped():
             raise RuntimeError('owner Stop before child preparation')
         with _posix._LEASE_LOCK:
-            key = env.get('HELENE_TREE')
-            leases = (_posix._LEASES.get(str(Path(key).resolve())),) if key else tuple(_posix._LEASES.values())
-            leases = tuple(fd for fd in leases if fd is not None)
+            leases = _posix._guardian_leases(env, lease_tree, helper_tree)
             guardian_env = {k: v for k, v in os.environ.items()
                             if not k.startswith('HELENE_CUSTODY_')}
             process = subprocess.Popen([sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve())],
