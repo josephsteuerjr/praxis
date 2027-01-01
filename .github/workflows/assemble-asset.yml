@@ -1,0 +1,29 @@
+name: Check and stage Helene 4.0.3 draft
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency: helene-draft-506090370
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/codex/stage-h403-23fbafd1a' && github.repository == 'josephsteuerjr/praxis'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify frozen archives from pinned build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB upload.py fetch
+      - name: Reproduce manual desktop ZIPs without a token
+        run: python3 -IB upload.py repack
+      - name: Check all 25 hashes and fill the existing draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB upload.py upload
